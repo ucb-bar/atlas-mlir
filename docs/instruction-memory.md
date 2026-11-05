@@ -44,7 +44,17 @@ example `test/examples/native_mxu0_unroll_request.json` with (M,K,N)=(2,257,3). 
 `tools/profile_looped_model.py`. The runner executes generated words through an
 independent decoder and requires identical model re-encoding. It checks two
 sparse signed input sets, exact outputs, unchanged inputs and surrounding memory.
-This runner currently accepts non-streamed, unseeded contractions only.
+For a streamed contraction, it checks one compiled body launch and labels the
+result `one_streamed_body`; it does not execute or price the full host loop.
+Program sets and seeded contractions are outside this runner's scope.
+
+An extracted `npu_model` source tree can be selected with `--model-root`,
+`--model-git-dir`, and `--model-revision`. The runner checks every source file
+against the selected commit's Git blobs before and after simulation, checks
+that the imported package comes from that tree, and records the Git tree ID.
+The installed-package route retains its documented direct URL check. Use
+`--model-revision 47b8599d8ffbe5ddd96059ffe2b5be2427a410f5` for the
+TinyLlama/SmolVLA bringup reference when that commit is available locally.
 
 ```sh
 merlin-targetgen native-profile --support atlas \
