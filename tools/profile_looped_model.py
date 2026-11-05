@@ -84,16 +84,20 @@ def measure(args):
     import torch
     from atlas_mlir_native.binding import check_io_memory_manifest
     from atlas_mlir_native.looped_tiling import prepare_execution_plan
+    from merlin.semantic_compiler.model import KernelRequest
+    from merlin.semantic_compiler.ordered_mnk_tiling import (
+        materialize_looped_mnk_inputs,
+    )
     from npu_model.configs import isa_definition as isa
     from npu_model.configs.hardware.default import DefaultHardwareConfig
+    from npu_model.hardware.dma import DmaExecutionUnit
+    from npu_model.hardware.memory_backend import CurveMemoryBackend
     from npu_model.logging import LoggerConfig
     from npu_model.simulation import Simulation
     from npu_model.software.program import InstantiableProgram
+
     from tools.check_program_decode import decode_binary
     from tools.model_instructions import model_instruction
-
-    from merlin.semantic_compiler.model import KernelRequest
-    from merlin.semantic_compiler.ordered_mnk_tiling import materialize_looped_mnk_inputs
 
     root = args.compiled
     check_io_memory_manifest(json.loads((root / "manifest.json").read_text()))
@@ -115,6 +119,7 @@ def measure(args):
             raise ValueError("imported model does not come from the checked source tree")
     torch.set_num_threads(1)
     samples = []
+    memory_contract = None
     for iteration in range(args.warmup + args.repetitions):
         variant = iteration % 2
         # Two sparse, signed witnesses. Nonzero terms in the first and final
@@ -152,9 +157,39 @@ def measure(args):
         config.arch_state_config = dataclasses.replace(
             config.arch_state_config, numerics="rtl", randomize_init=True, init_seed=317 + iteration
         )
+        if config.dma_memory_backend != "curve" or config.dma_memory_params != {
+            "curves": "ee290sim_vcs_probe.json"
+        }:
+            raise ValueError("model profiling requires the VCS-calibrated curve memory backend")
+        curve_path = Path(npu_model.__file__).resolve().parent / "configs/memory_curves/ee290sim_vcs_probe.json"
+        curve = json.loads(curve_path.read_text())
+        if curve.get("accessBytes") != config.dma_beat_bytes:
+            raise ValueError("memory curve beat size differs from the selected DMA")
         simulation = Simulation(
             config, LoggerConfig(filename=str(args.out.with_suffix(f".{iteration}.log"))), program, verbose=False
         )
+        dma = next(exu for exu in simulation.core.exus if isinstance(exu, DmaExecutionUnit))
+        if not isinstance(dma.backend, CurveMemoryBackend):
+            raise ValueError("simulator did not instantiate the curve memory backend")  # noqa: TRY004
+        selected_memory = {
+            "backend": config.dma_memory_backend,
+            "backend_class": type(dma.backend).__name__,
+            "parameters": dict(config.dma_memory_params),
+            "curve_sha256": hashlib.sha256(curve_path.read_bytes()).hexdigest(),
+            "curve_source": curve.get("source"),
+            "curve_latency_mode": curve.get("latencyMode"),
+            "numerics": config.arch_state_config.numerics,
+            "dram_base": config.arch_state_config.dram_base,
+            "dram_size": config.arch_state_config.dram_size,
+            "vmem_size": config.arch_state_config.vmem_size,
+            "dma_beat_bytes": config.dma_beat_bytes,
+            "dma_channels": config.dma_num_channels,
+            "dma_max_in_flight": config.dma_max_in_flight,
+            "dma_max_transfer_bytes": config.dma_max_transfer_bytes,
+        }
+        if memory_contract is not None and selected_memory != memory_contract:
+            raise ValueError("model memory or numeric contract changed between repetitions")
+        memory_contract = selected_memory
         state = simulation.core.arch_state
         try:
             state.vmem.fill_(0xCD)
@@ -184,6 +219,8 @@ def measure(args):
         "model_revision": model_identity["revision"],
         "model_source_check": model_identity["source_check"],
         "model_source_tree": model_identity.get("source_tree"),
+        "memory_contract": memory_contract,
+        "profiler_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "checks": {"input_sets": 2, "output": "exact", "inputs_and_guards": "unchanged"},
         "spills": json.loads((root / "physical-program.json").read_text()).get("spill_stores"),
         "reloads": json.loads((root / "physical-program.json").read_text()).get("spill_reloads"),
