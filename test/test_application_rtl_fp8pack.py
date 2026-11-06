@@ -36,7 +36,7 @@ def test_rtl_pack_policy_selects_bf16_e8m0_boundary():
     (region,) = adapter.plan(source).selected
     assert region.placement == "accelerator"
     precision = prepare_contraction(source, operand_scale_codes=(121, 117))
-    assert [item.spec.atlas_fp8pack_scale_code for item in precision.inputs] == [121, 117]
+    assert [item.spec.rtl_fp8pack_scale_code for item in precision.inputs] == [121, 117]
     assert [item.spec.pre_encode_scale_exponent for item in precision.inputs] == [6, 10]
     assert precision.output.spec.post_decode_scale_exponent == -16
     assert precision.request.node("rhs").type.dtype == "fp8_e4m3"

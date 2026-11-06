@@ -92,7 +92,7 @@ def prepare_contraction(source, *, operand_scale_exponents=None, operand_scale_c
                 policy=f"atlas-rtl-fp8pack-bf16-e8m0-{code}-finite-normal-v1",
                 max_normal_exponent_code=15,
                 pre_encode_scale_exponent=exponent,
-                atlas_fp8pack_scale_code=code,
+                rtl_fp8pack_scale_code=code,
             )
             for spec, code, exponent in zip(profile.conversion_specs[:2], operand_scale_codes, exponents, strict=True)
         )
