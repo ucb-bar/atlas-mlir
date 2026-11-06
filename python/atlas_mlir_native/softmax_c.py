@@ -24,7 +24,12 @@ from .row_softmax import prepare_row_softmax
 
 
 def prepare_c_package(
-    source_path: Path, compiled: Path, name: str, *, target_source: Path, runtime_linkage: str = "embedded"
+    source_path: Path,
+    compiled: Path,
+    name: str,
+    *,
+    target_source: Path,
+    runtime_linkage: str = "embedded",
 ):
     """Bind compiled-0, compiled-1, ... to their regenerated source row groups.
 
@@ -34,7 +39,13 @@ def prepare_c_package(
     it does not confer numerical or full-system qualification.
     """
     source = KernelRequest.from_record(json.loads(source_path.read_text()))
-    return _prepare_c_package(source, compiled, name, target_source=target_source, runtime_linkage=runtime_linkage)
+    return _prepare_c_package(
+        source,
+        compiled,
+        name,
+        target_source=target_source,
+        runtime_linkage=runtime_linkage,
+    )
 
 
 def _prepare_c_package(
@@ -50,14 +61,22 @@ def _prepare_c_package(
     row_loop_compilation: Path | None = None,
     allow_masked=False,
     allow_guarded=False,
+    allow_additive_guarded=False,
 ):
     staged_precision = precision
     if semantic_source is not None:
         if precision is not None:
-            raise ValueError("select staged or semantic softmax source binding, not both")
+            raise ValueError(
+                "select staged or semantic softmax source binding, not both"
+            )
         from .softmax_precision import lower_semantic_softmax
 
-        precision = lower_semantic_softmax(semantic_source, allow_masked=allow_masked, allow_guarded=allow_guarded)
+        precision = lower_semantic_softmax(
+            semantic_source,
+            allow_masked=allow_masked,
+            allow_guarded=allow_guarded,
+            allow_additive_guarded=allow_additive_guarded,
+        )
         if precision.request.digest() != source.digest():
             raise ValueError("semantic softmax differs from its checked native source")
     if compiled.is_symlink() or not compiled.is_dir():
@@ -81,20 +100,35 @@ def _prepare_c_package(
         return hashlib.sha256(payload).hexdigest()
 
     plan = prepare_row_softmax(source)
-    if row_compilations is None and row_loop_compilation is None and (compiled / "manifest.json").is_file():
-        if json.loads(member(compiled, "manifest.json")).get("schema") == "atlas.row_loop_compilation.v1":
-            row_loop_compilation = compiled
+    if (
+        row_compilations is None
+        and row_loop_compilation is None
+        and (compiled / "manifest.json").is_file()
+        and json.loads(member(compiled, "manifest.json")).get("schema")
+        == "atlas.row_loop_compilation.v1"
+    ):
+        row_loop_compilation = compiled
     row_loop = None
     if row_loop_compilation is not None:
         from .row_loop import verify_row_loop
 
-        if row_compilations is not None or not row_loop_compilation.resolve().is_relative_to(compiled.resolve()):
-            raise ValueError("select one contained row-loop compilation or separate row programs")
-        row_loop, loop_manifest = verify_row_loop(source, row_loop_compilation, target_source=target_source)
+        if (
+            row_compilations is not None
+            or not row_loop_compilation.resolve().is_relative_to(compiled.resolve())
+        ):
+            raise ValueError(
+                "select one contained row-loop compilation or separate row programs"
+            )
+        row_loop, loop_manifest = verify_row_loop(
+            source, row_loop_compilation, target_source=target_source
+        )
     if row_compilations is not None and (
         len(row_compilations) != len(plan.regions)
         or len(set(row_compilations)) != len(row_compilations)
-        or any(not root.resolve().is_relative_to(compiled.resolve()) for root in row_compilations)
+        or any(
+            not root.resolve().is_relative_to(compiled.resolve())
+            for root in row_compilations
+        )
     ):
         raise ValueError("softmax needs exactly one distinct compilation per row group")
     runtime = target_source / "runtime"
@@ -105,7 +139,9 @@ def _prepare_c_package(
     )
     from .c_runtime import program_array, runtime_members
 
-    host_members, runtime_files, runtime_record = runtime_members(htext, ctext, runtime_linkage)
+    host_members, runtime_files, runtime_record = runtime_members(
+        htext, ctext, runtime_linkage
+    )
     m, n = plan.shape
     columns, groups = plan.column_tiles, len(plan.regions)
     input_tiles = columns * (2 if plan.masked else 1)
@@ -115,7 +151,9 @@ def _prepare_c_package(
     embedded, initializers, images, files = [], [], [], {}
     publications = []
     slots = max(
-        sum(node.effect in {"input", "constant"} for node in row.request.nodes) + columns for row in plan.regions
+        sum(node.effect in {"input", "constant"} for node in row.request.nodes)
+        + columns
+        for row in plan.regions
     )
     arena_bytes = 0
     selected_rows = plan.regions if row_loop is None else plan.regions[:1]
@@ -150,22 +188,34 @@ def _prepare_c_package(
                 or manifest.get("softmax_source_request_digest") != source.digest()
                 or json.loads(member(root, "row-softmax-tiling.json")) != expected_row
             ):
-                raise ValueError("softmax source precision or row binding differs from the parsed program")
+                raise ValueError(
+                    "softmax source precision or row binding differs from the parsed program"
+                )
         if manifest.get("target_inventory_sha256") != digest(inventory):
-            raise ValueError("softmax runtime checkout differs from the selected inventory")
+            raise ValueError(
+                "softmax runtime checkout differs from the selected inventory"
+            )
         selection = json.loads(member(root, "native-selection.json"))
         if (
             selection.get("request_digest") != region.request.digest()
             or selection.get("engine") != "merlin_native"
             or not manifest.get("native_check_fingerprint")
-            or selection.get("check_fingerprint") != manifest["native_check_fingerprint"]
+            or selection.get("check_fingerprint")
+            != manifest["native_check_fingerprint"]
         ):
             raise ValueError("softmax selected graph differs from its source")
         execution = json.loads(member(root, "execution_plan.json"))
-        sources = [node.id for node in region.request.nodes if node.effect in {"input", "constant"}]
+        sources = [
+            node.id
+            for node in region.request.nodes
+            if node.effect in {"input", "constant"}
+        ]
         abi = AtlasNativeBinding.plan_boundary_abi(region.request)
         # The native allocator uses tile slots; the host ABI uses byte addresses.
-        bindings = {key: DRAM_BASE + slot * TILE_BYTES for key, slot in abi["fixed_inputs"].items()}
+        bindings = {
+            key: DRAM_BASE + slot * TILE_BYTES
+            for key, slot in abi["fixed_inputs"].items()
+        }
         addresses = [bindings[key] for key in sources]
         outputs = [DRAM_BASE + slot * TILE_BYTES for slot in abi["fixed_outputs"]]
         if (
@@ -174,13 +224,17 @@ def _prepare_c_package(
             or execution.get("shape") != [32, 32]
             or execution.get("input_addresses") != addresses
             or execution.get("output_addresses") != outputs
-            or execution.get("output_physical_layouts") != ["bf16_pair_halves"] * columns
+            or execution.get("output_physical_layouts")
+            != ["bf16_pair_halves"] * columns
             or execution.get("input_bytes") != TILE_BYTES
             or execution.get("output_bytes") != TILE_BYTES
         ):
-            raise ValueError("softmax physical boundary differs from the checked source ABI")
+            raise ValueError(
+                "softmax physical boundary differs from the checked source ABI"
+            )
         if any(
-            address < DRAM_BASE or address + TILE_BYTES > DRAM_BASE + dram_slots() * TILE_BYTES
+            address < DRAM_BASE
+            or address + TILE_BYTES > DRAM_BASE + dram_slots() * TILE_BYTES
             for address in addresses + outputs
         ):
             raise ValueError("softmax boundary exceeds the selected diagnostic window")
@@ -194,12 +248,18 @@ def _prepare_c_package(
                 "bytes": (max(staged_slots.values()) + 1 - len(sources)) * TILE_BYTES,
             }
             if staging != expected_staging:
-                raise ValueError("softmax staging workspace differs from its checked allocation")
+                raise ValueError(
+                    "softmax staging workspace differs from its checked allocation"
+                )
         elif staging is not None:
             raise ValueError("unexpected softmax staging workspace")
-        arena_bytes = max(arena_bytes, max(addresses + outputs) + TILE_BYTES - DRAM_BASE)
+        arena_bytes = max(
+            arena_bytes, max(addresses + outputs) + TILE_BYTES - DRAM_BASE
+        )
         if staging is not None:
-            arena_bytes = max(arena_bytes, staging["address"] + staging["bytes"] - DRAM_BASE)
+            arena_bytes = max(
+                arena_bytes, staging["address"] + staging["bytes"] - DRAM_BASE
+            )
         if row_loop is not None:
             addresses = [row_loop.address(address, 0) for address in addresses]
             outputs = [row_loop.address(address, 0) for address in outputs]
@@ -224,18 +284,25 @@ def _prepare_c_package(
                 raise ValueError("softmax tail mask differs from its source")
             symbol = f"{name}_constant_{index}_{ordinal}"
             embedded.append(
-                f"static const uint8_t {symbol}[{TILE_BYTES}] = {{" + ",".join(str(value) for value in payload) + "};"
+                f"static const uint8_t {symbol}[{TILE_BYTES}] = {{"
+                + ",".join(str(value) for value in payload)
+                + "};"
             )
         if constants != expected_constants:
             raise ValueError("softmax declared constants differ from its source")
-        program_root = row_loop_compilation if row_loop_compilation is not None else root
+        program_root = (
+            row_loop_compilation if row_loop_compilation is not None else root
+        )
         binary = member(program_root, "program.bin")
         program = json.loads(member(program_root, "physical-program.json"))
         if (
             program.get("selected_rtl_revision") != RTL_REVISION
             or not binary
             or len(binary) % 4
-            or binary != b"".join(row["word_u32"].to_bytes(4, "little") for row in program["instructions"])
+            or binary
+            != b"".join(
+                row["word_u32"].to_bytes(4, "little") for row in program["instructions"]
+            )
         ):
             raise ValueError("softmax binary differs from its selected instructions")
         symbol = f"{name}_words_{index}"
@@ -244,16 +311,24 @@ def _prepare_c_package(
         if row_loop is not None:
             device_buffers = [
                 (DRAM_BASE, row_loop.groups * row_loop.readonly_bytes, "READ"),
-                (row_loop.writable_base, row_loop.groups * row_loop.writable_bytes, "READ_WRITE"),
+                (
+                    row_loop.writable_base,
+                    row_loop.groups * row_loop.writable_bytes,
+                    "READ_WRITE",
+                ),
             ]
         elif staging is not None:
             device_buffers.append((staging["address"], staging["bytes"], "READ_WRITE"))
         else:
             device_buffers.extend((address, TILE_BYTES, "WRITE") for address in outputs)
         buffers = ",".join(
-            f"{{{address}u,{size}u,ATLAS_HOST_DEVICE_{access}}}" for address, size, access in device_buffers
+            f"{{{address}u,{size}u,ATLAS_HOST_DEVICE_{access}}}"
+            for address, size, access in device_buffers
         )
-        masks = ",".join(f"{name}_constant_{index}_{j}" for j in range(len(constants))) or "0"
+        masks = (
+            ",".join(f"{name}_constant_{index}_{j}" for j in range(len(constants)))
+            or "0"
+        )
         initializers.append(
             "{"
             + f"{symbol},{len(binary) // 4}u,{region.row_start}u,"
@@ -277,7 +352,8 @@ def _prepare_c_package(
         )
         files[f"programs/row-{index}.bin"] = binary
         files[f"programs/row-{index}.words.txt"] = "".join(
-            f"{int.from_bytes(binary[i : i + 4], 'little'):08x}\n" for i in range(0, len(binary), 4)
+            f"{int.from_bytes(binary[i : i + 4], 'little'):08x}\n"
+            for i in range(0, len(binary), 4)
         ).encode()
         images.append(
             {
@@ -360,7 +436,9 @@ static void {name}_pack_keep_tile(uint8_t *out,const uint8_t *in,size_t start,si
 """
     before_rows, after_rows = "", ""
     if row_loop is not None:
-        before_rows = f"  {{ const {name}_image *image=&{name}_images[0];{load_code}  }}\n"
+        before_rows = (
+            f"  {{ const {name}_image *image=&{name}_images[0];{load_code}  }}\n"
+        )
         after_rows = f"""
   {{ const {name}_image *image=&{name}_images[0];{launch_code}  }}
   for (size_t group=0; group < {groups}u; ++group) {{
@@ -484,8 +562,8 @@ int {name}_dispatch(void *ctx, const void *const *inputs, void *const *outputs) 
     if precision is not None:
         from .softmax_c_source import render_source_interface
 
-        more_declarations, more_source, source_interface, extra_readme = render_source_interface(
-            precision, name, workspace
+        more_declarations, more_source, source_interface, extra_readme = (
+            render_source_interface(precision, name, workspace)
         )
         declarations += more_declarations
         implementation += more_source
@@ -548,7 +626,9 @@ Standalone-core evidence does not qualify an integrated SoC or FPGA bitstream.
         if member(root, "manifest.json") != original:
             raise ValueError("softmax compilation changed during C export")
     if row_loop_compilation is not None:
-        _, final_loop_manifest = verify_row_loop(source, row_loop_compilation, target_source=target_source)
+        _, final_loop_manifest = verify_row_loop(
+            source, row_loop_compilation, target_source=target_source
+        )
         if final_loop_manifest != loop_manifest:
             raise ValueError("row-loop compilation changed during C export")
     return {
@@ -560,7 +640,11 @@ Standalone-core evidence does not qualify an integrated SoC or FPGA bitstream.
         "target_identity": source.target_identity,
         "tiling": plan.record(),
         "images": images,
-        **({"row_loop": row_loop.record(), "launches_per_invocation": 1} if row_loop is not None else {}),
+        **(
+            {"row_loop": row_loop.record(), "launches_per_invocation": 1}
+            if row_loop is not None
+            else {}
+        ),
         "workspace_bytes": workspace,
         "device_arena_base": DRAM_BASE,
         "device_arena_bytes": arena_bytes,
@@ -575,7 +659,11 @@ Standalone-core evidence does not qualify an integrated SoC or FPGA bitstream.
         "elf_included": False,
         "executed": False,
         **runtime_record,
-        **({"source_interface": source_interface} if source_interface is not None else {}),
+        **(
+            {"source_interface": source_interface}
+            if source_interface is not None
+            else {}
+        ),
     }, {
         **files,
         "README.md": files["README.md"]

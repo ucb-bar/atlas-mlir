@@ -5,7 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 
-from merlin.semantic_compiler.guarded_softmax_source import recognize_guarded_masked_row_softmax
+from merlin.semantic_compiler.guarded_softmax_source import (
+    GuardedAdditiveMaskedRowSoftmaxSource,
+    recognize_guarded_additive_masked_row_softmax,
+    recognize_guarded_masked_row_softmax,
+)
 from merlin.semantic_compiler.linalg_bridge import (
     LinalgBridgeError,
     translate_linalg_text,
@@ -20,9 +24,15 @@ from merlin.semantic_compiler.softmax_source import (
 
 from .binding import TARGET_IDENTITY
 from .graph_precision import DiagnosticGraphPrecision
-from .row_softmax import GUARDED_SOFTMAX_POLICY, MASKED_SOFTMAX_POLICY, SOFTMAX_DOMAIN, SOFTMAX_POLICY
+from .row_softmax import (
+    GUARDED_SOFTMAX_POLICY,
+    MASKED_SOFTMAX_POLICY,
+    SOFTMAX_DOMAIN,
+    SOFTMAX_POLICY,
+)
 
 INPUT_POLICY = "f32-to-bf16-rne-bounded-row-scores-v1"
+FINITE_GUARDED_ADDITIVE_MASK_POLICY = "f32-zero-or-ff333332-nonempty-to-bf16-mask-v1"
 
 
 def input_spec():
@@ -58,7 +68,9 @@ def lower_source_softmax(
         "source_sha256": original_source_sha256 or source_sha,
     }
     if policy != expected:
-        raise LinalgBridgeError("selected source row-softmax precision policy is unsupported")
+        raise LinalgBridgeError(
+            "selected source row-softmax precision policy is unsupported"
+        )
     translated = translate_linalg_text(
         source,
         entry=entry,
@@ -66,26 +78,39 @@ def lower_source_softmax(
         lowering_policy="diagnostic",
     )
     graph = translated.request
-    policy_sha = hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    policy_sha = hashlib.sha256(
+        json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     return _lower_graph(graph, source_sha, policy_sha, translated.source_operations)
 
 
 def lower_semantic_softmax(
-    graph: KernelRequest, *, allow_masked=False, allow_guarded=False
+    graph: KernelRequest,
+    *,
+    allow_masked=False,
+    allow_guarded=False,
+    allow_additive_guarded=False,
 ) -> DiagnosticGraphPrecision:
     """Bind a closed parsed semantic slice without regenerating or recapturing IR."""
-    if graph.target_identity != TARGET_IDENTITY or graph.lowering_policy != "diagnostic":
+    if (
+        graph.target_identity != TARGET_IDENTITY
+        or graph.lowering_policy != "diagnostic"
+    ):
         raise LinalgBridgeError("semantic softmax needs the selected diagnostic target")
     selected = {
         "input_conversion": INPUT_POLICY,
         "row_softmax": GUARDED_SOFTMAX_POLICY
         if allow_guarded
         else MASKED_SOFTMAX_POLICY
-        if allow_masked
+        if allow_masked or allow_additive_guarded
         else SOFTMAX_POLICY,
         "output_conversion": "bf16-to-f32-exact-v1",
     }
-    policy_sha = hashlib.sha256(json.dumps(selected, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if allow_additive_guarded:
+        selected["mask_admission"] = FINITE_GUARDED_ADDITIVE_MASK_POLICY
+    policy_sha = hashlib.sha256(
+        json.dumps(selected, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     return _lower_graph(
         graph,
         graph.digest(),
@@ -94,17 +119,28 @@ def lower_semantic_softmax(
         "semantic_graph",
         allow_masked=allow_masked,
         allow_guarded=allow_guarded,
+        allow_additive_guarded=allow_additive_guarded,
     )
 
 
 def _lower_graph(
-    graph, source_sha, policy_sha, source_operations, source_kind=None, *, allow_masked=False, allow_guarded=False
+    graph,
+    source_sha,
+    policy_sha,
+    source_operations,
+    source_kind=None,
+    *,
+    allow_masked=False,
+    allow_guarded=False,
+    allow_additive_guarded=False,
 ):
     if len(graph.outputs) != 1:
         raise LinalgBridgeError("source row-softmax entry needs one accounted result")
     try:
         recognize = (
-            recognize_guarded_masked_row_softmax
+            recognize_guarded_additive_masked_row_softmax
+            if allow_additive_guarded
+            else recognize_guarded_masked_row_softmax
             if allow_guarded
             else recognize_masked_row_softmax
             if allow_masked
@@ -115,6 +151,7 @@ def _lower_graph(
         raise LinalgBridgeError(str(error)) from error
     score = graph.node(region.scores)
     masked = isinstance(region, MaskedRowSoftmaxSource)
+    finite_additive = isinstance(region, GuardedAdditiveMaskedRowSoftmaxSource)
     boundaries = (region.scores, region.mask) if masked else (region.scores,)
     accounted = {*boundaries, *region.computations, *region.initializers}
     if (
@@ -126,7 +163,9 @@ def _lower_graph(
         or graph.boundary_layouts
         or graph.output_layouts
     ):
-        raise LinalgBridgeError("source row-softmax entry has unaccounted inputs or computation")
+        raise LinalgBridgeError(
+            "source row-softmax entry has unaccounted inputs or computation"
+        )
     request = KernelRequest(
         (
             SemanticNode(
@@ -158,7 +197,11 @@ def _lower_graph(
                 TensorType(
                     region.matrix_shape,
                     "bf16",
-                    GUARDED_SOFTMAX_POLICY if allow_guarded else MASKED_SOFTMAX_POLICY if masked else SOFTMAX_POLICY,
+                    GUARDED_SOFTMAX_POLICY
+                    if allow_guarded
+                    else MASKED_SOFTMAX_POLICY
+                    if masked
+                    else SOFTMAX_POLICY,
                 ),
                 (("axis", 1),),
             ),
@@ -175,9 +218,13 @@ def _lower_graph(
         request,
         source_sha,
         policy_sha,
-        tuple((node.id, node.id if node.id in {*boundaries, region.result} else None) for node in graph.nodes),
         tuple(
-            (node, "source f32 stable softmax -> selected whole-row BF16 arithmetic") for node in region.computations
+            (node.id, node.id if node.id in {*boundaries, region.result} else None)
+            for node in graph.nodes
+        ),
+        tuple(
+            (node, "source f32 stable softmax -> selected whole-row BF16 arithmetic")
+            for node in region.computations
         ),
         (
             {
@@ -186,25 +233,40 @@ def _lower_graph(
                 "policy": spec.policy,
                 "conversion_spec": spec.record(),
                 "shape": list(region.shape),
-                **({"dense_row_view": region.record()["dense_row_view"]} if len(region.shape) != 2 else {}),
+                **(
+                    {"dense_row_view": region.record()["dense_row_view"]}
+                    if len(region.shape) != 2
+                    else {}
+                ),
             },
             *(
                 (
                     {
                         "source": region.mask,
                         "direction": "mask_to_keep",
-                        "policy": GUARDED_SOFTMAX_POLICY if allow_guarded else MASKED_SOFTMAX_POLICY,
+                        "policy": FINITE_GUARDED_ADDITIVE_MASK_POLICY
+                        if finite_additive
+                        else GUARDED_SOFTMAX_POLICY
+                        if allow_guarded
+                        else MASKED_SOFTMAX_POLICY,
                         "source_shape": list(region.mask_shape),
                         "logical_shape": list(region.shape),
                         "mask_map": region.mask_map.record(),
                         **(
                             {"admitted_i1_codes": [0, 1]}
                             if allow_guarded
-                            else {"admitted_f32_codes": ["0x00000000", "0xff800000"]}
+                            else {
+                                "admitted_f32_codes": [
+                                    "0x00000000",
+                                    "0xff333332" if finite_additive else "0xff800000",
+                                ]
+                            }
                         ),
                         "keep_bf16_codes": ["0x3f80", "0x0000"],
                         "masked_score_bf16": "0xc200",
-                        "all_masked_rows": "positive-zero" if allow_guarded else "rejected_before_region_device_io",
+                        "all_masked_rows": "positive-zero"
+                        if allow_guarded
+                        else "rejected_before_region_device_io",
                     },
                 )
                 if masked
@@ -215,7 +277,11 @@ def _lower_graph(
                 "direction": "decode",
                 "policy": "bf16-to-f32-exact-v1",
                 "shape": list(region.shape),
-                **({"dense_row_view": region.record()["dense_row_view"]} if len(region.shape) != 2 else {}),
+                **(
+                    {"dense_row_view": region.record()["dense_row_view"]}
+                    if len(region.shape) != 2
+                    else {}
+                ),
             },
         ),
         source_operations,

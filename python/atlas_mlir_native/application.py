@@ -37,7 +37,8 @@ def _predicate_c(region, name):
         return emit_predicate_c(region, name)
     except ImportError as error:
         raise NativeCompilationError(
-            "tool_unavailable", "selected CPU predicates need Merlin's predicate C emitter"
+            "tool_unavailable",
+            "selected CPU predicates need Merlin's predicate C emitter",
         ) from error
     except ValueError as error:
         raise NativeCompilationError("unsupported_semantics", str(error)) from error
@@ -48,7 +49,8 @@ def _integer_c(region, name):
         from merlin.compile.c_integer import emit_integer_c
     except ImportError as error:
         raise NativeCompilationError(
-            "tool_unavailable", "selected CPU integer operations need Merlin's integer C emitter"
+            "tool_unavailable",
+            "selected CPU integer operations need Merlin's integer C emitter",
         ) from error
     try:
         return emit_integer_c(region, name)
@@ -60,7 +62,9 @@ def _float_cast_c(region, name):
     try:
         from merlin.compile.c_float_casts import emit_float_cast_c
     except ImportError as error:
-        raise NativeCompilationError("tool_unavailable", "selected CPU float casts need Merlin's C emitter") from error
+        raise NativeCompilationError(
+            "tool_unavailable", "selected CPU float casts need Merlin's C emitter"
+        ) from error
     try:
         return emit_float_cast_c(region, name)
     except ValueError as error:
@@ -71,7 +75,9 @@ def _float_arithmetic_c(region, name):
     try:
         from merlin.compile.c_float_arithmetic import emit_float_arithmetic_c
     except ImportError as error:
-        raise NativeCompilationError("tool_unavailable", "selected CPU arithmetic needs Merlin's C emitter") from error
+        raise NativeCompilationError(
+            "tool_unavailable", "selected CPU arithmetic needs Merlin's C emitter"
+        ) from error
     try:
         return emit_float_arithmetic_c(region, name)
     except ValueError as error:
@@ -82,14 +88,22 @@ def _unary_math_c(region, name, policy):
     try:
         from merlin.compile.c_unary_math import emit_unary_math_c
     except ImportError as error:
-        raise NativeCompilationError("tool_unavailable", "selected CPU math needs Merlin's C emitter") from error
+        raise NativeCompilationError(
+            "tool_unavailable", "selected CPU math needs Merlin's C emitter"
+        ) from error
     try:
         return emit_unary_math_c(region, name, policy)
     except ValueError as error:
         raise NativeCompilationError("unsupported_semantics", str(error)) from error
 
 
-def checked_host_layouts(operations, *, allow_embedding=False, allow_indexed_update=False, allow_identity=False):
+def checked_host_layouts(
+    operations,
+    *,
+    allow_embedding=False,
+    allow_indexed_update=False,
+    allow_identity=False,
+):
     """Validate explicit CPU layout placement without admitting host arithmetic."""
     if (
         not isinstance(operations, list)
@@ -108,7 +122,9 @@ def checked_host_layouts(operations, *, allow_embedding=False, allow_indexed_upd
         )
         or len(set(operations)) != len(operations)
     ):
-        raise NativeCompilationError("unsupported_semantics", "host layout operations are unknown or repeated")
+        raise NativeCompilationError(
+            "unsupported_semantics", "host layout operations are unknown or repeated"
+        )
     return tuple(operations)
 
 
@@ -132,11 +148,15 @@ class AtlasApplicationAdapter:
             from .pointwise import BF16_POINTWISE_POLICY
 
             if policy.get("bf16_pointwise") != BF16_POINTWISE_POLICY:
-                raise NativeCompilationError("unsupported_semantics", "selected BF16 pointwise policy differs")
+                raise NativeCompilationError(
+                    "unsupported_semantics", "selected BF16 pointwise policy differs"
+                )
             bf16_pointwise = BF16_POINTWISE_POLICY
             # v21 adds one explicit device arithmetic choice to the v20 fields.
             # Validate every inherited field through the existing v20 path.
-            policy = {key: value for key, value in policy.items() if key != "bf16_pointwise"}
+            policy = {
+                key: value for key, value in policy.items() if key != "bf16_pointwise"
+            }
             policy["schema"] = "atlas.diagnostic_application_precision.v20"
         self.operand_scale_exponents = None
         self.epilogues = ()
@@ -148,6 +168,7 @@ class AtlasApplicationAdapter:
         self.gelu = False
         self.masked_softmax = False
         self.guarded_masked_softmax = False
+        self.finite_guarded_additive_softmax = False
         self.host_predicates = ()
         self.host_integer_ops = ()
         self.host_float_casts = ()
@@ -188,15 +209,22 @@ class AtlasApplicationAdapter:
                 "policy",
                 "operand_scale_exponents",
             }:
-                raise NativeCompilationError("unsupported_semantics", "scaled contraction policy fields differ")
+                raise NativeCompilationError(
+                    "unsupported_semantics", "scaled contraction policy fields differ"
+                )
             exponents = selected["operand_scale_exponents"]
             if (
                 selected["policy"] != SCALED_CONTRACTION_POLICY
                 or not isinstance(exponents, list)
                 or len(exponents) != 2
-                or any(type(value) is not int or not -32 <= value <= 32 for value in exponents)
+                or any(
+                    type(value) is not int or not -32 <= value <= 32
+                    for value in exponents
+                )
             ):
-                raise NativeCompilationError("unsupported_semantics", "scaled contraction policy is unsupported")
+                raise NativeCompilationError(
+                    "unsupported_semantics", "scaled contraction policy is unsupported"
+                )
             self.operand_scale_exponents = tuple(exponents)
             expected.update(schema=policy["schema"], contraction=selected)
         if policy.get("schema") in {
@@ -248,7 +276,9 @@ class AtlasApplicationAdapter:
             from .pointwise import POINTWISE_POLICY
 
             if policy.get("pointwise") != POINTWISE_POLICY:
-                raise NativeCompilationError("unsupported_semantics", "selected pointwise arithmetic differs")
+                raise NativeCompilationError(
+                    "unsupported_semantics", "selected pointwise arithmetic differs"
+                )
             expected["pointwise"] = POINTWISE_POLICY
             self.pointwise = True
         if policy.get("schema") in {
@@ -329,7 +359,9 @@ class AtlasApplicationAdapter:
             from .reduction import REDUCTION_POLICY
 
             if policy.get("reduction") != REDUCTION_POLICY:
-                raise NativeCompilationError("unsupported_semantics", "selected reduction arithmetic differs")
+                raise NativeCompilationError(
+                    "unsupported_semantics", "selected reduction arithmetic differs"
+                )
             expected["reduction"] = REDUCTION_POLICY
             self.reductions = True
         if policy.get("schema") in {
@@ -351,7 +383,9 @@ class AtlasApplicationAdapter:
             from .pointwise_math import MATH_POLICY
 
             if policy.get("pointwise_math") != MATH_POLICY:
-                raise NativeCompilationError("unsupported_semantics", "selected pointwise math policy differs")
+                raise NativeCompilationError(
+                    "unsupported_semantics", "selected pointwise math policy differs"
+                )
             expected["pointwise_math"] = MATH_POLICY
             self.pointwise_math = True
         if policy.get("schema") in {
@@ -371,7 +405,9 @@ class AtlasApplicationAdapter:
             from .sigmoid import SIGMOID_POLICY
 
             if policy.get("sigmoid") != SIGMOID_POLICY:
-                raise NativeCompilationError("unsupported_semantics", "selected sigmoid policy differs")
+                raise NativeCompilationError(
+                    "unsupported_semantics", "selected sigmoid policy differs"
+                )
             expected["sigmoid"] = SIGMOID_POLICY
             self.sigmoid = True
         if policy.get("schema") in {
@@ -390,7 +426,9 @@ class AtlasApplicationAdapter:
             from .row_softmax import MASKED_SOFTMAX_POLICY
 
             if policy.get("masked_softmax") != MASKED_SOFTMAX_POLICY:
-                raise NativeCompilationError("unsupported_semantics", "selected masked softmax policy differs")
+                raise NativeCompilationError(
+                    "unsupported_semantics", "selected masked softmax policy differs"
+                )
             expected["masked_softmax"] = MASKED_SOFTMAX_POLICY
             self.masked_softmax = True
         if policy.get("schema") in {
@@ -419,10 +457,14 @@ class AtlasApplicationAdapter:
             if (
                 not isinstance(predicates, list)
                 or not predicates
-                or any(not isinstance(op, str) or op not in admitted for op in predicates)
+                or any(
+                    not isinstance(op, str) or op not in admitted for op in predicates
+                )
                 or len(set(predicates)) != len(predicates)
             ):
-                raise NativeCompilationError("unsupported_semantics", "host predicate selection is unsupported")
+                raise NativeCompilationError(
+                    "unsupported_semantics", "host predicate selection is unsupported"
+                )
             self.host_predicates = tuple(predicates)
             expected["host_predicates"] = predicates
         if policy.get("schema") in {
@@ -439,16 +481,22 @@ class AtlasApplicationAdapter:
                 from merlin.compile.c_integer import INTEGER_OPERATIONS
             except ImportError as error:
                 raise NativeCompilationError(
-                    "tool_unavailable", "selected CPU integer operations need Merlin's integer C emitter"
+                    "tool_unavailable",
+                    "selected CPU integer operations need Merlin's integer C emitter",
                 ) from error
             operations = policy.get("host_integer_ops")
             if (
                 not isinstance(operations, list)
                 or not operations
-                or any(not isinstance(op, str) or op not in INTEGER_OPERATIONS for op in operations)
+                or any(
+                    not isinstance(op, str) or op not in INTEGER_OPERATIONS
+                    for op in operations
+                )
                 or len(set(operations)) != len(operations)
             ):
-                raise NativeCompilationError("unsupported_semantics", "host integer selection is unsupported")
+                raise NativeCompilationError(
+                    "unsupported_semantics", "host integer selection is unsupported"
+                )
             self.host_integer_ops = tuple(operations)
             expected["host_integer_ops"] = operations
         if policy.get("schema") in {
@@ -462,9 +510,27 @@ class AtlasApplicationAdapter:
             from .row_softmax import GUARDED_SOFTMAX_POLICY
 
             if policy.get("guarded_masked_softmax") != GUARDED_SOFTMAX_POLICY:
-                raise NativeCompilationError("unsupported_semantics", "guarded masked softmax policy differs")
+                raise NativeCompilationError(
+                    "unsupported_semantics", "guarded masked softmax policy differs"
+                )
             self.guarded_masked_softmax = True
             expected["guarded_masked_softmax"] = GUARDED_SOFTMAX_POLICY
+        if policy.get("schema") == "atlas.diagnostic_application_precision.v20" and (
+            "finite_guarded_additive_softmax" in policy
+        ):
+            from .softmax_precision import FINITE_GUARDED_ADDITIVE_MASK_POLICY
+
+            if (
+                policy["finite_guarded_additive_softmax"]
+                != FINITE_GUARDED_ADDITIVE_MASK_POLICY
+            ):
+                raise NativeCompilationError(
+                    "unsupported_semantics", "finite additive mask policy differs"
+                )
+            self.finite_guarded_additive_softmax = True
+            expected["finite_guarded_additive_softmax"] = (
+                FINITE_GUARDED_ADDITIVE_MASK_POLICY
+            )
         if policy.get("schema") in {
             "atlas.diagnostic_application_precision.v16",
             "atlas.diagnostic_application_precision.v17",
@@ -475,7 +541,9 @@ class AtlasApplicationAdapter:
             from .gelu import GELU_POLICY
 
             if policy.get("gelu") != GELU_POLICY:
-                raise NativeCompilationError("unsupported_semantics", "selected GELU policy differs")
+                raise NativeCompilationError(
+                    "unsupported_semantics", "selected GELU policy differs"
+                )
             expected["gelu"] = GELU_POLICY
             self.gelu = True
         if policy.get("schema") in {
@@ -488,29 +556,42 @@ class AtlasApplicationAdapter:
                 from merlin.compile.c_float_casts import FLOAT_CAST_OPERATIONS
             except ImportError as error:
                 raise NativeCompilationError(
-                    "tool_unavailable", "selected CPU float casts need Merlin's C emitter"
+                    "tool_unavailable",
+                    "selected CPU float casts need Merlin's C emitter",
                 ) from error
             casts = policy.get("host_float_casts")
             if (
                 not isinstance(casts, list)
                 or not casts
-                or any(not isinstance(op, str) or op not in FLOAT_CAST_OPERATIONS for op in casts)
+                or any(
+                    not isinstance(op, str) or op not in FLOAT_CAST_OPERATIONS
+                    for op in casts
+                )
                 or len(set(casts)) != len(casts)
             ):
-                raise NativeCompilationError("unsupported_semantics", "host float cast selection is unsupported")
+                raise NativeCompilationError(
+                    "unsupported_semantics", "host float cast selection is unsupported"
+                )
             self.host_float_casts = tuple(casts)
             expected["host_float_casts"] = casts
         if policy.get("schema") == "atlas.diagnostic_application_precision.v18" or (
             policy.get("schema")
-            in {"atlas.diagnostic_application_precision.v19", "atlas.diagnostic_application_precision.v20"}
+            in {
+                "atlas.diagnostic_application_precision.v19",
+                "atlas.diagnostic_application_precision.v20",
+            }
             and "source_constant_math" in policy
         ):
             from merlin.semantic_compiler.constant_math_backend import validate_policy
 
             try:
-                expected["source_constant_math"] = validate_policy(policy.get("source_constant_math"))
+                expected["source_constant_math"] = validate_policy(
+                    policy.get("source_constant_math")
+                )
             except ValueError as error:
-                raise NativeCompilationError("unsupported_semantics", str(error)) from error
+                raise NativeCompilationError(
+                    "unsupported_semantics", str(error)
+                ) from error
         if policy.get("schema") in {
             "atlas.diagnostic_application_precision.v19",
             "atlas.diagnostic_application_precision.v20",
@@ -521,17 +602,24 @@ class AtlasApplicationAdapter:
                 )
             except ImportError as error:
                 raise NativeCompilationError(
-                    "tool_unavailable", "selected CPU float arithmetic needs Merlin's C emitter"
+                    "tool_unavailable",
+                    "selected CPU float arithmetic needs Merlin's C emitter",
                 ) from error
 
             operations = policy.get("host_float_arithmetic")
             if (
                 not isinstance(operations, list)
                 or not operations
-                or any(not isinstance(op, str) or op not in FLOAT_ARITHMETIC_OPERATIONS for op in operations)
+                or any(
+                    not isinstance(op, str) or op not in FLOAT_ARITHMETIC_OPERATIONS
+                    for op in operations
+                )
                 or len(set(operations)) != len(operations)
             ):
-                raise NativeCompilationError("unsupported_semantics", "host float arithmetic selection is unsupported")
+                raise NativeCompilationError(
+                    "unsupported_semantics",
+                    "host float arithmetic selection is unsupported",
+                )
             self.host_float_arithmetic = tuple(operations)
             expected["host_float_arithmetic"] = operations
         if policy.get("schema") == "atlas.diagnostic_application_precision.v20":
@@ -544,13 +632,20 @@ class AtlasApplicationAdapter:
             try:
                 self.host_unary_math = validate_policy(policy.get("host_unary_math"))
             except ValueError as error:
-                raise NativeCompilationError("unsupported_semantics", str(error)) from error
+                raise NativeCompilationError(
+                    "unsupported_semantics", str(error)
+                ) from error
             expected["host_unary_math"] = self.host_unary_math
         if policy != expected:
-            raise NativeCompilationError("unsupported_semantics", "selected application precision policy differs")
+            raise NativeCompilationError(
+                "unsupported_semantics", "selected application precision policy differs"
+            )
 
     def plan(self, source):
-        if source.target_identity != TARGET_IDENTITY or source.lowering_policy != "diagnostic":
+        if (
+            source.target_identity != TARGET_IDENTITY
+            or source.lowering_policy != "diagnostic"
+        ):
             raise NativeCompilationError(
                 "unsupported_semantics",
                 "application needs the selected diagnostic source",
@@ -561,7 +656,9 @@ class AtlasApplicationAdapter:
 
         def add(keys, kind, epilogue=None):
             if claimed.intersection(keys):
-                raise NativeCompilationError("compile_error", "source application regions overlap")
+                raise NativeCompilationError(
+                    "compile_error", "source application regions overlap"
+                )
             region = extract_semantic_region(source, tuple(keys))
             if kind == "contraction":
                 prepare_contraction(
@@ -569,12 +666,26 @@ class AtlasApplicationAdapter:
                     operand_scale_exponents=self.operand_scale_exponents,
                     epilogue=epilogue,
                 )
-            elif kind in {"softmax", "masked_softmax", "guarded_softmax"}:
-                lower_semantic_softmax(region, allow_masked=kind != "softmax", allow_guarded=kind == "guarded_softmax")
+            elif kind in {
+                "softmax",
+                "masked_softmax",
+                "guarded_softmax",
+                "finite_guarded_additive_softmax",
+            }:
+                lower_semantic_softmax(
+                    region,
+                    allow_masked=kind == "masked_softmax",
+                    allow_guarded=kind == "guarded_softmax",
+                    allow_additive_guarded=kind == "finite_guarded_additive_softmax",
+                )
             elif kind in {"pointwise", "pointwise_math"}:
                 from .pointwise import prepare_source
 
-                prepare_source(region, allow_math=kind == "pointwise_math", bf16_policy=self.bf16_pointwise)
+                prepare_source(
+                    region,
+                    allow_math=kind == "pointwise_math",
+                    bf16_policy=self.bf16_pointwise,
+                )
             elif kind == "reduction":
                 from .reduction import prepare_source
 
@@ -596,7 +707,9 @@ class AtlasApplicationAdapter:
                 return tuple(
                     BufferRepresentation(
                         key,
-                        ValueRepresentation("host_memory", "dense", region.node(key).type.dtype),
+                        ValueRepresentation(
+                            "host_memory", "dense", region.node(key).type.dtype
+                        ),
                     )
                     for key in values
                 )
@@ -608,16 +721,50 @@ class AtlasApplicationAdapter:
                     members,
                     "source_" + kind,
                     "host"
-                    if kind in {"layout", "predicate", "integer", "float_cast", "float_arithmetic", "unary_math"}
+                    if kind
+                    in {
+                        "layout",
+                        "predicate",
+                        "integer",
+                        "float_cast",
+                        "float_arithmetic",
+                        "unary_math",
+                    }
                     else "accelerator",
-                    CycleInterval.unknown("application region costs have not been calibrated"),
-                    ports(node.id for node in region.nodes if node.effect in {"input", "constant"}),
+                    CycleInterval.unknown(
+                        "application region costs have not been calibrated"
+                    ),
+                    ports(
+                        node.id
+                        for node in region.nodes
+                        if node.effect in {"input", "constant"}
+                    ),
                     ports(region.outputs),
-                    metadata=tuple(sorted((("kind", kind),) + ((("epilogue", epilogue),) if epilogue else ()))),
+                    metadata=tuple(
+                        sorted(
+                            (("kind", kind),)
+                            + ((("epilogue", epilogue),) if epilogue else ())
+                        )
+                    ),
                 )
             )
             claimed.update(keys)
 
+        if self.finite_guarded_additive_softmax:
+            from merlin.semantic_compiler.guarded_softmax_source import (
+                recognize_guarded_additive_masked_row_softmax,
+            )
+
+            for node in pure:
+                if node.op != "select" or node.id in claimed:
+                    continue
+                try:
+                    guarded = recognize_guarded_additive_masked_row_softmax(
+                        source, node.id
+                    )
+                except (KeyError, ValueError):
+                    continue
+                add(guarded.computations, "finite_guarded_additive_softmax")
         if self.guarded_masked_softmax:
             from merlin.semantic_compiler.guarded_softmax_source import (
                 recognize_guarded_masked_row_softmax,
@@ -668,7 +815,9 @@ class AtlasApplicationAdapter:
                 if not is_source_relu(node) or node.id in claimed:
                     continue
                 producer = source.node(node.inputs[0])
-                consumers = [item.id for item in source.nodes if producer.id in item.inputs]
+                consumers = [
+                    item.id for item in source.nodes if producer.id in item.inputs
+                ]
                 if (
                     producer.op == "source_f32_matmul_unqualified"
                     and len(producer.type.shape) == 2
@@ -696,7 +845,9 @@ class AtlasApplicationAdapter:
                 add((node.id,), "predicate")
             elif (
                 self.pointwise
-                and (node.op in {"f32_mul", "f32_add", "f32_sub"} or is_source_relu(node))
+                and (
+                    node.op in {"f32_mul", "f32_add", "f32_sub"} or is_source_relu(node)
+                )
                 or self.bf16_pointwise
                 and node.op == "bf16_mul"
             ):
@@ -706,13 +857,20 @@ class AtlasApplicationAdapter:
                 "f32_reduce_add",
             }:
                 add((node.id,), "reduction")
-            elif self.gelu and node.op == "source_f32_composite_unqualified" and is_source_gelu(node):
+            elif (
+                self.gelu
+                and node.op == "source_f32_composite_unqualified"
+                and is_source_gelu(node)
+            ):
                 add((node.id,), "pointwise_math")
             elif self.sigmoid and node.op == "source_f32_composite_unqualified":
                 from .sigmoid import is_source_sigmoid
 
                 if not is_source_sigmoid(node):
-                    raise NativeCompilationError("unsupported_semantics", f"unrecognized source composite: {node.id}")
+                    raise NativeCompilationError(
+                        "unsupported_semantics",
+                        f"unrecognized source composite: {node.id}",
+                    )
                 add((node.id,), "pointwise_math")
             elif self.pointwise_math and node.op in {
                 "f32_div",
@@ -730,7 +888,9 @@ class AtlasApplicationAdapter:
             CycleInterval.unknown("structural first-valid; no performance claim"),
         )
 
-    def compile_region(self, snapshot, region, alternative, name, segments, target_source, limits):
+    def compile_region(
+        self, snapshot, region, alternative, name, segments, target_source, limits
+    ):
         kind = dict(alternative.metadata)["kind"]
         if kind == "contraction":
             from .looped_tiling import compile_looped, prepare_execution_plan
@@ -756,7 +916,9 @@ class AtlasApplicationAdapter:
                     target_source=target_source,
                     limits=limits,
                 )
-                return self.export_region(region, alternative, name, segments, target_source)
+                return self.export_region(
+                    region, alternative, name, segments, target_source
+                )
             compile_looped(
                 snapshot,
                 precision.request,
@@ -766,11 +928,19 @@ class AtlasApplicationAdapter:
                 destination=segments / name,
                 limits=limits,
             )
-        elif kind in {"softmax", "masked_softmax", "guarded_softmax"}:
+        elif kind in {
+            "softmax",
+            "masked_softmax",
+            "guarded_softmax",
+            "finite_guarded_additive_softmax",
+        }:
             from .row_loop import compile_row_loop
 
             precision = lower_semantic_softmax(
-                region, allow_masked=kind != "softmax", allow_guarded=kind == "guarded_softmax"
+                region,
+                allow_masked=kind == "masked_softmax",
+                allow_guarded=kind == "guarded_softmax",
+                allow_additive_guarded=kind == "finite_guarded_additive_softmax",
             )
             compile_row_loop(
                 snapshot,
@@ -790,7 +960,10 @@ class AtlasApplicationAdapter:
             precision = prepare_source(
                 region,
                 **(
-                    {"allow_math": kind == "pointwise_math", "bf16_policy": self.bf16_pointwise}
+                    {
+                        "allow_math": kind == "pointwise_math",
+                        "bf16_policy": self.bf16_pointwise,
+                    }
                     if kind != "reduction"
                     else {}
                 ),
@@ -809,7 +982,14 @@ class AtlasApplicationAdapter:
 
     def export_region(self, region, alternative, name, segments, target_source):
         kind = dict(alternative.metadata)["kind"]
-        if kind in {"layout", "predicate", "integer", "float_cast", "float_arithmetic", "unary_math"}:
+        if kind in {
+            "layout",
+            "predicate",
+            "integer",
+            "float_cast",
+            "float_arithmetic",
+            "unary_math",
+        }:
             if kind == "float_arithmetic":
                 emitter = _float_arithmetic_c
             elif kind == "float_cast":
@@ -821,7 +1001,9 @@ class AtlasApplicationAdapter:
             else:
                 emitter = emit_layout_c
             record, generated = (
-                _unary_math_c(region, name, self.host_unary_math) if kind == "unary_math" else emitter(region, name)
+                _unary_math_c(region, name, self.host_unary_math)
+                if kind == "unary_math"
+                else emitter(region, name)
             )
             return CompiledCRegion(
                 name,
@@ -845,7 +1027,10 @@ class AtlasApplicationAdapter:
                 name,
                 target_source=target_source,
                 **(
-                    {"allow_math": kind == "pointwise_math", "bf16_policy": self.bf16_pointwise}
+                    {
+                        "allow_math": kind == "pointwise_math",
+                        "bf16_policy": self.bf16_pointwise,
+                    }
                     if kind != "reduction"
                     else {}
                 ),
@@ -888,7 +1073,10 @@ class AtlasApplicationAdapter:
                 from .chunked_tiling import chunk_bodies
 
                 batched = isinstance(precision, BatchedContractionPrecision)
-                roots = {role: segments / (name + "_" + role) for role, _ in chunk_bodies(precision.request, streaming)}
+                roots = {
+                    role: segments / (name + "_" + role)
+                    for role, _ in chunk_bodies(precision.request, streaming)
+                }
                 record, files = prepare_members(
                     precision.request,
                     streaming,
@@ -903,11 +1091,18 @@ class AtlasApplicationAdapter:
                 if batched:
                     from .batched_c import wrap_batched_c_package
 
-                    record, files = wrap_batched_c_package(precision, name, record, files)
+                    record, files = wrap_batched_c_package(
+                        precision, name, record, files
+                    )
                     inputs = precision.plan.input_ids
                 else:
-                    inputs = tuple(region.nodes[item.source_value.index].id for item in precision.inputs)
-                chunked_programs = tuple("segments/" + path.name for path in roots.values())
+                    inputs = tuple(
+                        region.nodes[item.source_value.index].id
+                        for item in precision.inputs
+                    )
+                chunked_programs = tuple(
+                    "segments/" + path.name for path in roots.values()
+                )
             elif isinstance(precision, BatchedContractionPrecision):
                 from .batched_c import prepare_batched_c_package
 
@@ -930,14 +1125,27 @@ class AtlasApplicationAdapter:
                     semantic_operand_scale_exponents=self.operand_scale_exponents,
                     semantic_epilogue=dict(alternative.metadata).get("epilogue"),
                 )
-                inputs = tuple(region.nodes[item.source_value.index].id for item in precision.inputs)
+                inputs = tuple(
+                    region.nodes[item.source_value.index].id
+                    for item in precision.inputs
+                )
             programs = chunked_programs or ("segments/" + name,)
-            interface = record.get("batch_interface", record["source_region"]["source_interface"])
-        elif kind in {"softmax", "masked_softmax", "guarded_softmax"}:
+            interface = record.get(
+                "batch_interface", record["source_region"]["source_interface"]
+            )
+        elif kind in {
+            "softmax",
+            "masked_softmax",
+            "guarded_softmax",
+            "finite_guarded_additive_softmax",
+        }:
             from .softmax_c import _prepare_c_package
 
             precision = lower_semantic_softmax(
-                region, allow_masked=kind != "softmax", allow_guarded=kind == "guarded_softmax"
+                region,
+                allow_masked=kind == "masked_softmax",
+                allow_guarded=kind == "guarded_softmax",
+                allow_additive_guarded=kind == "finite_guarded_additive_softmax",
             )
             record, files = _prepare_c_package(
                 precision.request,
@@ -946,19 +1154,27 @@ class AtlasApplicationAdapter:
                 target_source=target_source,
                 runtime_linkage="separate",
                 semantic_source=region,
-                allow_masked=kind != "softmax",
+                allow_masked=kind == "masked_softmax",
                 allow_guarded=kind == "guarded_softmax",
+                allow_additive_guarded=kind == "finite_guarded_additive_softmax",
                 row_loop_compilation=segments / name,
             )
             inputs = (
                 (precision.source_region.scores, precision.source_region.mask)
-                if kind in {"masked_softmax", "guarded_softmax"}
+                if kind
+                in {
+                    "masked_softmax",
+                    "guarded_softmax",
+                    "finite_guarded_additive_softmax",
+                }
                 else (precision.source_region.scores,)
             )
             programs = ("segments/" + name,)
             interface = record["source_interface"]
         else:
-            raise NativeCompilationError("compile_error", "unknown selected source region kind")
+            raise NativeCompilationError(
+                "compile_error", "unknown selected source region kind"
+            )
         description = {
             "kind": kind,
             "context_type": name + "_context",
