@@ -25,6 +25,7 @@ from merlin.semantic_compiler.softmax_source import (
 from .binding import TARGET_IDENTITY
 from .graph_precision import DiagnosticGraphPrecision
 from .row_softmax import (
+    BALANCED_MASKED_SOFTMAX_POLICY,
     GUARDED_SOFTMAX_POLICY,
     MASKED_SOFTMAX_POLICY,
     SOFTMAX_DOMAIN,
@@ -90,6 +91,7 @@ def lower_semantic_softmax(
     allow_masked=False,
     allow_guarded=False,
     allow_additive_guarded=False,
+    masked_policy: str = MASKED_SOFTMAX_POLICY,
 ) -> DiagnosticGraphPrecision:
     """Bind a closed parsed semantic slice without regenerating or recapturing IR."""
     if (
@@ -97,11 +99,15 @@ def lower_semantic_softmax(
         or graph.lowering_policy != "diagnostic"
     ):
         raise LinalgBridgeError("semantic softmax needs the selected diagnostic target")
+    if masked_policy not in {MASKED_SOFTMAX_POLICY, BALANCED_MASKED_SOFTMAX_POLICY}:
+        raise LinalgBridgeError(
+            "masked softmax needs an explicitly selected numerical policy"
+        )
     selected = {
         "input_conversion": INPUT_POLICY,
         "row_softmax": GUARDED_SOFTMAX_POLICY
         if allow_guarded
-        else MASKED_SOFTMAX_POLICY
+        else masked_policy
         if allow_masked or allow_additive_guarded
         else SOFTMAX_POLICY,
         "output_conversion": "bf16-to-f32-exact-v1",
@@ -120,6 +126,7 @@ def lower_semantic_softmax(
         allow_masked=allow_masked,
         allow_guarded=allow_guarded,
         allow_additive_guarded=allow_additive_guarded,
+        masked_policy=masked_policy,
     )
 
 
@@ -133,6 +140,7 @@ def _lower_graph(
     allow_masked=False,
     allow_guarded=False,
     allow_additive_guarded=False,
+    masked_policy: str = MASKED_SOFTMAX_POLICY,
 ):
     if len(graph.outputs) != 1:
         raise LinalgBridgeError("source row-softmax entry needs one accounted result")
@@ -199,7 +207,7 @@ def _lower_graph(
                     "bf16",
                     GUARDED_SOFTMAX_POLICY
                     if allow_guarded
-                    else MASKED_SOFTMAX_POLICY
+                    else masked_policy
                     if masked
                     else SOFTMAX_POLICY,
                 ),

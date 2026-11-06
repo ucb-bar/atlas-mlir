@@ -71,6 +71,46 @@ def source_request(shape, masked=False):
     return request
 
 
+class BalancedSoftmaxPolicyTest(unittest.TestCase):
+    def test_explicit_policy_changes_only_tile_sum_order(self):
+        from atlas_mlir_native.row_softmax import (
+            BALANCED_MASKED_SOFTMAX_POLICY,
+            prepare_row_softmax,
+        )
+
+        selected = source_request((32, 1018), masked=True)
+        balanced = dataclasses.replace(
+            selected,
+            nodes=(
+                *selected.nodes[:-1],
+                dataclasses.replace(
+                    selected.nodes[-1],
+                    type=dataclasses.replace(
+                        selected.nodes[-1].type,
+                        numerical_policy=BALANCED_MASKED_SOFTMAX_POLICY,
+                    ),
+                ),
+            ),
+        )
+        old, new = prepare_row_softmax(selected), prepare_row_softmax(balanced)
+        self.assertEqual(old.record()["tile_sum_order"], "left_to_right")
+        self.assertEqual(new.record()["tile_sum_order"], "balanced_pairwise")
+        old_nodes = {node.id: node for node in old.regions[0].request.nodes}
+        new_nodes = {node.id: node for node in new.regions[0].request.nodes}
+
+        def depth(nodes, node_id):
+            node = nodes[node_id]
+            if node.op != "add_bf16_rne":
+                return 0
+            return 1 + max(depth(nodes, child) for child in node.inputs)
+
+        old_recip = next(node for node in old_nodes.values() if node.op == "recip_bf16_wide")
+        new_recip = next(node for node in new_nodes.values() if node.op == "recip_bf16_wide")
+        self.assertEqual(depth(old_nodes, old_recip.inputs[0]), 31)
+        self.assertEqual(depth(new_nodes, new_recip.inputs[0]), 5)
+        self.assertEqual(len(old_nodes), len(new_nodes))
+
+
 def reference(plan, scores, keep=None):
     """Direct full-row reference, independent of the generated instruction graph.
 

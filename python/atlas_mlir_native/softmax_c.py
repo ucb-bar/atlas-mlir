@@ -62,6 +62,7 @@ def _prepare_c_package(
     allow_masked=False,
     allow_guarded=False,
     allow_additive_guarded=False,
+    masked_policy=None,
 ):
     staged_precision = precision
     if semantic_source is not None:
@@ -71,11 +72,15 @@ def _prepare_c_package(
             )
         from .softmax_precision import lower_semantic_softmax
 
+        softmax_kwargs = {}
+        if masked_policy is not None:
+            softmax_kwargs["masked_policy"] = masked_policy
         precision = lower_semantic_softmax(
             semantic_source,
             allow_masked=allow_masked,
             allow_guarded=allow_guarded,
             allow_additive_guarded=allow_additive_guarded,
+            **softmax_kwargs,
         )
         if precision.request.digest() != source.digest():
             raise ValueError("semantic softmax differs from its checked native source")

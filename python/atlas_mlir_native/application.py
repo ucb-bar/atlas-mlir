@@ -23,7 +23,7 @@ from .application_precision import (
 )
 from .binding import TARGET_IDENTITY, AtlasNativeBinding
 from .gelu import is_source_gelu
-from .row_softmax import SOFTMAX_POLICY
+from .row_softmax import MASKED_SOFTMAX_POLICY, SOFTMAX_POLICY
 from .softmax_precision import lower_semantic_softmax
 
 _LEGACY_LAYOUTS = ("transpose", "reshape", "copy")
@@ -167,6 +167,7 @@ class AtlasApplicationAdapter:
         self.sigmoid = False
         self.gelu = False
         self.masked_softmax = False
+        self.masked_softmax_policy = MASKED_SOFTMAX_POLICY
         self.guarded_masked_softmax = False
         self.finite_guarded_additive_softmax = False
         self.host_predicates = ()
@@ -423,14 +424,19 @@ class AtlasApplicationAdapter:
             "atlas.diagnostic_application_precision.v19",
             "atlas.diagnostic_application_precision.v20",
         }:
-            from .row_softmax import MASKED_SOFTMAX_POLICY
+            from .row_softmax import BALANCED_MASKED_SOFTMAX_POLICY
 
-            if policy.get("masked_softmax") != MASKED_SOFTMAX_POLICY:
+            selected_masked_softmax = policy.get("masked_softmax")
+            if selected_masked_softmax not in {
+                MASKED_SOFTMAX_POLICY,
+                BALANCED_MASKED_SOFTMAX_POLICY,
+            }:
                 raise NativeCompilationError(
                     "unsupported_semantics", "selected masked softmax policy differs"
                 )
-            expected["masked_softmax"] = MASKED_SOFTMAX_POLICY
+            expected["masked_softmax"] = selected_masked_softmax
             self.masked_softmax = True
+            self.masked_softmax_policy = selected_masked_softmax
         if policy.get("schema") in {
             "atlas.diagnostic_application_precision.v12",
             "atlas.diagnostic_application_precision.v13",
@@ -677,6 +683,7 @@ class AtlasApplicationAdapter:
                     allow_masked=kind == "masked_softmax",
                     allow_guarded=kind == "guarded_softmax",
                     allow_additive_guarded=kind == "finite_guarded_additive_softmax",
+                    masked_policy=self.masked_softmax_policy,
                 )
             elif kind in {"pointwise", "pointwise_math"}:
                 from .pointwise import prepare_source
@@ -941,6 +948,7 @@ class AtlasApplicationAdapter:
                 allow_masked=kind == "masked_softmax",
                 allow_guarded=kind == "guarded_softmax",
                 allow_additive_guarded=kind == "finite_guarded_additive_softmax",
+                masked_policy=self.masked_softmax_policy,
             )
             compile_row_loop(
                 snapshot,
@@ -1146,6 +1154,7 @@ class AtlasApplicationAdapter:
                 allow_masked=kind == "masked_softmax",
                 allow_guarded=kind == "guarded_softmax",
                 allow_additive_guarded=kind == "finite_guarded_additive_softmax",
+                masked_policy=self.masked_softmax_policy,
             )
             record, files = _prepare_c_package(
                 precision.request,
@@ -1157,6 +1166,7 @@ class AtlasApplicationAdapter:
                 allow_masked=kind == "masked_softmax",
                 allow_guarded=kind == "guarded_softmax",
                 allow_additive_guarded=kind == "finite_guarded_additive_softmax",
+                masked_policy=self.masked_softmax_policy,
                 row_loop_compilation=segments / name,
             )
             inputs = (
