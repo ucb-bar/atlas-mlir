@@ -29,6 +29,7 @@ def prepare_source_wrappers(
     compile_inputs=None,
     semantic_source=None,
     semantic_operand_scale_exponents=None,
+    semantic_operand_scale_codes=None,
     semantic_epilogue=None,
     seed=None,
 ):
@@ -49,6 +50,8 @@ def prepare_source_wrappers(
         raise ValueError("select staged Linalg or a semantic source region, not both")
     if semantic_operand_scale_exponents is not None and semantic_source is None:
         raise ValueError("semantic operand scales require the exact semantic source")
+    if semantic_operand_scale_codes is not None and semantic_source is None:
+        raise ValueError("Atlas E8M0 scales require the exact semantic source")
     if semantic_epilogue is not None and semantic_source is None:
         raise ValueError("semantic epilogue requires the exact semantic source")
     if semantic_source is not None:
@@ -57,6 +60,7 @@ def prepare_source_wrappers(
         precision = prepare_contraction(
             semantic_source,
             operand_scale_exponents=semantic_operand_scale_exponents,
+            operand_scale_codes=semantic_operand_scale_codes,
             epilogue=semantic_epilogue,
         )
         if precision.request.digest() != source.digest() or manifest.get("constant_inputs"):

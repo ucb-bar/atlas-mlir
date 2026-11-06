@@ -17,6 +17,7 @@ from merlin.xdsl_dialects.lowering.global_plan import (
 
 from .application_precision import (
     CONTRACTION_POLICY,
+    RTL_PACK_CONTRACTION_POLICY,
     SCALED_CONTRACTION_POLICY,
     is_source_relu,
     prepare_contraction,
@@ -143,6 +144,34 @@ class AtlasApplicationAdapter:
         return application_binding(name, regions, interface)
 
     def __init__(self, policy, *, original_source_sha256):
+        rtl_pack_codes = None
+        if policy.get("schema") == "atlas.diagnostic_application_precision.v22":
+            selected = policy.get("contraction")
+            if (
+                not isinstance(selected, dict)
+                or set(selected) != {"policy", "scale_codes_by_node"}
+                or selected["policy"] != RTL_PACK_CONTRACTION_POLICY
+                or not isinstance(selected["scale_codes_by_node"], dict)
+                or not selected["scale_codes_by_node"]
+                or any(
+                    not isinstance(key, str)
+                    or not key
+                    or not isinstance(pair, list)
+                    or len(pair) != 2
+                    or any(type(code) is not int or not 95 <= code <= 159 for code in pair)
+                    for key, pair in selected["scale_codes_by_node"].items()
+                )
+            ):
+                raise NativeCompilationError("unsupported_semantics", "Atlas E8M0 region scales differ")
+            rtl_pack_codes = {key: tuple(pair) for key, pair in selected["scale_codes_by_node"].items()}
+            policy = {
+                **policy,
+                "schema": "atlas.diagnostic_application_precision.v20",
+                "contraction": {
+                    "policy": SCALED_CONTRACTION_POLICY,
+                    "operand_scale_exponents": [0, 0],
+                },
+            }
         bf16_pointwise = None
         if policy.get("schema") == "atlas.diagnostic_application_precision.v21":
             from .pointwise import BF16_POINTWISE_POLICY
@@ -159,6 +188,7 @@ class AtlasApplicationAdapter:
             }
             policy["schema"] = "atlas.diagnostic_application_precision.v20"
         self.operand_scale_exponents = None
+        self.rtl_pack_codes = rtl_pack_codes
         self.epilogues = ()
         self.pointwise = False
         self.bf16_pointwise = bf16_pointwise
@@ -647,6 +677,14 @@ class AtlasApplicationAdapter:
                 "unsupported_semantics", "selected application precision policy differs"
             )
 
+    def _contraction_scales(self, region):
+        if self.rtl_pack_codes is None:
+            return {"operand_scale_exponents": self.operand_scale_exponents}
+        matmuls = [node for node in region.nodes if node.op == "source_f32_matmul_unqualified"]
+        if len(matmuls) != 1 or matmuls[0].id not in self.rtl_pack_codes:
+            raise NativeCompilationError("unsupported_semantics", "Atlas contraction has no selected E8M0 scales")
+        return {"operand_scale_codes": self.rtl_pack_codes[matmuls[0].id]}
+
     def plan(self, source):
         if (
             source.target_identity != TARGET_IDENTITY
@@ -669,7 +707,7 @@ class AtlasApplicationAdapter:
             if kind == "contraction":
                 prepare_contraction(
                     region,
-                    operand_scale_exponents=self.operand_scale_exponents,
+                    **self._contraction_scales(region),
                     epilogue=epilogue,
                 )
             elif kind in {
@@ -889,6 +927,10 @@ class AtlasApplicationAdapter:
                     "unsupported_semantics",
                     f"no compiled application route for {node.id}: {node.op} {node.type.record()}",
                 )
+        if self.rtl_pack_codes is not None and set(self.rtl_pack_codes) != {
+            node.id for node in pure if node.op == "source_f32_matmul_unqualified"
+        }:
+            raise NativeCompilationError("unsupported_semantics", "Atlas E8M0 scale census differs from source")
         return GlobalPlan(
             tuple(sorted(regions, key=lambda item: item.nodes)),
             (),
@@ -904,7 +946,7 @@ class AtlasApplicationAdapter:
 
             precision = prepare_contraction(
                 region,
-                operand_scale_exponents=self.operand_scale_exponents,
+                **self._contraction_scales(region),
                 epilogue=dict(alternative.metadata).get("epilogue"),
             )
             abi = AtlasNativeBinding.plan_boundary_abi(precision.request)
@@ -1069,9 +1111,10 @@ class AtlasApplicationAdapter:
 
             precision = prepare_contraction(
                 region,
-                operand_scale_exponents=self.operand_scale_exponents,
+                **self._contraction_scales(region),
                 epilogue=dict(alternative.metadata).get("epilogue"),
             )
+            scales = self._contraction_scales(region)
             from .looped_tiling import prepare_execution_plan
 
             _, _, streaming = prepare_execution_plan(precision.request)
@@ -1093,7 +1136,8 @@ class AtlasApplicationAdapter:
                     target_source=target_source,
                     runtime_linkage="separate",
                     semantic_source=precision.plan.matrix_source if batched else region,
-                    semantic_operand_scale_exponents=self.operand_scale_exponents,
+                    semantic_operand_scale_exponents=scales.get("operand_scale_exponents"),
+                    semantic_operand_scale_codes=scales.get("operand_scale_codes"),
                     semantic_epilogue=dict(alternative.metadata).get("epilogue"),
                 )
                 if batched:
@@ -1119,7 +1163,8 @@ class AtlasApplicationAdapter:
                     segments / name,
                     name,
                     target_source=target_source,
-                    operand_scale_exponents=self.operand_scale_exponents,
+                    operand_scale_exponents=scales.get("operand_scale_exponents"),
+                    operand_scale_codes=scales.get("operand_scale_codes"),
                 )
                 inputs = precision.plan.input_ids
             else:
@@ -1130,7 +1175,8 @@ class AtlasApplicationAdapter:
                     target_source=target_source,
                     runtime_linkage="separate",
                     semantic_source=region,
-                    semantic_operand_scale_exponents=self.operand_scale_exponents,
+                    semantic_operand_scale_exponents=scales.get("operand_scale_exponents"),
+                    semantic_operand_scale_codes=scales.get("operand_scale_codes"),
                     semantic_epilogue=dict(alternative.metadata).get("epilogue"),
                 )
                 inputs = tuple(

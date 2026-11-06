@@ -8,7 +8,7 @@ from merlin.compile.c_sources import c_source_pair
 from .looped_c import prepare_c_package
 
 
-def prepare_batched_c_package(precision, compiled, name, *, target_source, operand_scale_exponents):
+def prepare_batched_c_package(precision, compiled, name, *, target_source, operand_scale_exponents, operand_scale_codes=None):
     record, files = prepare_c_package(
         compiled / "source-request.json",
         compiled,
@@ -17,6 +17,7 @@ def prepare_batched_c_package(precision, compiled, name, *, target_source, opera
         runtime_linkage="separate",
         semantic_source=precision.plan.matrix_source,
         semantic_operand_scale_exponents=operand_scale_exponents,
+        semantic_operand_scale_codes=operand_scale_codes,
     )
     return wrap_batched_c_package(precision, name, record, files)
 

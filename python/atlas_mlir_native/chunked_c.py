@@ -93,6 +93,7 @@ def prepare_members(
     compile_inputs=None,
     semantic_source=None,
     semantic_operand_scale_exponents=None,
+    semantic_operand_scale_codes=None,
     semantic_epilogue=None,
 ):
     """Compose the same native leaves in a kernel or a flat application set."""
@@ -140,6 +141,7 @@ def prepare_members(
         compile_inputs=compile_inputs,
         semantic_source=semantic_source,
         semantic_operand_scale_exponents=semantic_operand_scale_exponents,
+        semantic_operand_scale_codes=semantic_operand_scale_codes,
         semantic_epilogue=semantic_epilogue,
     )
     if wrappers.packing:

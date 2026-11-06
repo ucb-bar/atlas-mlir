@@ -40,6 +40,7 @@ def prepare_c_package(
     runtime_linkage: str = "embedded",
     semantic_source: KernelRequest | None = None,
     semantic_operand_scale_exponents: tuple[int, int] | None = None,
+    semantic_operand_scale_codes: tuple[int, int] | None = None,
     semantic_epilogue: str | None = None,
 ):
     """Validate source and publication before rendering raw FP8/BF16 host calls."""
@@ -67,6 +68,7 @@ def prepare_c_package(
             compile_inputs=compile_inputs,
             semantic_source=semantic_source,
             semantic_operand_scale_exponents=semantic_operand_scale_exponents,
+            semantic_operand_scale_codes=semantic_operand_scale_codes,
             semantic_epilogue=semantic_epilogue,
         )
     source = KernelRequest.from_record(json.loads(request_path.read_text()))
@@ -206,6 +208,7 @@ def prepare_c_package(
         compile_inputs=compile_inputs,
         semantic_source=semantic_source,
         semantic_operand_scale_exponents=semantic_operand_scale_exponents,
+        semantic_operand_scale_codes=semantic_operand_scale_codes,
         semantic_epilogue=semantic_epilogue,
         seed=seed,
     )

@@ -20,6 +20,7 @@ from .binding import (
 
 CONTRACTION_POLICY = "f32-e4m3-rne-positive-zero-ordered-bf16-mxu0-v1"
 SCALED_CONTRACTION_POLICY = "f32-scaled-e4m3-rne-positive-zero-ordered-bf16-mxu0-v1"
+RTL_PACK_CONTRACTION_POLICY = "f32-bf16-rtl-fp8pack-e8m0-ordered-bf16-mxu0-v1"
 
 
 def is_source_relu(node):
@@ -47,9 +48,11 @@ def is_source_relu(node):
     )
 
 
-def prepare_contraction(source, *, operand_scale_exponents=None, epilogue=None):
+def prepare_contraction(source, *, operand_scale_exponents=None, operand_scale_codes=None, epilogue=None):
     import numpy as np
 
+    if operand_scale_exponents is not None and operand_scale_codes is not None:
+        raise ValueError("contraction cannot select two operand quantization policies")
     profile = _positive_zero_boundary_profile(diagnostic_mxu0_f32_profile())
     if operand_scale_exponents is not None:
         if not isinstance(operand_scale_exponents, (list, tuple)) or len(operand_scale_exponents) != 2:
@@ -73,6 +76,46 @@ def prepare_contraction(source, *, operand_scale_exponents=None, epilogue=None):
             operand_conversion_policies=tuple(spec.policy for spec in inputs),
             result_conversion_policy=output.policy,
             conversion_specs=(*inputs, output),
+        )
+    elif operand_scale_codes is not None:
+        if (
+            not isinstance(operand_scale_codes, (list, tuple))
+            or len(operand_scale_codes) != 2
+            or any(type(code) is not int or not 95 <= code <= 159 for code in operand_scale_codes)
+        ):
+            raise ValueError("Atlas FP8Pack contraction needs two E8M0 scale codes")
+        exponents = tuple(127 - code for code in operand_scale_codes)
+        restore = contraction_restore_exponent(*exponents)
+        inputs = tuple(
+            replace(
+                spec,
+                policy=f"atlas-rtl-fp8pack-bf16-e8m0-{code}-finite-normal-v1",
+                max_normal_exponent_code=15,
+                pre_encode_scale_exponent=exponent,
+                atlas_fp8pack_scale_code=code,
+            )
+            for spec, code, exponent in zip(profile.conversion_specs[:2], operand_scale_codes, exponents, strict=True)
+        )
+        output = replace(
+            profile.conversion_specs[2],
+            policy=f"bf16-to-f32-restore-atlas-e8m0-{restore}",
+            post_decode_scale_exponent=restore,
+        )
+        required = tuple(
+            (key, "atlas_rtl_fp8pack_bf16_e8m0_finite_normal" if key == "operand_encoding" else value)
+            for key, value in profile.required_policy_fields
+        )
+        profile = replace(
+            profile,
+            operand_conversion_policies=tuple(spec.policy for spec in inputs),
+            result_conversion_policy=output.policy,
+            conversion_specs=(*inputs, output),
+            selected_decision=(
+                ("mxu_unit", 0),
+                ("activation_pack_scale_code", operand_scale_codes[0]),
+                ("weight_pack_scale_code", operand_scale_codes[1]),
+            ),
+            required_policy_fields=required,
         )
     contraction_source = source
     if epilogue is not None:
