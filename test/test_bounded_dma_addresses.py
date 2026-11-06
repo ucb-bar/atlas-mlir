@@ -46,6 +46,36 @@ def loop_inputs(count):
 
 
 class BoundedDMAAddressTest(unittest.TestCase):
+    def test_optimized_spill_keeps_dma_loop_inductions_provable(self):
+        # Scalar pressure may demote unrelated loop values, but the guarded
+        # counter and DMA pointers must remain visible to address analysis.
+        source = (ROOT / "test/examples/virtual_output_buffer_loop.mlir").read_text()
+        names = ", ".join(f"%v{i}" for i in range(18))
+        carried = ", ".join(f"%a{i}" for i in range(18))
+        arguments = ", ".join(f"%a{i}: i32" for i in range(18))
+        types = ", ".join(["i32"] * 18)
+        constants = "\n    ".join(
+            f"%v{i} = arith.constant {i + 5} : i32" for i in range(18)
+        )
+        source = source.replace(
+            "    cf.br ^loop(%s, %zero, %input, %output : !atlas.virtual_state, i32, i32, i32)",
+            f"    {constants}\n    cf.br ^loop(%s, %zero, %input, %output, {names} : "
+            f"!atlas.virtual_state, i32, i32, i32, {types})",
+        ).replace(
+            "^loop(%state: !atlas.virtual_state, %i: i32, %src: i32, %dst: i32):",
+            f"^loop(%state: !atlas.virtual_state, %i: i32, %src: i32, %dst: i32, {arguments}):",
+        ).replace(
+            "cf.br ^loop(%s2, %next, %sn, %dn : !atlas.virtual_state, i32, i32, i32)",
+            f"cf.br ^loop(%s2, %next, %sn, %dn, {carried} : "
+            f"!atlas.virtual_state, i32, i32, i32, {types})",
+        )
+        spilled = run("atlas-opt", source, "--atlas-compile-spill")
+        self.assertEqual(spilled.returncode, 0, spilled.stderr[:1200])
+        self.assertIn('kind = "i32"', spilled.stdout)
+        compiled = run("atlas-opt", source, "--atlas-compile")
+        self.assertEqual(compiled.returncode, 0, compiled.stderr[:1200])
+        self.assertIn("dram_span = 6144 : i32", compiled.stdout)
+
     def test_k_loop_survives_waits_timing_and_reparse(self):
         result = run("atlas-opt", SOURCE, *PIPELINE)
         self.assertEqual(result.returncode, 0, result.stderr[:2000])

@@ -17,6 +17,7 @@
 #include "llvm/ADT/TypeSwitch.h"
 #include <algorithm>
 #include <deque>
+#include <functional>
 
 using namespace mlir;
 using namespace mlir::atlas;
@@ -331,14 +332,47 @@ void spillEntryArguments(func::FuncOp function) {
 
 // Demote the selected block arguments together. Order each edge's memory
 // copies so no unread source is overwritten; break cycles with one temp slot.
+// Keep a guarded DMA induction in SSA. Demoting its header arguments to VMEM
+// hides the counter and pointer recurrence from the address proof, even though
+// the values themselves are unchanged.
+llvm::DenseSet<Value> guardedDMAArguments(func::FuncOp function) {
+  llvm::DenseSet<Value> protectedArguments;
+  std::function<void(Value)> visit = [&](Value value) {
+    if (auto argument = dyn_cast<BlockArgument>(value)) {
+      if (argument.getOwner() != &function.front()) {
+        protectedArguments.insert(argument);
+        if (auto branch = dyn_cast<cf::CondBranchOp>(argument.getOwner()->getTerminator()))
+          if (auto compare = branch.getCondition().getDefiningOp<arith::CmpIOp>())
+            if (auto counter = dyn_cast<BlockArgument>(compare.getLhs()))
+              if (counter.getOwner() == argument.getOwner())
+                protectedArguments.insert(counter);
+      }
+      return;
+    }
+    if (auto add = value.getDefiningOp<arith::AddIOp>()) {
+      visit(add.getLhs());
+      visit(add.getRhs());
+    }
+  };
+  function.walk([&](Operation *op) {
+    if (auto load = dyn_cast<VirtualDMALoadBF16Op>(op)) visit(load.getDramByte());
+    else if (auto load = dyn_cast<VirtualDMALoadFP8Op>(op)) visit(load.getDramByte());
+    else if (auto store = dyn_cast<VirtualDMAStoreBF16Op>(op)) visit(store.getDramByte());
+    else if (auto store = dyn_cast<VirtualDMAStoreFP8Op>(op)) visit(store.getDramByte());
+  });
+  return protectedArguments;
+}
+
 unsigned spillBlockArguments(func::FuncOp function, RegisterKind kind) {
   SmallVector<BlockArgument> arguments;
   llvm::DenseMap<Value, Value> slots;
   llvm::StringMap<Value> temporaries;
+  auto protectedArguments = kind == RegisterKind::Scalar
+      ? guardedDMAArguments(function) : llvm::DenseSet<Value>{};
   for (Block &block : function.getBody()) {
     if (&block == &function.front()) continue;
     for (BlockArgument arg : block.getArguments())
-      if (registerKindOf(arg) == kind)
+      if (registerKindOf(arg) == kind && !protectedArguments.contains(arg))
         arguments.push_back(arg);
   }
   if (arguments.empty()) return 0;
