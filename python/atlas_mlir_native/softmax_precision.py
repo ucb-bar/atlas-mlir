@@ -25,33 +25,35 @@ from merlin.semantic_compiler.softmax_source import (
 from .binding import TARGET_IDENTITY
 from .graph_precision import DiagnosticGraphPrecision
 from .row_softmax import (
-    BALANCED_MASKED_SOFTMAX_POLICY,
-    GUARDED_SOFTMAX_POLICY,
-    MASKED_SOFTMAX_POLICY,
-    SOFTMAX_DOMAIN,
-    SOFTMAX_POLICY,
+    BALANCED_MASKED_SOFTMAX_POLICY, GUARDED_SOFTMAX_POLICY,
+    MASKED_SOFTMAX_POLICY, SOFTMAX_DOMAIN, SOFTMAX_POLICY,
+    ROWSPAN80_DOMAIN, ROWSPAN80_MAX_COLUMNS,
 )
 
 INPUT_POLICY = "f32-to-bf16-rne-bounded-row-scores-v1"
 FINITE_GUARDED_ADDITIVE_MASK_POLICY = "f32-zero-or-ff333332-nonempty-to-bf16-mask-v1"
+ROWSPAN80_INPUT_POLICY = "f32-to-bf16-rne-row-relative-span80-pad32-v1"
 
 
-def input_spec():
+def input_spec(score_domain=SOFTMAX_DOMAIN):
     """RNE, then require signed zero or a score admitted by the target policy.
 
     The ranges are encoded BF16 words, not source f32 clipping thresholds.
     Values that round outside them are rejected. No small-normal flushing is
     introduced; f32 values that naturally round to BF16 signed zero stay zero.
     """
+    if score_domain not in {SOFTMAX_DOMAIN, ROWSPAN80_DOMAIN}:
+        raise ValueError("unsupported row-softmax score domain")
+    relative = score_domain == ROWSPAN80_DOMAIN
     return FloatBoundarySpec(
-        INPUT_POLICY,
+        ROWSPAN80_INPUT_POLICY if relative else INPUT_POLICY,
         "bf16",
         "encode",
         admitted_code_ranges=(
             (0, 0),
-            (0x0400, 0x4200),
+            (0x0400, 0x4300 if relative else 0x4200),
             (0x8000, 0x8000),
-            (0x8400, 0xC200),
+            (0x8400, 0xC300 if relative else 0xC200),
         ),
     )
 
@@ -86,12 +88,9 @@ def lower_source_softmax(
 
 
 def lower_semantic_softmax(
-    graph: KernelRequest,
-    *,
-    allow_masked=False,
-    allow_guarded=False,
-    allow_additive_guarded=False,
-    masked_policy: str = MASKED_SOFTMAX_POLICY,
+    graph: KernelRequest, *, allow_masked=False, allow_guarded=False,
+    allow_additive_guarded=False, masked_policy=MASKED_SOFTMAX_POLICY,
+    score_domain=SOFTMAX_DOMAIN
 ) -> DiagnosticGraphPrecision:
     """Bind a closed parsed semantic slice without regenerating or recapturing IR."""
     if (
@@ -104,13 +103,14 @@ def lower_semantic_softmax(
             "masked softmax needs an explicitly selected numerical policy"
         )
     selected = {
-        "input_conversion": INPUT_POLICY,
+        "input_conversion": input_spec(score_domain).policy,
         "row_softmax": GUARDED_SOFTMAX_POLICY
         if allow_guarded
         else masked_policy
         if allow_masked or allow_additive_guarded
         else SOFTMAX_POLICY,
         "output_conversion": "bf16-to-f32-exact-v1",
+        **({"maximum_columns": ROWSPAN80_MAX_COLUMNS} if score_domain == ROWSPAN80_DOMAIN else {}),
     }
     if allow_additive_guarded:
         selected["mask_admission"] = FINITE_GUARDED_ADDITIVE_MASK_POLICY
@@ -127,20 +127,13 @@ def lower_semantic_softmax(
         allow_guarded=allow_guarded,
         allow_additive_guarded=allow_additive_guarded,
         masked_policy=masked_policy,
+        score_domain=score_domain,
     )
 
 
 def _lower_graph(
-    graph,
-    source_sha,
-    policy_sha,
-    source_operations,
-    source_kind=None,
-    *,
-    allow_masked=False,
-    allow_guarded=False,
-    allow_additive_guarded=False,
-    masked_policy: str = MASKED_SOFTMAX_POLICY,
+    graph, source_sha, policy_sha, source_operations, source_kind=None, *, allow_masked=False, allow_guarded=False,
+    allow_additive_guarded=False, masked_policy=MASKED_SOFTMAX_POLICY, score_domain=SOFTMAX_DOMAIN
 ):
     if len(graph.outputs) != 1:
         raise LinalgBridgeError("source row-softmax entry needs one accounted result")
@@ -158,6 +151,8 @@ def _lower_graph(
     except (ValueError, KeyError) as error:
         raise LinalgBridgeError(str(error)) from error
     score = graph.node(region.scores)
+    if score_domain == ROWSPAN80_DOMAIN and region.matrix_shape[1] > ROWSPAN80_MAX_COLUMNS:
+        raise LinalgBridgeError("row-relative span80 domain supports at most 1024 columns")
     masked = isinstance(region, MaskedRowSoftmaxSource)
     finite_additive = isinstance(region, GuardedAdditiveMaskedRowSoftmaxSource)
     boundaries = (region.scores, region.mask) if masked else (region.scores,)
@@ -181,7 +176,7 @@ def _lower_graph(
                 "input",
                 (),
                 TensorType(region.matrix_shape, "bf16", "raw-bit-pattern"),
-                (("input_domain", SOFTMAX_DOMAIN),),
+                (("input_domain", score_domain),),
                 "input",
             ),
             *(
@@ -221,7 +216,7 @@ def _lower_graph(
         lowering_policy="diagnostic",
         source_identity=source_sha + ":" + policy_sha,
     )
-    spec = input_spec()
+    spec = input_spec(score_domain)
     return DiagnosticGraphPrecision(
         request,
         source_sha,
