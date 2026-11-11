@@ -10,13 +10,19 @@ no DMA or DRAM access. **It implements unity E8M0 scale codes 127/127 only.**
 The offline preparer takes a task-local `panel.npz` and `receipt.json`. It
 checks the NPZ hash, each 32×32 array's dtype/shape/hash, emitted image,
 absence of DMA, ECALL ending, 64 KiB conservative image cap, and the 4 KiB
-VMEM window plus guards against the 1.5 MiB capacity. It emits an OpenOCD
+VMEM window plus guards against the conservative 1 MiB board-test cap. The
+preparer emits an OpenOCD
 runner only if the receipt says `ready_for_board=true`, both scale codes are
 127, and it names an accepted independent Atlas arithmetic oracle. The runner
 saves and later verifies restoration of all 1,026 words spanning both guards
 and the fixture window. It readbacks all staged operands and image words,
 checks every BF16 output word and both guards, uses bounded status polling,
-stops Atlas on failure, and resumes the host.
+stops Atlas on failure, and resumes the host after VMEM restoration succeeds.
+The three file-driven GEMM runner templates now keep the host halted if an
+Atlas stop or VMEM restore check fails. An offline `tclsh` syntax check and
+four cleanup-path stubs per template covered success, stop failure, restore
+failure, and resume failure. This was a script check only; the board was not
+connected for this change.
 
 Offline synthetic rehearsal:
 
@@ -134,7 +140,7 @@ python examples/handoff/board_suite/prepare_gemm32_runtime_pack.py \
 The preparer requires the exact fixture, source, image, and model-receipt
 hashes; verified FP8 domain; repeated target-model output hashes; no DMA;
 the 64 KiB image cap; and the 6 KiB VMEM window plus two guards within
-1.5 MiB. Its runner saves and restores all 1,538 words from `0x0ffc` through
+1 MiB. Its runner saves and restores all 1,538 words from `0x0ffc` through
 `0x2800`, checks all staged BF16 and FP8 words, checks 512 BF16 output words
 and 256 packed FP8 words, and resumes the host. A wrong fixture produces a
 refusal receipt and no Tcl runner.

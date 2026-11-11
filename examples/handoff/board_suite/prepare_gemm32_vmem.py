@@ -19,7 +19,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 TASK = HERE.parents[3]
 IMEM_LIMIT = 64 * 1024
-VMEM_LIMIT = 1536 * 1024
+VMEM_LIMIT = 1024 * 1024  # conservative board-test cap without external DRAM
 VMEM_WINDOW_BYTES = 4 * 1024
 ORACLES = {"atlas_exact_fp8_ones_bf16_32", "pinned_atlas_rtl"}
 SCALED_SOURCE_SHA = "715b3dabffba8e9e47924e7caaa16637e703f609d2eeb4ad3b5353f82ce24720"
