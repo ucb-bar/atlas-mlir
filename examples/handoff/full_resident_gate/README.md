@@ -27,4 +27,6 @@ image 5,772 bytes. Two complete pinned-model runs matched all M50×N2048
 target outputs and all external VMEM bytes after every launch. Compute-only
 total is 365,312 cycles and 46,068 instructions, yielding 201.82 valid
 MACs/cycle. The immutable weight uploads total 1,507,328 bytes; upload time
-was not measured. No physical board ran.
+was not measured. This first harness rehydrates the prior VMEM snapshot into
+a fresh model core for each launch, so same-core retained-VMEM continuity
+remains a separate qualification. No physical board ran.
