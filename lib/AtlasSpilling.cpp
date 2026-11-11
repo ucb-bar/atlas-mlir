@@ -362,8 +362,6 @@ unsigned spillBlockArguments(func::FuncOp function, RegisterKind kind,
   SmallVector<BlockArgument> arguments;
   llvm::DenseMap<Value, Value> slots;
   llvm::StringMap<Value> temporaries;
-  auto protectedArguments = kind == RegisterKind::Scalar
-      ? guardedDMAArguments(function) : llvm::DenseSet<Value>{};
   for (Block &block : function.getBody()) {
     if (&block == &function.front()) continue;
     for (BlockArgument arg : block.getArguments())
