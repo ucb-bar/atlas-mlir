@@ -83,6 +83,21 @@ class ResidentVMEMBoundaryTest(unittest.TestCase):
             with self.subTest(text=text[:160]):
                 self.assertNotEqual(self.compile(text).returncode, 0)
 
+    def test_slot_copy_cannot_write_resident_output(self) -> None:
+        text = source().replace(
+            '    %s1, %a =',
+            '    %tmp_slot = "atlas.virtual_slot"() {kind = "bf16", words = 512 : i32, slot_word = 136192 : i32, purpose = "scratch", pinned = true} : () -> !atlas.virtual_spill\n'
+            '    %s1, %a =',
+        ).replace(
+            '    %s6 = "atlas.virtual_save"(%s5, %out_slot, %y)',
+            '    %s5a = "atlas.virtual_save"(%s5, %tmp_slot, %y) : (!atlas.virtual_state, !atlas.virtual_spill, !atlas.virtual_bf16) -> !atlas.virtual_state\n'
+            '    %s5b = "atlas.virtual_slot_copy"(%s5a, %tmp_slot, %out_slot) : (!atlas.virtual_state, !atlas.virtual_spill, !atlas.virtual_spill) -> !atlas.virtual_state\n'
+            '    %s6 = "atlas.virtual_save"(%s5b, %out_slot, %y)',
+        )
+        result = self.compile(text)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("slot copy cannot write a resident input/output slot", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

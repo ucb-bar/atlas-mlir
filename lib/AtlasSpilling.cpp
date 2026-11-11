@@ -167,6 +167,9 @@ LogicalResult mlir::atlas::verifyAtlasSlotOperation(Operation *op) {
         destination->getParentOp() != op->getParentOp() ||
         destination.getKind() != slot.getKind() || destination.getWords() != slot.getWords())
       return op->emitOpError("slot copy needs distinct slots with matching formats and extents");
+    if (destination.getPurpose() == "input" ||
+        destination.getPurpose() == "output")
+      return op->emitOpError("slot copy cannot write a resident input/output slot");
   } else {
     if (atlasSlotKind(atlasSlotValue(op).getType()) != slot.getKind())
       return op->emitOpError("VMEM access type differs from its slot format");
