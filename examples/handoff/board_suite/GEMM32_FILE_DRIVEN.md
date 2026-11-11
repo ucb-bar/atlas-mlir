@@ -34,7 +34,27 @@ The synthetic panel uses FP8 `0x38` (+1) in both inputs, unity scales, and
 BF16 `0x4200` (32) for every result. Offline preparation passed with image
 SHA-256 `27b0b7b81ab800e8a6f7aca2fc73d5332f5f1895c672ca97c9bd3dbb5c175636`.
 The generated Tcl passed `tclsh info complete` parsing. This rehearsal did
-**not** execute the panel on the board or qualify its data layout there.
+not qualify its data layout on the board by itself. The subsequent board result
+is recorded below.
+
+## Synthetic board result, 2026-11-10
+
+The generated unity-scale image ran once through Sophia Lake's SoC USB JTAG.
+OpenOCD checked the RV64 host identity and halted state, saved the complete
+4 KiB fixture window and two guard words, staged and read back both FP8
+operands and all 27 image words, then started Atlas. The program reached ECALL
+and all 512 packed BF16 output words matched `0x42004200` (32.0 in both
+lanes). Both guards matched their saved values. The runner stopped Atlas,
+restored and rechecked all 1,026 saved VMEM words, and resumed the host.
+It printed `RUN_RESULT=PASS`.
+
+The in-program counter bracket measured **564 cycles and 18 retired
+instructions**. The 108-byte image contains explicit delay instructions, so
+this is full tile latency for this program, not isolated MXU busy time or a
+pipeline-utilization measure. The task-local raw log has SHA-256
+`ede856959a8bfed866a30b77480509de47ed4f7fec7f599a79eb80bfe904e0c3`.
+No DMA, DRAM, flash, or board reset was used. This result tests synthetic
+unity-scale FP8 ones; it does not qualify the pretrained scaled panel.
 
 The first pretrained SmolVLA gate panel from model2MLIR was checked offline:
 NPZ SHA-256 `6b9454ec6d25b2e5bf86ab8b67968ea4877496b7ca11523bf499f6326cc585ab`.
