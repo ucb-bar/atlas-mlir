@@ -20,7 +20,8 @@ without resident VMEM. The generated buffer contract rechecks the same spans
 against physical loads and stores. Ordinary virtual/DMA programs and existing
 bank-2 resident programs retain their prior resource placement.
 
-The model-only full resident gate proof in Merlin's
+The model-only [full resident gate proof](../examples/handoff/full_resident_gate/README.md)
+in Merlin's
 `examples/atlas/whole-model/fixtures/gate_full_phase_p0g0_n64` executes a
 compiled N64 subgroup while staging the entire distinct N896
 weight bank and preserving the complete M64×N2048 output region. It is a
