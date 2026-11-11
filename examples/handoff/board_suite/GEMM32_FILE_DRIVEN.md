@@ -161,3 +161,34 @@ activation packing, MXU0, and output scaling ran together on Atlas through
 VMEM. It does not establish the complete 50×2048×720 projection, a whole
 SmolVLA layer, or board MXU/VPU busy-cycle fractions; those busy counters are
 available only in the pinned model used here.
+
+## Two-panel interleaved pipeline candidate
+
+`gemm32_two_panel_interleaved.mlir` runs the same pretrained prepacked panel
+twice with separate VMEM outputs. Inputs occupy `0x1000/0x1400` and
+`0x2000/0x2400`; BF16 outputs occupy `0x1800–0x1fff` and
+`0x2800–0x2fff`. Its 220-byte image SHA-256 is
+`ec53410f2ca2dfde2e5ae0b331e88defd870077d025d31134bd046fd500875f8`.
+The [model receipt](gemm32_two_panel_model_receipt.json) binds the exact
+source, image, pretrained fixture, both BF16 output hashes, and the pinned
+model revision. Two model runs found 1401 cycles versus 1528 for a serial
+schedule of the same work, with 66 cycles of concurrent modeled MXU0/VPU
+activity and zero DMA. This is model evidence for schedule overlap; board
+execution would measure cycles and instructions but has no per-unit busy CSR.
+
+Prepare its file-driven runner offline:
+
+```sh
+python examples/handoff/board_suite/prepare_gemm32_two_panel.py \
+  --fixture "$TMPDIR/gate32-mxu0/panel.npz" \
+  --receipt "$TMPDIR/gate32-mxu0/receipt.json" \
+  --atlas-bin /path/to/matching/atlas-build/bin \
+  --out "$TMPDIR/prepared-two-panel"
+```
+
+The preparer enforces exact fixture, source, image, model receipt, numerical
+output, no-DMA, and capacity hashes and checks. The bounded Tcl runner saves
+and verifies restoration of all 2,050 words from `0x0ffc` through `0x3000`,
+checks both sets of FP8 operands, all 1,024 BF16 output words, and both guards.
+The original 121/115 panel is refused. This candidate is **prepared offline
+only**; no JTAG run has been attempted.
