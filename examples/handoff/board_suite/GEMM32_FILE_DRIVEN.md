@@ -60,10 +60,41 @@ The first pretrained SmolVLA gate panel from model2MLIR was checked offline:
 NPZ SHA-256 `6b9454ec6d25b2e5bf86ab8b67968ea4877496b7ca11523bf499f6326cc585ab`.
 Preparation correctly withheld the board runner because its E8M0 codes are
 121/115, its reference is still a candidate, and target scale placement has
-not been qualified. The receipt records all three refusal reasons. After a
-pinned Atlas RTL or cycle-model oracle establishes the exact output and a
-matching scale-aware program is verified, create a new board-ready receipt and
-program; do not relabel this unity-scale image as matching the panel.
+not been qualified. The receipt records all three refusal reasons. Do not
+relabel this unity-scale image as matching that original panel.
+
+## Pinned pretrained MXU0-domain panel
+
+The separately captured `gate32_mxu0_domain` panel uses Atlas E8M0 codes
+122/116 and verified MXU0-admitted FP8 bytes. Its fixture SHA-256 is
+`e4f2e6c5900f3ebb8a4a050f58f924511da6068935eb251cc120345548c39b6f`.
+The copied `gemm32_scaled_vmem_counter.mlir` image performs MXU0 matmul and
+VPU BF16 scaling by 2^-16; its verified 124-byte image SHA-256 is
+`9b78eca90eb5cce65bcde529eca3e43b0981c332c3bde478ea41cea4c7eda53d`.
+The pinned [model receipt](gemm32_scaled_model_receipt.json) binds that exact
+fixture, source, image, and BF16 output. Two pinned `npu_model` runs matched
+all output and input bytes and guards, with 832 modeled cycles, 824 sampled
+Atlas cycle-CSR delta, 22 sampled instructions, and zero DMA bytes. Its unit
+busy counters measured 161 MXU0 and 131 VPU cycles in each run. These are model
+measurements, not board utilization.
+
+Prepare this exact panel using the task-local copy of its `panel.npz` and
+`receipt.json`:
+
+```sh
+python examples/handoff/board_suite/prepare_gemm32_vmem.py \
+  --fixture "$TMPDIR/gate32-mxu0/panel.npz" \
+  --receipt "$TMPDIR/gate32-mxu0/receipt.json" \
+  --atlas-bin /path/to/matching/atlas-build/bin \
+  --out "$TMPDIR/prepared-gate32-mxu0" --scaled-model
+```
+
+The preparer checks the pinned model receipt's own hash and all source/image,
+fixture, scale, domain, output, capacity, no-DMA, and repeated-model-run
+contracts before emitting a bounded runner. The original 121/115 panel is
+rejected in this mode even though its candidate output bytes happen to have
+the same hash. The scaled 122/116 runner has been prepared **offline only**;
+no JTAG run of it has been attempted.
 
 When a panel becomes board-ready, copy only the generated runner to the
 laptop's `atlas-jtag` directory and invoke it with the known

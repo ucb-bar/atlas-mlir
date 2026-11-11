@@ -22,6 +22,10 @@ IMEM_LIMIT = 64 * 1024
 VMEM_LIMIT = 1536 * 1024
 VMEM_WINDOW_BYTES = 4 * 1024
 ORACLES = {"atlas_exact_fp8_ones_bf16_32", "pinned_atlas_rtl"}
+SCALED_SOURCE_SHA = "715b3dabffba8e9e47924e7caaa16637e703f609d2eeb4ad3b5353f82ce24720"
+SCALED_IMAGE_SHA = "9b78eca90eb5cce65bcde529eca3e43b0981c332c3bde478ea41cea4c7eda53d"
+SCALED_RECEIPT_SHA = "8f890821ed8d140314e9ac196d7679af919ec16f48a2c86f8e99737d528e8376"
+SCALED_FIXTURE_SHA = "e4f2e6c5900f3ebb8a4a050f58f924511da6068935eb251cc120345548c39b6f"
 
 
 def sha(raw: bytes) -> str:
@@ -58,6 +62,8 @@ def main() -> None:
     parser.add_argument("--receipt", type=Path, required=True, help="task-local receipt.json")
     parser.add_argument("--atlas-bin", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True, help="fresh task-local directory")
+    parser.add_argument("--scaled-model", action="store_true",
+                        help="use the exact pinned MXU0→VPU 122/116 model-qualified image")
     args = parser.parse_args()
     fixture, receipt_path = inside_task(args.fixture), inside_task(args.receipt)
     out = args.out.resolve()
@@ -75,7 +81,8 @@ def main() -> None:
     output_raw = (np.ascontiguousarray(expected[:, :16], dtype="<u2").tobytes() +
                   np.ascontiguousarray(expected[:, 16:], dtype="<u2").tobytes())
 
-    source = HERE / "gemm32_vmem_counter.mlir"
+    source = HERE / ("gemm32_scaled_vmem_counter.mlir" if args.scaled_model
+                     else "gemm32_vmem_counter.mlir")
     subprocess.run([str(args.atlas_bin / "atlas-opt"), "--verify-atlas-machine-stream",
                     str(source), "-o", "/dev/null"], check=True)
     emitted = subprocess.check_output([str(args.atlas_bin / "atlas-emit"), str(source)], text=True)
@@ -91,12 +98,47 @@ def main() -> None:
         raise ValueError("board panel must end in ECALL")
 
     reasons = []
-    if not receipt.get("ready_for_board", False):
-        reasons.append("fixture receipt is not board-qualified")
-    if (receipt.get("activation_e8m0_code"), receipt.get("weight_e8m0_code")) != (127, 127):
-        reasons.append("program implements unity E8M0 scales only")
-    if receipt.get("oracle") not in ORACLES:
-        reasons.append("independent Atlas arithmetic oracle is absent")
+    qualification = None
+    if args.scaled_model:
+        qualification_path = HERE / "gemm32_scaled_model_receipt.json"
+        qualification = json.loads(qualification_path.read_text())
+        if sha(qualification_path.read_bytes()) != SCALED_RECEIPT_SHA:
+            reasons.append("pinned model receipt changed")
+        if sha(source.read_bytes()) != SCALED_SOURCE_SHA or sha(image) != SCALED_IMAGE_SHA:
+            reasons.append("pinned scaled source or emitted image changed")
+        if receipt.get("fixture_sha256") != SCALED_FIXTURE_SHA:
+            reasons.append("fixture is not the pinned pretrained MXU0 panel")
+        if (receipt.get("activation_e8m0_code"), receipt.get("weight_e8m0_code")) != (122, 116):
+            reasons.append("scaled program requires activation/weight codes 122/116")
+        domain = receipt.get("mxu0_fp8_domain", {})
+        if receipt.get("target_domain") != "mxu0_capped" or not domain.get("all_activation_codes_admitted") or not domain.get("all_weight_codes_admitted"):
+            reasons.append("full panel is outside the qualified MXU0 FP8 domain")
+        if (qualification.get("schema") != "merlin.gate32_vmem_hand_scheduled_model.v1"
+                or qualification.get("execution_tier") != "npu_model_only"
+                or qualification.get("fixture_sha256") != receipt.get("fixture_sha256")
+                or qualification.get("source_sha256") != sha(source.read_bytes())
+                or qualification.get("program_sha256") != sha(image)
+                or qualification.get("program_bytes") != len(image)
+                or qualification.get("vmem_window_bytes") != VMEM_WINDOW_BYTES
+                or qualification.get("vmem_guard_bytes") != 8
+                or qualification.get("requires_dram") is not False
+                or qualification.get("expected_bf16_sha256") != sha(expected.tobytes())
+                or qualification.get("model_source", {}).get("revision") != "74982e7c68bd28ba6505b4df37290f198102ccce"):
+            reasons.append("model qualification does not bind exact fixture, program, output, and hardware contract")
+        samples = qualification.get("samples", [])
+        if (len(samples) < 2 or
+                any(sample.get("output_sha256") != sha(output_raw) or sample.get("dma_bytes") != 0
+                    or sample.get("cycle_csr_delta", 0) <= 0 or sample.get("instruction_csr_delta", 0) <= 0
+                    for sample in samples) or
+                len({(sample.get("device_cycles"), sample.get("output_sha256")) for sample in samples}) != 1):
+            reasons.append("repeated target-model output/counter evidence is absent or inconsistent")
+    else:
+        if not receipt.get("ready_for_board", False):
+            reasons.append("fixture receipt is not board-qualified")
+        if (receipt.get("activation_e8m0_code"), receipt.get("weight_e8m0_code")) != (127, 127):
+            reasons.append("program implements unity E8M0 scales only")
+        if receipt.get("oracle") not in ORACLES:
+            reasons.append("independent Atlas arithmetic oracle is absent")
     out.mkdir(parents=True, exist_ok=False)
     prepared = {
         "schema": "atlas.gemm32_vmem_preparation.v1",
@@ -110,6 +152,8 @@ def main() -> None:
         "requires_dram": False,
         "output_sha256": sha(output_raw),
         "selected_rtl_revision": program["selected_rtl_revision"],
+        "model_qualification_sha256": sha((HERE / "gemm32_scaled_model_receipt.json").read_bytes()) if args.scaled_model else None,
+        "scaled_model": args.scaled_model,
         "board_ready": not reasons,
         "blocked_reasons": reasons,
     }

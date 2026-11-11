@@ -27,6 +27,7 @@ MACHINE = (
     ("scalar_add_dbg1", HERE / "scalar_add_dbg1.mlir", "control"),
     ("counter_snapshot", HERE / "counter_snapshot.mlir", "control"),
     ("gemm32_vmem_counter", HERE / "gemm32_vmem_counter.mlir", "machine"),
+    ("gemm32_scaled_vmem_counter", HERE / "gemm32_scaled_vmem_counter.mlir", "machine"),
     ("scalar_vmem_roundtrip", HERE / "scalar_vmem_roundtrip.mlir", "control"),
     ("vpu_add_onchip", HERE / "vpu_add_onchip.mlir", "machine"),
     ("mxu0_onchip", HERE / "mxu0_onchip.mlir", "machine"),
