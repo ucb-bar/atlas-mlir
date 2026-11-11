@@ -110,6 +110,16 @@ is 164 bytes. Raising the compiler policy requires revisiting branch and
 contract bounds before attempting a full layer; the physical capacity alone
 does not authorize a larger compiled program.
 
+Resident virtual PACK accepts raw E8M0 byte codes 0..255 under the
+[PACK scale domain](pack-scale-domain.md). Codes 117 and 121 are exercised
+by the pinned SmolVLA attention Q and probability tiles; they follow the
+bounded scalar relayout path. The
+source-derived K32 masked attention slice is compiled and checked against
+two pinned RTL-numerics model runs in Merlin; its BF16 probability tile is
+checked with an independent E4M3 pack oracle and its PV result with an
+independent BF16 scale oracle. It is a partial 32-key, 32-reduction test,
+not a full 163-key or 64-reduction attention head.
+
 ### Reusing immutable weights
 
 Boundary conversion, virtual scheduling and virtual-to-machine lowering automatically reuse repeated FP8 weight inputs in single-block functions. The `--reuse-atlas-immutable-weights` pass exposes the same transformation for inspecting virtual IR. Eligible values have only matmul weight-operand or typed MXU weight-load uses; activation inputs and persistent MXU handles are unchanged.

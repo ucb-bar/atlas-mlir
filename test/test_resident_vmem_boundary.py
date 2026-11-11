@@ -98,6 +98,35 @@ class ResidentVMEMBoundaryTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("slot copy cannot write a resident input/output slot", result.stderr)
 
+    def test_source_attention_pack_codes_are_admitted(self) -> None:
+        pack = (
+            '    %packed = "atlas.virtual_pack_fp8"(%y) '
+            '{scale_code = CODE : i32} : (!atlas.virtual_bf16) -> !atlas.virtual_fp8\n'
+        )
+        for code in (117, 121):
+            with self.subTest(code=code):
+                text = source().replace(
+                    '    %s6 = "atlas.virtual_save"',
+                    pack.replace("CODE", str(code))
+                    + '    %s6 = "atlas.virtual_save"',
+                )
+                text = text.replace(
+                    '{kind = "bf16", words = 512 : i32, slot_word = 135680 : i32, purpose = "output"',
+                    '{kind = "fp8", words = 256 : i32, slot_word = 135680 : i32, purpose = "output"',
+                ).replace(
+                    '"atlas.virtual_save"(%s5, %out_slot, %y) : (!atlas.virtual_state, !atlas.virtual_spill, !atlas.virtual_bf16)',
+                    '"atlas.virtual_save"(%s5, %out_slot, %packed) : (!atlas.virtual_state, !atlas.virtual_spill, !atlas.virtual_fp8)',
+                )
+                result = self.compile(text)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        text = source().replace(
+            '    %s6 = "atlas.virtual_save"',
+            pack.replace("CODE", "256") + '    %s6 = "atlas.virtual_save"',
+        )
+        result = self.compile(text)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("scale_code", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
