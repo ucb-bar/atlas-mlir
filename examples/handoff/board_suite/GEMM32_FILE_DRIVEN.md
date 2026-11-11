@@ -101,3 +101,41 @@ laptop's `atlas-jtag` directory and invoke it with the known
 `sophialake-soc-jtag.cfg`. Check the `RUN_RESULT` line and the restoration and
 host-resume lines. One case runs at a time; neither this preparer nor the
 synthetic rehearsal opens USB or JTAG.
+
+## Preferred runtime-quantized panel
+
+`gemm32_runtime_pack_vmem_counter.mlir` stages the source BF16 activation
+at VMEM `0x1000–0x17ff` in row-major order, the unchanged TorchAO FP8 weight
+at `0x1800–0x1bff`, and computes the FP8 activation on device with VPU PACK
+code 122. It runs MXU0 and VPU BF16 scaling by 2^-16, stores output halves at
+`0x1c00–0x23ff`, and stores packed activation at `0x2400–0x27ff` for an
+independent byte check. Its 168-byte image SHA-256 is
+`9d86504a03f7f543f469467fe424db20d7390ba5b5137652710822b48ec1285c`.
+
+The [runtime-pack model receipt](gemm32_runtime_pack_model_receipt.json) binds
+the exact source, fixture, image, packed activation, BF16 output, and pinned
+`npu_model` revision. Two model runs matched both outputs and the untouched
+memory and guards, with 1099 model cycles, 1091 sampled Atlas cycles, 33
+sampled instructions, and zero DMA bytes. Modeled busy cycles were 161 for
+MXU0 and 197 for VPU. These measurements are not board results.
+
+To prepare the guarded runner offline, copy the committed
+`gate32_mxu0_domain/{panel.npz,receipt.json}` pair into a task-local directory
+and run:
+
+```sh
+python examples/handoff/board_suite/prepare_gemm32_runtime_pack.py \
+  --fixture "$TMPDIR/gate32-mxu0/panel.npz" \
+  --receipt "$TMPDIR/gate32-mxu0/receipt.json" \
+  --atlas-bin /path/to/matching/atlas-build/bin \
+  --out "$TMPDIR/prepared-runtime-gate32"
+```
+
+The preparer requires the exact fixture, source, image, and model-receipt
+hashes; verified FP8 domain; repeated target-model output hashes; no DMA;
+the 64 KiB image cap; and the 6 KiB VMEM window plus two guards within
+1.5 MiB. Its runner saves and restores all 1,538 words from `0x0ffc` through
+`0x2800`, checks all staged BF16 and FP8 words, checks 512 BF16 output words
+and 256 packed FP8 words, and resumes the host. A wrong fixture produces a
+refusal receipt and no Tcl runner. This preferred runtime path is **prepared
+offline only**; no JTAG run has been attempted.
