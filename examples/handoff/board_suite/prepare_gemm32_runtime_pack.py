@@ -31,6 +31,12 @@ MXU1_IMAGE_SHA = "87788057c060dcd31b9fa0ad0940e715da760502e483d127c96fd3116da6a6
 MXU1_MODEL_RECEIPT_SHA = (
     "16f95743af22a7fa19daa47a65abe32a917db0b06f542918e49798ae91f4432e"
 )
+PATCH_SOURCE_SHA = "f79bd44306e359b750d3895303f54b27dad92882ac6c6632334f118d795cc83b"
+PATCH_IMAGE_SHA = "4da650d2bf134ec00e160c21755a9956c416228eb5fcbd7fa0657dee25207747"
+PATCH_MODEL_RECEIPT_SHA = (
+    "7f2d0fac459536271b4bc3d32e998f137147f2d663d52d54b180ce0a93534067"
+)
+PATCH_FIXTURE_SHA = "04e46a5bed9b024c066c3f70bedc5d26865b2d176b2cc431f0d44d5930965170"
 
 
 def main() -> None:
@@ -39,10 +45,16 @@ def main() -> None:
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--atlas-bin", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--mxu1",
         action="store_true",
         help="select the independently qualified MXU1 arithmetic",
+    )
+    mode.add_argument(
+        "--patch",
+        action="store_true",
+        help="select the pretrained patch Conv2d partial panel",
     )
     args = parser.parse_args()
     fixture, receipt_path = inside_task(args.fixture), inside_task(args.receipt)
@@ -86,25 +98,25 @@ def main() -> None:
         np.ascontiguousarray(expected[:, :16], dtype="<u2").tobytes()
         + np.ascontiguousarray(expected[:, 16:], dtype="<u2").tobytes()
     )
-    program_source = HERE / (
-        "gemm32_runtime_pack_mxu1_vmem_counter.mlir"
-        if args.mxu1
-        else "gemm32_runtime_pack_vmem_counter.mlir"
-    )
-    model_path = HERE / (
-        "gemm32_runtime_pack_mxu1_model_receipt.json"
-        if args.mxu1
-        else "gemm32_runtime_pack_model_receipt.json"
-    )
+    if args.patch:
+        program_source = HERE / "patch32_runtime_pack_vmem_counter.mlir"
+        model_path = HERE / "patch32_runtime_pack_model_receipt.json"
+        source_sha, image_sha = PATCH_SOURCE_SHA, PATCH_IMAGE_SHA
+        model_receipt_sha = PATCH_MODEL_RECEIPT_SHA
+        model_schema = "merlin.patch32_runtime_pack_vmem_model.v1"
+    elif args.mxu1:
+        program_source = HERE / "gemm32_runtime_pack_mxu1_vmem_counter.mlir"
+        model_path = HERE / "gemm32_runtime_pack_mxu1_model_receipt.json"
+        source_sha, image_sha = MXU1_SOURCE_SHA, MXU1_IMAGE_SHA
+        model_receipt_sha = MXU1_MODEL_RECEIPT_SHA
+        model_schema = "merlin.gate32_runtime_pack_mxu1_vmem_model.v1"
+    else:
+        program_source = HERE / "gemm32_runtime_pack_vmem_counter.mlir"
+        model_path = HERE / "gemm32_runtime_pack_model_receipt.json"
+        source_sha, image_sha = SOURCE_SHA, IMAGE_SHA
+        model_receipt_sha = MODEL_RECEIPT_SHA
+        model_schema = "merlin.gate32_runtime_pack_vmem_model.v1"
     model = json.loads(model_path.read_text())
-    source_sha = MXU1_SOURCE_SHA if args.mxu1 else SOURCE_SHA
-    image_sha = MXU1_IMAGE_SHA if args.mxu1 else IMAGE_SHA
-    model_receipt_sha = MXU1_MODEL_RECEIPT_SHA if args.mxu1 else MODEL_RECEIPT_SHA
-    model_schema = (
-        "merlin.gate32_runtime_pack_mxu1_vmem_model.v1"
-        if args.mxu1
-        else "merlin.gate32_runtime_pack_vmem_model.v1"
-    )
     subprocess.run(
         [
             str(args.atlas_bin / "atlas-opt"),
@@ -134,20 +146,46 @@ def main() -> None:
         raise ValueError("runtime-pack image must end in ECALL")
 
     reasons = []
-    if receipt.get("fixture_sha256") != FIXTURE_SHA:
-        reasons.append("fixture is not the pinned pretrained MXU0 panel")
-    if (receipt.get("activation_e8m0_code"), receipt.get("weight_e8m0_code")) != (
-        122,
-        116,
-    ):
-        reasons.append("program requires activation/weight codes 122/116")
+    expected_fixture_sha = PATCH_FIXTURE_SHA if args.patch else FIXTURE_SHA
+    if receipt.get("fixture_sha256") != expected_fixture_sha:
+        reasons.append("fixture is not the pinned pretrained panel")
+    required_codes = (120, 116) if args.patch else (122, 116)
+    if (
+        receipt.get("activation_e8m0_code"),
+        receipt.get("weight_e8m0_code"),
+    ) != required_codes:
+        reasons.append(f"program requires activation/weight codes {required_codes}")
     domain = receipt.get("mxu0_fp8_domain", {})
+    admitted = lambda values: bool(
+        np.all(
+            (values == 0)
+            | ((values >= 8) & (values <= 119))
+            | ((values >= 136) & (values <= 247))
+        )
+    )
     if (
         receipt.get("target_domain") != "mxu0_capped"
-        or not domain.get("all_activation_codes_admitted")
-        or not domain.get("all_weight_codes_admitted")
+        or (args.patch and (not admitted(packed) or not admitted(weight)))
+        or (
+            not args.patch
+            and (
+                not domain.get("all_activation_codes_admitted")
+                or not domain.get("all_weight_codes_admitted")
+            )
+        )
     ):
         reasons.append("fixture is outside the qualified MXU0 FP8 domain")
+    if args.patch and (
+        receipt.get("schema") != "smolvla.atlas_patch_panel.v1"
+        or receipt.get("restoration_exponent") != -18
+        or model.get("patch_gather_compiled") is not False
+        or model.get("bias_compiled") is not False
+        or model.get("reduction_k_covered") != [0, 32]
+        or model.get("reduction_k_total") != 768
+    ):
+        reasons.append(
+            "patch fixture or model is not the qualified K32 partial-convolution scope"
+        )
     if (sha(program_source.read_bytes()), sha(image), sha(model_path.read_bytes())) != (
         source_sha,
         image_sha,
@@ -202,7 +240,9 @@ def main() -> None:
         )
     out.mkdir(parents=True, exist_ok=False)
     prepared = {
-        "schema": "atlas.gemm32_runtime_pack_mxu1_preparation.v1"
+        "schema": "atlas.patch32_runtime_pack_preparation.v1"
+        if args.patch
+        else "atlas.gemm32_runtime_pack_mxu1_preparation.v1"
         if args.mxu1
         else "atlas.gemm32_runtime_pack_preparation.v1",
         "matrix_unit": "MXU1" if args.mxu1 else "MXU0",

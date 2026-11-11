@@ -239,3 +239,29 @@ restored and rechecked all **1,538 saved VMEM words**, resumed the host with
 SHA-256: `81c698ca6bb5bf4d26a3e6ab963c031e2543b89ee0faee81121f3323f4b338bd`.
 These are separate MXU0 and MXU1 gate tile runs; neither measures both units
 running concurrently or a complete gate projection.
+
+## Pretrained vision patch partial panel, 2026-11-10
+
+`patch32_runtime_pack_vmem_counter.mlir` is a 168-byte, VMEM-only
+BF16→VPU pack→MXU0→VPU scale image for the first 32 patches, first 32
+pretrained Conv2d filters, and first 32 of 768 reduction elements. Its
+TorchAO FP8 codes are 120/116 and its output restoration factor is `2^-18`.
+The image SHA-256 is
+`4da650d2bf134ec00e160c21755a9956c416228eb5fcbd7fa0657dee25207747`.
+The [model receipt](patch32_runtime_pack_model_receipt.json) matched all
+packed activation and BF16 partial output bytes, inputs and guards in two
+pinned runs; it recorded zero DMA and 1,099 modeled cycles each.
+
+`prepare_gemm32_runtime_pack.py --patch` admits only the pinned
+`patch32_mxu0` fixture and exact source, image, and model receipt. Its
+generated bounded runner passed once over SoC JTAG. It matched all **512
+BF16 output words** and **256 packed activation words**, both guards, and
+the model's **1,091 sampled cycles / 33 instructions**. It restored and
+rechecked all **1,538 saved VMEM words**, resumed the host with
+`HOST_RESUME_RC=0`, and printed `RUN_RESULT=PASS`. Task-local OpenOCD log
+SHA-256: `fe50828eb28b9a7dd92b5e9696b53015f6ad382d7a101c030ff1000f31c76404`.
+
+The fixture's image-strip-to-patch gather happened offline. This board run
+does not execute that gather, the remaining 23 K panels, accumulation, or
+post-reduction bias. Those operations need device-resident qualification
+before this can be called a Conv2d layer.
