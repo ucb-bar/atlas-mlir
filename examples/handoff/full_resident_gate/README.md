@@ -20,5 +20,11 @@ PACK compilation, slot aliases, the reserved prefix, the private spill tail,
 the 1 MiB boundary, and the ordinary-mode refusal of out-of-frame addresses.
 The full contract is described in [full-resident-vmem.md](../../../docs/full-resident-vmem.md).
 
-This is a subgroup and storage proof. Full N2048 compute across all three
-weight phases requires a separate multi-launch receipt. No physical board ran.
+The companion Merlin task also has the completed three-phase result in
+`examples/atlas/whole-model/fixtures/gate_full_three_phase_compiler`.
+Thirty-two source-derived N64 images cover N896/N896/N256, with the largest
+image 5,772 bytes. Two complete pinned-model runs matched all M50×N2048
+target outputs and all external VMEM bytes after every launch. Compute-only
+total is 365,312 cycles and 46,068 instructions, yielding 201.82 valid
+MACs/cycle. The immutable weight uploads total 1,507,328 bytes; upload time
+was not measured. No physical board ran.
