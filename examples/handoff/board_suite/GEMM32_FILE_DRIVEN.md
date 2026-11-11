@@ -137,5 +137,27 @@ the 64 KiB image cap; and the 6 KiB VMEM window plus two guards within
 1.5 MiB. Its runner saves and restores all 1,538 words from `0x0ffc` through
 `0x2800`, checks all staged BF16 and FP8 words, checks 512 BF16 output words
 and 256 packed FP8 words, and resumes the host. A wrong fixture produces a
-refusal receipt and no Tcl runner. This preferred runtime path is **prepared
-offline only**; no JTAG run has been attempted.
+refusal receipt and no Tcl runner.
+
+### SoC board result, 2026-11-10
+
+The preferred runtime-pack image ran once over Sophia Lake SoC USB JTAG. The
+runner authenticated the expected RV64 host, stopped Atlas, saved the full
+1,538-word protected VMEM range, staged and read back all 512 source BF16
+words and 256 TorchAO weight FP8 words, and read back all 42 image words.
+Atlas reached ECALL. All **512 BF16 output words** and **256 VPU-packed FP8
+activation words** matched the pinned model/source fixture, and both guards
+matched their saved values. The in-program counter bracket read **1,091
+cycles and 33 retired instructions**, identical to the model's bracket for
+this image. The runner then stopped Atlas, restored and rechecked all 1,538
+VMEM words, and resumed the host with `HOST_RESUME_RC=0`; final
+`RUN_RESULT=PASS`.
+
+The task-local OpenOCD log SHA-256 is
+`ef6d48d69fdb17e77cf4d76eebb21c0d423dfea2a9d3f9cea85f3ac602ebd9e3`.
+This is one 32×32×32 tile from a pretrained gate projection, with a captured
+BF16 activation and immutable TorchAO FP8 weight. It establishes that
+activation packing, MXU0, and output scaling ran together on Atlas through
+VMEM. It does not establish the complete 50×2048×720 projection, a whole
+SmolVLA layer, or board MXU/VPU busy-cycle fractions; those busy counters are
+available only in the pinned model used here.
