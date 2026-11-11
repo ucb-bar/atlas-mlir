@@ -43,6 +43,29 @@ def test_rtl_pack_policy_selects_bf16_e8m0_boundary():
     assert precision.request.node("result").type.dtype == "bf16"
 
 
+@pytest.mark.parametrize("method", ["compile_region", "export_region"])
+def test_selected_codes_reach_both_contraction_paths(monkeypatch, tmp_path, method):
+    source, policy = _source_and_policy()
+    adapter = AtlasApplicationAdapter(policy, original_source_sha256=policy["source_sha256"])
+    (alternative,) = adapter.plan(source).selected
+
+    class ReachedPrecision(Exception):
+        pass
+
+    def checked_prepare(region, **selected):
+        assert region is source
+        assert selected["operand_scale_codes"] == (121, 117)
+        assert "operand_scale_exponents" not in selected
+        raise ReachedPrecision
+
+    monkeypatch.setattr("atlas_mlir_native.application.prepare_contraction", checked_prepare)
+    with pytest.raises(ReachedPrecision):
+        if method == "compile_region":
+            adapter.compile_region(None, source, alternative, "region_000", tmp_path, tmp_path, None)
+        else:
+            adapter.export_region(source, alternative, "region_000", tmp_path, tmp_path)
+
+
 @pytest.mark.parametrize("codes", [{}, {"extra": [121, 117]}, {"wrong": [121, 117]}, {"op": [True, 117]}])
 def test_missing_or_extra_e8m0_site_fails_closed(codes):
     source, policy = _source_and_policy()
