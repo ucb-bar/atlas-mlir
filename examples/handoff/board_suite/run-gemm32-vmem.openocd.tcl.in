@@ -1,0 +1,134 @@
+# Generated fixture runner. Run only after the preparation receipt says board_ready=true.
+# A and W occupy VMEM 0x1000..0x17ff; BF16 output halves occupy 0x1800..0x1fff.
+proc readhex {address} {
+  set line [mdw $address 1]
+  if {![regexp {:[[:space:]]*([0-9a-fA-F]+)} $line whole hex]} {
+    error "could not parse mdw at $address: $line"
+  }
+  return [string tolower $hex]
+}
+proc checkhex {label actual expected} {
+  if {$actual ne $expected} { error "$label mismatch: got $actual expected $expected" }
+  echo "$label=$actual"
+}
+
+set a_words {@@A_WORDS@@}
+set w_words {@@W_WORDS@@}
+set expected_words {@@EXPECTED_WORDS@@}
+set image_words {@@IMAGE_WORDS@@}
+set fixture_sha256 "@@FIXTURE_SHA256@@"
+set image_sha256 "@@IMAGE_SHA256@@"
+set host_may_be_halted 0
+set atlas_may_be_running 0
+set saved 0
+set touched 0
+set original_words {}
+set result [catch {
+  init
+  set host_may_be_halted 1
+  halt
+  set misa_line [reg misa]
+  if {![string match *0x800000000034112d* $misa_line]} {
+    error "unexpected host MISA: $misa_line"
+  }
+  echo "HOST_MISA=$misa_line"
+  mww 0x00040018 0
+  checkhex EXEC_STOP [readhex 0x00040018] 00000000
+  set status_before [readhex 0x00040008]
+  if {$status_before ne "00000001" && $status_before ne "00000005"} {
+    error "unexpected prior Atlas halt status $status_before"
+  }
+  echo "STATUS_BEFORE=$status_before"
+  mww 0x00040010 0
+  mww 0x00040014 0
+  mww 0x00040004 0
+  checkhex DBG0_CLEARED [readhex 0x00040010] 00000000
+  checkhex DBG1_CLEARED [readhex 0x00040014] 00000000
+  checkhex INSTRET_CLEARED [readhex 0x00040004] 00000000
+
+  # Save both guards and the entire 4 KiB fixture window before any VMEM write.
+  for {set i 0} {$i < 1026} {incr i} {
+    lappend original_words [readhex [expr {0x20000ffc + 4*$i}]]
+  }
+  set saved 1
+  echo "VMEM_SAVED=1026_WORDS"
+  set touched 1
+  for {set i 0} {$i < 256} {incr i} {
+    mww [expr {0x20001000 + 4*$i}] 0x[lindex $a_words $i]
+    mww [expr {0x20001400 + 4*$i}] 0x[lindex $w_words $i]
+    mww [expr {0x20001800 + 4*$i}] 0xa5a5a5a5
+    mww [expr {0x20001c00 + 4*$i}] 0xa5a5a5a5
+  }
+  for {set i 0} {$i < 256} {incr i} {
+    checkhex A_$i [readhex [expr {0x20001000 + 4*$i}]] [lindex $a_words $i]
+    checkhex W_$i [readhex [expr {0x20001400 + 4*$i}]] [lindex $w_words $i]
+  }
+  echo "OPERANDS_VERIFIED=512_WORDS"
+
+  for {set i 0} {$i < [llength $image_words]} {incr i} {
+    set address [expr {0x00020000 + 4*$i}]
+    mww $address 0x[lindex $image_words $i]
+    checkhex IMEM_$i [readhex $address] [lindex $image_words $i]
+  }
+  echo "IMEM_VERIFIED=[llength $image_words] FIXTURE_SHA256=$fixture_sha256 IMAGE_SHA256=$image_sha256"
+
+  set atlas_may_be_running 1
+  mww 0x00040018 1
+  set finished 0
+  for {set attempt 0} {$attempt < 30} {incr attempt} {
+    set status [readhex 0x00040008]
+    if {$status eq "00000005"} { set finished 1; break }
+    if {$status ne "00000000" && $status ne "00000001"} {
+      error "unexpected Atlas status $status"
+    }
+  }
+  if {!$finished} { error "GEMM did not ECALL within 30 bounded status reads" }
+  checkhex STATUS_ECALL $status 00000005
+  checkhex EXEC_AFTER_ECALL [readhex 0x00040018] 00000000
+  scan [readhex 0x00040010] %x delta_cycles
+  scan [readhex 0x00040014] %x delta_insts
+  if {$delta_cycles < 1 || $delta_cycles > 10000000} { error "invalid cycle delta $delta_cycles" }
+  if {$delta_insts < 1 || $delta_insts > 1000} { error "invalid instruction delta $delta_insts" }
+  echo "ATLAS_CYCLES_SAMPLED=$delta_cycles"
+  echo "ATLAS_INSTRET_SAMPLED=$delta_insts"
+  echo "INSTRET_AFTER=[readhex 0x00040004]"
+  for {set i 0} {$i < 512} {incr i} {
+    checkhex OUT_$i [readhex [expr {0x20001800 + 4*$i}]] [lindex $expected_words $i]
+  }
+  echo "OUTPUT_MATCHED=512_WORDS"
+  checkhex GUARD_BEFORE [readhex 0x20000ffc] [lindex $original_words 0]
+  checkhex GUARD_AFTER [readhex 0x20002000] [lindex $original_words 1025]
+  mww 0x00040018 0
+  checkhex EXEC_FINAL [readhex 0x00040018] 00000000
+  set atlas_may_be_running 0
+} failure]
+
+set stop_rc 0
+if {$atlas_may_be_running} {
+  set stop_rc [catch {mww 0x00040018 0; checkhex EXEC_CLEANUP [readhex 0x00040018] 00000000} stop_failure]
+  echo "ATLAS_STOP_CLEANUP_RC=$stop_rc $stop_failure"
+}
+set restore_rc 0
+set restore_failure ""
+if {$touched && $saved && !$stop_rc} {
+  set restore_rc [catch {
+    for {set i 0} {$i < 1026} {incr i} {
+      mww [expr {0x20000ffc + 4*$i}] 0x[lindex $original_words $i]
+    }
+    for {set i 0} {$i < 1026} {incr i} {
+      checkhex RESTORE_$i [readhex [expr {0x20000ffc + 4*$i}]] [lindex $original_words $i]
+    }
+    echo "VMEM_RESTORED=1026_WORDS"
+  } restore_failure]
+}
+set resume_rc 0
+if {$host_may_be_halted} {
+  set resume_rc [catch {resume} resume_failure]
+  echo "HOST_RESUME_RC=$resume_rc $resume_failure"
+}
+if {$result || $stop_rc || $restore_rc || $resume_rc} {
+  echo "RUN_RESULT=FAIL $failure $restore_failure"
+} else {
+  echo "RUN_RESULT=PASS GEMM32 VMEM panel; output and guards verified; VMEM restored"
+}
+shutdown
