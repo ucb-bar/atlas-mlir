@@ -17,6 +17,10 @@ struct AtlasCompileOptions : PassPipelineOptions<AtlasCompileOptions> {
   Option<bool> guardedPack{
       *this, "guarded-pack", llvm::cl::desc("Convert proven-finite PACK through MXU"),
       llvm::cl::init(false)};
+  Option<bool> profileKernelCycles{
+      *this, "profile-kernel-cycles", llvm::cl::init(false),
+      llvm::cl::desc("Publish an in-program 32-bit kernel cycle delta to DBG1; "
+                     "the host may read the separately cleared instret MMIO counter")};
 };
 
 // --atlas-compile: one virtual function to timed machine IR, with every

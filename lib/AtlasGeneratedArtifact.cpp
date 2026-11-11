@@ -16,7 +16,8 @@ constexpr llvm::StringRef kContracts[] = {kAtlasDMAContract, kAtlasMXUContract,
 constexpr llvm::StringRef kPreserved[] = {
     kAtlasGeneratedMarker, kAtlasDMAContract, kAtlasMXUContract,
     kAtlasTileContract, kAtlasCFGContract, kAtlasSourceMemoryContract, kAtlasBufferContract,
-    kAtlasTimingState, kAtlasTimingProvider, kAtlasProgramSizeLimit,
+    kAtlasTimingState, kAtlasTimingProvider, kAtlasKernelCycleProfile,
+    kAtlasProgramSizeLimit,
     "atlas.dram_contract", "atlas.timing_assumptions"};
 } // namespace
 

@@ -4,6 +4,30 @@ Measure the final image after allocation, spilling, waits, delays and branch
 layout. A sum of separate kernel sizes does not measure a resident program.
 Report model cycles, host timings and FPGA measurements separately.
 
+## On-chip cycle interval for generated programs
+
+The selected `C00` cycle counter runs even while Atlas is halted. Reading it
+over JTAG before and after a launch includes USB, OpenOCD and polling time.
+For a resident program, compile with
+`--atlas-compile=program-size-limit-bytes=65536 profile-kernel-cycles=true`.
+The registered pipeline inserts two entry and four exit instructions after
+allocation and before stream scheduling. They sample `C00` in the program,
+store the start in `C11` (DBG1), and replace it after `atlas.complete` with
+the unsigned 32-bit cycle difference. `C10` (DBG0) retains its completion
+signal. Read DBG1 only after the ECALL halt status (`C02 = 5`); clear the
+separate `C01` retired-instruction counter before launch and read it after
+ECALL. The cycle interval includes the snapshot instructions and completed
+fixed-latency engine work, but excludes the final DBG1 write and ECALL. It is
+modulo 2^32, so a run longer than one wrap is ambiguous. These counters do not
+report individual MXU/VPU busy time.
+
+The option is off by default, preserving existing image hashes. It uses no
+VMEM, DRAM or DMA bytes and fails if a generated program already uses the
+reserved x30/x31 or counter/DBG1 CSRs. The compiler rechecks branch layout,
+timing and the selected IMEM limit after insertion. The targeted model test
+compares full 1 MiB VMEM for profiled and unprofiled resident images on two
+seeds and checks that DBG1 contains a bounded in-program cycle interval.
+
 ## Captured attention and MLP
 
 Build the [single-image C/H example](baremetal-c-integration.md#one-image-and-one-launch).

@@ -1,5 +1,6 @@
 #include "Atlas/AtlasPipeline.h"
 #include "Atlas/AtlasDMAWaitInsertion.h"
+#include "Atlas/AtlasBranchRelaxation.h"
 #include "Atlas/AtlasDelayInsertion.h"
 #include "Atlas/AtlasEncoding.h"
 #include "Atlas/AtlasGeneratedArtifact.h"
@@ -13,12 +14,134 @@
 #include "Atlas/AtlasVirtualScheduling.h"
 #include "Atlas/AtlasVirtualToMachine.h"
 #include "Atlas/AtlasVirtualVerification.h"
+#include "Atlas/AtlasLoop.h"
+#include "Atlas/AtlasOps.h"
+#include "Atlas/AtlasTiming.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/Pass/PassRegistry.h"
+#include <vector>
 
 using namespace mlir;
 using namespace mlir::atlas;
 
 namespace {
+// The selected virtual allocator reserves x30/x31. A profiled program writes
+// its start cycle to DBG1, then replaces it with the modulo-2^32 delta after
+// atlas.complete has drained all prior fixed-latency work. DBG0 remains the
+// existing completion signal. This is the kernel's own interval; the
+// free-running cycle MMIO register cannot be bracketed accurately over JTAG.
+struct InstrumentAtlasKernelCyclesPass
+    : PassWrapper<InstrumentAtlasKernelCyclesPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(InstrumentAtlasKernelCyclesPass)
+  StringRef getArgument() const final { return "instrument-atlas-kernel-cycles"; }
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    if (failed(requireAtlasGeneratedArtifact(module)))
+      return signalPassFailure();
+    auto stream = readAtlasStream(module, AtlasStreamReadMode::Verification);
+    if (failed(stream) || stream->ops.empty())
+      return signalPassFailure();
+    ArrayRef<Operation *> ops = stream->ops;
+    constexpr unsigned cycleReg = 30, startReg = 31;
+    constexpr unsigned cycleCSR = 0xc00, instretCSR = 0xc02, dbg1CSR = 0xc11;
+    unsigned traps = 0;
+    for (auto [pc, op] : llvm::enumerate(ops)) {
+      const timing::Instr &in = stream->instrs[pc];
+      bool csrImmediate = in.op->opClass == timing::OpClass::Csr &&
+                          in.op->name.back() == 'i';
+      if ((timing::hasOperand(*in.op, "xd") &&
+           (in.rd == cycleReg || in.rd == startReg)) ||
+          (timing::hasOperand(*in.op, "x1") && !csrImmediate &&
+           (in.rs1 == cycleReg || in.rs1 == startReg)) ||
+          (timing::hasOperand(*in.op, "x2") &&
+           (in.rs2 == cycleReg || in.rs2 == startReg))) {
+        op->emitOpError("kernel cycle instrumentation needs reserved x30/x31");
+        return signalPassFailure();
+      }
+      if (auto csr = dyn_cast<CSROp>(op);
+          csr && (csr.getAddress() == dbg1CSR || csr.getAddress() == cycleCSR ||
+                  csr.getAddress() == instretCSR)) {
+        op->emitOpError("kernel cycle instrumentation needs untouched counter and DBG1 CSRs");
+        return signalPassFailure();
+      }
+      if (auto trap = dyn_cast<TrapOp>(op)) {
+        if (trap.getKind() != "ecall" || pc == 0 ||
+            !ops[pc - 1]->hasAttr("atlas.complete")) {
+          trap.emitOpError("profiled generated exits need atlas.complete immediately before ECALL");
+          return signalPassFailure();
+        }
+        ++traps;
+      }
+    }
+    if (traps == 0) {
+      module.emitOpError("kernel cycle instrumentation needs an ECALL exit");
+      return signalPassFailure();
+    }
+
+    // Insertion changes instruction indices. Preserve each original branch
+    // target, including a back edge to the first original instruction: that
+    // edge must skip the one-time entry snapshot. A direct edge to ECALL is
+    // unsupported because it would bypass completion and the tail snapshot.
+    std::vector<int64_t> shifted(ops.size());
+    int64_t added = 2;
+    for (size_t pc = 0; pc < ops.size(); ++pc) {
+      if (isa<TrapOp>(ops[pc])) added += 4;
+      shifted[pc] = int64_t(pc) + added;
+    }
+    OpBuilder builder(module.getContext());
+    for (auto [pc, op] : llvm::enumerate(ops)) {
+      auto distance = atlasRedirectDistance(op);
+      if (!distance) continue;
+      int64_t target = int64_t(pc) + *distance;
+      if (target < 0 || target >= int64_t(ops.size()) ||
+          isa<TrapOp>(ops[target])) {
+        op->emitOpError("profiled redirect does not reach an original non-trap instruction");
+        return signalPassFailure();
+      }
+      StringRef name = isa<BranchOp>(op) ? "offset_bytes" : "offset";
+      op->setAttr(name, builder.getI32IntegerAttr(
+                            int32_t(2 * (shifted[target] - shifted[pc]))));
+    }
+
+    auto tag = [&](Operation *newOp, Operation *owner) {
+      auto block = owner->getAttr(kAtlasTagCFGBlock);
+      if (block) newOp->setAttr(kAtlasTagCFGBlock, block);
+      newOp->setAttr(kAtlasKernelCycleProfile, builder.getUnitAttr());
+    };
+    auto insertCSR = [&](Operation *before, Value &state, StringRef kind,
+                         unsigned dst, unsigned source, unsigned address) {
+      builder.setInsertionPoint(before);
+      auto op = CSROp::create(builder, before->getLoc(), state.getType(), state,
+                              kind, dst, source, address);
+      tag(op, before);
+      state = op.getResult();
+    };
+    Operation *first = ops.front();
+    Value state = first->getOperand(0);
+    insertCSR(first, state, "rrs", cycleReg, 0, cycleCSR);
+    insertCSR(first, state, "rrw", 0, cycleReg, dbg1CSR);
+    first->setOperand(0, state);
+
+    for (Operation *original : ops) {
+      auto trap = dyn_cast<TrapOp>(original);
+      if (!trap) continue;
+      state = trap.getState();
+      insertCSR(trap, state, "rrs", cycleReg, 0, cycleCSR);
+      insertCSR(trap, state, "rrs", startReg, 0, dbg1CSR);
+      builder.setInsertionPoint(trap);
+      auto sub = ALURegOp::create(builder, trap.getLoc(), state.getType(), state,
+                                 "sub", cycleReg, cycleReg, startReg);
+      tag(sub, trap);
+      state = sub.getResult();
+      insertCSR(trap, state, "rrw", 0, cycleReg, dbg1CSR);
+      trap.setOperand(state);
+    }
+    module->setAttr(kAtlasKernelCycleProfile,
+                    builder.getStringAttr("dbg1-c00-delta32-v1"));
+    if (failed(relaxAtlasBranches(module))) signalPassFailure();
+  }
+};
+
 // Fresh mandatory lowering clears any previous provider, and delay insertion
 // produces a timed built-in stream. The machine verifier already includes all
 // generated contracts and strict timing, plus LLVM target checks. Repeating
@@ -81,6 +204,8 @@ void buildSpillStage(OpPassManager &pm, bool scheduled) {
 void buildLowerStage(OpPassManager &pm, const AtlasCompileOptions &options) {
   pm.addPass(createLowerAtlasVirtualToMachinePass(options.allocationReport,
                                                 options.programSizeLimit));
+  if (options.profileKernelCycles)
+    pm.addPass(std::make_unique<InstrumentAtlasKernelCyclesPass>());
 }
 
 // Each transfer's wait goes before what needs it done; the generated-schedule
