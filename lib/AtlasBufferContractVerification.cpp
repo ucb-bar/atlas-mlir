@@ -44,7 +44,8 @@ struct Derived {
 // not against RTL.
 uint32_t packWord(uint32_t word) { return (word % 8) / 4 * 128 + word / 8 * 4 + word % 4; }
 
-FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
+FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records,
+                          const FixedResourcePlacement &fixed, bool fullResident) {
   auto operations = cfg ? cfg.getAs<ArrayAttr>("operations") : ArrayAttr{};
   if (!operations || !records) return failure();
   Derived d;
@@ -64,14 +65,18 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
   std::map<int32_t, std::pair<int32_t, unsigned>> spillWriters;
   std::map<int32_t, unsigned> spillWidths;
   std::set<int32_t> spillReads;
-  auto fixed = VirtualAllocationPlan().fixed();
   std::set<int32_t> slotReads;
   std::map<uint32_t, std::pair<uint32_t, StringRef>> slots;
   auto values = cfg.getAs<ArrayAttr>("values");
-  auto declareSlot = [&](uint32_t word, uint32_t words, StringRef kind) {
+  auto declareSlot = [&](uint32_t word, uint32_t words, StringRef kind,
+                         StringRef purpose) {
     unsigned alignment = words == 1 ? 1 : kAtlasRegisterWords;
-    if (word < fixed.spillWord || word % alignment ||
-        uint64_t(word) + words > uint64_t(fixed.spillWord) + fixed.spillWindowWords)
+    bool external = purpose == "input" || purpose == "output";
+    uint64_t begin = fullResident && external ?
+                     kAtlasFullResidentExternalBeginWord : fixed.spillWord;
+    uint64_t end = fullResident && external ? fixed.spillWord :
+                   uint64_t(fixed.spillWord) + fixed.spillWindowWords;
+    if (word < begin || word % alignment || uint64_t(word) + words > end)
       return false;
     for (auto [address, geometry] : slots) {
       if (address == word) return geometry == std::make_pair(words, kind);
@@ -99,7 +104,7 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
          : kind == "fp8"               ? *words != kAtlasRegisterWords
          : kind == "i1" || kind == "i32" ? *words != 1
                                        : kind != "raw" || *words % kAtlasRegisterWords) ||
-        !declareSlot(*word, *words, kind)) return failure();
+        !declareSlot(*word, *words, kind, purpose)) return failure();
     if (purpose == "input") {
       auto [found, inserted] = d.externalInputs.try_emplace(uint32_t(*word), uint32_t(*words));
       if ((!restore && !(byteLoad && kind == "raw")) || copy ||
@@ -132,7 +137,7 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
     uint32_t destination = *word;
     if (copy) {
       auto other = contractI32(op, "destination_word");
-      if (!other || *other == *word || !declareSlot(*other, *words, kind)) return failure();
+      if (!other || *other == *word || !declareSlot(*other, *words, kind, "scratch")) return failure();
       destination = *other;
     }
     auto commands = contractI32Array(op, "tile_commands");
@@ -389,7 +394,8 @@ bool merge(State &to, const State &from) {
 
 FailureOr<DictionaryAttr> mlir::atlas::buildAtlasBufferContract(
     func::FuncOp function, DictionaryAttr cfgContract, ArrayAttr tileContract) {
-  auto derived = derive(cfgContract, tileContract);
+  auto derived = derive(cfgContract, tileContract,
+                        atlasResourcesFor(function), usesAtlasFullResidentVMEM(function));
   if (failed(derived))
     return function.emitOpError("buffer contract cannot derive tile readers and PACK endpoints");
   // CFG operation ids number every source operation in block order.
@@ -419,7 +425,11 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
   auto contract = module->getAttrOfType<DictionaryAttr>(kAtlasBufferContract);
   auto bad = [&]() -> LogicalResult { return module.emitOpError("buffer contract has malformed or inconsistent source records"); };
   auto retained = contract ? contract.getAs<ArrayAttr>("packs") : ArrayAttr{};
-  auto derived = derive(module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract), module->getAttrOfType<ArrayAttr>(kAtlasTileContract));
+  bool fullResident = module->hasAttr("atlas.resident_full_vmem");
+  if (fullResident && !module->hasAttr("atlas.resident_vmem")) return bad();
+  auto derived = derive(module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract),
+                        module->getAttrOfType<ArrayAttr>(kAtlasTileContract),
+                        atlasResourcesFor(fullResident), fullResident);
   if (!contract || !retained || failed(derived) || retained.size() != derived->packs.size()) return bad();
   if (!derived->externalInputs.empty() && !module->hasAttr("atlas.resident_vmem")) return bad();
   for (auto [record, pack] : llvm::zip(retained, derived->packs)) {

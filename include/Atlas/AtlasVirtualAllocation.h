@@ -36,6 +36,14 @@ struct DMATransferPlacement {
 // layout, not a parameter: lowerPack's loop is written for exactly this row.
 constexpr unsigned kPackRelayoutRowWords = 8;
 
+// Conservative Sophia Lake bringup contract within the selected RTL's larger
+// VMEM: prefix for PACK, persistent external slots, then private spills.
+constexpr uint32_t kAtlasFullResidentVmemWords = 0x100000 / 4;
+constexpr uint32_t kAtlasFullResidentExternalBeginWord = 0x1000 / 4;
+constexpr uint32_t kAtlasFullResidentSpillBeginWord = 0xF9000 / 4;
+constexpr uint32_t kAtlasFullResidentSpillWords =
+    kAtlasFullResidentVmemWords - kAtlasFullResidentSpillBeginWord;
+
 struct FixedResourcePlacement {
   unsigned tensorTemporary;
   unsigned scalarTemporary;
@@ -86,6 +94,14 @@ struct FixedResourcePlacement {
                      packTemporaryRegs[1]});
   }
 };
+
+// Opt-in resident-only address contract. Ordinary virtual/DMA programs and
+// existing resident programs retain the selected bank-2 temporary frame.
+bool usesAtlasFullResidentVMEM(func::FuncOp function);
+FixedResourcePlacement atlasResourcesFor(bool fullResident);
+FixedResourcePlacement atlasResourcesFor(func::FuncOp function);
+bool atlasResidentSlotSpan(func::FuncOp function, uint32_t word,
+                           uint32_t words, bool external);
 
 enum class RegisterKind { BF16, FP8, Scalar };
 using RegisterCapacities = std::array<unsigned, 3>;
@@ -177,7 +193,7 @@ private:
   std::array<RegisterPressure, 3> pressure;
   bool mixedFp8 = false;
   bool hasPack = false;
-  const FixedResourcePlacement fixedResources;
+  FixedResourcePlacement fixedResources;
 };
 
 } // namespace mlir::atlas

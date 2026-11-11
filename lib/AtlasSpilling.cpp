@@ -115,25 +115,26 @@ LogicalResult mlir::atlas::verifyAtlasSlotOperation(Operation *op) {
   if (auto slot = dyn_cast<VirtualSlotOp>(op)) {
     StringRef kind = slot.getKind();
     int64_t words = slot.getWordsAttr().getInt();
-    auto fixed = VirtualAllocationPlan().fixed();
+    auto function = op->getParentOfType<func::FuncOp>();
+    auto fixed = atlasResourcesFor(function);
+    bool external = slot.getPurpose() == "input" || slot.getPurpose() == "output";
     if ((kind == "bf16" ? words != kAtlasBF16TileWords : kind == "fp8" ? words != kAtlasRegisterWords :
          kind == "i1" || kind == "i32" ? words != 1 :
          kind != "raw" || words <= 0 || words % kAtlasRegisterWords) ||
-        words > fixed.spillWindowWords ||
+        words > (usesAtlasFullResidentVMEM(function) && external ?
+                 kAtlasFullResidentVmemWords : fixed.spillWindowWords) ||
         (slot.getPurpose() != "spill" && slot.getPurpose() != "edge" &&
          slot.getPurpose() != "scratch" && slot.getPurpose() != "input" &&
          slot.getPurpose() != "output"))
       return op->emitOpError("invalid VMEM slot kind, extent or purpose");
-    bool external = slot.getPurpose() == "input" || slot.getPurpose() == "output";
-    auto function = op->getParentOfType<func::FuncOp>();
     if (external && (!function || !isa_and_nonnull<UnitAttr>(function->getAttr("atlas.resident_vmem")) ||
                      !slot.getPinned() ||
                      (slot.getKind() == "raw" && slot.getPurpose() != "input")))
       return op->emitOpError("resident input/output slot requires atlas.resident_vmem and pinning; raw is input-only");
     int64_t word = slot.getSlotWordAttr().getInt();
     unsigned alignment = words == 1 ? 1 : kAtlasRegisterWords;
-    if (word != -1 && (word < fixed.spillWord || word % alignment ||
-        uint64_t(word) + words > uint64_t(fixed.spillWord) + fixed.spillWindowWords))
+    if (word != -1 && (word % alignment ||
+        !atlasResidentSlotSpan(function, uint32_t(word), uint32_t(words), external)))
       return op->emitOpError("VMEM slot is unaligned or outside the temporary pool");
     if (slot.getPinned() && word == -1)
       return op->emitOpError("pinned VMEM slot needs an address");
@@ -183,7 +184,7 @@ LogicalResult mlir::atlas::verifyAtlasSlotOperation(Operation *op) {
 LogicalResult mlir::atlas::verifyAtlasSpillOperation(Operation *op) {
   if (isAtlasSpillStore(op)) {
     auto slot = op->getAttrOfType<IntegerAttr>("slot_word");
-    auto fixed = VirtualAllocationPlan().fixed();
+    auto fixed = atlasResourcesFor(op->getParentOfType<func::FuncOp>());
     unsigned words = atlasSpillWords(op);
     if (!slot || slot.getInt() < fixed.spillWord ||
         uint64_t(slot.getInt()) + words > uint64_t(fixed.spillWord) + fixed.spillWindowWords ||
@@ -255,7 +256,7 @@ bool overlap(const Slot &a, const Slot &b) {
 // Earliest aligned placement in the compiler-owned frame. Unlike textual
 // register reuse, a slot remains occupied through its last reload.
 LogicalResult placeSlots(func::FuncOp function, unsigned limit) {
-  auto fixed = VirtualAllocationPlan().fixed();
+  auto fixed = atlasResourcesFor(function);
   auto slots = slotsOf(function);
   llvm::stable_sort(slots, [](const Slot &a, const Slot &b) { return a.pinned > b.pinned; });
   Builder builder(function.getContext());
@@ -609,7 +610,7 @@ struct SpillAtlasVirtualPass
       return signalPassFailure();
     }
     auto function = *functions.begin();
-    auto fixed = VirtualAllocationPlan().fixed();
+    auto fixed = atlasResourcesFor(function);
     unsigned limit = frameWords ? unsigned(frameWords) : fixed.spillWindowWords;
     if (limit > fixed.spillWindowWords || limit % kAtlasRegisterWords) {
       function.emitError("spill budget must be aligned and fit the reserved VMEM frame");
@@ -647,7 +648,8 @@ struct SpillAtlasVirtualPass
         unsigned peak = 0, stores = 0, loads = 0, copies = 0, rematerialized = 0;
         unsigned mxuSaves = 0, mxuRestores = 0;
         for (auto slot : slotsOf(function)) {
-          peak = std::max(peak, slot.word + slot.words - fixed.spillWord);
+          if (slot.word >= fixed.spillWord)
+            peak = std::max(peak, slot.word + slot.words - fixed.spillWord);
         }
         function.walk([&](Operation *op) {
           stores += isAtlasSpillStore(op) || isa<VirtualSaveOp>(op);

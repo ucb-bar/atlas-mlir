@@ -94,6 +94,41 @@ unsigned capacity(RegisterKind kind, bool mixedFp8, bool hasPack) {
 }
 } // namespace
 
+bool mlir::atlas::usesAtlasFullResidentVMEM(func::FuncOp function) {
+  return function && function->hasAttr("atlas.resident_vmem") &&
+         function->hasAttr("atlas.resident_full_vmem");
+}
+
+FixedResourcePlacement mlir::atlas::atlasResourcesFor(bool fullResident) {
+  auto resources = selectedResources();
+  if (fullResident) {
+    // Reserve the first 4 KiB for the two PACK buffers and the last 28 KiB
+    // for compiler-owned spills. The caller must pin external slots strictly
+    // between them; the conservative bringup capacity is 1 MiB.
+    resources.packWord = 0;
+    resources.packRelayoutWord = kAtlasRegisterWords;
+    resources.spillWord = kAtlasFullResidentSpillBeginWord;
+    resources.spillWindowWords = kAtlasFullResidentSpillWords;
+  }
+  return resources;
+}
+
+FixedResourcePlacement mlir::atlas::atlasResourcesFor(func::FuncOp function) {
+  return atlasResourcesFor(usesAtlasFullResidentVMEM(function));
+}
+
+bool mlir::atlas::atlasResidentSlotSpan(func::FuncOp function, uint32_t word,
+                                        uint32_t words, bool external) {
+  auto resources = atlasResourcesFor(function);
+  uint64_t begin = resources.spillWord;
+  uint64_t end = begin + resources.spillWindowWords;
+  if (usesAtlasFullResidentVMEM(function) && external) {
+    begin = kAtlasFullResidentExternalBeginWord;
+    end = resources.spillWord;
+  }
+  return uint64_t(word) >= begin && uint64_t(word) + words <= end;
+}
+
 std::optional<ScalarImmediate> mlir::atlas::scalarImmediateFor(Operation *op) {
   if (op->getNumOperands() != 2 || op->getNumResults() != 1)
     return std::nullopt;
@@ -203,6 +238,7 @@ VirtualAllocationPlan::VirtualAllocationPlan()
 
 LogicalResult VirtualAllocationPlan::allocate(func::FuncOp function) {
   this->function = function;
+  fixedResources = atlasResourcesFor(function);
   tileRegs.clear();
   fp8Regs.clear();
   scalarRegs.clear();

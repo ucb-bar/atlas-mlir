@@ -392,6 +392,10 @@ LogicalResult verifyVirtualBlock(Block &block, bool entry, bool cfg,
 
 LogicalResult verifyVirtualFunction(func::FuncOp function,
                                   bool allowMXUPressure, bool allowMXUCFG) {
+  if (function->hasAttr("atlas.resident_full_vmem") &&
+      (!isa<UnitAttr>(function->getAttr("atlas.resident_full_vmem")) ||
+       !function->hasAttr("atlas.resident_vmem")))
+    return function.emitOpError("full VMEM address contract requires resident VMEM mode and a unit marker");
   if (function->hasAttr("atlas.resident_vmem")) {
     if (!isa<UnitAttr>(function->getAttr("atlas.resident_vmem")) ||
         function.getNumArguments() || function->hasAttr("atlas.input_dram_base") ||

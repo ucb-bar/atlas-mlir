@@ -245,6 +245,8 @@ public:
         (*emitted)->setAttr("atlas.output_dram_bytes", bytes);
     } else {
       (*emitted)->setAttr("atlas.resident_vmem", builder.getUnitAttr());
+      if (usesAtlasFullResidentVMEM(function))
+        (*emitted)->setAttr("atlas.resident_full_vmem", builder.getUnitAttr());
     }
     (*emitted)->setAttr("atlas.scalar_arg_regs", builder.getDenseI32ArrayAttr(allocation.scalarArguments()));
     if (controlBase)

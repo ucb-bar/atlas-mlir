@@ -72,6 +72,66 @@ class ResidentVMEMBoundaryTest(unittest.TestCase):
             with self.subTest(text=text[:160]):
                 self.assertNotEqual(self.compile(text).returncode, 0)
 
+    def test_full_resident_contract_admits_distant_slots(self) -> None:
+        text = (
+            source()
+            .replace("attributes {atlas.resident_vmem}",
+                     "attributes {atlas.resident_vmem, atlas.resident_full_vmem}")
+            .replace("slot_word = 135168 : i32", "slot_word = 1024 : i32")
+            .replace("slot_word = 135424 : i32", "slot_word = 32768 : i32")
+            .replace("slot_word = 135680 : i32", "slot_word = 254464 : i32")
+        )
+        result = self.compile(text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("atlas.resident_full_vmem", result.stdout)
+        self.assertNotIn("atlas.dma", result.stdout)
+
+    def test_full_resident_contract_rejects_scratch_tail_bounds_and_alias(self) -> None:
+        base = (
+            source()
+            .replace("attributes {atlas.resident_vmem}",
+                     "attributes {atlas.resident_vmem, atlas.resident_full_vmem}")
+            .replace("slot_word = 135168 : i32", "slot_word = 1024 : i32")
+            .replace("slot_word = 135424 : i32", "slot_word = 32768 : i32")
+            .replace("slot_word = 135680 : i32", "slot_word = 254464 : i32")
+        )
+        for word in (0, 256, 512, 254976, 261888, 1024):
+            with self.subTest(slot_word=word):
+                result = self.compile(base.replace("slot_word = 32768 : i32",
+                                                   f"slot_word = {word} : i32"))
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_full_resident_contract_requires_resident_mode(self) -> None:
+        text = source().replace(
+            "attributes {atlas.resident_vmem}",
+            "attributes {atlas.resident_full_vmem}",
+        )
+        result = self.compile(text)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires atlas.resident_vmem", result.stderr)
+
+    def test_full_resident_pack_compiles_without_dma(self) -> None:
+        text = (
+            source()
+            .replace("attributes {atlas.resident_vmem}",
+                     "attributes {atlas.resident_vmem, atlas.resident_full_vmem}")
+            .replace('kind = "fp8", words = 256 : i32, slot_word = 135168 : i32',
+                     'kind = "bf16", words = 512 : i32, slot_word = 1024 : i32')
+            .replace("slot_word = 135424 : i32", "slot_word = 32768 : i32")
+            .replace("slot_word = 135680 : i32", "slot_word = 254464 : i32")
+            .replace('-> (!atlas.virtual_state, !atlas.virtual_fp8)\n    %s2, %w',
+                     '-> (!atlas.virtual_state, !atlas.virtual_bf16)\n'
+                     '    %packed = "atlas.virtual_pack_fp8"(%a) {scale_code = 122 : i32} '
+                     ': (!atlas.virtual_bf16) -> !atlas.virtual_fp8\n'
+                     '    %s2, %w', 1)
+            .replace('"atlas.virtual_mxu_reset"(%s3, %a, %weight)',
+                     '"atlas.virtual_mxu_reset"(%s3, %packed, %weight)')
+        )
+        result = self.compile(text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("atlas.resident_full_vmem", result.stdout)
+        self.assertNotIn("atlas.dma", result.stdout)
+
     def test_resident_mode_rejects_dram_boundary_and_wrong_direction(self) -> None:
         for text in (
             source().replace(
