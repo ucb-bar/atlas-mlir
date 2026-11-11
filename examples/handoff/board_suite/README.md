@@ -2,8 +2,8 @@
 
 The verified SoC JTAG connection and reconnection procedure are documented in
 [sophialake-jtag.md](sophialake-jtag.md), with its matching
-[OpenOCD configuration](sophialake-soc-jtag.cfg). Seven Atlas-MLIR images
-have run on the board: [ECALL](run-ecall.openocd.tcl),
+[OpenOCD configuration](sophialake-soc-jtag.cfg). The initial seven Atlas-MLIR
+images that ran on the board were [ECALL](run-ecall.openocd.tcl),
 [ADDI+ECALL](run-addi-ecall.openocd.tcl),
 [scalar 7+5 to DBG1](run-scalar-add-dbg1.openocd.tcl),
 [scalar VMEM round trip](run-scalar-vmem.openocd.tcl), and
@@ -13,9 +13,10 @@ have run on the board: [ECALL](run-ecall.openocd.tcl),
 records its stop, clear, IMEM readback, completion and host resume checks.
 The [counter qualification](COUNTER_BOARD_RESULTS_2026-11-10.md) adds internal
 cycle and retired-instruction snapshots to the on-chip VPU and MXU cases.
-The [file-driven GEMM32 panel](GEMM32_FILE_DRIVEN.md) prepares a guarded
-VMEM-only run from hashed FP8 operands and an exact BF16 reference; source
-panels with unqualified scales are rejected before a board script is emitted.
+The [file-driven GEMM32 panels](GEMM32_FILE_DRIVEN.md) include pretrained
+TorchAO gate tiles with on-device BF16 activation packing and VPU scale
+restoration, tested separately on MXU0 and MXU1. Their bounded runners restore
+the entire touched VMEM window and reject unqualified source panels.
 
 `prepare.py` compiles and verifies candidate images without opening USB, JTAG,
 GDB or the Atlas board. It never flashes anything. Output directories must be

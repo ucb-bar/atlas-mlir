@@ -211,3 +211,31 @@ the serial two-panel schedule come from the pinned model; the serial schedule
 was not run on the board. Both panels use the same prepacked pretrained FP8
 inputs to isolate scheduling. Runtime BF16 activation quantization was tested
 in the separate single-panel board run above.
+
+## Pretrained runtime-pack MXU1 panel, 2026-11-10
+
+`gemm32_runtime_pack_mxu1_vmem_counter.mlir` changes the matrix unit in the
+pretrained 122/116 gate tile to MXU1. BF16 activation packing, the immutable
+TorchAO FP8 weight, VPU exponent restoration, and all intermediate values stay
+on Atlas. The 168-byte image SHA-256 is
+`87788057c060dcd31b9fa0ad0940e715da760502e483d127c96fd3116da6a65c`.
+MXU1 has a distinct BF16 arithmetic policy, so the
+[model receipt](gemm32_runtime_pack_mxu1_model_receipt.json) uses an independent
+MXU1 cap448 oracle rather than the MXU0 output in the frontend fixture. Two
+pinned model runs matched the 1,024 packed activation bytes, all 2,048 BF16
+output bytes, untouched inputs and guards, with zero DMA. Modeled busy cycles
+were 101 for MXU1 and 197 for VPU over 1,099 total cycles.
+
+Run `prepare_gemm32_runtime_pack.py --mxu1` with the same pinned gate32
+fixture, receipt and matching `atlas-bin` as the MXU0 command above. Offline
+preparation binds the source, image and model receipt hashes and emits a runner
+only with `board_ready=true`.
+
+The single SoC JTAG run reached ECALL. It matched all **512 BF16 output words**
+and **256 packed activation words**, both guards, and the model's in-program
+bracket of **1,091 cycles / 33 instructions**. The runner stopped Atlas,
+restored and rechecked all **1,538 saved VMEM words**, resumed the host with
+`HOST_RESUME_RC=0`, and printed `RUN_RESULT=PASS`. Task-local OpenOCD log
+SHA-256: `81c698ca6bb5bf4d26a3e6ab963c031e2543b89ee0faee81121f3323f4b338bd`.
+These are separate MXU0 and MXU1 gate tile runs; neither measures both units
+running concurrently or a complete gate projection.

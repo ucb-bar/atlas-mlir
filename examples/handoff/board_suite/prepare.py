@@ -29,6 +29,7 @@ MACHINE = (
     ("gemm32_vmem_counter", HERE / "gemm32_vmem_counter.mlir", "machine"),
     ("gemm32_scaled_vmem_counter", HERE / "gemm32_scaled_vmem_counter.mlir", "machine"),
     ("gemm32_runtime_pack_vmem_counter", HERE / "gemm32_runtime_pack_vmem_counter.mlir", "machine"),
+    ("gemm32_runtime_pack_mxu1_vmem_counter", HERE / "gemm32_runtime_pack_mxu1_vmem_counter.mlir", "machine"),
     ("gemm32_two_panel_interleaved", HERE / "gemm32_two_panel_interleaved.mlir", "machine"),
     ("scalar_vmem_roundtrip", HERE / "scalar_vmem_roundtrip.mlir", "control"),
     ("vpu_add_onchip", HERE / "vpu_add_onchip.mlir", "machine"),
