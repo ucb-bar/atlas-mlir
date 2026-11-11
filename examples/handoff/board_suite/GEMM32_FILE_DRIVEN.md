@@ -190,5 +190,24 @@ The preparer enforces exact fixture, source, image, model receipt, numerical
 output, no-DMA, and capacity hashes and checks. The bounded Tcl runner saves
 and verifies restoration of all 2,050 words from `0x0ffc` through `0x3000`,
 checks both sets of FP8 operands, all 1,024 BF16 output words, and both guards.
-The original 121/115 panel is refused. This candidate is **prepared offline
-only**; no JTAG run has been attempted.
+The original 121/115 panel is refused.
+
+### Interleaved board result, 2026-11-10
+
+The pinned 220-byte interleaved image ran once over Sophia Lake SoC USB JTAG.
+The runner saved the full 2,050-word protected VMEM range, staged and read
+back both FP8 activation/weight panels (1,024 words), and read back all 55
+image words. Atlas reached ECALL. Both BF16 outputs matched all **1,024
+physical words**; both guards remained intact. The in-program bracket read
+**1,393 cycles and 46 retired instructions**, identical to the interleaved
+model bracket. The runner stopped Atlas, restored and rechecked all 2,050
+VMEM words, resumed the host with `HOST_RESUME_RC=0`, and reported
+`RUN_RESULT=PASS`. Task-local OpenOCD log SHA-256:
+`5f5bb476411b5d7738ae46998719b8a6fe43e0e1d828403a9f9fed3c5b808ef1`.
+
+This board test checks the interleaved schedule and two exact outputs. The
+**66 concurrent MXU0/VPU busy cycles** and **127-cycle (8.3%) saving** over
+the serial two-panel schedule come from the pinned model; the serial schedule
+was not run on the board. Both panels use the same prepacked pretrained FP8
+inputs to isolate scheduling. Runtime BF16 activation quantization was tested
+in the separate single-panel board run above.
