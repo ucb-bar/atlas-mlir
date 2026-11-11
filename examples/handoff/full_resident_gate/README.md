@@ -27,6 +27,12 @@ image 5,772 bytes. Two complete pinned-model runs matched all M50×N2048
 target outputs and all external VMEM bytes after every launch. Compute-only
 total is 365,312 cycles and 46,068 instructions, yielding 201.82 valid
 MACs/cycle. The immutable weight uploads total 1,507,328 bytes; upload time
-was not measured. This first harness rehydrates the prior VMEM snapshot into
-a fresh model core for each launch, so same-core retained-VMEM continuity
-remains a separate qualification. No physical board ran.
+was not measured. No physical board ran.
+
+The first multi-launch receipt rehydrates VMEM between fresh model cores and
+is a per-image state-transfer proof. A distinct same-Core receipt now runs all
+32 images on one core per run, with halted IMEM reloads and **no VMEM
+rehydration**. Only immutable prequantized weights are written at phase
+changes. Two same-Core runs matched all outputs and VMEM guards after every
+launch, with the same compute totals. This is the model-only evidence for
+resident phase continuity.
