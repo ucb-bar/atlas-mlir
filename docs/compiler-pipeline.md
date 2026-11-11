@@ -70,6 +70,46 @@ one's work; allocation and wait insertion assign staging windows, channels, and
 waits.
 The captured Linalg shell build enables this pass by default.
 
+### Resident VMEM bringup boundary
+
+A virtual function may select `atlas.resident_vmem` as a unit attribute.
+In this mode, inputs and outputs are pinned `atlas.virtual_slot` values with
+`purpose = "input"` or `purpose = "output"`. `atlas.virtual_restore` reads an
+input that the caller preloaded into VMEM; `atlas.virtual_save` writes an
+output slot. `slot_word` is a **4-byte VMEM word address**, not a byte address.
+FP8 slots occupy 256 words (1,024 bytes), BF16 slots occupy 512 words
+(2,048 bytes), and both must start on a 256-word boundary. BF16 input and
+output tiles use the physical two-half layout: logical `[32,32]` words are
+stored as `reshape(32,2,16).transpose(1,0,2)`.
+
+The current compiler allocation admits these external slots only inside
+its pinned bank-2 spill frame, words `135168..196607` (VMEM bytes
+`0x84000..0xbffff`, 245,760 bytes). It rejects overlaps among pinned slots
+and compiler spill allocations. The fixed PACK scratch is in bank 0 at
+`0x20000..0x207ff`; DMA staging occupies the bank-2 prefix before the
+resident frame. VMEM remains bounded by the selected 1 MiB memory. This
+initial mode does not admit an external layout spanning the whole VMEM,
+such as a full gate fixture at `0x1000..0xf9000`; making scratch and external
+placements relocatable is separate allocator work.
+
+Resident mode is explicit and fail closed: it rejects DRAM boundary attrs,
+virtual DMA or ordinary virtual input/output ops, scalar mailbox arguments,
+unpinned or wrong-direction resident slots, and reads of uninitialized
+ordinary slots. The registered `--atlas-compile` pipeline still runs all
+19 passes. Its boundary-DMA conversion skips resident functions, and the
+lowerer emits only VLOAD/VSTORE for resident slots. The generated artifact
+carries `atlas.resident_vmem`, records external input provenance in its
+buffer contract, and omits DRAM base attrs and all DMA instructions. The
+source-derived gate32 check in `test/profile_resident_gate32.py` compiles
+through this pipeline and compares two pinned core-model runs against an
+independent exact BF16 target oracle.
+
+The current generated-stream policy limits code to 2,048 words (8,192
+bytes), even though the bringup IMEM capacity is 64 KiB. The gate32 image
+is 164 bytes. Raising the compiler policy requires revisiting branch and
+contract bounds before attempting a full layer; the physical capacity alone
+does not authorize a larger compiled program.
+
 ### Reusing immutable weights
 
 Boundary conversion, virtual scheduling and virtual-to-machine lowering automatically reuse repeated FP8 weight inputs in single-block functions. The `--reuse-atlas-immutable-weights` pass exposes the same transformation for inspecting virtual IR. Eligible values have only matmul weight-operand or typed MXU weight-load uses; activation inputs and persistent MXU handles are unchanged.

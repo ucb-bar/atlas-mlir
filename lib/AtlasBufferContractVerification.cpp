@@ -33,6 +33,7 @@ struct Derived {
   std::vector<Tile> tiles;
   std::vector<Read> reads;
   std::vector<Pack> packs;
+  std::map<uint32_t, uint32_t> externalInputs;
   std::map<int32_t, SlotWrite> slotWrites, copyWrites;
   std::map<int32_t, uint32_t> scalarSlotLoads, scalarSlotStores;
   std::set<int32_t> zeroStores, indexedStores;
@@ -92,12 +93,17 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
     if (!values) return failure();
     auto word = contractI32(op, "slot_word"), words = contractI32(op, "slot_words");
     StringRef kind = contractString(op, "slot_kind");
+    StringRef purpose = contractString(op, "slot_purpose");
     if (!word || !words || *words <= 0 ||
         (kind == "bf16"                ? *words != kAtlasBF16TileWords
          : kind == "fp8"               ? *words != kAtlasRegisterWords
          : kind == "i1" || kind == "i32" ? *words != 1
                                        : kind != "raw" || *words % kAtlasRegisterWords) ||
         !declareSlot(*word, *words, kind)) return failure();
+    if (purpose == "input") {
+      auto [found, inserted] = d.externalInputs.try_emplace(uint32_t(*word), uint32_t(*words));
+      if (!restore || copy || (!inserted && found->second != uint32_t(*words))) return failure();
+    } else if (purpose == "output" && (!save || copy)) return failure();
     if (byteLoad || byteStore) {
       auto offset = contractI32(op, "byte_offset");
       StringRef access = contractString(op, "kind");
@@ -295,7 +301,14 @@ DictionaryAttr encode(Builder &b, const Derived &d) {
         namedI32(b, "word", r.word), b.getNamedAttr("layout", b.getStringAttr(r.pack ? "pack" : "copy"))}));
   for (const Pack &p : d.packs)
     packs.push_back(b.getDictionaryAttr({namedI32(b, "source", p.source), namedI32(b, "store", p.store), namedI32(b, "load", p.load), namedI32(b, "scale_code", p.scale)}));
-  return b.getDictionaryAttr({b.getNamedAttr("reads", b.getArrayAttr(reads)), b.getNamedAttr("packs", b.getArrayAttr(packs))});
+  SmallVector<NamedAttribute> fields{b.getNamedAttr("reads", b.getArrayAttr(reads)), b.getNamedAttr("packs", b.getArrayAttr(packs))};
+  if (!d.externalInputs.empty()) {
+    SmallVector<Attribute> inputs;
+    for (auto [word, words] : d.externalInputs)
+      inputs.push_back(b.getDictionaryAttr({namedI32(b, "word", word), namedI32(b, "words", words)}));
+    fields.push_back(b.getNamedAttr("external_inputs", b.getArrayAttr(inputs)));
+  }
+  return b.getDictionaryAttr(fields);
 }
 
 // An opaque 32-bit VMEM word: word `word` of tile command `writer`'s data.
@@ -407,6 +420,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
   auto retained = contract ? contract.getAs<ArrayAttr>("packs") : ArrayAttr{};
   auto derived = derive(module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract), module->getAttrOfType<ArrayAttr>(kAtlasTileContract));
   if (!contract || !retained || failed(derived) || retained.size() != derived->packs.size()) return bad();
+  if (!derived->externalInputs.empty() && !module->hasAttr("atlas.resident_vmem")) return bad();
   for (auto [record, pack] : llvm::zip(retained, derived->packs)) {
     auto d = dyn_cast<DictionaryAttr>(record);
     auto scale = d ? contractI32(d, "scale_code") : std::nullopt;
@@ -635,7 +649,10 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
     if (helpers.count(block)) next.erase(std::remove(next.begin(), next.end(), block), next.end());
     return next;
   };
-  auto paths = atlasForwardEntries(s, State(), [&](size_t block, State &state) { return run(block, state, false); }, merge, successors);
+  State initial;
+  for (auto [word, words] : derived->externalInputs)
+    for (uint32_t i = 0; i < words; ++i) initial.memory[word + i] = {-int32_t(word) - 1, i};
+  auto paths = atlasForwardEntries(s, initial, [&](size_t block, State &state) { return run(block, state, false); }, merge, successors);
   if (failed(paths)) return failure();
   for (size_t block = 0; block < s.starts.size(); ++block) {
     if (!paths->reached[block]) continue;

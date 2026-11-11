@@ -121,8 +121,14 @@ LogicalResult mlir::atlas::verifyAtlasSlotOperation(Operation *op) {
          kind != "raw" || words <= 0 || words % kAtlasRegisterWords) ||
         words > fixed.spillWindowWords ||
         (slot.getPurpose() != "spill" && slot.getPurpose() != "edge" &&
-         slot.getPurpose() != "scratch"))
+         slot.getPurpose() != "scratch" && slot.getPurpose() != "input" &&
+         slot.getPurpose() != "output"))
       return op->emitOpError("invalid VMEM slot kind, extent or purpose");
+    bool external = slot.getPurpose() == "input" || slot.getPurpose() == "output";
+    auto function = op->getParentOfType<func::FuncOp>();
+    if (external && (!function || !isa_and_nonnull<UnitAttr>(function->getAttr("atlas.resident_vmem")) ||
+                     !slot.getPinned() || slot.getKind() == "raw"))
+      return op->emitOpError("resident input/output slot requires atlas.resident_vmem, pinning, and a typed tile");
     int64_t word = slot.getSlotWordAttr().getInt();
     unsigned alignment = words == 1 ? 1 : kAtlasRegisterWords;
     if (word != -1 && (word < fixed.spillWord || word % alignment ||
@@ -130,7 +136,6 @@ LogicalResult mlir::atlas::verifyAtlasSlotOperation(Operation *op) {
       return op->emitOpError("VMEM slot is unaligned or outside the temporary pool");
     if (slot.getPinned() && word == -1)
       return op->emitOpError("pinned VMEM slot needs an address");
-    auto function = op->getParentOfType<func::FuncOp>();
     if (!function || op->getBlock() != &function.front())
       return op->emitOpError("VMEM slots must be declared in the entry block");
     return success();
@@ -138,6 +143,9 @@ LogicalResult mlir::atlas::verifyAtlasSlotOperation(Operation *op) {
   auto slot = atlasAccessedSlot(op).getDefiningOp<VirtualSlotOp>();
   if (!slot || slot->getParentOp() != op->getParentOp())
     return op->emitOpError("VMEM access needs a slot in the same function");
+  if ((slot.getPurpose() == "input" && !isa<VirtualRestoreOp>(op)) ||
+      (slot.getPurpose() == "output" && !isa<VirtualSaveOp>(op)))
+    return op->emitOpError("resident input is read-only and output is write-only");
   if (isa<VirtualSlotLoadOp, VirtualSlotStoreOp>(op)) {
     bool load = isa<VirtualSlotLoadOp>(op);
     StringRef kind = op->getAttrOfType<StringAttr>("kind").getValue();
@@ -774,6 +782,8 @@ LogicalResult mlir::atlas::verifyAtlasSpillSlots(func::FuncOp function) {
   llvm::DenseMap<Block *, Initialized> entries;
   llvm::DenseSet<Block *> reached{&function.front()};
   std::deque<Block *> work{&function.front()};
+  for (auto slot : function.front().getOps<VirtualSlotOp>())
+    if (slot.getPurpose() == "input") entries[&function.front()].insert(slot.getSlot());
   auto transfer = [&](Block *block, Initialized &state, bool diagnose) -> LogicalResult {
     for (Operation &op : *block) {
       if (!isAtlasSlotAccess(&op)) continue;

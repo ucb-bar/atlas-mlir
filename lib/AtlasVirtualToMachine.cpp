@@ -128,8 +128,10 @@ public:
     // that one upper word whatever its channel field (ScalarCore.scala). The
     // ABI keeps DRAM below 4 GiB, so one configuration from x0 states the
     // zero upper word every transfer relies on.
-    emit<DMAConfigOp>(loc, /*channel=*/fixed().loadChannel, /*base_reg=*/0);
-    materializeScalar(fixed().halfSizeReg, kAtlasRegisterBytes, loc);
+    if (!function->hasAttr("atlas.resident_vmem")) {
+      emit<DMAConfigOp>(loc, /*channel=*/fixed().loadChannel, /*base_reg=*/0);
+      materializeScalar(fixed().halfSizeReg, kAtlasRegisterBytes, loc);
+    }
     if (controlBase)
       stageScalarArguments(loc);
 
@@ -236,10 +238,14 @@ public:
     (*emitted)->setAttr(kAtlasTileContract, *tileContract);
     (*emitted)->setAttr(kAtlasSourceMemoryContract, *sourceMemoryContract);
     (*emitted)->setAttr(kAtlasBufferContract, *bufferContract);
-    (*emitted)->setAttr("atlas.input_dram_base", builder.getI64IntegerAttr(abi.inputBase));
-    (*emitted)->setAttr("atlas.output_dram_base", builder.getI64IntegerAttr(abi.outputBase));
-    if (auto bytes = function->getAttr("atlas.output_dram_bytes"))
-      (*emitted)->setAttr("atlas.output_dram_bytes", bytes);
+    if (!function->hasAttr("atlas.resident_vmem")) {
+      (*emitted)->setAttr("atlas.input_dram_base", builder.getI64IntegerAttr(abi.inputBase));
+      (*emitted)->setAttr("atlas.output_dram_base", builder.getI64IntegerAttr(abi.outputBase));
+      if (auto bytes = function->getAttr("atlas.output_dram_bytes"))
+        (*emitted)->setAttr("atlas.output_dram_bytes", bytes);
+    } else {
+      (*emitted)->setAttr("atlas.resident_vmem", builder.getUnitAttr());
+    }
     (*emitted)->setAttr("atlas.scalar_arg_regs", builder.getDenseI32ArrayAttr(allocation.scalarArguments()));
     if (controlBase)
       (*emitted)->setAttr("atlas.control_dram_base", builder.getI64IntegerAttr(*controlBase));
@@ -404,10 +410,15 @@ private:
   }
 
   LogicalResult readABI() {
-    FailureOr<AtlasBoundaryABI> read = AtlasBoundaryABI::read(function);
-    if (failed(read))
-      return failure();
-    abi = *read;
+    bool resident = function->hasAttr("atlas.resident_vmem");
+    if (resident) {
+      abi = AtlasBoundaryABI{};
+      abi.inputSlots = abi.outputSlots = 0;
+    } else {
+      FailureOr<AtlasBoundaryABI> read = AtlasBoundaryABI::read(function);
+      if (failed(read)) return failure();
+      abi = *read;
+    }
     // The boundary tiles' VMEM windows, and the PACK scratch after the input.
     bool hasPack = false;
     function.walk([&](Operation *op) { hasPack |= isa<VirtualPackFP8Op>(op); });
@@ -418,7 +429,7 @@ private:
         abi.inputSlots > (fixed().packWord - fixed().inputWord) / kAtlasBF16TileWords)
       return function.emitOpError(
           "FP8 pack scratch window requires input indexes below 64");
-    if (failed(abi.verifySpans(function)))
+    if (!resident && failed(abi.verifySpans(function)))
       return failure();
     if (function.getNumArguments()) {
       auto control =

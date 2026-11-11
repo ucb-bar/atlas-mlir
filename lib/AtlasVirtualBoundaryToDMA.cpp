@@ -74,6 +74,7 @@ struct LowerAtlasVirtualBoundaryToDMAPass
     if (failed(verifyAtlasVirtualModule(module)))
       return signalPassFailure();
     for (auto function : module.getOps<func::FuncOp>()) {
+      if (function->hasAttr("atlas.resident_vmem")) continue;
       reuseAtlasImmutableWeights(function);
       FailureOr<Boundary> boundary = readBoundary(function);
       if (failed(boundary))

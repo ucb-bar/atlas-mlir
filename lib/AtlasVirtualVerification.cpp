@@ -313,6 +313,8 @@ LogicalResult verifyVirtualBlock(Block &block, bool entry, bool cfg,
         isAtlasSlotAccess(&operation) || isa<VirtualControlOp>(operation)) {
       if (!state || operation.getOperand(0) != state)
         return operation.emitOpError("nonlinear virtual state chain");
+      if (auto save = dyn_cast<VirtualSaveOp>(operation))
+        if (save.getSlot().getDefiningOp<VirtualSlotOp>().getPurpose() == "output") ++outputs;
       state = operation.getResult(0);
       continue;
     }
@@ -390,6 +392,20 @@ LogicalResult verifyVirtualBlock(Block &block, bool entry, bool cfg,
 
 LogicalResult verifyVirtualFunction(func::FuncOp function,
                                   bool allowMXUPressure, bool allowMXUCFG) {
+  if (function->hasAttr("atlas.resident_vmem")) {
+    if (!isa<UnitAttr>(function->getAttr("atlas.resident_vmem")) ||
+        function.getNumArguments() || function->hasAttr("atlas.input_dram_base") ||
+        function->hasAttr("atlas.output_dram_base") || function->hasAttr("atlas.control_dram_base"))
+      return function.emitOpError("resident VMEM mode requires a unit marker and no DRAM or scalar boundary");
+    bool otherBoundary = false;
+    function.walk([&](Operation *op) {
+      otherBoundary |= isa<VirtualInputFP8Op, VirtualInputBF16Op, VirtualOutputBF16Op,
+                           VirtualDMALoadFP8Op, VirtualDMALoadBF16Op,
+                           VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op>(op);
+    });
+    if (otherBoundary)
+      return function.emitOpError("resident VMEM mode accepts only pinned input/output slots");
+  }
   if (function->hasAttr("atlas.memory_controls")) {
     if (!isa<UnitAttr>(function->getAttr("atlas.memory_controls")) ||
         !function.getNumArguments() || function.getNumArguments() > 256)
@@ -442,6 +458,12 @@ LogicalResult verifyVirtualFunction(func::FuncOp function,
         op.emitOpError("virtual CFG outputs must be in the return block");
         return failure();
       }
+  for (Block &block : function.getBody())
+    for (Operation &op : block)
+      if (auto save = dyn_cast<VirtualSaveOp>(op))
+        if (save.getSlot().getDefiningOp<VirtualSlotOp>().getPurpose() == "output" &&
+            &block != returnBlock)
+          return save.emitOpError("resident VMEM outputs must be in the return block");
   llvm::DenseSet<Block *> reachable;
   llvm::SmallVector<Block *> pending{&function.getBody().front()};
   while (!pending.empty()) {

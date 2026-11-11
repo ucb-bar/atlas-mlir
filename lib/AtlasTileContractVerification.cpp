@@ -290,7 +290,7 @@ FailureOr<ArrayAttr> mlir::atlas::buildAtlasTileContract(
   };
   auto inputBase = sourceBase("atlas.input_dram_base");
   auto outputBase = sourceBase("atlas.output_dram_base");
-  if (!inputBase || !outputBase)
+  if ((!inputBase || !outputBase) && !function->hasAttr("atlas.resident_vmem"))
     return function.emitOpError("tile contract requires aligned 32-bit boundary DRAM bases");
   SmallVector<Record> records;
   auto add = [&](StringRef kind, int32_t reg, uint64_t vmem, uint64_t dram,
