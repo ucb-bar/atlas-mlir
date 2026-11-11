@@ -12,13 +12,13 @@ proc checkhex {label actual expected} {
   if {$actual ne $expected} { error "$label mismatch: got $actual expected $expected" }
 }
 
-set initial_words {@@INITIAL_WORDS@@}
-set expected_words {@@EXPECTED_WORDS@@}
+set initial_payload_words {@@INITIAL_PAYLOAD_WORDS@@}
+set expected_payload_words {@@EXPECTED_PAYLOAD_WORDS@@}
 set image_words {@@IMAGE_WORDS@@}
 set image_sha256 "@@IMAGE_SHA256@@"
 set snapshot_sha256 "@@SNAPSHOT_SHA256@@"
 set fixture_sha256 "@@FIXTURE_SHA256@@"
-if {[llength $initial_words] != 1794 || [llength $expected_words] != 1794 || [llength $image_words] != 111} {
+if {[llength $initial_payload_words] != 1792 || [llength $expected_payload_words] != 1792 || [llength $image_words] != 111} {
   error "generated word counts changed"
 }
 set host_may_be_halted 0
@@ -64,14 +64,17 @@ set result [catch {
   set imem_saved 1
   echo "IMEM_SAVED=111_WORDS"
 
+  # Preserve the board's original guards; stage only the 7,168-byte payload.
   set vmem_touched 1
-  for {set i 0} {$i < 1794} {incr i} {
-    mww [expr {0x20000ffc + 4*$i}] 0x[lindex $initial_words $i]
+  for {set i 0} {$i < 1792} {incr i} {
+    mww [expr {0x20001000 + 4*$i}] 0x[lindex $initial_payload_words $i]
   }
-  for {set i 0} {$i < 1794} {incr i} {
-    checkhex VMEM_INPUT_$i [readhex [expr {0x20000ffc + 4*$i}]] [lindex $initial_words $i]
+  for {set i 0} {$i < 1792} {incr i} {
+    checkhex VMEM_INPUT_$i [readhex [expr {0x20001000 + 4*$i}]] [lindex $initial_payload_words $i]
   }
-  echo "VMEM_INPUT_VERIFIED=1794_WORDS"
+  checkhex GUARD_BEFORE_INPUT [readhex 0x20000ffc] [lindex $vmem_original_words 0]
+  checkhex GUARD_AFTER_INPUT [readhex 0x20002c00] [lindex $vmem_original_words 1793]
+  echo "VMEM_INPUT_VERIFIED=1792_WORDS GUARDS_PRESERVED=2_WORDS"
 
   set imem_touched 1
   for {set i 0} {$i < 111} {incr i} {
@@ -105,10 +108,12 @@ set result [catch {
   echo "ATLAS_CYCLES_SAMPLED=$delta_cycles"
   echo "ATLAS_INSTRET_SAMPLED=$delta_insts"
   echo "INSTRET_AFTER=[readhex 0x00040004]"
-  for {set i 0} {$i < 1794} {incr i} {
-    checkhex VMEM_EXPECTED_$i [readhex [expr {0x20000ffc + 4*$i}]] [lindex $expected_words $i]
+  for {set i 0} {$i < 1792} {incr i} {
+    checkhex VMEM_EXPECTED_$i [readhex [expr {0x20001000 + 4*$i}]] [lindex $expected_payload_words $i]
   }
-  echo "VMEM_EXACT_MODEL_MATCH=1794_WORDS"
+  checkhex GUARD_BEFORE_OUTPUT [readhex 0x20000ffc] [lindex $vmem_original_words 0]
+  checkhex GUARD_AFTER_OUTPUT [readhex 0x20002c00] [lindex $vmem_original_words 1793]
+  echo "VMEM_EXACT_MODEL_MATCH=1792_WORDS GUARDS_PRESERVED=2_WORDS"
 } failure]
 
 set stop_rc 0
@@ -157,6 +162,6 @@ if {$host_may_be_halted && !$stop_rc && !$vmem_restore_rc && !$imem_restore_rc} 
 if {$result || $stop_rc || $vmem_restore_rc || $imem_restore_rc || $resume_rc} {
   echo "RUN_RESULT=FAIL $failure $stop_failure $vmem_restore_failure $imem_restore_failure $resume_failure"
 } else {
-  echo "RUN_RESULT=PASS connected attention32; exact full VMEM and guards; VMEM/IMEM restored"
+  echo "RUN_RESULT=PASS connected attention32; exact payload; original guards preserved; VMEM/IMEM restored"
 }
 shutdown

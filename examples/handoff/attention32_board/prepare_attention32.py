@@ -207,9 +207,11 @@ def main() -> None:
         )
 
     script = template_path.read_text()
+    initial_payload = bytes(initial[4 : 4 + VMEM_TOUCHED])
+    expected_payload = snapshot[4 : 4 + VMEM_TOUCHED]
     replacements = {
-        "@@INITIAL_WORDS@@": " ".join(word_strings(initial)),
-        "@@EXPECTED_WORDS@@": " ".join(word_strings(snapshot)),
+        "@@INITIAL_PAYLOAD_WORDS@@": " ".join(word_strings(initial_payload)),
+        "@@EXPECTED_PAYLOAD_WORDS@@": " ".join(word_strings(expected_payload)),
         "@@IMAGE_WORDS@@": " ".join(image_words),
         "@@IMAGE_SHA256@@": IMAGE_SHA,
         "@@SNAPSHOT_SHA256@@": SNAPSHOT_SHA,
@@ -236,19 +238,23 @@ def main() -> None:
         "fixture_sha256": FIXTURE_SHA,
         "fixture_receipt_sha256": FIXTURE_RECEIPT_SHA,
         "initial_vmem_sha256": sha(initial),
+        "initial_payload_sha256": sha(initial_payload),
+        "expected_payload_sha256": sha(expected_payload),
+        "guard_policy": "preserve_and_compare_board_originals",
         "vmem_base": VMEM_BASE,
         "vmem_touched_bytes": VMEM_TOUCHED,
         "vmem_guard_bytes": GUARD_BYTES,
         "imem_saved_words": 111,
         "vmem_saved_words": 1794,
+        "vmem_staged_words": 1792,
         "requires_dram": False,
         "selected_rtl_revision": program["selected_rtl_revision"],
         "model_revision": MODEL_REVISION,
     }
     (out / "preparation.json").write_text(json.dumps(prepared, indent=2) + "\n")
     (out / "program.bin").write_bytes(image)
-    (out / "initial-vmem.bin").write_bytes(initial)
-    (out / "expected-vmem.bin").write_bytes(snapshot)
+    (out / "initial-payload.bin").write_bytes(initial_payload)
+    (out / "expected-payload.bin").write_bytes(expected_payload)
     (out / "run-attention32.openocd.tcl").write_text(script)
     print(json.dumps(prepared, indent=2))
 

@@ -22,6 +22,7 @@ set mem([expr {0x00040008}]) 00000001
 set mem([expr {0x00040018}]) 00000000
 set resumed 0
 set shutdown_called 0
+set launched 0
 set messages {}
 proc init {} {}
 proc halt {} {}
@@ -46,14 +47,18 @@ proc mdw {address count} {
 }
 proc mww {address value} {
   set address [expr {$address}]
+  if {!$::launched && ($address == 0x20000ffc || $address == 0x20002c00)} {
+    error "runner attempted to stage a board guard word"
+  }
   set ::mem($address) [format %08x [expr {$value}]]
   if {$address == 0x00040018 && $value == 1} {
+    set ::launched 1
     if {$::scenario eq "timeout"} {
       set ::mem([expr {0x00040008}]) 00000001
       return
     }
-    for {set i 0} {$i < 1794} {incr i} {
-      set ::mem([expr {0x20000ffc + 4*$i}]) [lindex $::expected_words $i]
+    for {set i 0} {$i < 1792} {incr i} {
+      set ::mem([expr {0x20001000 + 4*$i}]) [lindex $::expected_payload_words $i]
     }
     if {$::scenario eq "corrupt"} { set ::mem([expr {0x20001c00}]) ffffffff }
     set ::mem([expr {0x00040008}]) 00000005

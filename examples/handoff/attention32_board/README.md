@@ -13,7 +13,8 @@ The exact model image SHA-256 is
 The pinned model revision is `74982e7c68bd28ba6505b4df37290f198102ccce`.
 `model-expected-vmem.bin` freezes all 7,176 bytes of model-visible VMEM,
 including every input, BF16 output, packed probability tile, relaid tile,
-and both guards. Its SHA-256 is
+and the model's two guard words. The board runner uses the snapshot's payload
+and preserves the board's own guard values. The snapshot SHA-256 is
 `756dd68f0d1dfa4ae084c950c826d40f1394bafe4522a7b13df7ce8504469b5a`.
 
 | SoC address | Bytes | Content |
@@ -48,14 +49,17 @@ python examples/handoff/attention32_board/prepare_attention32.py \
 Preparation verifies the source fixture, exact pinned model snapshot and
 receipt, tool binary hashes, selected RTL revision, emitted image, no-DMA
 instruction inventory, full output and intermediate hashes, and memory
-bounds. It creates `preparation.json`, `program.bin`, input and expected VMEM
-images, and a generated OpenOCD Tcl runner. It never opens USB or JTAG.
+bounds. It creates `preparation.json`, `program.bin`, initial and expected
+payload images, and a generated OpenOCD Tcl runner. It never opens USB or JTAG.
 
 The generated Tcl runner saves all 1,794 VMEM words and 111 IMEM words before
-writing, checks the loaded fixture and image by readback, polls a maximum of
-50 Atlas status reads, records device cycle and instruction counters, compares
-all 1,794 VMEM words against the **exact pinned model snapshot**, then stops
-Atlas and restores both VMEM and IMEM with readback. On an output mismatch or
+writing. It stages and reads back only the 1,792 payload words; both guard
+words must match the board values saved before the run. It checks the image
+by readback, polls a maximum of 50 Atlas status reads, records device cycle
+and instruction counters, compares all 1,792 payload words against the
+**exact pinned model snapshot**, and checks both original board guards.
+It then stops Atlas and restores the full VMEM and IMEM windows with readback.
+On an output mismatch or
 completion timeout it still stops and restores. If Atlas cannot be stopped
 or restoration fails, it leaves the host halted for recovery and reports
 `RUN_RESULT=FAIL`. The operator must require `RUN_RESULT=PASS`; OpenOCD's exit
