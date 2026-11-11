@@ -120,6 +120,21 @@ checked with an independent E4M3 pack oracle and its PV result with an
 independent BF16 scale oracle. It is a partial 32-key, 32-reduction test,
 not a full 163-key or 64-reduction attention head.
 
+Resident mode can also expose a pinned `kind = "raw", purpose = "input"`
+slot for device-side scalar gathers. Raw resident slots remain within the
+same bank-2 frame, occupy a positive multiple of 256 VMEM words, and start
+on a 256-word boundary. `atlas.virtual_slot_load` is their only permitted
+access; `virtual_slot_store`, `virtual_save`, `virtual_restore` and slot
+copy cannot write or read a raw input through another path. `lbu`, `lhu`
+and `lw` use byte offsets and may carry an element index only when a
+verified unsigned range proves every accessed byte lies inside the slot.
+The generated buffer contract records the raw span as an external input,
+seeds its byte initialization and word provenance, and checks that the
+physical load address follows the virtual slot and index. Raw output slots
+remain disallowed. The 56-byte indexed-gather example under
+`examples/handoff/resident_raw_input/` passed two pinned RTL-numerics
+model runs and has zero DMA; it is an ABI proof, not a full Conv2d gather.
+
 ### Reusing immutable weights
 
 Boundary conversion, virtual scheduling and virtual-to-machine lowering automatically reuse repeated FP8 weight inputs in single-block functions. The `--reuse-atlas-immutable-weights` pass exposes the same transformation for inspecting virtual IR. Eligible values have only matmul weight-operand or typed MXU weight-load uses; activation inputs and persistent MXU handles are unchanged.

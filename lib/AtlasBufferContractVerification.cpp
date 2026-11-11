@@ -102,7 +102,8 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
         !declareSlot(*word, *words, kind)) return failure();
     if (purpose == "input") {
       auto [found, inserted] = d.externalInputs.try_emplace(uint32_t(*word), uint32_t(*words));
-      if (!restore || copy || (!inserted && found->second != uint32_t(*words))) return failure();
+      if ((!restore && !(byteLoad && kind == "raw")) || copy ||
+          (!inserted && found->second != uint32_t(*words))) return failure();
     } else if (purpose == "output" && (!save || copy)) return failure();
     if (byteLoad || byteStore) {
       auto offset = contractI32(op, "byte_offset");
@@ -323,8 +324,7 @@ struct Word {
 class InitializedRanges {
   std::map<uint32_t, uint32_t> ranges;
 public:
-  void insert(uint32_t byte) {
-    uint32_t first = byte, end = byte + 1;
+  void insertRange(uint32_t first, uint32_t end) {
     auto next = ranges.lower_bound(first);
     if (next != ranges.begin() && std::prev(next)->second >= first) next = std::prev(next);
     while (next != ranges.end() && next->first <= end) {
@@ -333,6 +333,7 @@ public:
     }
     ranges[first] = end;
   }
+  void insert(uint32_t byte) { insertRange(byte, byte + 1); }
   bool count(uint32_t byte) const {
     auto next = ranges.upper_bound(byte);
     return next != ranges.begin() && byte < std::prev(next)->second;
@@ -650,8 +651,10 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
     return next;
   };
   State initial;
-  for (auto [word, words] : derived->externalInputs)
+  for (auto [word, words] : derived->externalInputs) {
+    initial.initialized.insertRange(word * 4, (word + words) * 4);
     for (uint32_t i = 0; i < words; ++i) initial.memory[word + i] = {-int32_t(word) - 1, i};
+  }
   auto paths = atlasForwardEntries(s, initial, [&](size_t block, State &state) { return run(block, state, false); }, merge, successors);
   if (failed(paths)) return failure();
   for (size_t block = 0; block < s.starts.size(); ++block) {

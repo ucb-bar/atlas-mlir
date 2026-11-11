@@ -127,8 +127,9 @@ LogicalResult mlir::atlas::verifyAtlasSlotOperation(Operation *op) {
     bool external = slot.getPurpose() == "input" || slot.getPurpose() == "output";
     auto function = op->getParentOfType<func::FuncOp>();
     if (external && (!function || !isa_and_nonnull<UnitAttr>(function->getAttr("atlas.resident_vmem")) ||
-                     !slot.getPinned() || slot.getKind() == "raw"))
-      return op->emitOpError("resident input/output slot requires atlas.resident_vmem, pinning, and a typed tile");
+                     !slot.getPinned() ||
+                     (slot.getKind() == "raw" && slot.getPurpose() != "input")))
+      return op->emitOpError("resident input/output slot requires atlas.resident_vmem and pinning; raw is input-only");
     int64_t word = slot.getSlotWordAttr().getInt();
     unsigned alignment = words == 1 ? 1 : kAtlasRegisterWords;
     if (word != -1 && (word < fixed.spillWord || word % alignment ||
@@ -143,7 +144,9 @@ LogicalResult mlir::atlas::verifyAtlasSlotOperation(Operation *op) {
   auto slot = atlasAccessedSlot(op).getDefiningOp<VirtualSlotOp>();
   if (!slot || slot->getParentOp() != op->getParentOp())
     return op->emitOpError("VMEM access needs a slot in the same function");
-  if ((slot.getPurpose() == "input" && !isa<VirtualRestoreOp>(op)) ||
+  if ((slot.getPurpose() == "input" &&
+       !(slot.getKind() == "raw" ? isa<VirtualSlotLoadOp>(op) :
+         isa<VirtualRestoreOp>(op))) ||
       (slot.getPurpose() == "output" && !isa<VirtualSaveOp>(op)))
     return op->emitOpError("resident input is read-only and output is write-only");
   if (isa<VirtualSlotLoadOp, VirtualSlotStoreOp>(op)) {
