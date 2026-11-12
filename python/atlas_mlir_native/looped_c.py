@@ -175,8 +175,12 @@ def prepare_c_package(
     if resident:
         from .resident_looped_tiling import virtual_resident_a
 
-        if manifest.get("lowering_pipeline") != "mandatory":
-            raise ValueError("resident loop publication needs the qualified mandatory pipeline")
+        if manifest.get("lowering_pipeline") not in ("mandatory", "optimized"):
+            raise ValueError("resident loop publication needs a qualified Atlas pipeline")
+        qualification = {"mandatory-qualification-machine.mlir", "mandatory-qualification-program.json"}
+        recorded = set(manifest.get("stage_artifacts", {})) & qualification
+        if recorded != (qualification if manifest["lowering_pipeline"] == "optimized" else set()):
+            raise ValueError("resident loop pipeline lacks matching mandatory qualification evidence")
         if manifest.get("resident_loop_lowering_source_sha256") != sha(Path(__file__).with_name("resident_looped_tiling.py").read_bytes()):
             raise ValueError("resident loop lowering source differs from its checked publication")
         virtual = virtual_resident_a(

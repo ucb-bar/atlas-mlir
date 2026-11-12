@@ -59,7 +59,7 @@ class ResidentLoopedMNKTest(unittest.TestCase):
                 self.assertEqual(sum(row["operation"] == "atlas.mxu_matmul" for row in entries), plan.counts[2])
                 self.assertEqual(sum(row["operation"] == "atlas.mxu_pop" for row in entries), record["resident_a_panels"])
 
-    def test_default_bytes_single_column_fallback_and_optimized_refusal(self):
+    def test_default_bytes_single_column_fallback_and_optimized_selection(self):
         for n in (7, 35):
             plan = prepare_plan(source_request(3, n, 777))
             addresses, output = (0x90000000, 0x90010000), 0x90030000
@@ -75,8 +75,21 @@ class ResidentLoopedMNKTest(unittest.TestCase):
                     self.assertEqual(virtual, _virtual(plan, addresses, output, k_unroll=4))
             if n > 32:
                 with patch.dict(os.environ, {"ATLAS_LOOPED_OPERAND_REUSE": "resident-a", "ATLAS_NATIVE_PIPELINE": "optimized"}):
-                    with self.assertRaisesRegex(NativeCompilationError, "mandatory only"):
-                        _virtual_schedule(plan, addresses, output, k_unroll=4)
+                    virtual, record = _virtual_schedule(plan, addresses, output, k_unroll=4)
+                    self.assertEqual(record["operand_reuse"], "resident-a")
+                    self.assertEqual(virtual, virtual_resident_a(plan, addresses, output))
+
+    def test_registered_full_pipeline_qualifies_a_resident_source_shape(self):
+        plan = prepare_plan(source_request(32, 64, 720))
+        virtual = virtual_resident_a(plan, (0x90000000, 0x90010000), 0x90020000)
+        compiled = run("atlas-opt", virtual, "--atlas-compile")
+        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+        for check in ("--verify-atlas-generated-schedule", "--verify-atlas-machine-stream", "--verify-atlas-timing"):
+            checked = run("atlas-opt", compiled.stdout, check)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+        entries = instructions(compiled.stdout)
+        self.assertEqual(sum(row["operation"] == "atlas.mxu_matmul" for row in entries), 23)
+        self.assertEqual(sum(row["operation"] == "atlas.vload" for row in entries), 46)
 
     def test_panel_size_obeys_fp8_register_budget(self):
         plan = prepare_plan(source_request(1, 33, 777))
