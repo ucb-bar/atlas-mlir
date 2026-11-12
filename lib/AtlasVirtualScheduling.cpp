@@ -88,7 +88,7 @@ std::optional<std::pair<uint64_t, uint64_t>> preciseResidentSpan(
   if (!function || !usesAtlasFullResidentVMEM(function))
     return std::nullopt;
   auto slot = atlasAccessedSlot(op).getDefiningOp<VirtualSlotOp>();
-  if (!slot || !slot.getPinned() || slot.getSlotWord() < 0 ||
+  if (!slot || !slot.getPinned() ||
       !(isa<VirtualRestoreOp>(op) ? slot.getPurpose() == "input"
                                   : slot.getPurpose() == "output"))
     return std::nullopt;
@@ -766,8 +766,10 @@ private:
 
 class BlockScheduler {
 public:
-  BlockScheduler(Block &block, const BlockGraph &g, const Liveness &liveness)
-      : block(block), g(g), liveness(liveness) {
+  BlockScheduler(Block &block, const BlockGraph &g, const Liveness &liveness,
+                 bool preciseResidentSlots)
+      : block(block), g(g), liveness(liveness),
+        preciseResidentSlots(preciseResidentSlots) {
     unsigned n = g.nodes.size();
     for (Operation *op : g.nodes) {
       Cost cost = costOf(op);
@@ -831,14 +833,16 @@ public:
   // block's end; then the earliest in source order.
   // A load starts as soon as the frontend is free, so with `lookahead` loaded
   // tiles awaiting their first use, another load waits while anything else
-  // is ready: a boundary tile must not drain transfers whose users all come
-  // after it, and each holds a staging window until its first use.
+  // is ready. This bounds resident-register pressure and prevents a boundary
+  // tile from draining transfers whose users all come after it.
   std::vector<unsigned> listSchedule(const KindCounts &capacity,
                                      unsigned lookahead) const {
     Pressure pressure(block, g.nodes, liveness, capacity);
     llvm::SmallDenseSet<Value> unused;
-    auto isLoad = [](Operation *op) {
-      return isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op);
+    auto isLoad = [&](Operation *op) {
+      return isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op) ||
+             (isa<VirtualRestoreOp>(op) &&
+              preciseResidentSpan(op, preciseResidentSlots).has_value());
     };
     return build([&](const Machine &machine, ArrayRef<unsigned> ready) {
       auto held = [&](unsigned node) {
@@ -911,6 +915,7 @@ private:
   Block &block;
   const BlockGraph &g;
   const Liveness &liveness;
+  bool preciseResidentSlots;
   std::vector<Cost> costs;
   std::vector<int> heights;
   std::vector<unsigned> firstOutput;
@@ -948,7 +953,7 @@ LogicalResult scheduleBlock(Block &block, unsigned index,
   if (failed(graph))
     return failure();
   const BlockGraph &g = *graph;
-  BlockScheduler scheduler(block, g, liveness);
+  BlockScheduler scheduler(block, g, liveness, preciseResidentSlots);
   auto opsOf = [&](ArrayRef<unsigned> order) {
     SmallVector<Operation *> ops;
     for (unsigned node : order)
