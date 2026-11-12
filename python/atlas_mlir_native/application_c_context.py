@@ -31,9 +31,19 @@ def application_binding(name, regions, interface):
     resident = any("device_resident_ports" in row.get("description", {}) for row in regions)
     if resident and status_page is None:
         status_page = 0  # publish-only residency: no admission page to read
-    staging = interface.get("output_staging") if status_page is not None else None
-    if status_page is not None and (not staging or [row["id"] for row in staging] != list(interface["outputs"])):
-        raise ValueError("device-resident publication needs staged output sizes")
+    staging = None
+    if status_page is not None:
+        # Private copy-out sizes of every published result, in output order.
+        widths = {"f32": 4, "bf16": 2, "i8": 1, "i1": 1, "i32": 4, "i64": 8, "f64": 8}
+        if "output_types" in interface:
+            from math import prod
+
+            staging = [{"id": key, "bytes": prod(spec["shape"]) * widths[spec["dtype"]]}
+                       for key, spec in zip(interface["outputs"], interface["output_types"], strict=True)]
+        else:
+            staging = interface.get("output_staging")
+        if not staging or [row["id"] for row in staging] != list(interface["outputs"]):
+            raise ValueError("device-resident publication needs every result's size")
     result_bytes = sum(row["bytes"] for row in staging) if staging else 0
     public = f"""
 /* Zero-initialize and keep this context alive through completion or recovery.
