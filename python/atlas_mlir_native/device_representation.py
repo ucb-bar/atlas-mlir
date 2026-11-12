@@ -23,7 +23,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from merlin.xdsl_dialects.lowering.global_plan import HOST_MEMORY, BufferRepresentation, ValueRepresentation
+from merlin.xdsl_dialects.lowering.global_plan import (
+    DEVICE_DRAM,
+    HOST_MEMORY,
+    BufferRepresentation,
+    ValueRepresentation,
+)
 
 BF16_TILES = "atlas.bf16_pair_tiles"
 BF16_CODES = "bf16-codes"
@@ -33,18 +38,42 @@ TILE_BYTES = TILE * TILE * 2
 # Application buffer policies. ``host-bf16-tiles-v1`` keeps every buffer in host
 # memory but hands BF16 tile bytes between adjacent tile regions unchanged.
 HOST_BF16_TILES = "host-bf16-tiles-v1"
-APPLICATION_BUFFER_POLICIES = (HOST_BF16_TILES,)
+# ``device-resident-v1`` additionally keeps those tile buffers in the device
+# arena: no host transfer, admission by per-call-site device boundary images.
+DEVICE_RESIDENT = "device-resident-v1"
+APPLICATION_BUFFER_POLICIES = (HOST_BF16_TILES, DEVICE_RESIDENT)
+ARENA_LIMIT = 1 << 32  # the DMA ABI addresses 32-bit device memory
+
+
+def arena_base() -> int:
+    """First device arena byte: directly above the selected region I/O window."""
+    from .binding import DRAM_BASE, TILE_BYTES as WINDOW_TILE, dram_slots
+
+    return DRAM_BASE + dram_slots() * WINDOW_TILE
+
+
+def publish_status_address() -> int:
+    """Write-only status page of publish boundaries (never admits; never read)."""
+    return arena_base()
 
 # Region kinds whose generated tile I/O C reads/writes T ports.
 TILE_KINDS = ("pointwise", "pointwise_math")
 
 
-def tile_representation(rows: int, cols: int, *, placement: str = HOST_MEMORY) -> ValueRepresentation:
+def tile_representation(rows: int, cols: int, *, placement: str = HOST_MEMORY,
+                        address: int | None = None, status: str | None = None) -> ValueRepresentation:
     if type(rows) is not int or type(cols) is not int or rows <= 0 or cols <= 0:
         raise ValueError("BF16 tile view needs a positive matrix shape")
     tiles = -(-rows // TILE) * -(-cols // TILE)
-    return ValueRepresentation(placement, BF16_TILES, "f32", encoding=BF16_CODES, attributes=(
-        ("cols", str(cols)), ("physical_bytes", str(tiles * TILE_BYTES)), ("rows", str(rows))))
+    if ((placement == DEVICE_DRAM) != (address is not None) or (address is None) != (status is None)
+            or placement not in (HOST_MEMORY, DEVICE_DRAM)):
+        raise ValueError("a device tile buffer needs exactly one arena address")
+    if address is not None and (type(address) is not int or address % TILE_BYTES
+                                or not arena_base() < address <= ARENA_LIMIT - tiles * TILE_BYTES):
+        raise ValueError("device tile buffer address leaves the 32-bit device arena")
+    return ValueRepresentation(placement, BF16_TILES, "f32", encoding=BF16_CODES, attributes=tuple(sorted(
+        (("cols", str(cols)), ("physical_bytes", str(tiles * TILE_BYTES)), ("rows", str(rows)))
+        + ((("address", str(address)), ("status", status)) if address is not None else ()))))
 
 
 def tile_geometry(representation: ValueRepresentation | None) -> tuple[int, int] | None:
@@ -52,7 +81,9 @@ def tile_geometry(representation: ValueRepresentation | None) -> tuple[int, int]
         return None
     attributes = dict(representation.attributes)
     rows, cols = int(attributes["rows"]), int(attributes["cols"])
-    if representation != tile_representation(rows, cols, placement=representation.placement):
+    address = int(attributes["address"]) if "address" in attributes else None
+    if representation != tile_representation(rows, cols, placement=representation.placement, address=address,
+                                             status=attributes.get("status")):
         raise ValueError("BF16 tile representation attributes differ from its geometry")
     return rows, cols
 
@@ -76,7 +107,7 @@ def tile_ports(adapter, region, kind):
                                    exp_policy=adapter.source_exp_policy,
                                    rne_add_policy=adapter.qualified_rne_add
                                    if region.nodes[-1].op in {"f32_add", "bf16_add"} else None)
-        full, _, _ = prepare_execution_plan(precision.request)
+        full, _, streaming = prepare_execution_plan(precision.request)
     except (ValueError, KeyError, AttributeError):
         return None
     if full.tile_shape != (TILE, TILE) or full.element_bytes != 2:
@@ -91,6 +122,8 @@ def tile_ports(adapter, region, kind):
             inputs.setdefault(key, []).append((full.shape, spec))
         else:
             inputs.setdefault(key, []).append((None, spec))
+    if streaming is not None and adapter.application_buffers == DEVICE_RESIDENT:
+        return None  # streamed regions keep host-staged ports
     return inputs, full.shape
 
 
@@ -130,6 +163,24 @@ def propagate_application_buffers(adapter, source, plan):
                 break
         if eligible:
             selected[buffer] = tile_representation(*geometry)
+    if adapter.application_buffers == DEVICE_RESIDENT:
+        # Arena: the publish status page, one admission status page per
+        # consumer operand reading a resident buffer, then bump-allocated
+        # buffers in plan order (liveness reuse is a later arena pass).
+        order = [item.id for item in plan.selected]
+        buffers = sorted(selected, key=lambda key: order.index(producers[key]))
+        cursor, status = publish_status_address() + TILE_BYTES, {}
+        for buffer in buffers:
+            pages = []
+            for consumer in sorted(set(consumers[buffer]), key=order.index):
+                pages.append(f"{consumer}={cursor}")
+                cursor += TILE_BYTES * len(ports[consumer][0][buffer])
+            status[buffer] = ",".join(pages)
+        for buffer in buffers:
+            rows, cols = tile_geometry(selected[buffer])
+            selected[buffer] = tile_representation(rows, cols, placement=DEVICE_DRAM, address=cursor,
+                                                   status=status[buffer])
+            cursor += int(dict(selected[buffer].attributes)["physical_bytes"])
 
     def rewrite(rows):
         return tuple(BufferRepresentation(row.buffer, selected[row.buffer]) if row.buffer in selected else row
@@ -146,12 +197,37 @@ def tile_port_flags(alternative, region):
     source node order and its outputs in result order, which canonical
     (provenance-erased) region copies preserve while renaming node IDs.
     """
+    raw_inputs, raw_output, _, _ = tile_ports_of(alternative, region)
+    return raw_inputs, raw_output
+
+
+def tile_ports_of(alternative, region):
+    """Return ``(raw_inputs, raw_output, resident_inputs, resident_output)``.
+
+    ``resident_inputs`` maps region input keys to ``(address, rows, cols,
+    status)`` of device arena buffers, ``status`` being this consumer's first
+    admission page; ``resident_output`` is ``(address, rows, cols)`` or ``None``.
+    """
     leaves = [node.id for node in region.nodes if node.effect in {"input", "constant"}]
     if len(leaves) != len(alternative.inputs) or len(region.outputs) != len(alternative.outputs):
         raise ValueError("selected representations differ from the region boundary")
+
+    def resident(row, consumer=False):
+        geometry = tile_geometry(row.representation)
+        if geometry is None or row.representation.placement != DEVICE_DRAM:
+            return None
+        attributes = dict(row.representation.attributes)
+        if not consumer:
+            return int(attributes["address"]), *geometry
+        pages = dict(item.split("=") for item in attributes["status"].split(","))
+        return int(attributes["address"]), *geometry, int(pages[alternative.id])
+
     raw_inputs = frozenset(key for key, row in zip(leaves, alternative.inputs, strict=True)
-                           if tile_geometry(row.representation))
-    raw_output = any(tile_geometry(row.representation) for row in alternative.outputs)
-    if raw_output and len(region.outputs) != 1:
+                           if tile_geometry(row.representation) and resident(row) is None)
+    resident_inputs = {key: resident(row, consumer=True) for key, row in zip(leaves, alternative.inputs, strict=True)
+                       if resident(row) is not None}
+    raw_output = any(tile_geometry(row.representation) and resident(row) is None for row in alternative.outputs)
+    outputs = [resident(row) for row in alternative.outputs if resident(row) is not None]
+    if (raw_output or outputs) and len(region.outputs) != 1:
         raise ValueError("a T output needs a single-result tile region")
-    return raw_inputs, raw_output
+    return raw_inputs, raw_output, resident_inputs, (outputs[0] if outputs else None)

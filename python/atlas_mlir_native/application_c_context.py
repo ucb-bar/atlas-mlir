@@ -20,6 +20,21 @@ def application_binding(name, regions, interface):
         ]
         pointers.append(f"&ctx->source_{i}")
     fields = "\n".join(declarations)
+    # Device-resident buffers share one admission status page. The page is
+    # cleared before the first launch, read after the last, and results are
+    # published from private staging only when every admission passed.
+    pages = sorted(page for row in regions if "device_resident_ports" in row.get("description", {})
+                   for page in row["description"]["device_resident_ports"]["status_pages"])
+    if len(pages) != len(set(pages)):
+        raise ValueError("device-resident admissions share a status page")
+    status_page = pages[0] if pages else None
+    resident = any("device_resident_ports" in row.get("description", {}) for row in regions)
+    if resident and status_page is None:
+        status_page = 0  # publish-only residency: no admission page to read
+    staging = interface.get("output_staging") if status_page is not None else None
+    if status_page is not None and (not staging or [row["id"] for row in staging] != list(interface["outputs"])):
+        raise ValueError("device-resident publication needs staged output sizes")
+    result_bytes = sum(row["bytes"] for row in staging) if staging else 0
     public = f"""
 /* Zero-initialize and keep this context alive through completion or recovery.
  * It contains all private region scratch; prefer static storage on bare metal.
@@ -34,6 +49,7 @@ typedef struct {{
   _Alignas(64) unsigned char device_scratch[{raw}];
   _Alignas(64) unsigned char conversion_scratch[{converted}];
   _Alignas(64) unsigned char workspace[{max(1, interface["workspace_bytes"])}];
+{f"  atlas_tile_memory_io io;{chr(10)}  _Alignas(64) unsigned char result_staging[{result_bytes}];" if status_page is not None else ""}
 }} {name}_context;
 int {name}_bind({name}_context *,atlas_host *,atlas_tile_memory_io,size_t max_polls);
 {f"int {name}_bind_parameters({name}_context *,const void *,size_t);" if external else ""}
@@ -56,24 +72,55 @@ int {name}_bind_parameters({name}_context *ctx,const void *data,size_t bytes) {{
   return {name}_parameters_bind(&ctx->parameters,data,bytes);
 }}
 """ if external else ""
+    if status_page is None:
+        run_function = f"""int {name}_run({name}_context *ctx,const void *const *inputs,void *const *outputs) {{
+  if (!ctx || !ctx->host || !outputs{" || !inputs" if interface["inputs"] else ""}) return -1;
+{typed}  return {name}_invoke(&ctx->state,ctx->workspace,sizeof(ctx->workspace),
+      {"&ctx->parameters," if external else ""}
+      {"inputs,outputs" if mixed else "typed_inputs,typed_outputs"},&ctx->dispatch);
+}}
+"""
+    else:
+        starts = [sum(row["bytes"] for row in staging[:i]) for i in range(len(staging))]
+        staged = ",".join(f"ctx->result_staging+{start}u" for start in starts)
+        staged_typed = ",".join(f"(float *)(ctx->result_staging+{start}u)" for start in starts)
+        copies = "\n".join(f"  __builtin_memcpy(outputs[{i}],ctx->result_staging+{start}u,{row['bytes']}u);"
+                           for i, (start, row) in enumerate(zip(starts, staging, strict=True)))
+        run_function = f"""int {name}_run({name}_context *ctx,const void *const *inputs,void *const *outputs) {{
+  if (!ctx || !ctx->host || !outputs{" || !inputs" if interface["inputs"] else ""}) return -1;
+  /* Every admission rewrites its own status page, so no clearing is needed:
+   * a nonzero invoke status returns before the pages are read. */
+  static const uint64_t pages[{max(1, len(pages))}]={{{",".join(f"{page}u" for page in pages) or "0"}}};
+  uint8_t page[2048];
+{typed}  void *staged[]={{{staged}}};
+  float *staged_typed[]={{{staged_typed}}};
+  (void)staged; (void)staged_typed;{"(void)typed_outputs;" if not mixed else ""}
+  int status={name}_invoke(&ctx->state,ctx->workspace,sizeof(ctx->workspace),
+      {"&ctx->parameters," if external else ""}
+      {"inputs,staged" if mixed else "typed_inputs,staged_typed"},&ctx->dispatch);
+  if (status) return status;
+  /* Refuse publication if any device admission rejected a resident value. */
+  for (size_t p=0;p<{len(pages)}u;++p) {{
+    if (ctx->io.read(ctx->io.context,(uintptr_t)pages[p],page,2048u)) return -1;
+    for (size_t i=0;i<2048u;++i) if (page[i]) return -3;
+  }}
+{copies}
+  return 0;
+}}
+"""
     implementation = f"""
 int {name}_bind({name}_context *ctx,atlas_host *host,atlas_tile_memory_io io,size_t max_polls) {{
   if (!ctx || !host || !max_polls) return -1;
   if (ctx->state.active || host->active) return -2;
 {chr(10).join(initialization)}
   ctx->host=host;
+{"  ctx->io=io;" if status_page is not None else "  (void)io;"}
   ctx->state=({name}_driver_state){{0}};
 {chr(10).join(f"  ctx->items[{i}]={value};" for i, value in enumerate(pointers))}
   ctx->dispatch=({name}_driver_contexts){{ctx->items,{len(regions)}}};
   return 0;
 }}
-int {name}_run({name}_context *ctx,const void *const *inputs,void *const *outputs) {{
-  if (!ctx || !ctx->host || !outputs{" || !inputs" if interface["inputs"] else ""}) return -1;
-{typed}  return {name}_invoke(&ctx->state,ctx->workspace,sizeof(ctx->workspace),
-      {"&ctx->parameters," if external else ""}
-      {"inputs,outputs" if mixed else "typed_inputs,typed_outputs"},&ctx->dispatch);
-}}
-{parameter_bind}
+{run_function}{parameter_bind}
 int {name}_recover({name}_context *ctx) {{
   if (!ctx || !ctx->host || ctx->host->active) return -1;
   ctx->state=({name}_driver_state){{0}};

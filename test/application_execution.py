@@ -72,7 +72,21 @@ size_t completed_regions(void) {{ return context.state.completed; }}
     return library
 
 
-def execute_application(artifact: Path, source, inputs, output: Path, *, max_instructions=20_000_000):
+def _model_memory(plans):
+    """Model DRAM from 0x90000000 through the highest declared device byte (at least 64 MiB)."""
+    end = 0x90000000 + 64 * 1024 * 1024
+    for plan in plans.values():
+        for address, size in plan.get("output_ranges", []):
+            end = max(end, address + size)
+        for address, size in zip(plan.get("input_addresses", []),
+                                 plan.get("input_payload_bytes", plan.get("input_buffer_bytes", []))):
+            if type(address) is int and type(size) is int:
+                end = max(end, address + size)
+    return end - 0x90000000
+
+
+def execute_application(artifact: Path, source, inputs, output: Path, *, max_instructions=20_000_000,
+                        memory_bytes=None):
     """Return ``(status, outputs, census, runtime_record)`` for one invocation.
 
     The census also records ``completed_regions`` (calls finished before return).
@@ -104,7 +118,7 @@ def execute_application(artifact: Path, source, inputs, output: Path, *, max_ins
     outputs = [np.full(spec["shape"], 0xA5, dtype=DTYPES[spec["dtype"]]) for spec in output_types(source, interface)]
     runtime = FunctionalModelRuntime(
         ROOT, Path(os.environ["NPU_MODEL_ROOT"]), images, output / "execution", image_plans=plans,
-        memory_bytes=64 * 1024 * 1024, max_instructions=max_instructions, trace_payloads=False,
+        memory_bytes=memory_bytes or _model_memory(plans), max_instructions=max_instructions, trace_payloads=False,
         compact_dram_prefix=True)
     host = ct.CDLL(str(library))
     host.bind.argtypes = [type(callback) for callback in runtime.callbacks]

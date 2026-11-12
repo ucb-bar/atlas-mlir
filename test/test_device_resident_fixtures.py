@@ -18,6 +18,9 @@ STAGED_OUTPUTS = {
     "norm": "2c726d4f59c9c3bd6399da98c220624d19b5b5e50111d85e732dda83cd80709e",
 }
 
+# Staged-route (write, read) bytes between launches for the same inputs.
+STAGED_BETWEEN = {"quantized_linear": (221312, 99972), "mlp": (2796480, 702184), "norm": (496064, 205200)}
+
 needs_model = pytest.mark.skipif(
     not (os.environ.get("ATLAS_OOT_BIN_DIR") and os.environ.get("NPU_MODEL_ROOT")
          and os.environ.get("ATLAS_RUN_NPU_MODEL") == "1"),
@@ -72,7 +75,40 @@ def test_unknown_application_buffer_policy_is_refused():
         plan_for("mlp", "device-everything")
 
 
-MODES = (None, "host-bf16-tiles-v1")
+MODES = (None, "host-bf16-tiles-v1", "device-resident-v1")
+
+
+def test_device_resident_plan_places_tiles_in_the_32_bit_arena():
+    from atlas_mlir_native.device_representation import DEVICE_RESIDENT, arena_base, tile_ports_of
+    from merlin.compile.semantic_regions import extract_semantic_region
+    from merlin.semantic_compiler.codegen import CodegenOptions, codegen_options
+    from merlin.xdsl_dialects.lowering.global_plan import DEVICE_DRAM
+
+    source, plan = plan_for("norm", DEVICE_RESIDENT)
+    resident = {row.buffer: dict(row.representation.attributes) for item in plan.selected
+                for row in item.outputs if row.representation.placement == DEVICE_DRAM}
+    assert set(resident) == {"op348r0", "op352r0"}
+    with codegen_options(CodegenOptions(io_memory_bytes=64 * 1024 * 1024)):
+        base = arena_base()
+    spans = sorted((int(row["address"]), int(row["physical_bytes"])) for row in resident.values())
+    # Publish page, one admission page per consumer operand, then disjoint 2048-aligned buffers.
+    assert spans[0][0] == base + 3 * 2048
+    assert all(a + n <= b for (a, n), (b, _) in zip(spans, spans[1:])) and spans[-1][0] + spans[-1][1] <= 1 << 32
+    pure = [node.id for node in source.nodes if node.effect == "pure"]
+    pages = []
+    for item in plan.selected:
+        region = extract_semantic_region(source, tuple(pure[i] for i in item.nodes))
+        pages += [value[3] for value in tile_ports_of(item, region)[2].values()]
+    assert sorted(pages) == [base + 2048, base + 4096]
+
+
+def test_admission_ranges_never_admit_nonfinite_codes():
+    from atlas_mlir_native.resident_boundary import finite_ranges
+    from merlin.semantic_compiler.precision_values import FloatBoundarySpec
+
+    assert finite_ranges(FloatBoundarySpec("any", "bf16", "encode")) == ((0, 0x7F7F), (0x8000, 0xFF7F))
+    bounded = FloatBoundarySpec("b", "bf16", "encode", admitted_code_ranges=((0, 0), (8192, 24320)))
+    assert finite_ranges(bounded) == ((0, 0), (8192, 24320))
 
 
 @needs_model
@@ -90,9 +126,17 @@ def test_route_executes_bit_identically_with_census(name, mode, tmp_path):
     assert status == 0
     assert sha256(outputs[0].tobytes()).hexdigest() == STAGED_OUTPUTS[name]
     assert census["device_launches"] >= len([row for row in manifest["regions"] if row["placement"] != "host"])
-    # Host-memory routes: every interior boundary crosses host memory between launches.
     between = census["phases"]["between_launches"]
     assert between["write_bytes"] > 0 and between["read_bytes"] > 0
+    if mode == "device-resident-v1":
+        # Resident tile buffers never cross host memory; only their status pages are read at the end.
+        resident = sum(int(dict(row.representation.attributes)["physical_bytes"])
+                       for item in plan_for(name, mode)[1].selected for row in item.outputs
+                       if row.representation.placement == "device_dram")
+        assert STAGED_BETWEEN[name][0] - between["write_bytes"] == resident
+        assert STAGED_BETWEEN[name][1] - between["read_bytes"] == resident
+    else:
+        assert (between["write_bytes"], between["read_bytes"]) == STAGED_BETWEEN[name]
 
 
 @needs_model
@@ -113,5 +157,7 @@ def test_raw_tile_admission_refuses_where_the_staged_route_refuses(tmp_path):
         # Refusal is atomic: no application result is published.
         assert status and (outputs[0] == 0xA5).all()  # the harness pre-fills 0xA5
     assert results[0] == results[1] and results[0][0] != 0
-    # The refusal is at the SiLU math region, after the bias add that produced T.
+    # Host routes refuse at the SiLU math region, after the bias add that produced T.
     assert results[0][1] == 4
+    # The resident route admits on device, finishes, then refuses publication.
+    assert results[2][0] == results[0][0] and results[2][1] == len(manifest["regions"])

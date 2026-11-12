@@ -27,6 +27,7 @@ def render_tile_io_package(
     completion_check="",
     raw_operands=frozenset(),
     raw_output=False,
+    resident=None,
 ):
     """Render the synchronous tile region call.
 
@@ -36,6 +37,12 @@ def render_tile_io_package(
     ``{name}_encode_{i}`` that checks raw codes. Those operands are written to
     the device unchanged. ``raw_output`` returns the device result tile bytes
     unchanged instead of assembling and widening them.
+
+    ``resident`` maps operand indices (and ``"output"``) to ``(binary,
+    footprint)`` of per-call-site boundary images: an operand is loaded into
+    its window slot from the device arena by its admission image before the
+    region launch, and the result is published to the arena after it. Those
+    ports have no host transfer, encode, pack or widening at all.
     """
     addresses = execution["input_addresses"]
     output = execution["output_addresses"][0]
@@ -54,6 +61,11 @@ def render_tile_io_package(
         if any(request.nodes[j].type != request.nodes[i].type for j in range(i) if indices[j] == index):
             raise ValueError("shared tile I/O source has inconsistent shapes or types")
     raw_operands = frozenset(raw_operands)
+    resident = dict(resident or {})
+    resident_operands = frozenset(key for key in resident if key != "output")
+    if (not resident_operands <= set(range(arity)) or resident_operands & raw_operands
+            or ("output" in resident and raw_output) or streaming and resident):
+        raise ValueError("device-resident tile ports need distinct, unstreamed operands")
     if (type(raw_output) is not bool or not raw_operands <= set(range(arity))
             or any((i in raw_operands) != (j in raw_operands) for i in range(arity) for j in range(arity)
                    if indices[i] == indices[j])):
@@ -68,8 +80,10 @@ def render_tile_io_package(
     # Raw operands also need dense scratch for their gathered admission codes.
     source_workspace = 2 * sum(elements) + 2 * sum(elements[i] for i in sorted(raw_operands))
     # Host bytes of each source port: dense source values, or device tiles.
-    port_bytes = [sizes[i] if i in raw_operands else elements[i] * source_width for i in range(arity)]
-    output_bytes = sizes[-1] if raw_output else elements[-1] * source_width
+    # Resident ports keep a tile-sized (unused) host buffer in the arena plan.
+    port_bytes = [sizes[i] if i in raw_operands | resident_operands else elements[i] * source_width
+                  for i in range(arity)]
+    output_bytes = sizes[-1] if raw_output or "output" in resident else elements[-1] * source_width
     upper = name.upper()
     input_bytes = [port_bytes[indices.index(index)] for index in range(len(set(indices)))]
     source_sizes = "\n".join(
@@ -115,12 +129,13 @@ int {name}_source_dispatch(void *,const void *const *,void *const *);
     gathered = {i: 2 * sum(elements) + 2 * sum(elements[j] for j in sorted(raw_operands) if j < i)
                 for i in sorted(raw_operands)}
     encoding = " || ".join(
+        f"((void)operand_{i},(void){name}_encode_{i},0)" if i in resident_operands else
         f"({name}_gather_{i}(ctx->workspace+{gathered[i]}u,(const uint8_t *)inputs[{indices[i]}]),"
         f"{name}_encode_{i}(ctx->workspace+{gathered[i]}u,operand_{i}))" if i in raw_operands
         else f"{name}_encode_{i}(inputs[{indices[i]}],operand_{i})"
         for i in range(arity))
     # Shared packing helpers stay defined; a raw port only marks its packer used.
-    packing = " ".join(f"(void){name}_pack_{i};" if i in raw_operands
+    packing = " ".join(f"(void){name}_pack_{i};" if i in raw_operands | resident_operands
                        else f"{name}_pack_{i}(region->workspace+{sum(sizes[:i])}u,operand_{i});"
                        for i in range(arity))
     writing = "\n".join(
@@ -130,14 +145,34 @@ int {name}_source_dispatch(void *,const void *const *,void *const *);
         f"  for (size_t at=0;at<{sizes[i]}u;at+={t}u) {{\n"
         f"    {name}_pair(physical,region->workspace+{sum(sizes[:i])}u+at,1);\n"
         f"    if (region->io.write(region->io.context,{address}u+at,physical,{t}u)) return {upper}_MEMORY_ERROR;\n  }}"
-        for i, address in enumerate(addresses)
+        for i, address in enumerate(addresses) if i not in resident_operands
     )
+    boundary_arrays, admissions, publication = [], [], ""
+
+    def boundary_launch(label, binary, footprint):
+        (source,), (status, _) = footprint["input_addresses"], footprint["output_ranges"][1]
+        size = footprint["input_buffer_bytes"][0]
+        boundary_arrays.append(program_array(f"{name}_{label}_words", binary) + (
+            f"static const atlas_host_buffer {name}_{label}_buffers[3]={{{{{source}u,{size}u,ATLAS_HOST_DEVICE_READ}},"
+            f"{{{footprint['output_ranges'][0][0]}u,{size}u,ATLAS_HOST_DEVICE_WRITE}},"
+            f"{{{status}u,2048u,ATLAS_HOST_DEVICE_READ_WRITE}}}};\n"))
+        return (f"  status=atlas_host_ensure_loaded(region->host,{name}_{label}_words,{len(binary) // 4}u);\n"
+                f"  if (status==ATLAS_HOST_OK) status=atlas_host_start(region->host,{name}_{label}_buffers,3u);\n"
+                f"  if (status==ATLAS_HOST_OK) status=atlas_host_wait(region->host,region->max_polls);\n"
+                f"  if (device) *device=status; if (status!=ATLAS_HOST_OK) return {upper}_DEVICE_ERROR;\n")
+
+    for operand in sorted(resident_operands):
+        admissions.append(boundary_launch(f"admit_{operand}", *resident[operand]))
+    if "output" in resident:
+        publication = boundary_launch("publish", *resident["output"])
     loop_begin, loop_end = "", ""
     reading = f"""  for (size_t at=0;at<{sizes[-1]}u;at+={t}u) {{
     if (region->io.read(region->io.context,{output}u+at,physical,{t}u)) return {upper}_MEMORY_ERROR;
     {name}_pair(region->workspace+{sum(sizes[:-1])}u+at,physical,0);
   }}"""
-    if raw_output:
+    if "output" in resident:
+        reading = ""
+    elif raw_output:
         reading = f"""  for (size_t at=0;at<{sizes[-1]}u;at+={t}u) {{
     if (region->io.read(region->io.context,{output}u+at,(uint8_t *)out+at,{t}u)) return {upper}_MEMORY_ERROR;
   }}"""
@@ -170,14 +205,15 @@ int {name}_source_dispatch(void *,const void *const *,void *const *);
     if (region->io.read(region->io.context,{output}u+tile*{t}u,(uint8_t *)out+(first+tile)*{t}u,{t}u)) return {upper}_MEMORY_ERROR;
   }}"""
     typed_inputs = ",".join(f"inputs[{i}]" for i in range(len(set(indices))))
-    finish = (f"(void){name}_assemble;" if raw_output
+    finish = (f"(void){name}_assemble;" if raw_output or "output" in resident
               else f"{name}_assemble(result,region->workspace+{sum(sizes[:-1])}u);")
-    decode = "(void)result;" if raw_output else (f"for (size_t i=0;i<{elements[-1]}u;++i) {{ "
+    decode = "(void)result;" if raw_output or "output" in resident else (f"for (size_t i=0;i<{elements[-1]}u;++i) {{ "
               "uint32_t bits=((uint32_t)result[2*i]|((uint32_t)result[2*i+1]<<8))<<16; "
               "__builtin_memcpy(out+i,&bits,4u); }" if source_dtype == "f32"
               else f"__builtin_memcpy(out,result,{elements[-1] * 2}u);")
     implementation = f"""
 {program_array(name + "_words", binary)}
+{"".join(boundary_arrays)}
 static int {name}_valid(const void *p,size_t n) {{ return p && n && (uintptr_t)p<=UINTPTR_MAX-n; }}
 static int {name}_overlap(const void *a,size_t n,const void *b,size_t m) {{
   return (uintptr_t)a<(uintptr_t)b+m && (uintptr_t)b<(uintptr_t)a+n;
@@ -220,7 +256,8 @@ static void {name}_pair(uint8_t *out,const uint8_t *in,int pack) {{
   if ({encoding}) return {upper}_INPUT_DOMAIN;
   {f"if ({input_guard}) return {upper}_INPUT_DOMAIN;" + chr(10) + "  " if input_guard else ""}{packing}
   uint8_t *physical=region->workspace+{sum(sizes)}u;
-  atlas_host_result status=atlas_host_ensure_loaded(region->host,{name}_words,{len(binary) // 4}u);
+  atlas_host_result status=ATLAS_HOST_OK;
+{"".join(admissions)}  status=atlas_host_ensure_loaded(region->host,{name}_words,{len(binary) // 4}u);
   if (device) *device=status; if (status!=ATLAS_HOST_OK) return {upper}_DEVICE_ERROR;
 {loop_begin}
 {writing}
@@ -229,6 +266,7 @@ static void {name}_pair(uint8_t *out,const uint8_t *in,int pack) {{
   if (device) *device=status; if (status!=ATLAS_HOST_OK) return {upper}_DEVICE_ERROR;
 {reading}
 {loop_end}
+{publication}
 {completion_check}
   {finish}
   {decode}
@@ -256,5 +294,9 @@ int {name}_source_dispatch(void *context,const void *const *inputs,void *const *
            if source_dtype != "f32" or indices != tuple(range(arity)) else {}),
         **({"tile_ports": {"layout": "atlas.bf16_pair_tiles", "operands": sorted(raw_operands),
                            "output": raw_output}} if raw_operands or raw_output else {}),
+        **({"device_resident_ports": {"operands": sorted(resident_operands), "output": "output" in resident,
+                                      "status_pages": [resident[i][1]["output_ranges"][1][0]
+                                                       for i in sorted(resident_operands)]}}
+           if resident else {}),
         **runtime,
     }, files
