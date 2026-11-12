@@ -23,9 +23,11 @@ def scheduled_reference(source, raw):
     codes, exponents = bytearray(plan.count), bytearray(int(np.prod(plan.exponents.type.shape)) * 4)
     for launch in plan.launches:
         first = launch["input_offset_bytes"]
-        code, exp = host_reference(plan.bodies[launch["body_index"]], raw[first:first + launch["input_bytes"]])
+        body_input = raw[first:first + launch["input_bytes"]]
+        body_input = body_input.ljust(launch["body_elements"] * plan.width, b"\0")
+        code, exp = host_reference(plan.bodies[launch["body_index"]], body_input)
         at = launch["code_offset_bytes"]
-        codes[at:at + launch["code_bytes"]] = code
+        codes[at:at + launch["code_bytes"]] = code[:launch["code_bytes"]]
         at = launch["exponent_offset_bytes"]
         exponents[at:at + launch["exponent_bytes"]] = exp
     return bytes(codes), bytes(exponents)
@@ -36,8 +38,18 @@ class QuantizerApplicationScheduleTest(unittest.TestCase):
         source = quantizer_source(count=4103, fixed=-9)
         plan = prepare_plan(source)
         self.assertEqual([item["code_bytes"] for item in plan.launches], [2048, 2048, 7])
+        self.assertEqual([item["body_elements"] for item in plan.launches], [2048, 2048, 32])
         self.assertEqual(len(plan.bodies), 2)
         raw = np.resize(np.array([0, 0x8000, 1, 127, 0x3f88, 0x3ff8, 0x7f7f, 0x7f80, 0xff80, 0x7fc1], dtype="<u2"), 4103).tobytes()
+        self.assertEqual(scheduled_reference(source, raw), host_reference(source, raw))
+
+    def test_attention_score_tail_keeps_source_shape_and_fp8_bytes(self):
+        source = quantizer_source(count=40750, fixed=-6)
+        plan = prepare_plan(source)
+        self.assertEqual(plan.codes.type.shape, (40750,))
+        self.assertEqual(plan.launches[-1]["code_bytes"], 1838)
+        self.assertEqual(plan.launches[-1]["body_elements"], 1856)
+        raw = np.resize(np.array([0, 0x8000, 1, 127, 0x3f88, 0x3ff8, 0x7f7f, 0x7f80, 0xff80, 0x7fc1], dtype="<u2"), 40750).tobytes()
         self.assertEqual(scheduled_reference(source, raw), host_reference(source, raw))
 
     def test_dynamic_whole_groups_all_reductions_rules_and_tails(self):
@@ -131,6 +143,23 @@ class QuantizerApplicationScheduleTest(unittest.TestCase):
 
 @unittest.skipUnless((BIN / "atlas-opt").is_file(), "select built Atlas tools")
 class QuantizerApplicationCompilationTest(unittest.TestCase):
+    def test_padded_tail_c_export_compiles_and_preserves_logical_extent(self):
+        source = quantizer_source(count=4103, fixed=-9)
+        with tempfile.TemporaryDirectory(prefix="atlas-quantizer-tail-") as directory:
+            root = Path(directory)
+            compiled = root / "compiled"
+            compile_source(None, source, target_source=ROOT, destination=compiled, limits=None)
+            region = prepare_c_package(source, compiled, "quant", target_source=ROOT)
+            self.assertEqual(region.outputs, source.outputs)
+            self.assertEqual(region.description["device_launch_schedule"]["total_launches"], 3)
+            package = root / "c"
+            for filename, data in region.files.items():
+                path = package / filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            if shutil.which("cc"):
+                subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "quant.c"], cwd=package, check=True, capture_output=True)
+
     def test_multiple_bodies_default_proof_c_export_and_source_seal(self):
         from atlas_mlir_native.activation_quantize_application import STATIC_WHOLE_BODY_MAX_ELEMENTS
         source = quantizer_source(count=STATIC_WHOLE_BODY_MAX_ELEMENTS + 32)
