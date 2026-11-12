@@ -26,6 +26,9 @@ def build_manifest(
     source_export_sha256: str,
     quantization_id: str,
     quantization_plan_sha256: str,
+    attention_sites: dict[str, dict] | None = None,
+    attention_policy_sha256: str | None = None,
+    attention_source_export_sha256: str | None = None,
 ) -> dict:
     """Make a source-identity and byte-bound manifest for captured native calls.
 
@@ -41,7 +44,8 @@ def build_manifest(
     observed = snapshot_exported_program(program, stage="original")["sha256"]
     if observed != source_export_sha256:
         raise ValueError("preapplied E8M0 native ExportedProgram differs from selected graph")
-    if not selected_scale_codes or set(source_weight_sha256) != set(selected_scale_codes):
+    if (not selected_scale_codes and not attention_sites
+            or set(source_weight_sha256) != set(selected_scale_codes)):
         raise ValueError("preapplied E8M0 site and source-weight census differs")
     selected = {}
     for site, codes in selected_scale_codes.items():
@@ -50,6 +54,17 @@ def build_manifest(
                 or not _sha(source_weight_sha256[site])):
             raise ValueError(f"invalid preapplied E8M0 site, scale, or source-weight digest: {site}")
         selected[site] = tuple(codes)
+    attention_sites = attention_sites or {}
+    if attention_sites:
+        if (not _sha(attention_policy_sha256) or not _sha(attention_source_export_sha256)
+                or set(attention_sites) & set(selected)):
+            raise ValueError("native attention requires a disjoint source-bound policy")
+        for site, rules in attention_sites.items():
+            if (not isinstance(site, str) or not site or not isinstance(rules, dict)
+                    or set(rules) != {"q", "k", "p", "v"}
+                    or any(type(code) is not int or not 95 <= code <= 159
+                           for code in rules.values())):
+                raise ValueError(f"invalid preapplied attention site or scale policy: {site}")
 
     state = dict(program.state_dict)
     state.update(dict(program.named_buffers()))
@@ -66,6 +81,8 @@ def build_manifest(
                "weight": {"codes": f"{site}.weight_codes", "scale_exp": f"{site}.weight_scale_exp"}}
         for site in selected
     }}
+    policy["sites"].update({site: {"status": "quantized", "kind": "attention"}
+                            for site in attention_sites})
     for site, (act_code, weight_code) in selected.items():
         weight = state.get(f"{site}.weight_codes")
         exponent = state.get(f"{site}.weight_scale_exp")
@@ -77,29 +94,57 @@ def build_manifest(
             raise ValueError(f"preapplied E8M0 raw weight or exponent differs: {site}")
     calls = _calls(program, policy, buffers)
     native_sites = {row["site_id"] for row in calls}
+    attention_counts = {site: {"qk": 0, "pv": 0, "q": 0, "k": 0, "p": 0, "v": 0}
+                        for site in attention_sites}
     for row in calls:
-        act_code = selected[row["site_id"]][0]
         if row["target"] == "atlas.quantize_act.default":
             literals = row["literals"]
+            site = row["site_id"]
+            tag = literals.get("tag", "")
+            if site in attention_sites:
+                role = tag.rpartition(":")[2]
+                if tag != f"{site}:{role}" or role not in attention_sites[site]:
+                    raise ValueError(f"preapplied E8M0 attention quantizer tag differs: {site}")
+                attention_counts[site][role] += 1
+                act_code = attention_sites[site][role]
+            else:
+                if tag:
+                    raise ValueError(f"preapplied E8M0 linear quantizer tag differs: {site}")
+                act_code = selected[site][0]
             if (literals.get("mode"), literals.get("reduce"), literals.get("rule"),
                     literals.get("code_dtype"), literals.get("static_exp"), literals.get("rows")) != (
                         "static", "tensor", "ref", "uint8", act_code - 127, 1):
                 raise ValueError(f"preapplied E8M0 activation policy differs: {row['site_id']}")
+        elif row["target"] in {"atlas.qk_matmul.default", "atlas.pv_matmul.default"}:
+            site = row["site_id"]
+            kind = "qk" if row["target"] == "atlas.qk_matmul.default" else "pv"
+            if site not in attention_counts:
+                raise ValueError(f"native attention contraction has no selected policy: {site}")
+            attention_counts[site][kind] += 1
+    if any(any(count != 1 for count in row.values()) for row in attention_counts.values()):
+        raise ValueError("native attention call census differs from one QK/PV pair per site")
     manifest = {
         "schema": "m2m.quantization_manifest.v2", "adapter_id": "atlas_fp8",
         "source_kind": "torchao_e8m0_preapplied", "source_export_sha256": source_export_sha256,
         "quantization_id": quantization_id, "quantization_plan_sha256": quantization_plan_sha256,
         "sites": [
             {"site_id": site, "status": "quantized" if site in native_sites else "skipped",
-             "kind": "linear", **({"execution_route": "atlas.native_fp8"} if site in native_sites
+             "kind": "attention" if site in attention_sites else "linear",
+             **({"execution_route": "atlas.native_fp8"} if site in native_sites
                                    else {"reason": "outside captured stage"})}
-            for site in selected
+            for site in [*selected, *attention_sites]
         ],
         "atlas": {"schema": "atlas.m2m_adapter.v1", "storage": "uint8",
                   "calls": calls, "buffers": buffers, "source_tensors": tensors,
                   "weight_conversion_performed": False, "pack_fold_performed": False,
                   "source_weight_fp8_sha256": source_weight_sha256},
     }
+    if attention_sites:
+        manifest["attention"] = {
+            "source_export_sha256": attention_source_export_sha256,
+            "policy_sha256": attention_policy_sha256,
+            "static_scale_codes": attention_sites,
+        }
     json.dumps(manifest, sort_keys=True, allow_nan=False)
     return manifest
 
