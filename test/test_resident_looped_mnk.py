@@ -22,13 +22,28 @@ from test_virtual_ssa import BIN, ROOT, run
 class ResidentLoopedMNKTest(unittest.TestCase):
     def test_policy_is_explicit_and_rejects_unrecognized_values(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(_operand_reuse_policy(), "ordered")
-        for policy in ("ordered", "resident-a"):
+            self.assertEqual(_operand_reuse_policy(), "auto")
+        for policy in ("auto", "ordered", "resident-a"):
             with patch.dict(os.environ, {"ATLAS_LOOPED_OPERAND_REUSE": policy}):
                 self.assertEqual(_operand_reuse_policy(), policy)
         with patch.dict(os.environ, {"ATLAS_LOOPED_OPERAND_REUSE": "unknown"}):
-            with self.assertRaisesRegex(NativeCompilationError, "ordered or resident-a"):
+            with self.assertRaisesRegex(NativeCompilationError, "auto, ordered or resident-a"):
                 _operand_reuse_policy()
+
+    def test_auto_reuse_requires_wide_output_and_one_bounded_k_panel(self):
+        for shape, expected in (((50, 2048, 720), "resident-a"),
+                                ((1024, 768, 768), "resident-a"),
+                                ((50, 128, 720), "ordered"),
+                                ((1, 256, 2048), "ordered")):
+            with self.subTest(shape=shape):
+                plan = prepare_plan(source_request(*shape))
+                with patch.dict(os.environ, {"ATLAS_LOOPED_OPERAND_REUSE": "auto"}):
+                    _, record = _virtual_schedule(plan, (0x90000000, 0x90020000), 0x90040000)
+                self.assertEqual(record["operand_reuse"], expected)
+                if expected == "resident-a":
+                    self.assertEqual(record["resident_a_panels"], 1)
+                else:
+                    self.assertIn("operand_reuse_fallback", record)
 
     def test_panels_exceed_dma_windows_and_preserve_exact_bounded_allocation(self):
         for shape, seeded, relu in (((33, 35, 777), False, True),

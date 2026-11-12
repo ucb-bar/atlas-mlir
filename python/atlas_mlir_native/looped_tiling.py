@@ -597,26 +597,23 @@ def tuning_key(snapshot, request, fixed_inputs, fixed_outputs, limits):
 
 
 def _operand_reuse_policy():
-    policy = os.environ.get("ATLAS_LOOPED_OPERAND_REUSE", "ordered")
-    if policy not in ("ordered", "resident-a"):
+    policy = os.environ.get("ATLAS_LOOPED_OPERAND_REUSE", "auto")
+    if policy not in ("auto", "ordered", "resident-a"):
         raise NativeCompilationError(
-            "unsupported_semantics", "ATLAS_LOOPED_OPERAND_REUSE must be ordered or resident-a"
+            "unsupported_semantics", "ATLAS_LOOPED_OPERAND_REUSE must be auto, ordered or resident-a"
         )
     return policy
 
 
 def _virtual_schedule(plan, addresses, output, epilogue=None, *, seed_address=None, k_unroll=1):
     policy = _operand_reuse_policy()
-    record = {"operand_reuse_requested": policy}
-    if policy == "resident-a" and plan.counts[1] > 1:
-        from .resident_looped_tiling import schedule_record, virtual_resident_a
+    from .resident_looped_tiling import select_schedule, virtual_resident_a
 
-        record.update(schedule_record(plan))
+    record = select_schedule(plan, policy)
+    if record["operand_reuse"] == "resident-a":
+
         virtual = virtual_resident_a(plan, addresses, output, epilogue, seed_address=seed_address)
     else:
-        record["operand_reuse"] = "ordered"
-        if policy == "resident-a":
-            record["operand_reuse_fallback"] = "one output-column tile provides no activation reuse"
         virtual = _virtual(plan, addresses, output, epilogue, seed_address=seed_address, k_unroll=k_unroll)
     return virtual, record
 
