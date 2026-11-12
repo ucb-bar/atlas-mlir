@@ -21,6 +21,7 @@ from .binding import (
 )
 from .layout import pack_bf16_pair_halves
 from .row_softmax import prepare_row_softmax, SOFTMAX_DOMAIN, ROWSPAN80_DOMAIN, ROWSPAN80_MAX_COLUMNS, score_domain as request_score_domain
+from .softmax_precision import MASKED_SOFTMAX_POLICY
 
 
 def prepare_c_package(
@@ -52,6 +53,8 @@ def _prepare_c_package(
     row_loop_compilation: Path | None = None,
     allow_masked=False,
     allow_guarded=False,
+    allow_additive_guarded=False,
+    masked_policy=MASKED_SOFTMAX_POLICY,
     finite_sentinel_bits=None,
     score_domain=SOFTMAX_DOMAIN,
 ):
@@ -63,8 +66,11 @@ def _prepare_c_package(
             )
         from .softmax_precision import lower_semantic_softmax
 
-        precision = lower_semantic_softmax(semantic_source, allow_masked=allow_masked, allow_guarded=allow_guarded,
-                                           score_domain=score_domain)
+        precision = lower_semantic_softmax(
+            semantic_source, allow_masked=allow_masked, allow_guarded=allow_guarded,
+            allow_additive_guarded=allow_additive_guarded, masked_policy=masked_policy,
+            score_domain=score_domain,
+        )
         if precision.request.digest() != source.digest():
             raise ValueError("semantic softmax differs from its checked native source")
     if finite_sentinel_bits is not None and precision is None:

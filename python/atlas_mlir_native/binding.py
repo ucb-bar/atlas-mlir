@@ -963,9 +963,14 @@ def _run(command: list[str], *, input_text: str, diagnostics: list[str] | None =
             else arg
             for arg in command
         ]
+    selected_timeout = os.environ.get("ATLAS_OOT_TOOL_TIMEOUT_SECONDS", "30")
+    if not selected_timeout.isdecimal() or not 1 <= int(selected_timeout) <= 120:
+        raise NativeCompilationError("unsupported_semantics", "Atlas tool timeout must be an integer from 1 to 120 seconds")
+    timeout_seconds = int(selected_timeout)
     def invoke():
         try:
-            result = subprocess.run(command, input=input_text, text=True, capture_output=True, timeout=30, check=False)
+            result = subprocess.run(command, input=input_text, text=True, capture_output=True,
+                                    timeout=timeout_seconds, check=False)
         except subprocess.TimeoutExpired as exc:
             raise NativeCompilationError("search_timeout", f"Atlas tool timed out: {exc}") from exc
         except OSError as exc:
@@ -986,7 +991,7 @@ def _run(command: list[str], *, input_text: str, diagnostics: list[str] | None =
         stat = tool.stat()
         identity = dict(command=command, executable_sha256=_tool_digest(
             str(tool.resolve()), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns),
-            timeout_seconds=30)
+            timeout_seconds=timeout_seconds)
         payload = cached_tool_output(namespace="atlas.pure_tool.v1", input_bytes=input_text.encode(),
                                      compilation_identity=identity, invoke=invoke)
     else:
