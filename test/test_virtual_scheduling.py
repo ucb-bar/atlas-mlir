@@ -695,6 +695,18 @@ class VirtualSchedulingTest(unittest.TestCase):
                        (EXAMPLES / "virtual_fp8_two_layer_mlp_bias.mlir").read_text()):
             self.assertEqual(self.scheduled(source), self.scheduled(source))
 
+    def test_counted_dma_addresses_do_not_exceed_unspillable_scalar_registers(self) -> None:
+        # Native qlinear's counted K loop is recoverable in source order. A
+        # naive list schedule hoisted its protected address increments to 19
+        # live scalar registers, above the target's 17-register capacity.
+        source = (EXAMPLES / "counted_address_pressure.mlir").read_text()
+        mandatory = run("atlas-opt", source, "--atlas-compile-unscheduled")
+        self.assertEqual(mandatory.returncode, 0, mandatory.stderr)
+        optimized = run("atlas-opt", source, "--atlas-compile")
+        self.assertEqual(optimized.returncode, 0, optimized.stderr)
+        self.assertIn('atlas.timing_state = "timed"', optimized.stdout)
+        self.assertIn("atlas.spill_report", optimized.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

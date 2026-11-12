@@ -607,6 +607,18 @@ public:
     return counts;
   }
 
+  // Address proof values have no legal spill rewrite. Check their peak before
+  // accepting a schedule; ordinary pressure is still costed and spilled.
+  unsigned protectedScalarsDuring(Operation *op,
+                                  const llvm::DenseSet<Value> &protectedScalars) const {
+    unsigned count = 0;
+    for (Value value : values)
+      count += protectedScalars.contains(value);
+    for (Value result : op->getResults())
+      count += protectedScalars.contains(result);
+    return count;
+  }
+
   // Live values once `op` has run, if it is placed next.
   KindCounts after(Operation *op) const {
     KindCounts counts = live;
@@ -1003,6 +1015,7 @@ void reorder(Block &block, ArrayRef<Operation *> ops) {
 LogicalResult scheduleBlock(Block &block, unsigned index,
                             const Liveness &liveness,
                             const KindCounts &capacity,
+                            const llvm::DenseSet<Value> &protectedScalars,
                             std::optional<unsigned> randomSeed,
                             bool preciseResidentSlots,
                             bool prefetchResidentWeights) {
@@ -1026,10 +1039,22 @@ LogicalResult scheduleBlock(Block &block, unsigned index,
   auto cycles = [&](ArrayRef<unsigned> order) {
     return scheduler.makespan(order) + scheduler.spillCost(opsOf(order), capacity);
   };
+  auto protectedPeak = [&](ArrayRef<unsigned> order) {
+    SmallVector<Operation *> ops = opsOf(order);
+    Pressure pressure(block, ops, liveness, capacity);
+    unsigned peak = 0;
+    for (Operation *op : ops) {
+      peak = std::max(peak, pressure.protectedScalarsDuring(op, protectedScalars));
+      pressure.place(op);
+    }
+    return peak;
+  };
   std::vector<unsigned> order;
   int best = 0;
   for (unsigned lookahead : {1u, 2u, 4u, kMaxQueuedDMA}) {
     std::vector<unsigned> candidate = scheduler.listSchedule(capacity, lookahead);
+    if (protectedPeak(candidate) > unsigned(capacity[indexOf(RegisterKind::Scalar)]))
+      continue;
     int estimate = cycles(candidate);
     if (order.empty() || estimate < best) {
       order = std::move(candidate);
@@ -1038,7 +1063,7 @@ LogicalResult scheduleBlock(Block &block, unsigned index,
   }
   std::vector<unsigned> source(g.nodes.size());
   std::iota(source.begin(), source.end(), 0u);
-  if (best < cycles(source))
+  if (!order.empty() && best < cycles(source))
     reorder(block, opsOf(order));
   return success();
 }
@@ -1090,9 +1115,11 @@ struct ScheduleAtlasVirtualPass
       for (RegisterKind kind : kKinds)
         capacity[indexOf(kind)] = capacities[indexOf(kind)];
       Liveness liveness(function);
+      const auto protectedScalars = addressProofScalarsForSpill(function);
       unsigned index = 0;
       for (Block &block : function.getBody())
-        if (failed(scheduleBlock(block, index++, liveness, capacity, seed,
+        if (failed(scheduleBlock(block, index++, liveness, capacity,
+                                 protectedScalars, seed,
                                  preciseResidentSlots,
                                  prefetchResidentWeights)))
           return signalPassFailure();

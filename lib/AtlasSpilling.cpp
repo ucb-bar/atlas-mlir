@@ -742,7 +742,14 @@ struct SpillAtlasVirtualPass
         }
       }
       if (!victim || longest < 2) {
-        function.emitError("insufficient non-spillable working registers");
+        auto diagnostic = function.emitError("insufficient non-spillable working registers");
+        const auto &pressure = plan.registerPressure(pressured);
+        diagnostic << " (kind=" << (scalar ? "scalar" : bf16 ? "bf16" : "fp8")
+                   << ", peak=" << pressure.peak
+                   << ", capacity=" << pressure.capacity
+                   << ", peak_values=" << pressure.peakValues.size()
+                   << ", protected_scalars=" << protectedScalars.size()
+                   << ", prior_spills=" << count << ")";
         return signalPassFailure();
       }
       saved.insert(victim);
@@ -754,6 +761,10 @@ struct SpillAtlasVirtualPass
   }
 };
 } // namespace
+
+llvm::DenseSet<Value> mlir::atlas::addressProofScalarsForSpill(func::FuncOp function) {
+  return addressProofScalars(function);
+}
 
 LogicalResult mlir::atlas::placeAtlasSpillSlots(func::FuncOp function, unsigned words) {
   return placeSlots(function, words);

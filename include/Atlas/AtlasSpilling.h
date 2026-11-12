@@ -6,6 +6,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/Support/LogicalResult.h"
+#include "llvm/ADT/DenseSet.h"
 
 namespace mlir::atlas {
 bool isAtlasSpillStore(Operation *op);
@@ -31,6 +32,9 @@ Operation *createAtlasSpillStore(OpBuilder &builder, Location loc, Value state,
 Operation *createAtlasReload(OpBuilder &builder, Location loc, Value state,
                              Value saved, Type type);
 bool isAtlasMemoryControl(Value value);
+// Scalars needed for source-address and index proofs cannot be spilled.
+// The virtual scheduler uses this set to reject an unrecoverable order.
+llvm::DenseSet<Value> addressProofScalarsForSpill(func::FuncOp function);
 LogicalResult verifyAtlasSlotOperation(Operation *op);
 LogicalResult verifyAtlasSpillOperation(Operation *op);
 LogicalResult placeAtlasSpillSlots(func::FuncOp function, unsigned words);
