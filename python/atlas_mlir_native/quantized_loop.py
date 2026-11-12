@@ -126,8 +126,9 @@ def virtual_source(plan, layout):
         buffer_bytes = (layout['input_buffer_bytes'][0], layout['input_buffer_bytes'][1], layout['output_bytes'])
     from .region_composition import rematerialize_scalar_constants
 
-    restoration = Restoration(plan, layout, scalar_fallback=bool(fallback_tiles(plan)))
     route, rows = operand_reuse(plan)
+    restoration = Restoration(plan, layout, scalar_fallback=bool(fallback_tiles(plan)),
+                              hoist_factors=route == 'blocked-a-vmem')
     if route == 'blocked-a-vmem':
         virtual = virtual_blocked(Geometry.counts, tuple(layout['input_addresses'][:2]), layout['output_addresses'][0],
                                   rows=rows, restoration=restoration,

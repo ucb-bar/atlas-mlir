@@ -386,9 +386,78 @@ def _vector_tile(plan, layout, *, output_address, exponent_addresses, scalar_fal
     return e.lines
 
 
+def _hoisted_factor_entry(plan, state):
+    """Compute launch-invariant scalar-exponent factors and verdict once.
+
+    Same operations as the per-tile vector path: admit each scalar exponent
+    in fast_factor_range, seed 2^(s-1) sparsely, then col_sum/row_sum to the
+    broadcast factor tile. The broadcast tiles replace the sparse seeds in
+    their slots; the admission verdict is kept in an i32 slot.
+    """
+    e = Emitter('restore_hoist')
+    e.state = state
+    lower, upper = fast_factor_range(plan)
+    zero_tile = e.name('zero')
+    e.emit(f'%{zero_tile} = "atlas.virtual_vpu_splat"() {{bits = 0 : i32}} : () -> {BF16}')
+    for slot in ('restore_factor_lhs', 'restore_factor_rhs0'):
+        e.effect('save', [slot, zero_tile], [SLOT, BF16])
+    zero = e.const(0)
+    bad = zero
+    for which, slot in (('lhs', 'restore_factor_lhs'), ('rhs', 'restore_factor_rhs0')):
+        exponent = e.load('restore_'+which, zero)
+        rejected = e.combine('ori', e.cmp('slt', exponent, e.const(lower)), e.cmp('sgt', exponent, e.const(upper)))
+        bad = e.binary('ori', bad, e.flag(rejected))
+        bits = e.binary('shli', e.binary('addi', exponent, e.const(127)), e.const(7))
+        e.store(slot, zero, e.binary('subi', bits, e.const(128)))
+    for slot in ('restore_factor_lhs', 'restore_factor_rhs0'):
+        sparse = e.effect('restore', [slot], [SLOT], BF16)
+        columns = e.name('col_sum')
+        e.emit(f'%{columns} = "atlas.virtual_vpu_reduce"(%{sparse}) {{kind = "col_sum"}} : ({BF16}) -> {BF16}')
+        rows = e.name('row_sum')
+        e.emit(f'%{rows} = "atlas.virtual_vpu_reduce"(%{columns}) {{kind = "row_sum"}} : ({BF16}) -> {BF16}')
+        e.effect('save', [slot, rows], [SLOT, BF16])
+    e.effect('save', ['restore_verdict', bad], [SLOT, 'i32'])
+    return e.lines, e.state
+
+
+def _hoisted_vector_tile(plan, layout, *, output_address, exponent_addresses, scalar_fallback):
+    """Apply the hoisted broadcast factors; same guard and refusal semantics."""
+    e = Emitter('restore_factor')
+    e.state = 'ss'
+    verdict = e.effect('restore', ['restore_verdict'], [SLOT], 'i32')
+    lower, upper = fast_factor_range(plan)
+    safe = e.cmp('eq', verdict, e.const(0))
+    e.emit(f'cf.cond_br %{safe}, ^restore_vector(%{e.state} : {STATE}), ^restore_scalar(%{e.state} : {STATE}) '
+           f'{{atlas.exponent_restoration_guard = "normal_pow2_v1", atlas.exponent_lower = {lower} : i32, '
+           f'atlas.exponent_upper = {upper} : i32}}')
+    e.lines.append(f'  ^restore_vector(%restore_vector_s: {STATE}):')
+    e.state = 'restore_vector_s'
+    lhs = e.effect('restore', ['restore_factor_lhs'], [SLOT], BF16)
+    rhs = e.effect('restore', ['restore_factor_rhs0'], [SLOT], BF16)
+    scaled = e.name('mul')
+    e.emit(f'%{scaled} = "atlas.virtual_vpu_binary"(%result, %{lhs}) {{kind = "mul"}} : ({BF16}, {BF16}) -> {BF16}')
+    tile = e.name('mul')
+    e.emit(f'%{tile} = "atlas.virtual_vpu_binary"(%{scaled}, %{rhs}) {{kind = "mul"}} : ({BF16}, {BF16}) -> {BF16}')
+    _store_completed(e, tile, plan, layout, output_address, 'restore_vector_stored')
+    e.emit(f'cf.br ^restore_join(%restore_vector_stored : {STATE})')
+    e.lines.append(f'  ^restore_scalar(%restore_scalar_s: {STATE}):')
+    if scalar_fallback:
+        e.lines += _tile(plan, layout, output_address=output_address, exponent_addresses=exponent_addresses,
+                         input_state='restore_scalar_s', output_state='restore_scalar_stored', hoisted_scalar_pages=True)
+    else:
+        e.state = 'restore_scalar_s'
+        e.store('restore_status', e.const(0), e.const(1))
+        zero_tile = e.name('zero')
+        e.emit(f'%{zero_tile} = "atlas.virtual_vpu_splat"() {{bits = 0 : i32}} : () -> {BF16}')
+        _store_completed(e, zero_tile, plan, layout, output_address, 'restore_scalar_stored')
+    e.emit(f'cf.br ^restore_join(%restore_scalar_stored : {STATE})')
+    e.lines.append(f'  ^restore_join(%stored: {STATE}):')
+    return e.lines
+
+
 class Restoration:
     """Typed readout hook used by the counted-loop emitter."""
-    def __init__(self, plan, layout, *, vector=True, logical_rows=True, scalar_fallback=True):
+    def __init__(self, plan, layout, *, vector=True, logical_rows=True, scalar_fallback=True, hoist_factors=False):
         self.plan, self.layout = plan, layout
         self.vector, self.logical_rows = vector, logical_rows
         self.scalar_fallback = scalar_fallback
@@ -397,6 +466,11 @@ class Restoration:
         self.hoisted_scalar_pages = (prod(plan.batch_shape) == 1 and
                                      all(geometry['mode'] == 'scalar' for geometry in exponent_geometry(plan)))
         self.start_state = 'restore_start'
+        # Opt-in: scalar exponents make the broadcast factors and the domain
+        # verdict launch-invariant; compute them once at entry.
+        self.hoist_factors = bool(hoist_factors and vector and self.hoisted_scalar_pages)
+        if hoist_factors and not self.hoist_factors:
+            raise ValueError('factor hoisting requires vector restoration with hoisted scalar pages')
 
     def pages(self):
         return tuple((address, 2048 if geometry['mode'] == 'row' else 0,
@@ -414,9 +488,15 @@ class Restoration:
                 e.effect('save',['restore_'+which,value],[SLOT,BF16])
             self.start_state = e.state
             lines.extend(e.lines)
+        if self.hoist_factors:
+            lines.insert(len(_entry()) - 2, f'    %restore_verdict = "atlas.virtual_slot"() {{kind = "i32", words = 1 : i32, slot_word = -1 : i32, purpose = "scratch"}} : () -> {SLOT}')
+            hoisted, self.start_state = _hoisted_factor_entry(self.plan, self.start_state)
+            lines.extend(hoisted)
         return lines
 
     def tile(self, **kwargs):
+        if self.hoist_factors:
+            return _hoisted_vector_tile(self.plan, self.layout, scalar_fallback=self.scalar_fallback, **kwargs)
         if self.vector:
             return _vector_tile(self.plan, self.layout, scalar_fallback=self.scalar_fallback,
                                 hoisted_scalar_pages=self.hoisted_scalar_pages, **kwargs)
