@@ -183,7 +183,8 @@ void buildVerifyStage(OpPassManager &pm, const AtlasCompileOptions &options) {
 void buildScheduleStage(OpPassManager &pm,
                         const AtlasCompileOptions &options) {
   pm.addPass(createLowerAtlasVirtualBoundaryToDMAPass());
-  pm.addPass(createScheduleAtlasVirtualPass(options.preciseResidentSlots));
+  pm.addPass(createScheduleAtlasVirtualPass(options.preciseResidentSlots,
+                                            options.prefetchResidentWeights));
   pm.addPass(createVerifyAtlasVirtualStreamPass());
 }
 
@@ -196,7 +197,8 @@ void buildSpillStage(OpPassManager &pm, bool scheduled,
   // The first schedule costed each PACK as its scalar relayout loop; order
   // the MXU round trips that replaced them by their own cost.
   if (scheduled)
-    pm.addPass(createScheduleAtlasVirtualPass(options.preciseResidentSlots));
+    pm.addPass(createScheduleAtlasVirtualPass(options.preciseResidentSlots,
+                                              options.prefetchResidentWeights));
   // Keep the allocated helper values visible in the virtual stage artifact,
   // and recover any register pressure introduced by the quantized BF16 tile.
   pm.addPass(createSpillAtlasVirtualPass());

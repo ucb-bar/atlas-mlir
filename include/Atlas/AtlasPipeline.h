@@ -25,6 +25,11 @@ struct AtlasCompileOptions : PassPipelineOptions<AtlasCompileOptions> {
       *this, "precise-resident-slots", llvm::cl::init(false),
       llvm::cl::desc("Let virtual scheduling move proven pinned full-resident "
                      "VMEM slot accesses across independent work")};
+  Option<bool> prefetchResidentWeights{
+      *this, "prefetch-resident-weights", llvm::cl::init(false),
+      llvm::cl::desc("Schedule an independent next weight for the same FP8 "
+                     "activation before its current MXU contraction when "
+                     "two weight slots and resident registers permit")};
 };
 
 // --atlas-compile: one virtual function to timed machine IR, with every
