@@ -135,3 +135,60 @@ def test_native_mlp_preserves_identity_alias_after_silu_decomposition(tmp_path):
     assert result.capture_trace["status"] == "complete"
     assert result.mlir_text.count('"atlas.qlinear"') == 2
     assert '"func.call"' not in result.mlir_text
+
+
+class _PatchThenLinear(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.patch = nn.Conv2d(3, 32, kernel_size=4, stride=4)
+        self.linear = nn.Linear(32, 32, bias=False)
+
+    def forward(self, x):
+        return self.linear(self.patch(x).flatten(2).transpose(1, 2))
+
+
+def test_patch_conv_view_binds_separate_policy_and_normalizes(tmp_path):
+    from m2m.capture.atlas_native_e8m0 import native_patch_conv_view, patch_scale_codes, patchify
+
+    torch.manual_seed(4)
+    model = _PatchThenLinear().eval()
+    selection = {"linear": [121, 117]}
+    apply_quantization(model, QuantizationConfig(
+        scheme="atlas_e8m0_fp8_linear", extra_args={"scale_codes_by_module": selection},
+    ))
+    x = torch.randn(1, 3, 8, 8)
+    codes = list(patch_scale_codes(model.patch, patchify(x, (4, 4))))
+    linear = native_view(model, selection)
+    patch = native_patch_conv_view(model, {"patch": codes}, split_bias=True)
+    program = torch.export.export(model, (x,))
+    graph_sha = snapshot_exported_program(program, stage="original")["sha256"]
+    patch_sites = {"patch": {"codes": codes, "weight_fp8_sha256": patch["patch"]["weight_fp8_sha256"]}}
+
+    def build(**changes):
+        return build_manifest(
+            program, selected_scale_codes=selection,
+            source_weight_sha256={"linear": linear["linear"]["weight_fp8_sha256"]},
+            source_export_sha256=graph_sha, quantization_id="a" * 64, quantization_plan_sha256="b" * 64,
+            patch_sites=changes.get("patch_sites", patch_sites),
+            patch_policy_sha256=changes.get("policy", "c" * 64))
+
+    with pytest.raises(ValueError, match="disjoint"):
+        build(policy=None)
+    with pytest.raises(ValueError, match="raw weight"):
+        build(patch_sites={"patch": {"codes": codes, "weight_fp8_sha256": "0" * 64}})
+    with pytest.raises(ValueError, match="activation policy"):
+        build(patch_sites={"patch": {"codes": [codes[0] + 1, codes[1]],
+                                     "weight_fp8_sha256": patch["patch"]["weight_fp8_sha256"]}})
+    with pytest.raises(ValueError, match="disjoint"):
+        build(patch_sites={"linear": patch_sites["patch"]})
+    manifest = build()
+    assert manifest["patch_conv"]["static_scale_codes"] == {"patch": codes}
+    assert {row["site_id"]: row["kind"] for row in manifest["sites"]} == {
+        "linear": "linear", "patch": "patch_conv2d_as_linear"}
+    result = convert(program, (x,), backend="fx_importer", capture_trace=True,
+                     normalize=lambda module, _: normalize(module, manifest),
+                     weights_path=str(tmp_path / "weights.safetensors"))
+    assert result.ok, result.diagnostics
+    assert result.mlir_text.count('"atlas.quantize_act"') == 2
+    assert result.mlir_text.count('"atlas.qlinear"') == 2
+    assert '"func.call"' not in result.mlir_text
