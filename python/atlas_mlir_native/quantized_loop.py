@@ -17,6 +17,20 @@ from .exponent_restoration import exponent_geometry, Restoration, fast_factor_ra
 from .restoration_budget import fallback_tiles, instruction_bound
 
 
+def _resident_a_policy(plan):
+    """Keep one complete K panel in FP8 registers across output columns.
+
+    The pinned target has 32 FP8 registers. A panel of at most 24 tiles leaves
+    eight registers for streamed weights and lowering temporaries. This route
+    never allocates another VMEM frame or changes the source K order.
+    """
+    return (prod(plan.batch_shape) == 1 and plan.n > 32 and
+            1 <= (plan.k + 31)//32 <= 24 and
+            not plan.source.node(plan.operand_ids[1]).type.shape[:-2] and
+            getattr(plan, 'epilogue_precision', None) is None and
+            all(geometry['mode'] == 'scalar' for geometry in exponent_geometry(plan)))
+
+
 def uses_tiled_fallback(plan):
     """Choose from selected DRAM and checked per-launch instruction bounds."""
     from .quantized_loop_sizing import size_counted
@@ -69,6 +83,7 @@ def execution_layout(plan):
     if end > DRAM_BASE + dram_slots()*TILE_BYTES:
         raise NativeCompilationError("resource_limit", "quantized loop buffers exceed selected DRAM window")
     return dict(schema="atlas.quantized_loop_execution.v1", operation="mxu1_cap448_looped_ordered",
+                operand_reuse="resident-a" if _resident_a_policy(plan) else "ordered",
                 **geometry,
                 status_encoding='little-endian u32: 0=admitted; 1=exponent, readout, or fallback resource/domain refusal',
                 restoration_admission=dict(scalar_fallback_tile_budget=fallback_tiles(plan),
@@ -87,12 +102,15 @@ def virtual_source(plan, layout):
     from .region_composition import rematerialize_scalar_constants
 
     restoration = Restoration(plan, layout, scalar_fallback=bool(fallback_tiles(plan)))
+    resident_a = _resident_a_policy(plan)
+    kc = Geometry.counts[2]
     virtual = _virtual(Geometry(), tuple(layout['input_addresses'][:2]), layout['output_addresses'][0],
-                       unit=1, k_unroll=8 if prod(plan.batch_shape) == 1 else 1,
+                       unit=1, k_unroll=max(1,kc-1) if resident_a else 8 if prod(plan.batch_shape) == 1 else 1,
                        batch_count=prod(plan.batch_shape),
                        shared_weight=not plan.source.node(plan.operand_ids[1]).type.shape[:-2],
                        exponent_pages=restoration.pages(), restoration=restoration,
-                       output_window_bytes=layout['output_bytes']+layout['status_bytes'])
+                       output_window_bytes=layout['output_bytes']+layout['status_bytes'],
+                       resident_a=resident_a)
     return rematerialize_scalar_constants(virtual)
 
 
