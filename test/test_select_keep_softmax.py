@@ -317,3 +317,66 @@ def test_application_selects_one_accelerator_region_only_with_the_policy():
     with pytest.raises(NativeCompilationError, match="select-keep masked softmax policy differs"):
         AtlasApplicationAdapter({**base, "select_keep_masked_softmax": "other"},
                                 original_source_sha256=base["source_sha256"])
+
+
+def constant_keep_graph(shape=(1, 2, 3, 5), *, empty_row=False):
+    graph = select_keep_graph(shape)
+    keep = graph.node("keep")
+    values = np.ones(keep.type.shape, np.uint8)
+    values[..., 1::2] = 0
+    if empty_row:
+        values[..., 1, :] = 0
+    constant = SemanticNode("keep", "constant", (), keep.type, effect="constant")
+    return replace(
+        graph,
+        nodes=tuple(constant if n.id == "keep" else n for n in graph.nodes),
+        input_storages=(("raw_scores", "external"),),
+        constants=(*graph.constants, ConstantBinding("keep", "i1-raw", values.tobytes().hex())),
+    ), values
+
+
+def test_constant_keep_mask_is_bound_and_proven_nonempty():
+    graph, values = constant_keep_graph()
+    precision = lower_semantic_softmax(graph, allow_masked=True, allow_select_keep=True,
+                                       score_domain=ROWSPAN80_DOMAIN)
+    assert precision.source_region.constant_keep == values.tobytes()
+    assert "constant_keep_sha256" in precision.source_region.record()
+    from atlas_mlir_native.softmax_c_source import render_source_interface
+
+    _, source, interface, _ = render_source_interface(precision, "layer", 4096, score_domain=ROWSPAN80_DOMAIN)
+    assert interface["input_count"] == 1 and interface["input_dtypes"] == ["f32"]
+    assert "layer_masked_keep_constant" in source and "inputs[1]" not in source
+
+
+def test_constant_keep_mask_with_empty_row_is_rejected():
+    graph, _ = constant_keep_graph(empty_row=True)
+    with pytest.raises(LinalgBridgeError, match="row without a kept key"):
+        lower_semantic_softmax(graph, allow_masked=True, allow_select_keep=True, score_domain=ROWSPAN80_DOMAIN)
+
+
+def test_constant_keep_helper_compiles_and_prepares():
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("host C compiler unavailable")
+    graph, values = constant_keep_graph()
+    precision = lower_semantic_softmax(graph, allow_masked=True, allow_select_keep=True,
+                                       score_domain=ROWSPAN80_DOMAIN)
+    helpers = render_select_keep_inputs(precision.source_region, input_spec(ROWSPAN80_DOMAIN), b"\x00\xc2", "ck")
+    root = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+    source = root / "constant.c"
+    source.write_text(
+        "#include <stddef.h>\n#include <stdint.h>\n#include <string.h>\n" + helpers
+        + "\nint ck_entry(const float *s,uint8_t *e,uint8_t *k){return ck_prepare(s,ck_keep_constant,e,k);}\n"
+    )
+    library = root / "libconstant.so"
+    subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-shared",
+                    "-fPIC", str(source), "-o", str(library)], check=True, capture_output=True)
+    handle = ctypes.CDLL(str(library))
+    region = precision.source_region
+    scores = np.linspace(-4, 4, prod(region.shape), dtype=np.float32)
+    encoded = (ctypes.c_uint8 * (2 * scores.size))()
+    keep = (ctypes.c_uint8 * (2 * scores.size))()
+    assert handle.ck_entry(scores.ctypes.data_as(ctypes.c_void_p), encoded, keep) == 0
+    expected = np.broadcast_to(values.astype(bool), region.shape).reshape(-1)
+    assert np.array_equal(np.frombuffer(bytes(keep), "<u2") == 0x3F80, expected)
+    shutil.rmtree(root)

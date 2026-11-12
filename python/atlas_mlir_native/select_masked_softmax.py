@@ -50,10 +50,15 @@ EXP_UNDERFLOW_ARGUMENT = -128.0
 class SelectKeepMaskedRowSoftmaxSource(MaskedRowSoftmaxSource):
     sentinel: str
     sentinel_bits: int
+    constant_keep: bytes | None = None
 
     def record(self) -> dict:
+        import hashlib
+
         return {
             **super().record(),
+            **({"constant_keep_sha256": hashlib.sha256(self.constant_keep).hexdigest()}
+               if self.constant_keep is not None else {}),
             "mask_values": "boolean-true-keeps-score",
             "excluded_score": "finite-f32-sentinel-constant",
             "sentinel": self.sentinel,
@@ -179,6 +184,42 @@ def recognize_select_keep_masked_row_softmax(request, result_id) -> SelectKeepMa
     )
 
 
+def bind_constant_keep(request, region):
+    """Return ``region`` with its compile-time keep mask after proving every row keeps a key.
+
+    The mask must be an ``i1-raw`` constant (one 0/1 byte per element). A row
+    without a kept key would make the source produce a uniform row, which the
+    selected nonempty policy does not represent, so it is rejected here.
+    """
+    from dataclasses import replace
+
+    node = request.node(region.mask)
+    binding = next((b for b in request.constants if b.node_id == node.id), None)
+    if node.op != "constant" or binding is None or binding.encoding != "i1-raw":
+        raise ValueError("select-keep constant mask needs an explicit i1-raw constant")
+    data = bytes.fromhex(binding.data_hex)
+    if len(data) != prod(region.mask_shape) or any(value > 1 for value in data):
+        raise ValueError("select-keep constant mask bytes must be 0 or 1")
+    strides, stride = [], 1
+    for extent in reversed(region.mask_shape):
+        strides.insert(0, stride)
+        stride *= extent
+    shape, mapping = region.shape, region.mask_map
+    columns = shape[-1]
+    for row in range(prod(shape[:-1])):
+        index, prefix = row, []
+        for extent in reversed(shape[:-1]):
+            prefix.insert(0, index % extent)
+            index //= extent
+        if not any(
+            data[sum(s * (o + sum(c * x for c, x in zip(coefficients, (*prefix, column), strict=True)))
+                     for s, o, coefficients in zip(strides, mapping.offsets, mapping.coefficients, strict=True))]
+            for column in range(columns)
+        ):
+            raise ValueError("select-keep constant mask has a row without a kept key")
+    return replace(region, constant_keep=data)
+
+
 def _f32(bits: int) -> float:
     return struct.unpack("<f", struct.pack("<I", bits))[0]
 
@@ -264,6 +305,10 @@ def render_select_keep_inputs(region, spec, pad_element: bytes, prefix: str) -> 
     ]
     expression = str(offset) + "".join(f"+({c}LL)*(int64_t)d{d}" for d, c in enumerate(coefficients))
     pad = int.from_bytes(pad_element, "little")
+    constant_keep = ""
+    if region.constant_keep is not None:
+        body = ",".join(str(value) for value in region.constant_keep)
+        constant_keep = f"static const uint8_t {prefix}_keep_constant[{len(region.constant_keep)}]={{{body}}};\n"
     return (
         render_f32_array_c(spec, 1, prefix + "_encode1")
         + f"""
@@ -272,7 +317,7 @@ static size_t {prefix}_mask_index(size_t index) {{
   return (size_t)({expression});
 }}
 /* i1 keep: 1 keeps the source score, 0 selects the finite sentinel 0x{region.sentinel_bits:08x}. */
-static int {prefix}_prepare(const float *scores,const void *mask,uint8_t *encoded,uint8_t *keep) {{
+{constant_keep}static int {prefix}_prepare(const float *scores,const void *mask,uint8_t *encoded,uint8_t *keep) {{
   const uint8_t *flags=(const uint8_t *)mask;
   for (size_t i=0; i<{prod(mask_shape)}u; ++i)
     if (flags[i]>1u) return 1;

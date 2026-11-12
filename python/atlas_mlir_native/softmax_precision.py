@@ -26,6 +26,7 @@ from .binding import TARGET_IDENTITY
 from .select_masked_softmax import (
     SELECT_KEEP_MASK_POLICY,
     SelectKeepMaskedRowSoftmaxSource,
+    bind_constant_keep,
     prove_sentinel_exclusion,
     recognize_select_keep_masked_row_softmax,
 )
@@ -177,11 +178,18 @@ def _lower_graph(
         except ValueError as error:
             raise LinalgBridgeError(str(error)) from error
     boundaries = (region.scores, region.mask) if masked else (region.scores,)
+    runtime = boundaries
+    if select_keep and graph.node(region.mask).op == "constant":
+        try:
+            region = bind_constant_keep(graph, region)
+        except ValueError as error:
+            raise LinalgBridgeError(str(error)) from error
+        runtime = (region.scores,)
     accounted = {*boundaries, *region.computations, *region.initializers}
     if (
         score.op != "input"
-        or set(graph.input_storages) != {(key, "external") for key in boundaries}
-        or any(graph.node(key).op != "input" for key in boundaries)
+        or set(graph.input_storages) != {(key, "external") for key in runtime}
+        or any(graph.node(key).op != "input" for key in runtime)
         or {node.id for node in graph.nodes} != accounted
         or graph.physical_extents
         or graph.boundary_layouts
