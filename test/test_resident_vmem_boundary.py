@@ -110,6 +110,12 @@ class ResidentVMEMBoundaryTest(unittest.TestCase):
         compiled = run("atlas-opt", text, "--atlas-compile=precise-resident-slots=true")
         self.assertEqual(compiled.returncode, 0, compiled.stderr)
         self.assertEqual(run("atlas-emit", compiled.stdout).returncode, 0)
+        prefetched = run(
+            "atlas-opt", text,
+            "--atlas-compile=precise-resident-slots=true prefetch-resident-weights=true",
+        )
+        self.assertEqual(prefetched.returncode, 0, prefetched.stderr)
+        self.assertEqual(run("atlas-emit", prefetched.stdout).returncode, 0)
 
     def test_full_resident_contract_rejects_scratch_tail_bounds_and_alias(self) -> None:
         base = (

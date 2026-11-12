@@ -767,9 +767,10 @@ private:
 class BlockScheduler {
 public:
   BlockScheduler(Block &block, const BlockGraph &g, const Liveness &liveness,
-                 bool preciseResidentSlots)
+                 bool preciseResidentSlots, bool prefetchResidentWeights)
       : block(block), g(g), liveness(liveness),
-        preciseResidentSlots(preciseResidentSlots) {
+        preciseResidentSlots(preciseResidentSlots),
+        prefetchResidentWeights(prefetchResidentWeights) {
     unsigned n = g.nodes.size();
     for (Operation *op : g.nodes) {
       Cost cost = costOf(op);
@@ -839,6 +840,10 @@ public:
                                      unsigned lookahead) const {
     Pressure pressure(block, g.nodes, liveness, capacity);
     llvm::SmallDenseSet<Value> unused;
+    std::vector<bool> prefetchedFor(g.nodes.size(), false);
+    llvm::DenseMap<Operation *, unsigned> index;
+    for (unsigned i = 0; i < g.nodes.size(); ++i)
+      index[g.nodes[i]] = i;
     auto isLoad = [&](Operation *op) {
       return isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op) ||
              (isa<VirtualRestoreOp>(op) &&
@@ -853,6 +858,53 @@ public:
                     [&](unsigned node) { return !held(node); });
       if (eligible.empty())
         eligible.assign(ready.begin(), ready.end());
+      // If the next contraction of this unit shares the current FP8 tile,
+      // preload its independent pinned weight while both weight slots are
+      // available. The graph and pressure checks still guard all resource,
+      // alias and register dependences; one lookahead per contraction avoids
+      // hoisting an unbounded row of weights before any useful compute.
+      std::optional<std::pair<unsigned, unsigned>> prefetch;
+      if (prefetchResidentWeights && preciseResidentSlots &&
+          kVirtualMXUSlots >= 2) {
+        auto operands = [](Operation *op) -> std::pair<Value, Value> {
+          if (auto reset = dyn_cast<VirtualMXUResetOp>(op))
+            return {reset.getActivation(), reset.getWeight()};
+          if (auto acc = dyn_cast<VirtualMXUAccumulateOp>(op))
+            return {acc.getActivation(), acc.getWeight()};
+          return {};
+        };
+        for (unsigned current : ready) {
+          if (prefetchedFor[current])
+            continue;
+          auto [activation, weight] = operands(g.nodes[current]);
+          if (!activation)
+            continue;
+          unsigned unit = unitOf(weight.getType());
+          for (unsigned next = current + 1; next < g.nodes.size(); ++next) {
+            auto [nextActivation, nextWeight] = operands(g.nodes[next]);
+            if (!nextActivation || unitOf(nextWeight.getType()) != unit)
+              continue;
+            if (nextActivation == activation) {
+              auto load = nextWeight.getDefiningOp<VirtualMXULoadWeightOp>();
+              auto restore = load ? load.getSrc().getDefiningOp<VirtualRestoreOp>()
+                                  : VirtualRestoreOp{};
+              if (restore && preciseResidentSpan(restore, true)) {
+                unsigned loadNode = index.lookup(load);
+                unsigned restoreNode = index.lookup(restore);
+                for (unsigned candidate : {restoreNode, loadNode})
+                  if (llvm::is_contained(eligible, candidate) &&
+                      pressure.spillCost(g.nodes[candidate]) == 0) {
+                    prefetch = {{current, candidate}};
+                    break;
+                  }
+              }
+            }
+            break;
+          }
+          if (prefetch)
+            break;
+        }
+      }
       auto key = [&](unsigned node) {
         Operation *op = g.nodes[node];
         int start = machine.start(node);
@@ -860,15 +912,18 @@ public:
                           machine.frontendAfter(node, start), -heights[node],
                           node);
       };
-      unsigned best = eligible.front();
+      unsigned best = prefetch ? prefetch->second : eligible.front();
       auto bestKey = key(best);
-      for (unsigned node : ArrayRef(eligible).drop_front()) {
-        auto nodeKey = key(node);
-        if (nodeKey < bestKey) {
-          best = node;
-          bestKey = nodeKey;
+      if (!prefetch)
+        for (unsigned node : ArrayRef(eligible).drop_front()) {
+          auto nodeKey = key(node);
+          if (nodeKey < bestKey) {
+            best = node;
+            bestKey = nodeKey;
+          }
         }
-      }
+      if (prefetch && isa<VirtualMXULoadWeightOp>(g.nodes[best]))
+        prefetchedFor[prefetch->first] = true;
       Operation *op = g.nodes[best];
       for (Value operand : op->getOperands())
         unused.erase(operand);
@@ -916,6 +971,7 @@ private:
   const BlockGraph &g;
   const Liveness &liveness;
   bool preciseResidentSlots;
+  bool prefetchResidentWeights;
   std::vector<Cost> costs;
   std::vector<int> heights;
   std::vector<unsigned> firstOutput;
@@ -948,12 +1004,14 @@ LogicalResult scheduleBlock(Block &block, unsigned index,
                             const Liveness &liveness,
                             const KindCounts &capacity,
                             std::optional<unsigned> randomSeed,
-                            bool preciseResidentSlots) {
+                            bool preciseResidentSlots,
+                            bool prefetchResidentWeights) {
   FailureOr<BlockGraph> graph = buildGraph(block, preciseResidentSlots);
   if (failed(graph))
     return failure();
   const BlockGraph &g = *graph;
-  BlockScheduler scheduler(block, g, liveness, preciseResidentSlots);
+  BlockScheduler scheduler(block, g, liveness, preciseResidentSlots,
+                           prefetchResidentWeights);
   auto opsOf = [&](ArrayRef<unsigned> order) {
     SmallVector<Operation *> ops;
     for (unsigned node : order)
@@ -1008,9 +1066,14 @@ struct ScheduleAtlasVirtualPass
       *this, "precise-resident-slots", llvm::cl::init(false),
       llvm::cl::desc("Schedule proven pinned full-resident input/output slot "
                      "accesses by physical VMEM span instead of as barriers")};
+  Option<bool> prefetchResidentWeights{
+      *this, "prefetch-resident-weights", llvm::cl::init(false),
+      llvm::cl::desc("Prefetch the next pinned weight for a shared FP8 "
+                     "activation before its current MXU contraction")};
 
-  explicit ScheduleAtlasVirtualPass(bool enabled) {
-    preciseResidentSlots = enabled;
+  ScheduleAtlasVirtualPass(bool preciseSlots, bool prefetchWeights) {
+    preciseResidentSlots = preciseSlots;
+    prefetchResidentWeights = prefetchWeights;
   }
 
   void runOnOperation() override {
@@ -1030,7 +1093,8 @@ struct ScheduleAtlasVirtualPass
       unsigned index = 0;
       for (Block &block : function.getBody())
         if (failed(scheduleBlock(block, index++, liveness, capacity, seed,
-                                 preciseResidentSlots)))
+                                 preciseResidentSlots,
+                                 prefetchResidentWeights)))
           return signalPassFailure();
     }
     // Every order the dependence graph allows must verify, so a failure here
@@ -1050,6 +1114,7 @@ void mlir::atlas::registerScheduleAtlasVirtualPass() {
 }
 
 std::unique_ptr<Pass> mlir::atlas::createScheduleAtlasVirtualPass(
-    bool preciseResidentSlots) {
-  return std::make_unique<ScheduleAtlasVirtualPass>(preciseResidentSlots);
+    bool preciseResidentSlots, bool prefetchResidentWeights) {
+  return std::make_unique<ScheduleAtlasVirtualPass>(preciseResidentSlots,
+                                                     prefetchResidentWeights);
 }
