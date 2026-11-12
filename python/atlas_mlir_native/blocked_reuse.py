@@ -121,6 +121,10 @@ def virtual_blocked(counts, addresses, output, *, rows, restoration, output_wind
         raise ValueError("blocked activation reuse requires hoisted scalar exponent restoration")
     a, w = addresses
     tile_a, tile_w, tile_y = 1024, 1024, 2048
+    # With launch-invariant hoisted factors and no scalar fallback, the
+    # restoration guard is taken once at entry and each admitted tile is
+    # restored and stored inline in its column body, beside later compute.
+    inline = bool(getattr(restoration, "hoist_factors", False) and not restoration.scalar_fallback)
     lines = [
         "module {",
         f"  func.func @looped_matmul() -> {STATE} attributes {{atlas.retain_bf16_accumulators, "
@@ -159,6 +163,39 @@ def virtual_blocked(counts, addresses, output, *, rows, restoration, output_wind
     c("a_initial", a)
     c("w_initial", w)
     c("y_initial", output)
+    if inline:
+        from .exponent_restoration import fast_factor_range
+        lower, upper = fast_factor_range(restoration.plan)
+        effect("restore", entry_state, "blk_verdict_s", ["restore_verdict"], [SLOT], ("blk_verdict", "i32"))
+        lines += [
+            "    %blk_admitted = arith.cmpi eq, %blk_verdict, %zero_b : i32",
+            f"    cf.cond_br %blk_admitted, ^blk_admit(%blk_verdict_s : {STATE}), ^blk_refuse(%blk_verdict_s : {STATE}) "
+            f'{{atlas.exponent_restoration_guard = "normal_pow2_v1", atlas.exponent_lower = {lower} : i32, '
+            f"atlas.exponent_upper = {upper} : i32}}",
+            # Refusal: every output tile becomes +0 and status is sticky 1,
+            # the same final memory as the per-tile refusal path.
+            f"  ^blk_refuse(%blk_refuse_s: {STATE}):",
+            f'    %blk_zero_tile = "atlas.virtual_vpu_splat"() {{bits = 0 : i32}} : () -> {BF16}',
+            f"    cf.br ^blk_z_header(%blk_refuse_s, %zero_b, %y_initial : {STATE}, i32, i32)",
+            f"  ^blk_z_header(%blk_zs: {STATE}, %blk_z: i32, %blk_zy: i32):",
+        ]
+        c("blk_z_count", mc * nc)
+        c("blk_z_bytes", tile_y)
+        c("blk_z_one", 1)
+        lines += [
+            "    %blk_z_more = arith.cmpi ult, %blk_z, %blk_z_count : i32",
+            f"    cf.cond_br %blk_z_more, ^blk_z_body(%blk_zs : {STATE}), ^blk_z_done(%blk_zs : {STATE})",
+            f"  ^blk_z_body(%blk_zb: {STATE}):",
+            f'    %blk_z_stored = "atlas.virtual_dma_store_bf16"(%blk_zb, %blk_zero_tile, %blk_zy, %blk_z_bytes) : ({STATE}, {BF16}, i32, i32) -> {STATE}',
+            "    %blk_z_next = arith.addi %blk_z, %blk_z_one : i32",
+            "    %blk_zy_next = arith.addi %blk_zy, %blk_z_bytes : i32",
+            f"    cf.br ^blk_z_header(%blk_z_stored, %blk_z_next, %blk_zy_next : {STATE}, i32, i32)",
+            f"  ^blk_z_done(%blk_zd: {STATE}):",
+            f'    %blk_status_s = "atlas.virtual_slot_store"(%blk_zd, %restore_status, %blk_z_one, %zero_b) {{kind = "sw", byte_offset = 0 : i32}} : ({STATE}, {SLOT}, i32, i32) -> {STATE}',
+            f"    cf.br ^blk_done(%blk_status_s : {STATE})",
+            f"  ^blk_admit(%blk_admit_s: {STATE}):",
+        ]
+        entry_state = "blk_admit_s"
     lines += [
         f"    cf.br ^blk_m_header(%{entry_state}, %zero_b, %a_initial, %y_initial, %zero_b : {STATE}, i32, i32, i32, i32)",
         f"  ^blk_m_header(%blk_ms: {STATE}, %blk_m: i32, %blk_arow: i32, %blk_yrow: i32, %blk_mrow: i32):",
@@ -196,6 +233,9 @@ def virtual_blocked(counts, addresses, output, *, rows, restoration, output_wind
     # BF16 sums cross a chunk boundary through the row's result slot, which
     # is the same per-tile BF16 readout boundary as within a chunk.
     state, pointer = "blk_nb", "blk_wcol"
+    if inline:
+        state = effect("restore", state, "blk_fl_s", ["restore_factor_lhs"], [SLOT], ("blk_fl", BF16))
+        state = effect("restore", state, "blk_fr_s", ["restore_factor_rhs0"], [SLOT], ("blk_fr", BF16))
     for start in range(0, kc, W_CHUNK_TILES):
         chunk = range(start, min(start + W_CHUNK_TILES, kc))
         last_chunk = chunk.stop == kc
@@ -233,44 +273,57 @@ def virtual_blocked(counts, addresses, output, *, rows, restoration, output_wind
                     state = effect("mxu_readout_bf16", state, result + "_s", [acc], [acc_t], (result, BF16))
                     value[i] = result
             for i in pair:
+                if inline and last_chunk:
+                    # (result * lhs) * rhs, exactly the hoisted vector restoration.
+                    lines.append(f'    %blk_o{i}_l = "atlas.virtual_vpu_binary"(%{value[i]}, %blk_fl) {{kind = "mul"}} : ({BF16}, {BF16}) -> {BF16}')
+                    lines.append(f'    %blk_o{i} = "atlas.virtual_vpu_binary"(%blk_o{i}_l, %blk_fr) {{kind = "mul"}} : ({BF16}, {BF16}) -> {BF16}')
+                    c(f"blk_o{i}_offset", i * nc * tile_y)
+                    lines.append(f"    %blk_o{i}_addr = arith.addi %blk_ycol, %blk_o{i}_offset : i32")
+                    c(f"blk_o{i}_bytes", tile_y)
+                    state = effect("dma_store_bf16", state, f"blk_o{i}_s", [f"blk_o{i}", f"blk_o{i}_addr", f"blk_o{i}_bytes"],
+                                   [BF16, "i32", "i32"])
+                    continue
                 stem = f"blk_ys{i}" if last_chunk else f"blk_yc{i}_{start}"
                 state = effect("save", state, stem + "_s", [f"blk_y{i}", value[i]], [SLOT, BF16])
-    c("zero_r", 0)
-    lines += [
-        f"    cf.br ^blk_r_header(%{state}, %zero_r, %blk_ycol : {STATE}, i32, i32)",
-        f"  ^blk_r_header(%blk_rs: {STATE}, %blk_r: i32, %blk_yt: i32):",
-    ]
-    c("blk_r_count", rows)
-    lines += [
-        "    %blk_r_more = arith.cmpi ult, %blk_r, %blk_r_count : i32",
-        f"    cf.cond_br %blk_r_more, ^blk_pick0(%blk_rs : {STATE}), ^blk_n_next(%blk_rs : {STATE})",
-    ]
-    # Dispatch the dynamic row to its static result slot; one restoration body.
-    for j in range(rows - 1):
-        lines.append(f"  ^blk_pick{j}(%blk_pick{j}_s: {STATE}):")
-        c(f"blk_pick{j}_index", j)
+    if inline:
+        lines.append(f"    cf.br ^blk_n_next(%{state} : {STATE})")
+    else:
+        c("zero_r", 0)
         lines += [
-            f"    %blk_pick{j}_is = arith.cmpi eq, %blk_r, %blk_pick{j}_index : i32",
-            f"    cf.cond_br %blk_pick{j}_is, ^blk_take{j}(%blk_pick{j}_s : {STATE}), "
-            + (f"^blk_pick{j + 1}(%blk_pick{j}_s : {STATE})" if j + 1 < rows - 1
-               else f"^blk_take{rows - 1}(%blk_pick{j}_s : {STATE})"),
+            f"    cf.br ^blk_r_header(%{state}, %zero_r, %blk_ycol : {STATE}, i32, i32)",
+            f"  ^blk_r_header(%blk_rs: {STATE}, %blk_r: i32, %blk_yt: i32):",
         ]
-    for j in range(rows):
-        lines.append(f"  ^blk_take{j}(%blk_take{j}_s: {STATE}):")
-        effect("restore", f"blk_take{j}_s", f"blk_take{j}_r", [f"blk_y{j}"], [SLOT], (f"blk_take{j}_v", BF16))
-        lines.append(f"    cf.br ^blk_restore(%blk_take{j}_r, %blk_take{j}_v : {STATE}, {BF16})")
-    lines.append(f"  ^blk_restore(%ss: {STATE}, %result: {BF16}):")
-    lines.append("    %m = arith.addi %blk_mrow, %blk_r : i32")
-    c("out_bytes", tile_y)
-    lines.extend(restoration.tile(output_address="blk_yt", exponent_addresses=("restore_lbase", "restore_rbase")))
-    c("blk_r_one", 1)
-    c("blk_r_ystep", nc * tile_y)
-    lines += [
-        "    %blk_r_next = arith.addi %blk_r, %blk_r_one : i32",
-        "    %blk_yt_next = arith.addi %blk_yt, %blk_r_ystep : i32",
-        f"    cf.br ^blk_r_header(%stored, %blk_r_next, %blk_yt_next : {STATE}, i32, i32)",
-        f"  ^blk_n_next(%blk_nn: {STATE}):",
-    ]
+        c("blk_r_count", rows)
+        lines += [
+            "    %blk_r_more = arith.cmpi ult, %blk_r, %blk_r_count : i32",
+            f"    cf.cond_br %blk_r_more, ^blk_pick0(%blk_rs : {STATE}), ^blk_n_next(%blk_rs : {STATE})",
+        ]
+        # Dispatch the dynamic row to its static result slot; one restoration body.
+        for j in range(rows - 1):
+            lines.append(f"  ^blk_pick{j}(%blk_pick{j}_s: {STATE}):")
+            c(f"blk_pick{j}_index", j)
+            lines += [
+                f"    %blk_pick{j}_is = arith.cmpi eq, %blk_r, %blk_pick{j}_index : i32",
+                f"    cf.cond_br %blk_pick{j}_is, ^blk_take{j}(%blk_pick{j}_s : {STATE}), "
+                + (f"^blk_pick{j + 1}(%blk_pick{j}_s : {STATE})" if j + 1 < rows - 1
+                   else f"^blk_take{rows - 1}(%blk_pick{j}_s : {STATE})"),
+            ]
+        for j in range(rows):
+            lines.append(f"  ^blk_take{j}(%blk_take{j}_s: {STATE}):")
+            effect("restore", f"blk_take{j}_s", f"blk_take{j}_r", [f"blk_y{j}"], [SLOT], (f"blk_take{j}_v", BF16))
+            lines.append(f"    cf.br ^blk_restore(%blk_take{j}_r, %blk_take{j}_v : {STATE}, {BF16})")
+        lines.append(f"  ^blk_restore(%ss: {STATE}, %result: {BF16}):")
+        lines.append("    %m = arith.addi %blk_mrow, %blk_r : i32")
+        c("out_bytes", tile_y)
+        lines.extend(restoration.tile(output_address="blk_yt", exponent_addresses=("restore_lbase", "restore_rbase")))
+        c("blk_r_one", 1)
+        c("blk_r_ystep", nc * tile_y)
+        lines += [
+            "    %blk_r_next = arith.addi %blk_r, %blk_r_one : i32",
+            "    %blk_yt_next = arith.addi %blk_yt, %blk_r_ystep : i32",
+            f"    cf.br ^blk_r_header(%stored, %blk_r_next, %blk_yt_next : {STATE}, i32, i32)",
+        ]
+    lines.append(f"  ^blk_n_next(%blk_nn: {STATE}):")
     c("blk_n_one", 1)
     c("blk_n_wstep", kc * tile_w)
     c("blk_n_ystep", tile_y)

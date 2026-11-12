@@ -124,9 +124,16 @@ class BlockedReuseTest(unittest.TestCase):
         self.assertEqual(entry.count('kind = "col_sum"'), 2)
         self.assertEqual(entry.count('kind = "row_sum"'), 2)
         self.assertNotIn('"atlas.virtual_vpu_reduce"', loops)
-        self.assertEqual(loops.count('%restore_verdict'), 1)
-        self.assertEqual(loops.count('kind = "mul"'), 2)
-        self.assertIn('atlas.exponent_restoration_guard = "normal_pow2_v1"', loops)
+        # The launch-invariant guard is taken once at entry; admitted tiles are
+        # restored ((result*lhs)*rhs) and stored inline in the column body, so
+        # stores overlap later row pairs. Refusal zero-fills every tile.
+        self.assertEqual(entry.count('%restore_verdict)'), 1)
+        self.assertEqual(entry.count('atlas.exponent_restoration_guard = "normal_pow2_v1"'), 1)
+        self.assertNotIn('%restore_verdict', loops)
+        self.assertNotIn('^blk_r_header', virtual)
+        self.assertEqual(loops.count('kind = "mul"'), 2 * 3)
+        self.assertEqual(len(re.findall(r'%blk_o\d+_s = "atlas.virtual_dma_store_bf16"', loops)), 3)
+        self.assertIn('^blk_z_header', entry)
 
     def test_extended_frame_marker_is_dram_mode_only(self):
         plan = scalar_plan(64, 64, 64)
