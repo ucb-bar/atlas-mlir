@@ -171,6 +171,9 @@ def prepare_schedule(source, *, target_source=None, limits=None):
     """Choose the largest admitted M block; errors/timeouts never select K32."""
     plan = prepare_source(source)
     full = size_counted(plan, target_source=target_source, limits=limits)
+    if getattr(plan, 'permutations', None) is not None:
+        # Row slicing assumes logical operand storage; permuted storage stays on K32 tiles.
+        raise NoFittingRowBlock(source, full.record(), ['operand_storage_permutation'])
     if _counted(full):
         return None
     if plan.epilogue_precision is not None:

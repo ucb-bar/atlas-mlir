@@ -151,6 +151,10 @@ def size_counted(plan, *, target_source=None, limits=None):
                 native_publication=False)
     if end > DRAM_BASE+window:
         return Sizing(None,_json(dict(base,route='k32_tiles',reason='selected_dram_window')))
+    if getattr(plan, 'permutations', None) is not None:
+        # The counted device loop addresses operands in logical (batch, row, K)
+        # order; permuted code storage is honored only by the K32 tile packer.
+        return Sizing(None,_json(dict(base,route='k32_tiles',reason='operand_storage_permutation')))
     virtual = virtual_source(plan,execution_layout(plan))
     tools = Path(os.environ.get('ATLAS_OOT_BIN_DIR',target_source/'build/bin'))
     identity = _identity(plan,virtual,target_source,tools,limits)

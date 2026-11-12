@@ -164,3 +164,18 @@ class AtlasRulePropagationTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class PermutedRouteSelectionTest(unittest.TestCase):
+    def test_counted_and_row_block_routes_refuse_permuted_storage(self):
+        import json as _json
+        from atlas_mlir_native.quantized_loop_sizing import size_counted
+        from atlas_mlir_native.quantized_row_blocks import NoFittingRowBlock, prepare_schedule
+
+        source = contraction((1, 2, 3, 37), (1, 2, 37, 5), (1, 2, 3, 5), rhs_storage_permutation='0,1,3,2')
+        sizing = size_counted(native.prepare_source(source))
+        self.assertEqual(_json.loads(sizing.payload)['route'] if hasattr(sizing, 'payload') else sizing.record()['route'],
+                         'k32_tiles')
+        self.assertEqual(sizing.record()['reason'], 'operand_storage_permutation')
+        with self.assertRaises(NoFittingRowBlock):
+            prepare_schedule(source)
