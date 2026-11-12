@@ -283,7 +283,8 @@ def size_counted(plan, *, target_source=None, limits=None):
 
 
 def _evidence_names(reason, record):
-    if reason == 'selected_dram_window':
+    if reason in {'selected_dram_window', 'operand_storage_permutation'}:
+        # Both are decided from the source plan alone; no checked leaf exists.
         return ()
     names = ['source-virtual.mlir','resource.json']
     if reason in {'untimed_instruction_bound','physical_instruction_bound'}:
@@ -538,6 +539,8 @@ def selected_route(plan, compiled):
         reason = route['reason']
         if reason == 'selected_dram_window':
             admitted = end > DRAM_BASE+dram_slots()*TILE_BYTES
+        elif reason == 'operand_storage_permutation':
+            admitted = getattr(plan, 'permutations', None) is not None
         elif reason in {'untimed_instruction_bound','physical_instruction_bound'}:
             key = 'untimed_instruction_bound' if reason.startswith('untimed') else 'physical_instruction_bound'
             value = sizing.get(key)

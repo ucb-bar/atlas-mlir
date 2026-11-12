@@ -179,3 +179,20 @@ class PermutedRouteSelectionTest(unittest.TestCase):
         self.assertEqual(sizing.record()['reason'], 'operand_storage_permutation')
         with self.assertRaises(NoFittingRowBlock):
             prepare_schedule(source)
+
+
+@unittest.skipUnless(__import__('os').environ.get('MERLIN_NATIVE_SNAPSHOT'), 'select a native snapshot')
+class PermutedQuantizedLoopPublicationTest(unittest.TestCase):
+    def test_permuted_contraction_publishes_and_replays_the_k32_route(self):
+        from atlas_mlir_native import quantized_loop
+        from atlas_mlir_native.quantized_loop_sizing import selected_route
+        from merlin.semantic_compiler.codegen import CodegenOptions, codegen_options
+
+        source = contraction((1, 2, 3, 37), (1, 2, 37, 5), (1, 2, 3, 5), rhs_storage_permutation='0,1,3,2')
+        with codegen_options(CodegenOptions(io_memory_bytes=int(__import__('os').environ.get('MERLIN_NATIVE_IO_BYTES', '67108864')))), tempfile.TemporaryDirectory(dir=__import__('os').environ.get('TMPDIR')) as temp:
+            destination = Path(temp) / 'compiled'
+            from merlin.semantic_compiler.snapshot import open_native_snapshot
+            snapshot = open_native_snapshot(Path(__import__('os').environ['MERLIN_NATIVE_SNAPSHOT']))
+            quantized_loop.compile_source(snapshot, source, target_source=ATLAS, destination=destination, limits=__import__('merlin.semantic_compiler.search', fromlist=['SearchLimits']).SearchLimits())
+            route = selected_route(native.prepare_source(source), destination)
+            self.assertEqual(route, 'k32_tiles')
