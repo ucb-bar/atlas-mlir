@@ -192,3 +192,38 @@ def test_patch_conv_view_binds_separate_policy_and_normalizes(tmp_path):
     assert result.mlir_text.count('"atlas.quantize_act"') == 2
     assert result.mlir_text.count('"atlas.qlinear"') == 2
     assert '"func.call"' not in result.mlir_text
+
+
+def test_preapplied_sdpa_attention_normalizes_to_native_qk_pv(tmp_path):
+    import math
+
+    class Sdpa(nn.Module):
+        def forward(self, q, k, v):
+            return nn.functional.scaled_dot_product_attention(q, k, v)
+
+    torch.manual_seed(6)
+    inputs = (torch.randn(1, 2, 4, 8), torch.randn(1, 2, 6, 8), torch.randn(1, 2, 6, 8))
+    program = torch.export.export(Sdpa().eval(), inputs)
+    source_sha = snapshot_exported_program(program, stage="original")["sha256"]
+    node = next(node for node in program.graph.nodes if node.op == "call_function"
+                and node.target == torch.ops.aten.scaled_dot_product_attention.default)
+    codes = {"q": 121, "k": 121, "p": 120, "v": 121}
+    policy = [{"node_id": node.meta["_m2m_node_id"], "site": "vision0", "kind": "sdpa", "codes": codes,
+               "q_shape": [1, 2, 4, 8], "k_shape": [1, 2, 6, 8], "v_shape": [1, 2, 6, 8],
+               "output_shape": [1, 2, 4, 8], "scale": 1.0 / math.sqrt(8)}]
+    target = native_attention_view(program, source_export_sha256=source_sha, policy=policy)
+    manifest = build_manifest(
+        program, selected_scale_codes={}, source_weight_sha256={},
+        source_export_sha256=target["target_export_sha256"],
+        quantization_id="a" * 64, quantization_plan_sha256="b" * 64,
+        attention_sites={"vision0": codes}, attention_policy_sha256="c" * 64,
+        attention_source_export_sha256=source_sha,
+    )
+    result = convert(program, inputs, backend="fx_importer", capture_trace=True,
+                     normalize=normalize, normalization_manifest=manifest,
+                     weights_path=str(tmp_path / "weights.safetensors"))
+    assert result.ok, result.diagnostics
+    assert result.mlir_text.count('"atlas.quantize_act"') == 4
+    assert result.mlir_text.count('"atlas.qk_matmul"') == 1
+    assert result.mlir_text.count('"atlas.pv_matmul"') == 1
+    assert '"func.call"' not in result.mlir_text
