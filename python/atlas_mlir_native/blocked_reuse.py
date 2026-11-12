@@ -41,10 +41,13 @@ BF16_SLOT_WORDS = 512
 # Nine fixed restoration scratch tiles plus explicit room for compiler spills.
 RESTORATION_WORDS = 9 * BF16_SLOT_WORDS
 SPILL_HEADROOM_WORDS = 8 * FP8_SLOT_WORDS
-# The weight column panel lives in FP8 registers beside two activation
+# One weight column chunk lives in FP8 registers beside two activation
 # temporaries per row pair and lowering temporaries: 32 registers in total.
-MAX_K_TILES = 24
-# Bound unrolled code size (64 KiB IMEM) and the restoration dispatch chain.
+# Longer K is processed in source-order chunks of at most this many tiles.
+W_CHUNK_TILES = 24
+# Bound unrolled code size (64 KiB IMEM): tile products per column body, and
+# the restoration dispatch chain.
+MAX_BLOCK_PRODUCTS = 16 * 24
 MAX_BLOCK_ROWS = 16
 
 
@@ -64,20 +67,21 @@ def blocked_a_rows(plan):
     """Return the M-block height for VMEM activation reuse, or None.
 
     Eligible: one batch, a shared rank-2 weight, scalar exponents, no fused
-    epilogue, at least two M tiles and at most 24 K tiles. The block is the
-    largest divisor of the M tile count, at most 16, whose activation and
-    result slots fit beside restoration scratch and spill headroom: in the
-    default bank-2 frame, otherwise in the opt-in frame ending at 1 MiB.
+    epilogue and at least two M tiles. The block is the largest divisor of
+    the M tile count, at most 16 and at most 384 unrolled tile products per
+    output column, whose activation and result slots fit beside restoration
+    scratch and spill headroom: in the default bank-2 frame, otherwise in
+    the opt-in frame ending at 1 MiB.
     """
     mc, nc, kc = ((value + 31) // 32 for value in (plan.m, plan.n, plan.k))
-    if (prod(plan.batch_shape) != 1 or mc < 2 or not 1 <= kc <= MAX_K_TILES or
+    if (prod(plan.batch_shape) != 1 or mc < 2 or kc < 1 or
             plan.source.node(plan.operand_ids[1]).type.shape[:-2] or
             getattr(plan, "epilogue_precision", None) is not None or
             not all(geometry["mode"] == "scalar" for geometry in exponent_geometry(plan))):
         return None
     budget = _budget(EXTENDED_SPILL_FRAME_WORDS)
     for rows in range(min(mc, MAX_BLOCK_ROWS), 1, -1):
-        if mc % rows == 0 and block_words(rows, kc) <= budget:
+        if mc % rows == 0 and rows * kc <= MAX_BLOCK_PRODUCTS and block_words(rows, kc) <= budget:
             return rows
     return None
 
@@ -96,8 +100,8 @@ def generated_dma(counts, rows=None):
 def virtual_blocked(counts, addresses, output, *, rows, restoration, output_window_bytes):
     """Emit typed virtual operations for the blocked schedule."""
     mc, nc, kc = counts
-    if rows < 2 or mc % rows or not 1 <= kc <= MAX_K_TILES or rows > MAX_BLOCK_ROWS:
-        raise ValueError("blocked activation reuse needs a dividing block of 2..16 rows and at most 24 K tiles")
+    if rows < 2 or mc % rows or kc < 1 or rows > MAX_BLOCK_ROWS or rows * kc > MAX_BLOCK_PRODUCTS:
+        raise ValueError("blocked activation reuse needs a dividing block of 2..16 rows and at most 384 products per column")
     if block_words(rows, kc) > _budget(EXTENDED_SPILL_FRAME_WORDS):
         raise ValueError("blocked activation slots exceed the 1 MiB VMEM frame")
     if restoration is None or not restoration.hoisted_scalar_pages:
@@ -175,38 +179,49 @@ def virtual_blocked(counts, addresses, output, *, rows, restoration, output_wind
         f"    cf.cond_br %blk_n_more, ^blk_n_body(%blk_ns : {STATE}), ^blk_m_next(%blk_ns : {STATE})",
         f"  ^blk_n_body(%blk_nb: {STATE}):",
     ]
-    # One weight column panel per (block, column), in source K order.
+    # Weight column chunks per (block, column), in source K order. Partial
+    # BF16 sums cross a chunk boundary through the row's result slot, which
+    # is the same per-tile BF16 readout boundary as within a chunk.
     state, pointer = "blk_nb", "blk_wcol"
-    for k in range(kc):
-        if k:
-            c(f"blk_wp{k}_step", tile_w)
-            lines.append(f"    %blk_wp{k} = arith.addi %{pointer}, %blk_wp{k}_step : i32")
-            pointer = f"blk_wp{k}"
-        c(f"blk_w{k}_bytes", tile_w)
-        state = effect("dma_load_fp8", state, f"blk_w{k}_s", [pointer, f"blk_w{k}_bytes"], ["i32", "i32"],
-                       (f"blk_w{k}", FP8))
-    for first in range(0, rows, 2):
-        pair = list(range(first, min(first + 2, rows)))
-        value = {}
-        for k in range(kc):
-            weight = f"blk_wt{first}_{k}"
-            state = effect("mxu_load_weight", state, weight + "_s", [f"blk_w{k}"], [FP8], (weight, weight_t), unit)
+    for start in range(0, kc, W_CHUNK_TILES):
+        chunk = range(start, min(start + W_CHUNK_TILES, kc))
+        last_chunk = chunk.stop == kc
+        for k in chunk:
+            if k:
+                c(f"blk_wp{k}_step", tile_w)
+                lines.append(f"    %blk_wp{k} = arith.addi %{pointer}, %blk_wp{k}_step : i32")
+                pointer = f"blk_wp{k}"
+            c(f"blk_w{k}_bytes", tile_w)
+            state = effect("dma_load_fp8", state, f"blk_w{k}_s", [pointer, f"blk_w{k}_bytes"], ["i32", "i32"],
+                           (f"blk_w{k}", FP8))
+        for first in range(0, rows, 2):
+            pair = list(range(first, min(first + 2, rows)))
+            value = {}
+            if start:
+                for i in pair:
+                    carried = f"blk_carry{i}_{start}"
+                    state = effect("restore", state, carried + "_s", [f"blk_y{i}"], [SLOT], (carried, BF16))
+                    value[i] = carried
+            for k in chunk:
+                weight = f"blk_wt{first}_{k}"
+                state = effect("mxu_load_weight", state, weight + "_s", [f"blk_w{k}"], [FP8], (weight, weight_t), unit)
+                for i in pair:
+                    act = f"blk_x{i}_{k}"
+                    state = effect("restore", state, act + "_s", [f"blk_a{i}_{k}"], [SLOT], (act, FP8))
+                    acc = f"blk_acc{i}_{k}"
+                    if k == 0:
+                        state = effect("mxu_reset", state, acc + "_s", [act, weight], [FP8, weight_t], (acc, acc_t))
+                    else:
+                        seed = f"blk_seed{i}_{k}"
+                        state = effect("mxu_load_acc_bf16", state, seed + "_s", [value[i]], [BF16], (seed, acc_t), unit)
+                        state = effect("mxu_accumulate", state, acc + "_s", [act, weight, seed],
+                                       [FP8, weight_t, acc_t], (acc, acc_t))
+                    result = f"blk_r{i}_{k}"
+                    state = effect("mxu_readout_bf16", state, result + "_s", [acc], [acc_t], (result, BF16))
+                    value[i] = result
             for i in pair:
-                act = f"blk_x{i}_{k}"
-                state = effect("restore", state, act + "_s", [f"blk_a{i}_{k}"], [SLOT], (act, FP8))
-                acc = f"blk_acc{i}_{k}"
-                if k == 0:
-                    state = effect("mxu_reset", state, acc + "_s", [act, weight], [FP8, weight_t], (acc, acc_t))
-                else:
-                    seed = f"blk_seed{i}_{k}"
-                    state = effect("mxu_load_acc_bf16", state, seed + "_s", [value[i]], [BF16], (seed, acc_t), unit)
-                    state = effect("mxu_accumulate", state, acc + "_s", [act, weight, seed],
-                                   [FP8, weight_t, acc_t], (acc, acc_t))
-                result = f"blk_r{i}_{k}"
-                state = effect("mxu_readout_bf16", state, result + "_s", [acc], [acc_t], (result, BF16))
-                value[i] = result
-        for i in pair:
-            state = effect("save", state, f"blk_ys{i}_s", [f"blk_y{i}", value[i]], [SLOT, BF16])
+                stem = f"blk_ys{i}" if last_chunk else f"blk_yc{i}_{start}"
+                state = effect("save", state, stem + "_s", [f"blk_y{i}", value[i]], [SLOT, BF16])
     c("zero_r", 0)
     lines += [
         f"    cf.br ^blk_r_header(%{state}, %zero_r, %blk_ycol : {STATE}, i32, i32)",
