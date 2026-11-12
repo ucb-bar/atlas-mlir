@@ -214,8 +214,8 @@ void buildLowerStage(OpPassManager &pm, const AtlasCompileOptions &options) {
 
 // Each transfer's wait goes before what needs it done; the generated-schedule
 // check requires the waits.
-void insertDMAWaits(OpPassManager &pm) {
-  pm.addPass(createInsertAtlasDMAWaitsPass());
+void insertDMAWaits(OpPassManager &pm, bool serialize = false) {
+  pm.addPass(createInsertAtlasDMAWaitsPass(serialize));
   pm.addPass(createVerifyAtlasMachineStreamPass());
   pm.addPass(createVerifyAtlasGeneratedSchedulePass());
 }
@@ -228,8 +228,8 @@ void verifyTimedStream(OpPassManager &pm) {
 
 // The stream scheduler reorders each block and inserts the delays its order
 // needs.
-void buildTimeStage(OpPassManager &pm) {
-  insertDMAWaits(pm);
+void buildTimeStage(OpPassManager &pm, bool serialize) {
+  insertDMAWaits(pm, serialize);
   pm.addPass(createScheduleAtlasStreamPass());
   verifyTimedStream(pm);
 }
@@ -241,7 +241,7 @@ void mlir::atlas::buildAtlasCompilePipeline(OpPassManager &pm,
   buildScheduleStage(pm, options);
   buildSpillStage(pm, /*scheduled=*/true, options);
   buildLowerStage(pm, options);
-  buildTimeStage(pm);
+  buildTimeStage(pm, options.dmaSerialize);
 }
 
 void mlir::atlas::buildAtlasCompileUnscheduledPipeline(
@@ -253,7 +253,7 @@ void mlir::atlas::buildAtlasCompileUnscheduledPipeline(
   // Spilling admits MXU pressure, so it runs before strict verification.
   buildSpillStage(pm, /*scheduled=*/false, options);
   buildLowerStage(pm, options);
-  insertDMAWaits(pm);
+  insertDMAWaits(pm, options.dmaSerialize);
   pm.addPass(createInsertAtlasDelaysPass());
   pm.addPass(std::make_unique<FinalizeAtlasMandatoryCompilationPass>());
 }
@@ -287,5 +287,5 @@ void mlir::atlas::registerAtlasCompilePipelines() {
   PassPipelineRegistration<>(
       "atlas-compile-time",
       "atlas-compile stage 5: insert DMA waits, stream-schedule and verify timing",
-      buildTimeStage);
+      [](OpPassManager &pm) { buildTimeStage(pm, /*serialize=*/false); });
 }

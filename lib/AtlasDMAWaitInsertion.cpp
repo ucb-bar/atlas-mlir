@@ -163,9 +163,11 @@ bool meets(const AtlasVmemAccess &access, const Transfer &t) {
 }
 } // namespace
 
-LogicalResult mlir::atlas::insertAtlasDMAWaits(ModuleOp module) {
+LogicalResult mlir::atlas::insertAtlasDMAWaits(ModuleOp module, bool serialize) {
   if (!module->hasAttr(kAtlasDMAWaitsPending))
     return success();
+  if (serialize)
+    module->setAttr(kAtlasDMASerialized, UnitAttr::get(module.getContext()));
   auto transfers = readTransfers(module);
   if (failed(transfers))
     return failure();
@@ -232,7 +234,7 @@ LogicalResult mlir::atlas::insertAtlasDMAWaits(ModuleOp module) {
       complete(pc, [&](const Transfer &t) {
         // DMA.scala enqueues without checking slot ownership. Free channels
         // and staging windows do not imply that the next ring slot is free.
-        return t.ringSlot == nextSlot || t.channel == launch.channel ||
+        return serialize || t.ringSlot == nextSlot || t.channel == launch.channel ||
                t.staging.overlaps(launch.staging) ||
                ((t.store || launch.store) && t.dram.overlaps(launch.dram));
       });
@@ -303,6 +305,11 @@ namespace {
 struct InsertAtlasDMAWaitsPass
     : PassWrapper<InsertAtlasDMAWaitsPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(InsertAtlasDMAWaitsPass)
+  InsertAtlasDMAWaitsPass() = default;
+  InsertAtlasDMAWaitsPass(const InsertAtlasDMAWaitsPass &other) : PassWrapper(other) {}
+  explicit InsertAtlasDMAWaitsPass(bool value) { serialize = value; }
+  Option<bool> serialize{*this, "serialize", llvm::cl::init(false),
+                         llvm::cl::desc("Complete every pending DMA before each launch")};
 
   StringRef getArgument() const final { return "insert-atlas-dma-waits"; }
   StringRef getDescription() const final {
@@ -312,7 +319,7 @@ struct InsertAtlasDMAWaitsPass
   }
 
   void runOnOperation() override {
-    if (failed(insertAtlasDMAWaits(getOperation())))
+    if (failed(insertAtlasDMAWaits(getOperation(), serialize)))
       signalPassFailure();
   }
 };
@@ -322,6 +329,6 @@ void mlir::atlas::registerInsertAtlasDMAWaitsPass() {
   PassRegistration<InsertAtlasDMAWaitsPass>();
 }
 
-std::unique_ptr<Pass> mlir::atlas::createInsertAtlasDMAWaitsPass() {
-  return std::make_unique<InsertAtlasDMAWaitsPass>();
+std::unique_ptr<Pass> mlir::atlas::createInsertAtlasDMAWaitsPass(bool serialize) {
+  return std::make_unique<InsertAtlasDMAWaitsPass>(serialize);
 }

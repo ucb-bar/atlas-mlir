@@ -17,6 +17,12 @@ struct AtlasCompileOptions : PassPipelineOptions<AtlasCompileOptions> {
   Option<bool> guardedPack{
       *this, "guarded-pack", llvm::cl::desc("Convert proven-finite PACK through MXU"),
       llvm::cl::init(false)};
+  Option<bool> dmaSerialize{
+      *this, "dma-serialize", llvm::cl::init(false),
+      llvm::cl::desc("Keep at most one explicit DMA transfer in flight: complete "
+                     "every pending transfer before each launch (upstream "
+                     "conservative DMA programming rule); the stream verifier "
+                     "then rejects any overlapping launch")};
   Option<bool> profileKernelCycles{
       *this, "profile-kernel-cycles", llvm::cl::init(false),
       llvm::cl::desc("Publish an in-program 32-bit kernel cycle delta to DBG1; "

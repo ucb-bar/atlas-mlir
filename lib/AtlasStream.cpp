@@ -673,6 +673,9 @@ LogicalResult mlir::atlas::checkAtlasDMACFG(
   if (failed(assumed))
     return failure();
   const KnownWords &dram = *assumed;
+  // dma-serialize: at most one explicit transfer may be pending at a launch.
+  ModuleOp parent = s.ops.front()->getParentOfType<ModuleOp>();
+  bool serialized = parent && parent->hasAttr("atlas.dma_serialized");
 
   // This readonly invocation owns the cache: no footprint survives a stream
   // mutation or another check. A provider's name cannot establish purity;
@@ -774,6 +777,9 @@ LogicalResult mlir::atlas::checkAtlasDMACFG(
                    << s.ops[k]->getName()
                    << " may still be in flight; add atlas.dma_wait first, "
                       "which a delay cannot replace";
+      if (command && serialized && !state.pending.empty())
+        return s.ops[i]->emitOpError(
+            "launches a DMA while another may be in flight in a dma-serialized stream");
       if (command) {
         // DMA.scala writes commandQueue(enqueueIdx) without checking active
         // ownership. An unknown index may target any occupied slot.
