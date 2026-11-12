@@ -5,6 +5,7 @@ from __future__ import annotations
 # The selected target has 32 FP8 registers. Reserve eight for streamed weights
 # and lowering temporaries, keeping each bounded activation panel in the rest.
 RESIDENT_A_TILES = 32 - 8
+AUTO_MIN_OUTPUT_TILES = 8
 
 
 def schedule_record(plan):
@@ -12,6 +13,37 @@ def schedule_record(plan):
     return dict(operand_reuse="resident-a", resident_a_panel_tiles=RESIDENT_A_TILES,
                 resident_a_panels=panels, reduction_unroll_scope="complete_bounded_resident_panel",
                 partial_accumulator="raw_bf16_output_buffer_between_ordered_panels")
+
+
+def select_schedule(plan, requested):
+    """Select source-order A reuse from target register and output geometry.
+
+    The automatic case keeps one full K panel in 24 of the 32 FP8 registers;
+    eight remain for streamed weights and lowering. The conservative output
+    threshold limits the automatic route to wide N; all physical admission
+    remains with Atlas.
+    Explicit resident-a retains the already qualified multi-panel route.
+    """
+    if requested not in ("auto", "ordered", "resident-a"):
+        raise ValueError("unrecognized loop operand reuse policy")
+    nc, kc = plan.counts[1:]
+    selected = (requested == "resident-a" and nc > 1) or (
+        requested == "auto" and nc >= AUTO_MIN_OUTPUT_TILES and kc <= RESIDENT_A_TILES
+    )
+    record = {"operand_reuse_requested": requested}
+    if selected:
+        record.update(schedule_record(plan))
+    else:
+        record["operand_reuse"] = "ordered"
+        if requested == "resident-a":
+            record["operand_reuse_fallback"] = "one output-column tile provides no activation reuse"
+        elif requested == "auto":
+            record["operand_reuse_fallback"] = (
+                "activation K panel exceeds the selected FP8 register budget"
+                if kc > RESIDENT_A_TILES else
+                "automatic residency requires at least eight output-column tiles"
+            )
+    return record
 
 
 def virtual_resident_a(plan, addresses, output, epilogue=None, *, seed_address=None,

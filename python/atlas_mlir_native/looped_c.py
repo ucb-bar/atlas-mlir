@@ -158,18 +158,12 @@ def prepare_c_package(
                      "resident_a_panel_tiles", "resident_a_panels", "reduction_unroll_scope", "partial_accumulator"}
     if codegen and any(key in codegen for key in schedule_keys):
         requested, actual = codegen.get("operand_reuse_requested"), codegen.get("operand_reuse")
-        if requested not in ("ordered", "resident-a") or actual not in ("ordered", "resident-a"):
+        if requested not in ("auto", "ordered", "resident-a") or actual not in ("ordered", "resident-a"):
             raise ValueError("unrecognized loop operand reuse policy")
-        schedule = {"operand_reuse_requested": requested}
-        if requested == "resident-a" and device_tiling.counts[1] > 1:
-            from .resident_looped_tiling import schedule_record
+        from .resident_looped_tiling import select_schedule
 
-            schedule.update(schedule_record(device_tiling))
-            resident = True
-        else:
-            schedule["operand_reuse"] = "ordered"
-            if requested == "resident-a":
-                schedule["operand_reuse_fallback"] = "one output-column tile provides no activation reuse"
+        schedule = select_schedule(device_tiling, requested)
+        resident = schedule["operand_reuse"] == "resident-a"
         if {key: value for key, value in codegen.items() if key in schedule_keys} != schedule:
             raise ValueError("loop operand reuse metadata differs from its checked source lowering")
     if resident:
