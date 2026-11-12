@@ -173,6 +173,7 @@ def _virtual(
     exponent_pages=(),
     restoration=None,
     output_window_bytes=None,
+    resident_a=False,
 ) -> str:
     """Emit only typed operations; scheduling and physical placement stay downstream."""
     if type(batch_count) is not int or batch_count < 1 or type(shared_weight) is not bool:
@@ -184,6 +185,10 @@ def _virtual(
     if type(k_unroll) is not int or not 1 <= k_unroll <= 64:
         raise ValueError("K unroll factor must be an integer in [1,64]")
     mc, nc, kc = plan.counts
+    if resident_a and (unit != 1 or batch_count != 1 or not shared_weight or
+                       seed_address is not None or nc <= 1 or not 1 <= kc <= 24 or
+                       k_unroll != max(1, kc - 1)):
+        raise ValueError("resident A requires one shared-weight MXU1 K panel and a complete ordered K unroll")
     ab, wb, ob = plan.tile_bytes
     a, w = addresses
     state, fp8, bf16 = "!atlas.virtual_state", "!atlas.virtual_fp8", "!atlas.virtual_bf16"
@@ -210,12 +215,14 @@ def _virtual(
             + f") -> {returns}"
         )
 
-    def tile_operands(prefix, before, ap, wp):
+    def tile_operands(prefix, before, ap, wp, activation=None):
         c(prefix + "_bytes", ab)
-        effect("dma_load_fp8", before, prefix + "_a_s", [ap, prefix + "_bytes"], ["i32", "i32"], (prefix + "_a", fp8))
+        if activation is None:
+            effect("dma_load_fp8", before, prefix + "_a_s", [ap, prefix + "_bytes"], ["i32", "i32"], (prefix + "_a", fp8))
+            before = prefix + "_a_s"
         effect(
             "dma_load_fp8",
-            prefix + "_a_s",
+            before,
             prefix + "_w_s",
             [wp, prefix + "_bytes"],
             ["i32", "i32"],
@@ -223,9 +230,10 @@ def _virtual(
         )
         return prefix + "_w_s"
 
-    def tile_product(prefix, before, ap, wp, acc=None, *, loaded=False):
+    def tile_product(prefix, before, ap, wp, acc=None, *, loaded=False, activation=None):
         if not loaded:
-            before = tile_operands(prefix, before, ap, wp)
+            before = tile_operands(prefix, before, ap, wp, activation)
+        a_value = activation or prefix + "_a"
         weight, accum = f"!atlas.virtual_mxu_weight<{unit}>", f"!atlas.virtual_mxu_acc<{unit}>"
         effect(
             "mxu_load_weight",
@@ -241,7 +249,7 @@ def _virtual(
                 "mxu_reset",
                 prefix + "_weight_s",
                 prefix + "_dot_s",
-                [prefix + "_a", prefix + "_weight"],
+                [a_value, prefix + "_weight"],
                 [fp8, weight],
                 (prefix + "_acc", accum),
             )
@@ -259,7 +267,7 @@ def _virtual(
                 "mxu_accumulate",
                 prefix + "_seed_s",
                 prefix + "_dot_s",
-                [prefix + "_a", prefix + "_weight", prefix + "_seed"],
+                [a_value, prefix + "_weight", prefix + "_seed"],
                 [fp8, weight, accum],
                 (prefix + "_acc", accum),
             )
@@ -345,10 +353,22 @@ def _virtual(
         if seed_address is not None:
             c("seed_row", seed_address)
         lines += [f"    cf.br ^m_body(%batch_start : {state})", f"  ^m_body(%mb: {state}):"]
+    n_entry = "mb"
+    if resident_a:
+        # These values dominate every N tile for this M row. The target has
+        # 32 FP8 registers; 24 A tiles leave eight for streamed W and lowering.
+        for index in range(kc):
+            stem = f"resident_a{index}"
+            c(stem + "_offset", index * ab)
+            lines.append(f"    %{stem}_addr = arith.addi %{a_row}, %{stem}_offset : i32")
+            c(stem + "_bytes", ab)
+            effect("dma_load_fp8", n_entry, stem + "_s", [stem + "_addr", stem + "_bytes"],
+                   ["i32", "i32"], (stem, fp8))
+            n_entry = stem + "_s"
     c("zero_n", 0)
     if nc > 1:
         lines += [
-            f"    cf.br ^n_header(%mb, %zero_n, %{w_origin}, %{y_row}{seed_m_value}{values([page_origins[1]]) if col_types else ""} : {state}, i32, i32, i32{seed_type}{col_types})",
+            f"    cf.br ^n_header(%{n_entry}, %zero_n, %{w_origin}, %{y_row}{seed_m_value}{values([page_origins[1]]) if col_types else ""} : {state}, i32, i32, i32{seed_type}{col_types})",
             f"  ^n_header(%ns: {state}, %n: i32, %wrow: i32, %ytile: i32{seed_n_parameter}{parameters([page_name(1, "page")]) if col_types else ""}):",
         ]
         c("n_count", nc)
@@ -363,7 +383,8 @@ def _virtual(
             lines.append("    %seed_tile = arith.addi %seed_row, %zero_n : i32")
         lines += [f"    cf.br ^n_body(%mb : {state})", f"  ^n_body(%nb: {state}):"]
     if seed_address is None:
-        tile_product("first", "nb", a_row, w_row)
+        tile_product("first", "nb", a_row, w_row,
+                     activation="resident_a0" if resident_a else None)
     else:
         c("seed_bytes", ob)
         effect("dma_load_bf16", "nb", "seed_loaded", ["seed_tile", "seed_bytes"], ["i32", "i32"], ("seed_value", bf16))
@@ -407,20 +428,21 @@ def _virtual(
                         # one tile-sized increment. This keeps the constants
                         # in RV32's immediate range and shortens pointer lives.
                         increment = index != first
-                        c(step + "_a_offset", ab if increment else index * ab)
+                        if not resident_a:
+                            c(step + "_a_offset", ab if increment else index * ab)
                         c(step + "_w_offset", wb if increment else index * wb)
-                        lines.extend(
-                            (
-                                f"    %{step}_ap = arith.addi %{prior_left if increment else ap}, %{step}_a_offset : i32",
-                                f"    %{step}_wp = arith.addi %{prior_right if increment else wp}, %{step}_w_offset : i32",
-                            )
-                        )
-                        left, right = step + "_ap", step + "_wp"
-                    before = tile_operands(step, before, left, right)
+                        if not resident_a:
+                            lines.append(f"    %{step}_ap = arith.addi %{prior_left if increment else ap}, %{step}_a_offset : i32")
+                            left = step + "_ap"
+                        lines.append(f"    %{step}_wp = arith.addi %{prior_right if increment else wp}, %{step}_w_offset : i32")
+                        right = step + "_wp"
+                    activation = f"resident_a{index + 1}" if resident_a else None
+                    before = tile_operands(step, before, left, right, activation)
                     prior_left, prior_right = left, right
-                    steps.append(step)
-                for step in steps:
-                    tile_product(step, before, None, None, value, loaded=True)
+                    steps.append((step, activation))
+                for step, activation in steps:
+                    tile_product(step, before, None, None, value, loaded=True,
+                                 activation=activation)
                     before, value = step + "_result_s", step + "_result"
             return before, value
 
@@ -463,7 +485,8 @@ def _virtual(
             f"    cf.cond_br %k_more, ^k_body(%ks : {state}), ^store(%ks, %carried : {state}, {bf16})",
             f"  ^k_body(%kb: {state}):",
         ]
-        tile_product("step", "kb", "ap", "wp", "carried")
+        tile_product("step", "kb", "ap", "wp", "carried",
+                     activation="resident_a1" if resident_a else None)
         c("one_k", 1)
         lines += [
             "    %kn = arith.addi %k, %one_k : i32",

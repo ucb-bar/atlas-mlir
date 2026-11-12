@@ -166,6 +166,29 @@ class ExponentRestorationTest(unittest.TestCase):
             expanded['instructions'][index]={**word,'word_index':index}
         self.assertFalse(instruction_bound(source,machine,expanded)['admitted'])
 
+    def test_mxu1_scalar_exponent_resident_a_preserves_every_ordered_k_tile(self):
+        from atlas_mlir_native.quantized_loop import virtual_source
+        for k in (64, 768):
+            with self.subTest(k=k):
+                source = source_request(m=64, n=64, k=k, batch=())
+                source = replace(source, nodes=tuple(
+                    replace(node, type=TensorType((), 'i32', 'raw-bit-pattern'))
+                    if node.id == 'sw' else node for node in source.nodes
+                ))
+                plan = prepare_source(source)
+                virtual = virtual_source(plan, execution_layout(plan))
+                k_tiles = k // 32
+                loads = re.findall(r'%resident_a(\d+) = "atlas.virtual_dma_load_fp8"', virtual)
+                uses = re.findall(
+                    r'"atlas.virtual_mxu_(?:reset|accumulate)"\([^\n]*?%resident_a(\d+),', virtual
+                )
+                self.assertEqual([int(index) for index in loads], list(range(k_tiles)))
+                self.assertEqual([int(index) for index in uses], list(range(k_tiles)))
+                self.assertEqual(virtual.count('"atlas.virtual_dma_load_fp8"'), 2 * k_tiles)
+                full = subprocess.run([str(BIN/'atlas-opt'), '--atlas-compile', '-'],
+                                      input=virtual, capture_output=True, text=True, timeout=30)
+                self.assertEqual(full.returncode, 0, full.stderr)
+
     @unittest.skipUnless(os.environ.get('ATLAS_RUN_NPU_MODEL')=='1','select pinned npu_model explicitly')
     def test_zero_fallback_budget_refuses_old_admitted_exponents_and_status_is_sticky(self):
         from atlas_mlir_native.quantized_loop import virtual_source
