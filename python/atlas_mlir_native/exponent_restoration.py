@@ -461,10 +461,11 @@ class Restoration:
         self.plan, self.layout = plan, layout
         self.vector, self.logical_rows = vector, logical_rows
         self.scalar_fallback = scalar_fallback
-        # A scalar page is one immutable input window for the whole launch.
-        # The existing restore slots stay live until the final output tile.
-        self.hoisted_scalar_pages = (prod(plan.batch_shape) == 1 and
-                                     all(geometry['mode'] == 'scalar' for geometry in exponent_geometry(plan)))
+        # A scalar page is one immutable input window for the whole launch,
+        # including batched launches: scalar exponents have no batch stride
+        # (pages() gives them a zero tile and batch stride). The existing
+        # restore slots stay live until the final output tile.
+        self.hoisted_scalar_pages = all(geometry['mode'] == 'scalar' for geometry in exponent_geometry(plan))
         self.start_state = 'restore_start'
         # Opt-in: scalar exponents make the broadcast factors and the domain
         # verdict launch-invariant; compute them once at entry.
