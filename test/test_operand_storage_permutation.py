@@ -196,3 +196,56 @@ class PermutedQuantizedLoopPublicationTest(unittest.TestCase):
             quantized_loop.compile_source(snapshot, source, target_source=ATLAS, destination=destination, limits=__import__('merlin.semantic_compiler.search', fromlist=['SearchLimits']).SearchLimits())
             route = selected_route(native.prepare_source(source), destination)
             self.assertEqual(route, 'k32_tiles')
+
+
+class PartialAbsorptionTest(unittest.TestCase):
+    """Head-split permutations stay materialized on codes; only a final-axes swap is absorbed."""
+
+    def _graph(self, columns, stored, kind):
+        quant = tuple(sorted(dict(semantic_kind='static_activation_quantizer', mode='static', reduce='tensor',
+                                  rows=1, rule='ref', static_exp=-7, tag='', code_dtype='uint8',
+                                  exponent_dtype='int32', weight_format='atlas_e4m3',
+                                  dequantization='e4m3(code)*2^exponent').items()))
+        rank = 4
+        read = IndexMap(rank, tuple(tuple(int(j == c) for j in range(rank)) for c in columns), (0,) * rank)
+        logical = [0] * rank
+        for i, c in enumerate(columns):
+            logical[c] = stored[i]
+        f32 = lambda shape: TensorType(tuple(shape), 'f32', 'raw-bit-pattern')  # noqa: E731
+        nodes = (
+            SemanticNode('v', 'input', (), f32(stored), effect='input'),
+            SemanticNode('p', 'input', (), TensorType((1, 2, 3, logical[3]), 'i8', 'raw-bit-pattern'), effect='input'),
+            SemanticNode('sp', 'input', (), TensorType((), 'i32', 'signed-i32'), effect='input'),
+            SemanticNode('t', 'transpose', ('v',), f32(logical), index_maps=(read, pointwise_identity_maps(4, 1)[-1])),
+            SemanticNode('b', 'f32_to_bf16', ('t',), TensorType(tuple(logical), 'bf16', 'raw-bit-pattern'),
+                         (('numeric_semantics', 'f32-to-bf16-rne-v1'),), index_maps=pointwise_identity_maps(4, 1)),
+            SemanticNode('codes', 'atlas.quantize_act.codes', ('b',), TensorType(tuple(logical), 'i8', 'raw-bit-pattern'), quant),
+            SemanticNode('exp', 'atlas.quantize_act.exponent', ('b',), TensorType((), 'i32', 'signed-i32'), quant),
+            SemanticNode('y', kind, ('p', 'sp', 'codes', 'exp'), f32((1, 2, 3, logical[2])), tuple(sorted(ATTRS.items()))),
+        )
+        return KernelRequest(nodes, ('y',), ('external',), (('v', 'external'), ('p', 'external'), ('sp', 'external')),
+                             TARGET_IDENTITY, 'diagnostic')
+
+    def test_head_split_is_materialized_on_codes_and_swap_absorbed(self):
+        # K: stored [1,5(seq),2(head),4] -> logical [1,2,5,4]; innermost kept -> residual only.
+        k = self._graph((0, 2, 1, 3), (1, 5, 2, 4), 'atlas.qk_matmul')
+        rewritten, _ = propagate_layouts(k, AtlasLayoutRules())
+        y = rewritten.node('y')
+        self.assertNotIn('rhs_storage_permutation', dict(y.attrs))
+        residual = rewritten.node(y.inputs[2])
+        self.assertEqual((residual.op, residual.type.dtype, residual.type.shape), ('transpose', 'i8', (1, 2, 5, 4)))
+        self.assertEqual(rewritten.node(residual.inputs[0]).op, 'atlas.quantize_act.codes')
+        # V: stored [1,5(seq),2(head),4] -> logical V^T [1,2,4,5]; head split materialized, swap absorbed.
+        v = self._graph((0, 3, 1, 2), (1, 5, 2, 4), 'atlas.pv_matmul')
+        rewritten, _ = propagate_layouts(v, AtlasLayoutRules())
+        y = rewritten.node('y')
+        self.assertEqual(dict(y.attrs)['rhs_storage_permutation'], '0,1,3,2')
+        residual = rewritten.node(y.inputs[2])
+        self.assertEqual((residual.op, residual.type.dtype, residual.type.shape), ('transpose', 'i8', (1, 2, 5, 4)))
+        plan = native.prepare_source(KernelRequest(
+            (rewritten.node('p'), rewritten.node('sp'),
+             replace(residual, op='input', inputs=(), index_maps=(), effect='input'),
+             replace(rewritten.node(y.inputs[3]), op='input', inputs=(), attrs=(), effect='input'), y),
+            ('y',), ('external',), tuple((key, 'external') for key in ('p', 'sp', residual.id, y.inputs[3])),
+            TARGET_IDENTITY, 'diagnostic'))
+        self.assertEqual((plan.m, plan.n, plan.k), (3, 4, 5))

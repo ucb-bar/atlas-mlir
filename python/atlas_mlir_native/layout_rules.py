@@ -42,6 +42,23 @@ class AtlasLayoutRules:
         except ValueError:
             return None
         columns = tuple(row.index(1) for row in read.coefficients)
+        if previous == tuple(range(rank)) and rank >= 2:
+            # Prefer DMA-friendly residual layouts: keep the stored innermost
+            # dimension innermost and absorb at most the final two-axis swap.
+            # The counted MXU1 routes then keep an identity-ordered operand.
+            from dataclasses import replace as _replace
+            from merlin.semantic_compiler.model import IndexMap
+
+            inputs = list(node.inputs)
+            inputs[index] = operand.id
+            if columns[-1] == rank - 1:
+                return _replace(node, inputs=tuple(inputs)), read
+            if columns[-1] == rank - 2:
+                swap = tuple(range(rank - 2)) + (rank - 1, rank - 2)
+                residual = IndexMap(read.loop_rank, tuple(
+                    tuple(row[swap[j]] for j in range(rank)) for row in read.coefficients), read.offsets)
+                attrs[key] = ",".join(str(value) for value in swap)
+                return _replace(node, inputs=tuple(inputs), attrs=tuple(sorted(attrs.items()))), residual
         composed = tuple(previous[column] for column in columns)
         attrs[key] = ",".join(str(value) for value in composed)
         if composed == tuple(range(rank)):
