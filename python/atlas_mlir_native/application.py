@@ -285,6 +285,15 @@ class AtlasApplicationAdapter:
         return AtlasLayoutRules()
 
     @property
+    def representation_rules(self):
+        """BF16-exact producers Merlin may narrow instead of re-converting."""
+        if not self.already_quantized:
+            return None
+        from .layout_rules import AtlasRepresentationRules
+
+        return AtlasRepresentationRules()
+
+    @property
     def source_operation_translators(self):
         from .source_translation import (
             translate_prequantized_contraction, translate_activation_quantizer,

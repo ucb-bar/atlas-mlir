@@ -51,3 +51,28 @@ class AtlasLayoutRules:
         from dataclasses import replace
 
         return replace(node, inputs=tuple(inputs), attrs=tuple(sorted(attrs.items())))
+
+
+class AtlasRepresentationRules:
+    """BF16-exact producers that can emit BF16 directly.
+
+    The already-quantized contraction restores every MXU1 readout to a BF16
+    word; its F32 output is that word widened, so without a fused bias (bias
+    order after output cast) it is BF16-exact and may emit ``bfloat16``.
+    """
+
+    identity = "atlas.representation_rules.v1"
+
+    def bf16_exact(self, node):
+        attrs = dict(node.attrs)
+        return (attrs.get("semantic_kind") == _CONTRACTION and attrs.get("output_dtype") == "float32"
+                and len(node.inputs) == 4 and node.type.dtype == "f32")
+
+    def narrow(self, node):
+        if not self.bf16_exact(node):
+            return None
+        from dataclasses import replace
+
+        attrs = dict(node.attrs)
+        attrs["output_dtype"] = "bfloat16"
+        return replace(node, attrs=tuple(sorted(attrs.items())), type=replace(node.type, dtype="bf16"))
