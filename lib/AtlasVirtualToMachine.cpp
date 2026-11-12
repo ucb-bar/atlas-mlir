@@ -243,6 +243,8 @@ public:
       (*emitted)->setAttr("atlas.output_dram_base", builder.getI64IntegerAttr(abi.outputBase));
       if (auto bytes = function->getAttr("atlas.output_dram_bytes"))
         (*emitted)->setAttr("atlas.output_dram_bytes", bytes);
+      if (usesAtlasExtendedSpillFrame(function))
+        (*emitted)->setAttr(kAtlasExtendedSpillFrame, builder.getUnitAttr());
     } else {
       (*emitted)->setAttr("atlas.resident_vmem", builder.getUnitAttr());
       if (usesAtlasFullResidentVMEM(function))

@@ -2,6 +2,7 @@
 #include "Atlas/AtlasAddressAnalysis.h"
 #include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasSpilling.h"
+#include "Atlas/AtlasVirtualAllocation.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -392,6 +393,10 @@ LogicalResult verifyVirtualBlock(Block &block, bool entry, bool cfg,
 
 LogicalResult verifyVirtualFunction(func::FuncOp function,
                                   bool allowMXUPressure, bool allowMXUCFG) {
+  if (function->hasAttr(kAtlasExtendedSpillFrame) &&
+      (!isa<UnitAttr>(function->getAttr(kAtlasExtendedSpillFrame)) ||
+       function->hasAttr("atlas.resident_vmem")))
+    return function.emitOpError("extended spill frame is a unit marker for DRAM-mode functions");
   if (function->hasAttr("atlas.resident_full_vmem") &&
       (!isa<UnitAttr>(function->getAttr("atlas.resident_full_vmem")) ||
        !function->hasAttr("atlas.resident_vmem")))

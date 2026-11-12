@@ -99,8 +99,15 @@ bool mlir::atlas::usesAtlasFullResidentVMEM(func::FuncOp function) {
          function->hasAttr("atlas.resident_full_vmem");
 }
 
-FixedResourcePlacement mlir::atlas::atlasResourcesFor(bool fullResident) {
+bool mlir::atlas::usesAtlasExtendedSpillFrame(func::FuncOp function) {
+  return function && !function->hasAttr("atlas.resident_vmem") &&
+         isa_and_nonnull<UnitAttr>(function->getAttr(kAtlasExtendedSpillFrame));
+}
+
+FixedResourcePlacement mlir::atlas::atlasResourcesFor(bool fullResident, bool extendedFrame) {
   auto resources = selectedResources();
+  if (extendedFrame && !fullResident)
+    resources.spillWindowWords = kAtlasFullResidentVmemWords - resources.spillWord;
   if (fullResident) {
     // Reserve the first 4 KiB for the two PACK buffers and the last 28 KiB
     // for compiler-owned spills. The caller must pin external slots strictly
@@ -114,7 +121,8 @@ FixedResourcePlacement mlir::atlas::atlasResourcesFor(bool fullResident) {
 }
 
 FixedResourcePlacement mlir::atlas::atlasResourcesFor(func::FuncOp function) {
-  return atlasResourcesFor(usesAtlasFullResidentVMEM(function));
+  return atlasResourcesFor(usesAtlasFullResidentVMEM(function),
+                           usesAtlasExtendedSpillFrame(function));
 }
 
 bool mlir::atlas::atlasResidentSlotSpan(func::FuncOp function, uint32_t word,

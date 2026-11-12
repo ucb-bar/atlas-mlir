@@ -427,9 +427,12 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
   auto retained = contract ? contract.getAs<ArrayAttr>("packs") : ArrayAttr{};
   bool fullResident = module->hasAttr("atlas.resident_full_vmem");
   if (fullResident && !module->hasAttr("atlas.resident_vmem")) return bad();
+  bool extendedFrame = module->hasAttr(kAtlasExtendedSpillFrame);
+  if (extendedFrame && (module->hasAttr("atlas.resident_vmem") ||
+                        !isa<UnitAttr>(module->getAttr(kAtlasExtendedSpillFrame)))) return bad();
   auto derived = derive(module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract),
                         module->getAttrOfType<ArrayAttr>(kAtlasTileContract),
-                        atlasResourcesFor(fullResident), fullResident);
+                        atlasResourcesFor(fullResident, extendedFrame), fullResident);
   if (!contract || !retained || failed(derived) || retained.size() != derived->packs.size()) return bad();
   if (!derived->externalInputs.empty() && !module->hasAttr("atlas.resident_vmem")) return bad();
   for (auto [record, pack] : llvm::zip(retained, derived->packs)) {

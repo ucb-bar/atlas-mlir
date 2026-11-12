@@ -98,7 +98,13 @@ struct FixedResourcePlacement {
 // Opt-in resident-only address contract. Ordinary virtual/DMA programs and
 // existing resident programs retain the selected bank-2 temporary frame.
 bool usesAtlasFullResidentVMEM(func::FuncOp function);
-FixedResourcePlacement atlasResourcesFor(bool fullResident);
+// Opt-in DRAM-mode frame: an `atlas.dram_extended_spill_frame` unit marker on
+// a function without resident VMEM boundaries extends the bank-2 temporary
+// frame through bank 3, ending at the conservative 1 MiB bringup capacity.
+// Boundary windows, PACK scratch and DMA staging keep their selected places.
+constexpr char kAtlasExtendedSpillFrame[] = "atlas.dram_extended_spill_frame";
+bool usesAtlasExtendedSpillFrame(func::FuncOp function);
+FixedResourcePlacement atlasResourcesFor(bool fullResident, bool extendedFrame = false);
 FixedResourcePlacement atlasResourcesFor(func::FuncOp function);
 bool atlasResidentSlotSpan(func::FuncOp function, uint32_t word,
                            uint32_t words, bool external);
