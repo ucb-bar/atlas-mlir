@@ -21,6 +21,7 @@ checked by the existing slot allocator, spill verifier and timing pipeline.
 from __future__ import annotations
 
 from math import prod
+import os
 
 from .exponent_restoration import exponent_geometry
 
@@ -46,9 +47,21 @@ SPILL_HEADROOM_WORDS = 8 * FP8_SLOT_WORDS
 # Longer K is processed in source-order chunks of at most this many tiles.
 W_CHUNK_TILES = 24
 # Bound unrolled code size (64 KiB IMEM): tile products per column body, and
-# the restoration dispatch chain.
-MAX_BLOCK_PRODUCTS = 16 * 24
+# the restoration dispatch chain. The default keeps every registered-pipeline
+# atlas-opt invocation of the native route within its 30 s tool budget
+# (measured: 192 products 22.5 s for the complete pipeline, 384 products
+# 98 s). ATLAS_QLOOP_BLOCK_PRODUCTS may raise it to the IMEM-safe 384 for
+# standalone registered-pipeline builds that have no per-tool timeout.
+DEFAULT_BLOCK_PRODUCTS = 8 * 24
+IMEM_BLOCK_PRODUCTS = 16 * 24
 MAX_BLOCK_ROWS = 16
+
+
+def max_block_products():
+    value = int(os.environ.get('ATLAS_QLOOP_BLOCK_PRODUCTS', DEFAULT_BLOCK_PRODUCTS))
+    if not 2 <= value <= IMEM_BLOCK_PRODUCTS:
+        raise ValueError('ATLAS_QLOOP_BLOCK_PRODUCTS must be in [2, 384]')
+    return value
 
 
 def block_words(rows, kc):
@@ -68,8 +81,8 @@ def blocked_a_rows(plan):
 
     Eligible: one batch, a shared rank-2 weight, scalar exponents, no fused
     epilogue and at least two M tiles. The block is the largest divisor of
-    the M tile count, at most 16 and at most 384 unrolled tile products per
-    output column, whose activation and result slots fit beside restoration
+    the M tile count, at most 16 and at most max_block_products() unrolled
+    tile products per output column (default 192), whose activation and result slots fit beside restoration
     scratch and spill headroom: in the default bank-2 frame, otherwise in
     the opt-in frame ending at 1 MiB.
     """
@@ -81,7 +94,7 @@ def blocked_a_rows(plan):
         return None
     budget = _budget(EXTENDED_SPILL_FRAME_WORDS)
     for rows in range(min(mc, MAX_BLOCK_ROWS), 1, -1):
-        if mc % rows == 0 and rows * kc <= MAX_BLOCK_PRODUCTS and block_words(rows, kc) <= budget:
+        if mc % rows == 0 and rows * kc <= max_block_products() and block_words(rows, kc) <= budget:
             return rows
     return None
 
@@ -100,7 +113,7 @@ def generated_dma(counts, rows=None):
 def virtual_blocked(counts, addresses, output, *, rows, restoration, output_window_bytes):
     """Emit typed virtual operations for the blocked schedule."""
     mc, nc, kc = counts
-    if rows < 2 or mc % rows or kc < 1 or rows > MAX_BLOCK_ROWS or rows * kc > MAX_BLOCK_PRODUCTS:
+    if rows < 2 or mc % rows or kc < 1 or rows > MAX_BLOCK_ROWS or rows * kc > IMEM_BLOCK_PRODUCTS:
         raise ValueError("blocked activation reuse needs a dividing block of 2..16 rows and at most 384 products per column")
     if block_words(rows, kc) > _budget(EXTENDED_SPILL_FRAME_WORDS):
         raise ValueError("blocked activation slots exceed the 1 MiB VMEM frame")
