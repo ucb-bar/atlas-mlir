@@ -72,10 +72,11 @@ def render_source_interface(precision, name: str, raw_workspace: int, *, finite_
     select_keep = isinstance(precision.source_region, SelectKeepMaskedRowSoftmaxSource)
     guarded = isinstance(precision.source_region, GuardedMaskedRowSoftmaxSource)
     boolean_mask = guarded or select_keep
-    input_type = "void" if boolean_mask else "float"
+    constant_keep = select_keep and precision.source_region.constant_keep is not None
+    input_type = "void" if boolean_mask and not constant_keep else "float"
     encoded, floats, scratch = count * 2, count * 4, count * (6 if masked else 4)
     output_offset = encoded * (2 if masked else 1)
-    arity = 2 if masked else 1
+    arity = 2 if masked and not constant_keep else 1
     mask_checks = ""
     if finite_sentinel_bits is not None and (not masked or boolean_mask):
         raise ValueError("finite sentinel is only admitted for an additive masked softmax")
@@ -91,8 +92,9 @@ def render_source_interface(precision, name: str, raw_workspace: int, *, finite_
         else:
             helpers = render_masked_softmax_inputs(region, region.mask_shape, input_spec(score_domain), b"\x00\xc2",
                                                    name + "_masked", finite_sentinel_bits=finite_sentinel_bits)
-        conversion_call = f"{name}_masked_prepare(inputs[0],inputs[1],ctx->workspace,ctx->workspace+{encoded}u)"
-        mask_checks = f"""
+        keep_source = f"{name}_masked_keep_constant" if constant_keep else "inputs[1]"
+        conversion_call = f"{name}_masked_prepare(inputs[0],{keep_source},ctx->workspace,ctx->workspace+{encoded}u)"
+        mask_checks = "" if constant_keep else f"""
   if (!{name}_valid(inputs[1],{mask_bytes}u) ||
       {name}_overlap(inputs[1],{mask_bytes}u,out,{floats}u) ||
       {name}_overlap(inputs[1],{mask_bytes}u,ctx->workspace,{scratch}u) ||
@@ -174,7 +176,7 @@ int {name}_source_dispatch(void *, const void *const *inputs, void *const *outpu
 int {name}_source_dispatch(void *ctx, const void *const *inputs, void *const *outputs) {{
   if (!inputs || !outputs) return {upper}_INVALID;
   const {input_type} *source[{arity}]={{0}}; source[0]=inputs[0];
-  {"source[1]=inputs[1];" if masked else ""}
+  {"source[1]=inputs[1];" if arity == 2 else ""}
   return (int){name}_source_run(ctx,source,outputs[0],0);
 }}
 """
@@ -192,7 +194,8 @@ int {name}_source_dispatch(void *ctx, const void *const *inputs, void *const *ou
         "workspace_bytes": scratch,
         "input_dtype": "mixed" if boolean_mask else "f32",
         **({"input_dtypes": ["f32", "i1"], "mask_semantics": "true-excludes-score"} if guarded else {}),
-        **({"input_dtypes": ["f32", "i1"], "mask_semantics": "true-keeps-score",
+        **({"input_dtypes": ["f32"] if constant_keep else ["f32", "i1"], "mask_semantics": "true-keeps-score",
+            "keep_mask": "compile-time-constant-nonempty-rows-proven" if constant_keep else "runtime-input",
             "excluded_score_sentinel_f32_bits": f"0x{precision.source_region.sentinel_bits:08x}",
             "rows": "nonempty"} if select_keep else {}),
         "output_dtype": "f32",

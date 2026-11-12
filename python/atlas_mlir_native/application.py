@@ -2022,9 +2022,10 @@ class AtlasApplicationAdapter:
                 finite_sentinel_bits=self.already_quantized_mask_sentinel if kind == "masked_softmax" else None,
                 score_domain=self.already_quantized_score_domain,
             )
+            constant_keep = getattr(precision.source_region, "constant_keep", None) is not None
             inputs = (
                 (precision.source_region.scores, precision.source_region.mask)
-                if kind
+                if not constant_keep and kind
                 in {
                     "masked_softmax",
                     "guarded_softmax",
