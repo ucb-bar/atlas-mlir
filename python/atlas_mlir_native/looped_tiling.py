@@ -609,13 +609,8 @@ def _virtual_schedule(plan, addresses, output, epilogue=None, *, seed_address=No
     policy = _operand_reuse_policy()
     record = {"operand_reuse_requested": policy}
     if policy == "resident-a" and plan.counts[1] > 1:
-        from .binding import _native_pipeline
         from .resident_looped_tiling import schedule_record, virtual_resident_a
 
-        if _native_pipeline() != "mandatory":
-            raise NativeCompilationError(
-                "unsupported_semantics", "resident-a is qualified with ATLAS_NATIVE_PIPELINE=mandatory only"
-            )
         record.update(schedule_record(plan))
         virtual = virtual_resident_a(plan, addresses, output, epilogue, seed_address=seed_address)
     else:
