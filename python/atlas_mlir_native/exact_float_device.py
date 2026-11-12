@@ -67,7 +67,7 @@ class FloatPlan:
                     output_bytes=self.output_bytes+32,result_buffer_bytes=self.output_bytes,status_address=self.status_address,workspace_bytes=self.workspace_bytes,
                     logical_output_bytes=self.count*self.output_width,runtime_arithmetic="none",launches_per_invocation=1,
                     boundary_transport_layout="contiguous-full-tile-DMA-with-private-zero-padding",
-                    arithmetic_routes=["qualified-residual-vector", "pair-row-sum-vector", "exceptional-scalar"] if self.op in ("bf16_add","bf16_sub") else ["scalar-bit-arithmetic"],
+                    arithmetic_routes=["qualified-residual-vector", "pair-row-sum-vector", "exceptional-scalar"] if self.op in ("bf16_add","bf16_sub") else [conversion_route(self)],
                     verification="common-virtual-scheduling-allocation-and-all-generated-contracts",
                     vector_admission={"qualified":"signed-zero or abs-code2f80..4f80",
                                       "pair":"normal-or-signed-zero inputs except both-negative-zero; private result must be normal or provably exact zero"} if self.op in ("bf16_add","bf16_sub") else None)
@@ -95,7 +95,22 @@ def prepare_plan(source):
     plan=FloatPlan(source,n,operands,prod(n.type.shape),width,ow)
     return plan
 
+def conversion_route(p):
+    """f32_to_bf16 uses the single-pass paired route unless pinned for comparison."""
+    import os
+    forced=os.environ.get("ATLAS_EXACT_F32_BF16_ROUTE","fused")
+    routes={"paired":"two-pass-scalar-pairs","fused":"fused-scan-scalar-pairs","two-pass":"scalar-bit-arithmetic"}
+    if forced not in routes: raise ValueError("ATLAS_EXACT_F32_BF16_ROUTE must be paired, fused or two-pass")
+    return routes[forced] if p.op=="f32_to_bf16" else "scalar-bit-arithmetic"
+
 def virtual_program(p):
+    route=conversion_route(p)
+    if route=="fused-scan-scalar-pairs":
+        from .f32_bf16_fused import virtual_program as fused
+        return fused(p)
+    if route=="two-pass-scalar-pairs":
+        from .f32_bf16_fused import virtual_program_two_pass
+        return virtual_program_two_pass(p)
     from .float_virtual import virtual_program
     return virtual_program(p)
 
