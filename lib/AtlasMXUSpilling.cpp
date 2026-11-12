@@ -249,7 +249,7 @@ private:
     if (acc || !resource.saved)
       resource.saved = append(state, createAtlasSpillStore(
           builder, before->getLoc(), state, tile,
-          VirtualAllocationPlan().fixed().spillWord));
+          atlasResourcesFor(before->getParentOfType<func::FuncOp>()).spillWord));
     resource.resident = {};
     llvm::erase(live, victim);
     ++spills;
@@ -277,7 +277,7 @@ struct SpillAtlasMXUStatePass
     for (auto function : module.getOps<func::FuncOp>())
       if (failed(spillAtlasMXUState(function, maxSpills, spills)) ||
           failed(placeAtlasSpillSlots(function,
-              VirtualAllocationPlan().fixed().spillWindowWords)))
+              atlasResourcesFor(function).spillWindowWords)))
         return signalPassFailure();
     if (failed(verifyAtlasVirtualModule(module)))
       return signalPassFailure();

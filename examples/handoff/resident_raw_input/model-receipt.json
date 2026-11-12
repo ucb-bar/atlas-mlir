@@ -1,0 +1,36 @@
+{
+  "schema": "atlas.resident_raw_input_model.v1",
+  "execution_tier": "registered_atlas_compile_and_pinned_npu_model",
+  "board_runs": 0,
+  "source_sha256": "b30635e1d48ac26c1f75b2918ca7bb3b8335d756e99640efade7b1cabdcc43f5",
+  "atlas_opt_sha256": "68030703d2debbfad084620ed7fda6fd19091587e094195730750dade5e40547",
+  "atlas_emit_sha256": "08dd31fafed972229a93640d7333d488a7425c1aab4bb5d23846653d74956f2f",
+  "program_sha256": "8d8d76fcfb835a40630e2a7624e22c11305ce835a754541bedc8b26bf6f9cdb0",
+  "program_bytes": 56,
+  "model_revision": "74982e7c68bd28ba6505b4df37290f198102ccce",
+  "selected_rtl_revision": "0079c0541111197741a231c002e3843fa6f545b2",
+  "input_vmem_byte": 540672,
+  "input_bytes": 1024,
+  "output_vmem_byte": 541696,
+  "output_expected_hex": "36000000",
+  "vmem_capacity_bytes": 1048576,
+  "imem_capacity_bytes": 65536,
+  "requires_dram": false,
+  "registered_pass_pipeline": "Pass Manager with 19 passes:\nbuiltin.module(\n  spill-atlas-mxu-state{max-spills=256},\n  verify-atlas-virtual-stream,\n  lower-atlas-virtual-boundary-to-dma,\n  schedule-atlas-virtual{random-seed=-1},\n  verify-atlas-virtual-stream,\n  spill-atlas-virtual{max-spills=256 vmem-words=0},\n  verify-atlas-virtual-stream,\n  lower-atlas-pack-relayout,\n  schedule-atlas-virtual{random-seed=-1},\n  spill-atlas-virtual{max-spills=256 vmem-words=0},\n  verify-atlas-virtual-stream,\n  lower-atlas-virtual-to-machine{allocation-report= program-size-limit-bytes=0 resource-planning-report=},\n  insert-atlas-dma-waits,\n  verify-atlas-machine-stream,\n  verify-atlas-generated-schedule,\n  schedule-atlas-stream{insert-delays=true provider=},\n  verify-atlas-machine-stream,\n  verify-atlas-timing{provider=},\n  verify-atlas-generated-schedule\n)",
+  "samples": [
+    {
+      "cycles": 16,
+      "cycle_csr_delta": 16,
+      "instruction_csr_delta": 13,
+      "full_vmem_sha256": "d19331953fc6496ed7fb3d16a0fea12482cc33bf3c72aeb41afb56b73b22ae4d",
+      "output_sha256": "6855b5c2b40b54d75fd440a0a03aa931fbdecc3cad86beef3eb94653289cd3a5"
+    },
+    {
+      "cycles": 16,
+      "cycle_csr_delta": 16,
+      "instruction_csr_delta": 13,
+      "full_vmem_sha256": "d19331953fc6496ed7fb3d16a0fea12482cc33bf3c72aeb41afb56b73b22ae4d",
+      "output_sha256": "6855b5c2b40b54d75fd440a0a03aa931fbdecc3cad86beef3eb94653289cd3a5"
+    }
+  ]
+}

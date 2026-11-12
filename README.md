@@ -21,25 +21,62 @@ The repository also ships a Python package (`atlas-mlir-native-support`) that
 plugs Atlas into Merlin's native compiler, and a small C runtime for the host
 side.
 
+The TinyLlama examples require Merlin's `pr/tinyllama` branch, which uses the
+model2MLIR quantization adapter and Atlas native provider together. See the
+[whole-model run instructions](https://github.com/reed-nicolas/merlin/blob/pr/tinyllama/examples/atlas/whole-model/unchanged_fx/README.md#live-capture-and-the-standard-application-compiler)
+for the matching repositories, adapter, bundle regeneration, and commands.
+
 ## Build
 
 Use MLIR and LLVM from one installation (tested with LLVM/MLIR 23.0.0git,
-`a47bddccec30255619bb8c37fa59700e661d4e66`).
+`a47bddccec30255619bb8c37fa59700e661d4e66`). The build also needs CMake, Ninja
+(or `-G "Unix Makefiles"` in place of `-G Ninja`), and a C/C++ compiler.
 
 ```sh
-python -m pip install -e '.[test]'
+python -m pip install -e '.[test]' -r tools/requirements-virtual-evaluator.txt
 cmake -S . -B build -G Ninja \
   -DMLIR_DIR=/path/to/llvm-install/lib/cmake/mlir -DCMAKE_BUILD_TYPE=Release \
-  -DPython3_EXECUTABLE="$(command -v python)"
+  -DPython3_EXECUTABLE="$(command -v python)" \
+  -DATLAS_NPU_MODEL_ROOT=/path/to/npu-model
 cmake --build build --parallel 2
+mkdir -p out/work
+export TMPDIR="$PWD/out/work"
 ctest --test-dir build --output-on-failure
 ```
+
+`atlas-opt`, `atlas-emit`, and CTest need the build compiler's C++ runtime.
+Set `LD_LIBRARY_PATH=/path/to/compiler/lib:$LD_LIBRARY_PATH` when it differs
+from the system runtime; check with `build/bin/atlas-opt --version`.
+
+`ATLAS_NPU_MODEL_ROOT` must name a usable `npu_model` checkout (tested at
+`47b8599` with Python 3.14). Configure checks its assembler and RTL numerics
+imports using `Python3_EXECUTABLE`; CTest adds that path to `PYTHONPATH`.
+Install its dependencies before configuring. Optional execution tests still
+require their explicit environment settings.
 
 CTest runs the portable tests with no hardware. Tests that run the RTL need
 `ATLAS_RTL_ROOT`, `ATLAS_MODEL_ROOT`, `ATLAS_ASSEMBLER_ROOT`, `ATLAS_ARC_MODEL`,
 `ATLAS_ARC_STATE`, `ATLAS_MODELIR_ROOT`, and `ATLAS_LLVM_BIN`; without them they
 skip. To run the Python tests against another build, set `ATLAS_OOT_BIN_DIR` to
 its `bin` directory.
+
+The full native/evaluator suite also needs the selected Merlin source and an
+unpacked `npu_model` source tree with its Python dependencies. In particular,
+the arithmetic checks read `tests/rtl/arithmetic.json`; a model wheel alone
+does not include that reference fixture. Select these before running CTest:
+
+```sh
+export MERLIN_NATIVE_ROOT=/path/to/merlin
+export NPU_MODEL_ROOT=/path/to/npu_model
+export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT:$NPU_MODEL_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+These are test dependencies; ordinary compilation does not consume the model
+or its reference results. Hardware and model-execution tests remain opt-in.
+
+The full native C export tests also need Clang with RISC-V target support, both
+on `PATH` and in `ATLAS_LLVM_BIN`. The native independence test uses
+`merlin-targetgen` beside the selected Python interpreter or on `PATH`.
 
 `ATLAS_ASSEMBLER_ROOT` selects the directory containing `atlas_asm.py`.
 The shared test helper runs canonical npu_model assembly in a Python 3.14
@@ -75,6 +112,12 @@ For full end-to-end runs, see the [examples](examples/handoff/README.md): LLVM
 and ELF stages for small tiles, a captured attention + MLP block from Linalg
 to a device program and host ELF, and tiled matmuls launched from a host.
 
+For Baremetal-IDE, start with the [single-image layer examples](examples/handoff/resident_layers/README.md).
+They produce C/H, device binaries, constants and buffer metadata. The platform
+application supplies the driver, startup and linker script, then builds the
+host ELF. The attention export contains program/data declarations; the matrix
+products also provide callable C wrappers.
+
 ## Read next
 
 | Doc | Covers |
@@ -92,3 +135,13 @@ This is not a general model compiler. It handles static 32×32 tiles and the
 graphs listed in the binding doc, with FP8/BF16 precision policies that change
 results relative to f32. Programs have run on a standalone Atlas core built
 from the pinned RTL, not on an integrated Shuttle + Atlas SoC or an FPGA.
+
+## Tensor applications and C integration
+
+The [C integration guide](docs/baremetal-c-integration.md) covers the generated
+C/H pair, parameter capture, platform callbacks and Baremetal-IDE build boundary.
+The [instruction memory guide](docs/instruction-memory.md) describes final size
+checks, long branches and measured reduction unrolling. These paths preserve the
+selected numerical policies; software/model checks do not qualify an FPGA build.
+
+The [already-quantized intake guide](docs/already-quantized-intake.md) records byte-preserving code transport and the paired BF16 readout factor domain.

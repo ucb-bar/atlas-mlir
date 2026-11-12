@@ -1,0 +1,64 @@
+{
+  "schema": "atlas.resident_gate32_virtual_compile_model.v1",
+  "execution_tier": "registered_atlas_compile_and_npu_model",
+  "board_runs": 0,
+  "virtual_sha256": "db9781f574a040b0991072af84e3e12af801faa8793d9f8973fa59cdd69eab4c",
+  "registered_pass_pipeline": "Pass Manager with 19 passes:\nbuiltin.module(\n  spill-atlas-mxu-state{max-spills=256},\n  verify-atlas-virtual-stream,\n  lower-atlas-virtual-boundary-to-dma,\n  schedule-atlas-virtual{random-seed=-1},\n  verify-atlas-virtual-stream,\n  spill-atlas-virtual{max-spills=256 vmem-words=0},\n  verify-atlas-virtual-stream,\n  lower-atlas-pack-relayout,\n  schedule-atlas-virtual{random-seed=-1},\n  spill-atlas-virtual{max-spills=256 vmem-words=0},\n  verify-atlas-virtual-stream,\n  lower-atlas-virtual-to-machine{allocation-report=},\n  insert-atlas-dma-waits,\n  verify-atlas-machine-stream,\n  verify-atlas-generated-schedule,\n  schedule-atlas-stream{insert-delays=true provider=},\n  verify-atlas-machine-stream,\n  verify-atlas-timing{provider=},\n  verify-atlas-generated-schedule\n)",
+  "atlas_opt_sha256": "1b3832d66d1df1caff832f64f98a003c2c7fee57df36e74391a2b955917f7684",
+  "atlas_emit_sha256": "16d5a9d50b2a0a8bf9dde1b221458fda09c9464ebfc9a43b47bea55ea9c4b4d4",
+  "program_sha256": "8a63013966ab7ec9a146bf054167434a0970353289b67168e246202cf6904d8a",
+  "program_bytes": 164,
+  "fixture_sha256": "e4f2e6c5900f3ebb8a4a050f58f924511da6068935eb251cc120345548c39b6f",
+  "fixture_receipt_sha256": "f5429916ff747cc4f4d2214cef0e03a3d471671e8222e7f7a96ada516bd8cb24",
+  "model_revision": "74982e7c68bd28ba6505b4df37290f198102ccce",
+  "selected_rtl_revision": "0079c0541111197741a231c002e3843fa6f545b2",
+  "timing_provider": "npu-model-rtl-match-v1",
+  "vmem_capacity_bytes": 1048576,
+  "imem_capacity_bytes": 65536,
+  "compiler_word_policy_limit": 2048,
+  "protected_low_vmem_bytes": 4096,
+  "resident_slot_word_range": [
+    135168,
+    196608
+  ],
+  "resident_input_bytes": [
+    540672,
+    542720
+  ],
+  "resident_bf16_physical_layout": "logical32x32.reshape(32,2,16).transpose(1,0,2)",
+  "resident_output_byte": 543744,
+  "output_expected_sha256": "2498c91e633773df9462b870a9cf5b53b6ae45586257816134450a6ace5db731",
+  "requires_dram": false,
+  "samples": [
+    {
+      "cycles": 475,
+      "cycle_csr_delta": 475,
+      "instruction_csr_delta": 40,
+      "unit_busy_cycles": {
+        "ScalarExecutionUnit": 14,
+        "MatrixExecutionUnitSystolic": 165,
+        "MatrixExecutionUnitInner": 0,
+        "VectorExecutionUnit": 264,
+        "CrossLaneExecutionUnit": 0,
+        "DmaExecutionUnit": 0,
+        "LoadStoreUnit": 175
+      },
+      "full_vmem_sha256": "c841b6df5169daec6c05ca1e906c71375dc5463e0da3e6fb1da6b4ca5fd0d6e4"
+    },
+    {
+      "cycles": 475,
+      "cycle_csr_delta": 475,
+      "instruction_csr_delta": 40,
+      "unit_busy_cycles": {
+        "ScalarExecutionUnit": 14,
+        "MatrixExecutionUnitSystolic": 165,
+        "MatrixExecutionUnitInner": 0,
+        "VectorExecutionUnit": 264,
+        "CrossLaneExecutionUnit": 0,
+        "DmaExecutionUnit": 0,
+        "LoadStoreUnit": 175
+      },
+      "full_vmem_sha256": "c841b6df5169daec6c05ca1e906c71375dc5463e0da3e6fb1da6b4ca5fd0d6e4"
+    }
+  ]
+}
