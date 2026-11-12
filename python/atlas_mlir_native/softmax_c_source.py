@@ -12,6 +12,7 @@ from merlin.semantic_compiler.model import TensorType
 from merlin.semantic_compiler.precision_intake import SourceValueRef
 from merlin.semantic_compiler.precision_transform import BoundaryConversion
 
+from .select_masked_softmax import SelectKeepMaskedRowSoftmaxSource, render_select_keep_inputs
 from .softmax_precision import input_spec, lower_source_softmax
 from .row_softmax import SOFTMAX_DOMAIN, ROWSPAN80_DOMAIN, ROWSPAN80_MAX_COLUMNS
 
@@ -68,13 +69,15 @@ def render_source_interface(precision, name: str, raw_workspace: int, *, finite_
         raise ValueError("row-relative span80 domain supports at most 1024 columns")
     count = shape[0] * shape[1]
     masked = hasattr(precision.source_region, "mask")
+    select_keep = isinstance(precision.source_region, SelectKeepMaskedRowSoftmaxSource)
     guarded = isinstance(precision.source_region, GuardedMaskedRowSoftmaxSource)
-    input_type = "void" if guarded else "float"
+    boolean_mask = guarded or select_keep
+    input_type = "void" if boolean_mask else "float"
     encoded, floats, scratch = count * 2, count * 4, count * (6 if masked else 4)
     output_offset = encoded * (2 if masked else 1)
     arity = 2 if masked else 1
     mask_checks = ""
-    if finite_sentinel_bits is not None and (not masked or guarded):
+    if finite_sentinel_bits is not None and (not masked or boolean_mask):
         raise ValueError("finite sentinel is only admitted for an additive masked softmax")
     if masked:
         from math import prod
@@ -82,9 +85,12 @@ def render_source_interface(precision, name: str, raw_workspace: int, *, finite_
         from merlin.compile.c_softmax_mask import render_masked_softmax_inputs
 
         region = precision.source_region
-        mask_bytes = prod(region.mask_shape) * (1 if guarded else 4)
-        helpers = render_masked_softmax_inputs(region, region.mask_shape, input_spec(score_domain), b"\x00\xc2", name + "_masked",
-                                               finite_sentinel_bits=finite_sentinel_bits)
+        mask_bytes = prod(region.mask_shape) * (1 if boolean_mask else 4)
+        if select_keep:
+            helpers = render_select_keep_inputs(region, input_spec(score_domain), b"\x00\xc2", name + "_masked")
+        else:
+            helpers = render_masked_softmax_inputs(region, region.mask_shape, input_spec(score_domain), b"\x00\xc2",
+                                                   name + "_masked", finite_sentinel_bits=finite_sentinel_bits)
         conversion_call = f"{name}_masked_prepare(inputs[0],inputs[1],ctx->workspace,ctx->workspace+{encoded}u)"
         mask_checks = f"""
   if (!{name}_valid(inputs[1],{mask_bytes}u) ||
@@ -184,8 +190,11 @@ int {name}_source_dispatch(void *ctx, const void *const *inputs, void *const *ou
             else {}
         ),
         "workspace_bytes": scratch,
-        "input_dtype": "mixed" if guarded else "f32",
+        "input_dtype": "mixed" if boolean_mask else "f32",
         **({"input_dtypes": ["f32", "i1"], "mask_semantics": "true-excludes-score"} if guarded else {}),
+        **({"input_dtypes": ["f32", "i1"], "mask_semantics": "true-keeps-score",
+            "excluded_score_sentinel_f32_bits": f"0x{precision.source_region.sentinel_bits:08x}",
+            "rows": "nonempty"} if select_keep else {}),
         "output_dtype": "f32",
         "precision_plan": precision.record(),
         **({"additive_mask": {"zero_keeps": True, "finite_exclusion_bits": finite_sentinel_bits,
@@ -197,6 +206,9 @@ int {name}_source_dispatch(void *ctx, const void *const *inputs, void *const *ou
         "The second input contains Boolean exclusion bytes: zero keeps a score and one masks it. "
         "Fully masked rows return positive zero.\n"
         if guarded
+        else "The second input contains Boolean keep bytes: one keeps a score and zero selects the source's "
+        "finite exclusion sentinel, whose probability is exactly zero. Rows without a kept score are rejected.\n"
+        if select_keep
         else ""
     )
     readme = f"""

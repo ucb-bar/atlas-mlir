@@ -57,6 +57,7 @@ def _prepare_c_package(
     masked_policy=MASKED_SOFTMAX_POLICY,
     finite_sentinel_bits=None,
     score_domain=SOFTMAX_DOMAIN,
+    allow_select_keep=False,
 ):
     staged_precision = precision
     if semantic_source is not None:
@@ -69,7 +70,7 @@ def _prepare_c_package(
         precision = lower_semantic_softmax(
             semantic_source, allow_masked=allow_masked, allow_guarded=allow_guarded,
             allow_additive_guarded=allow_additive_guarded, masked_policy=masked_policy,
-            score_domain=score_domain,
+            score_domain=score_domain, allow_select_keep=allow_select_keep,
         )
         if precision.request.digest() != source.digest():
             raise ValueError("semantic softmax differs from its checked native source")

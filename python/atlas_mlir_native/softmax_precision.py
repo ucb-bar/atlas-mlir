@@ -23,6 +23,12 @@ from merlin.semantic_compiler.softmax_source import (
 )
 
 from .binding import TARGET_IDENTITY
+from .select_masked_softmax import (
+    SELECT_KEEP_MASK_POLICY,
+    SelectKeepMaskedRowSoftmaxSource,
+    prove_sentinel_exclusion,
+    recognize_select_keep_masked_row_softmax,
+)
 from .graph_precision import DiagnosticGraphPrecision
 from .row_softmax import (
     BALANCED_MASKED_SOFTMAX_POLICY, GUARDED_SOFTMAX_POLICY,
@@ -90,7 +96,7 @@ def lower_source_softmax(
 def lower_semantic_softmax(
     graph: KernelRequest, *, allow_masked=False, allow_guarded=False,
     allow_additive_guarded=False, masked_policy=MASKED_SOFTMAX_POLICY,
-    score_domain=SOFTMAX_DOMAIN
+    score_domain=SOFTMAX_DOMAIN, allow_select_keep=False
 ) -> DiagnosticGraphPrecision:
     """Bind a closed parsed semantic slice without regenerating or recapturing IR."""
     if (
@@ -114,6 +120,10 @@ def lower_semantic_softmax(
     }
     if allow_additive_guarded:
         selected["mask_admission"] = FINITE_GUARDED_ADDITIVE_MASK_POLICY
+    if allow_select_keep:
+        if allow_guarded or allow_additive_guarded:
+            raise LinalgBridgeError("select-keep softmax excludes guarded mask routes")
+        selected["mask_admission"] = SELECT_KEEP_MASK_POLICY
     policy_sha = hashlib.sha256(
         json.dumps(selected, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -128,18 +138,22 @@ def lower_semantic_softmax(
         allow_additive_guarded=allow_additive_guarded,
         masked_policy=masked_policy,
         score_domain=score_domain,
+        allow_select_keep=allow_select_keep,
     )
 
 
 def _lower_graph(
     graph, source_sha, policy_sha, source_operations, source_kind=None, *, allow_masked=False, allow_guarded=False,
-    allow_additive_guarded=False, masked_policy=MASKED_SOFTMAX_POLICY, score_domain=SOFTMAX_DOMAIN
+    allow_additive_guarded=False, masked_policy=MASKED_SOFTMAX_POLICY, score_domain=SOFTMAX_DOMAIN,
+    allow_select_keep=False
 ):
     if len(graph.outputs) != 1:
         raise LinalgBridgeError("source row-softmax entry needs one accounted result")
     try:
         recognize = (
-            recognize_guarded_additive_masked_row_softmax
+            recognize_select_keep_masked_row_softmax
+            if allow_select_keep
+            else recognize_guarded_additive_masked_row_softmax
             if allow_additive_guarded
             else recognize_guarded_masked_row_softmax
             if allow_guarded
@@ -155,6 +169,13 @@ def _lower_graph(
         raise LinalgBridgeError("row-relative span80 domain supports at most 1024 columns")
     masked = isinstance(region, MaskedRowSoftmaxSource)
     finite_additive = isinstance(region, GuardedAdditiveMaskedRowSoftmaxSource)
+    select_keep = isinstance(region, SelectKeepMaskedRowSoftmaxSource)
+    sentinel_proof = None
+    if select_keep:
+        try:
+            sentinel_proof = prove_sentinel_exclusion(region.sentinel_bits, input_spec(score_domain))
+        except ValueError as error:
+            raise LinalgBridgeError(str(error)) from error
     boundaries = (region.scores, region.mask) if masked else (region.scores,)
     accounted = {*boundaries, *region.computations, *region.initializers}
     if (
@@ -247,7 +268,9 @@ def _lower_graph(
                     {
                         "source": region.mask,
                         "direction": "mask_to_keep",
-                        "policy": FINITE_GUARDED_ADDITIVE_MASK_POLICY
+                        "policy": SELECT_KEEP_MASK_POLICY
+                        if select_keep
+                        else FINITE_GUARDED_ADDITIVE_MASK_POLICY
                         if finite_additive
                         else GUARDED_SOFTMAX_POLICY
                         if allow_guarded
@@ -256,7 +279,13 @@ def _lower_graph(
                         "logical_shape": list(region.shape),
                         "mask_map": region.mask_map.record(),
                         **(
-                            {"admitted_i1_codes": [0, 1]}
+                            {
+                                "admitted_i1_codes": [0, 1],
+                                "mask_semantics": "true-keeps-score",
+                                "sentinel_proof": sentinel_proof,
+                            }
+                            if select_keep
+                            else {"admitted_i1_codes": [0, 1]}
                             if allow_guarded
                             else {
                                 "admitted_f32_codes": [
