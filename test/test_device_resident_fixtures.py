@@ -32,18 +32,86 @@ def test_fixture_is_an_exact_flow_slice_with_its_policy(name):
     assert {source.node(key).effect for key, _ in source.input_storages} == {"input"}
 
 
+def plan_for(name, buffers=None):
+    from atlas_mlir_native.application import AtlasApplicationAdapter
+    from merlin.compile.application_plan import application_plan
+    from merlin.semantic_compiler.codegen import CodegenOptions, codegen_options
+
+    source, policy = fixtures.load(name)
+    if buffers:
+        policy = {**policy, "application_buffers": buffers}
+    adapter = AtlasApplicationAdapter(policy, original_source_sha256=policy["source_sha256"])
+    with codegen_options(CodegenOptions(io_memory_bytes=64 * 1024 * 1024)):
+        return source, application_plan(source, adapter)
+
+
+def tile_buffers(plan):
+    from atlas_mlir_native.device_representation import tile_geometry
+
+    return {row.buffer: tile_geometry(row.representation) for item in plan.selected
+            for row in (*item.inputs, *item.outputs) if tile_geometry(row.representation)}
+
+
+def test_tile_propagation_selects_only_adjacent_identity_tile_edges():
+    from atlas_mlir_native.device_representation import HOST_BF16_TILES
+
+    # bias add -> SiLU math (identity [50, 720] view on both sides).
+    assert tile_buffers(plan_for("mlp", HOST_BF16_TILES)[1]) == {"op271r0": (50, 720)}
+    # scale -> rsqrt math ([50, 1]) and normalized product -> weight multiply.
+    # The squared input feeds a reduction (-0 canonicalization), so it stays dense.
+    assert tile_buffers(plan_for("norm", HOST_BF16_TILES)[1]) == {"op348r0": (50, 1), "op352r0": (50, 720)}
+    assert tile_buffers(plan_for("norm")[1]) == {}
+    source, plan = plan_for("quantized_linear", HOST_BF16_TILES)
+    assert tile_buffers(plan) == {} and not set(source.outputs) & set(tile_buffers(plan))
+
+
+def test_unknown_application_buffer_policy_is_refused():
+    from merlin.semantic_compiler.target_binding import NativeCompilationError
+
+    with pytest.raises(NativeCompilationError, match="application buffer policy"):
+        plan_for("mlp", "device-everything")
+
+
+MODES = (None, "host-bf16-tiles-v1")
+
+
 @needs_model
+@pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("name", sorted(fixtures.FIXTURE_REGIONS))
-def test_staged_route_executes_with_census(name, tmp_path):
+def test_route_executes_bit_identically_with_census(name, mode, tmp_path):
     from application_execution import compile_application, execute_application
 
     source, policy = fixtures.load(name)
+    if mode:
+        policy = {**policy, "application_buffers": mode}
     manifest = compile_application(source, policy, tmp_path / "app")
     inputs = fixtures.inputs_for(source, manifest["application_interface"])
     status, outputs, census, _ = execute_application(tmp_path / "app", source, inputs, tmp_path / "run")
     assert status == 0
     assert sha256(outputs[0].tobytes()).hexdigest() == STAGED_OUTPUTS[name]
     assert census["device_launches"] >= len([row for row in manifest["regions"] if row["placement"] != "host"])
-    # Staged route: every interior boundary crosses host memory between launches.
+    # Host-memory routes: every interior boundary crosses host memory between launches.
     between = census["phases"]["between_launches"]
     assert between["write_bytes"] > 0 and between["read_bytes"] > 0
+
+
+@needs_model
+def test_raw_tile_admission_refuses_where_the_staged_route_refuses(tmp_path):
+    """A linear output outside the SiLU domain is refused at the same region."""
+    from application_execution import compile_application, execute_application
+
+    results = []
+    for mode in MODES:
+        source, policy = fixtures.load("mlp")
+        if mode:
+            policy = {**policy, "application_buffers": mode}
+        manifest = compile_application(source, policy, tmp_path / f"app-{mode}")
+        inputs = fixtures.inputs_for(source, manifest["application_interface"], exponents={"arg802": -4})
+        status, outputs, census, _ = execute_application(tmp_path / f"app-{mode}", source, inputs,
+                                                         tmp_path / f"run-{mode}")
+        results.append((status, census["completed_regions"], census["device_launches"]))
+        # Refusal is atomic: no application result is published.
+        assert status and (outputs[0] == 0xA5).all()  # the harness pre-fills 0xA5
+    assert results[0] == results[1] and results[0][0] != 0
+    # The refusal is at the SiLU math region, after the bias add that produced T.
+    assert results[0][1] == 4

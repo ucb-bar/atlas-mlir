@@ -288,6 +288,16 @@ class AtlasApplicationAdapter:
 
     def __init__(self, policy, *, original_source_sha256):
         self.original_source_sha256 = original_source_sha256
+        self.application_buffers = None
+        if "application_buffers" in policy:
+            from .device_representation import APPLICATION_BUFFER_POLICIES
+
+            if policy["application_buffers"] not in APPLICATION_BUFFER_POLICIES:
+                raise NativeCompilationError("unsupported_semantics", "application buffer policy differs")
+            self.__init__({key: value for key, value in policy.items() if key != "application_buffers"},
+                          original_source_sha256=original_source_sha256)
+            self.application_buffers = policy["application_buffers"]
+            return
         self.host_preparation_scope = None
         if "host_preparation_scope" in policy:
             from .host_unary_preparation import SCOPE_POLICY
@@ -1482,11 +1492,16 @@ class AtlasApplicationAdapter:
             node.id for node in pure if node.op == "source_f32_matmul_unqualified"
         }:
             raise NativeCompilationError("unsupported_semantics", "Atlas E8M0 scale census differs from source")
-        return GlobalPlan(
+        plan = GlobalPlan(
             tuple(sorted(regions, key=lambda item: item.nodes)),
             (),
             CycleInterval.unknown("structural first-valid; no performance claim"),
         )
+        if self.application_buffers is not None:
+            from .device_representation import propagate_application_buffers
+
+            plan = propagate_application_buffers(self, source, plan)
+        return plan
 
     @staticmethod
     def _is_vector_quantizer(source, keys):
@@ -1856,13 +1871,19 @@ class AtlasApplicationAdapter:
             else:
                 from .reduction_c import prepare_c_package
 
+            from .device_representation import tile_port_flags
+
+            raw_inputs, raw_output = tile_port_flags(alternative, region)
+            if kind == "reduction" and (raw_inputs or raw_output):
+                raise NativeCompilationError("unsupported_semantics", "reduction regions have no BF16 tile ports")
             record, files = prepare_c_package(
                 region,
                 segments / name,
                 name,
                 target_source=target_source,
                 **(
-                    {"allow_math": kind == "pointwise_math", "bf16_policy": self.bf16_pointwise, "exp_policy": self.source_exp_policy, "rne_add_policy": self.qualified_rne_add if region.nodes[-1].op in {"f32_add", "bf16_add"} else None}
+                    {"allow_math": kind == "pointwise_math", "bf16_policy": self.bf16_pointwise, "exp_policy": self.source_exp_policy, "rne_add_policy": self.qualified_rne_add if region.nodes[-1].op in {"f32_add", "bf16_add"} else None,
+                     "raw_inputs": raw_inputs, "raw_output": raw_output}
                     if kind != "reduction"
                     else {"reduction_policy": self.reduction_policy}
                 ),

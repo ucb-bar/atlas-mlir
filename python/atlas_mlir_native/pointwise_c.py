@@ -42,15 +42,39 @@ def prepare_c_package(
     bf16_policy=None,
     rne_add_policy=None,
     exp_policy=None,
+    raw_inputs=frozenset(),
+    raw_output=False,
 ):
     precision = prepare_source(source, allow_math=allow_math, bf16_policy=bf16_policy,
                                rne_add_policy=rne_add_policy, exp_policy=exp_policy)
     return prepare_precision_c_package(precision, compiled, name, target_source=target_source,
-                                       runtime_linkage=runtime_linkage)
+                                       runtime_linkage=runtime_linkage, raw_inputs=raw_inputs,
+                                       raw_output=raw_output)
 
 
-def prepare_precision_c_package(precision, compiled, name, *, target_source, runtime_linkage="separate"):
-    """Replay a precision-owned target and render its explicit source operands."""
+def render_tile_gather_c(plan, prefix):
+    """Dense logical BF16 codes of a full ``plan.shape`` view held as device pair tiles."""
+    m, n = plan.shape
+    columns = plan.tile_counts[1]
+    return f"""static void {prefix}(uint8_t *dense,const uint8_t *tiles) {{
+  for (size_t row=0;row<{m}u;++row) for (size_t col=0;col<{n}u;++col) {{
+    size_t r=row%32u,c=col%32u;
+    size_t at=((row/32u)*{columns}u+col/32u)*2048u+(c/16u)*1024u+(r*16u+c%16u)*2u;
+    __builtin_memcpy(dense+(row*{n}u+col)*2u,tiles+at,2u);
+  }}
+}}
+"""
+
+
+def prepare_precision_c_package(precision, compiled, name, *, target_source, runtime_linkage="separate",
+                                raw_inputs=frozenset(), raw_output=False):
+    """Replay a precision-owned target and render its explicit source operands.
+
+    ``raw_inputs`` (source input IDs) and ``raw_output`` select ports carried as
+    device BF16 pair tiles. A raw input is gathered and admitted by the raw
+    BF16 code check of its operand's spec, which ``bf16_passthrough`` proves
+    equal to the f32 encode of the exactly widened codes.
+    """
     source = precision.source
     request = precision.request
     arity = len(request.nodes) - 1
@@ -145,11 +169,25 @@ def prepare_precision_c_package(precision, compiled, name, *, target_source, run
     source_dtype = source.nodes[-1].type.dtype
     encode = render_bf16_codes_c if source_dtype == "bf16" else render_f32_array_c
     source_inputs = tuple(node.id for node in source.nodes if node.effect in {"input", "constant"})
+    operand_sources = precision.record()["inputs"]
+    raw_operands = frozenset(i for i, key in enumerate(operand_sources) if key in raw_inputs)
+    if (not set(raw_inputs) <= set(operand_sources) or (raw_operands or raw_output) and source_dtype != "f32"
+            or (raw_operands or raw_output) and full_plan.tile_shape != (32, 32)):
+        raise ValueError("pointwise raw tile ports need f32 source values in 32x32 BF16 tiles")
+    from merlin.semantic_compiler.model import pointwise_identity_maps
+
+    identity = pointwise_identity_maps(len(full_plan.logical_shape), 1)[0]
+    for i in raw_operands:
+        if (full_plan.input_shape(i) != full_plan.shape or request.nodes[i].type.shape != full_plan.logical_shape
+                or full_plan.input_map(i) != identity):
+            raise ValueError("a raw tile input needs an identity view of the full iteration space")
     helpers = (
         render_pointwise_c(full_plan, name)
         + "\n"
         + "\n".join(
-            encode(spec, count, name + f"_encode_{i}")
+            (render_bf16_codes_c(spec, count, name + f"_encode_{i}")
+             + render_tile_gather_c(full_plan, name + f"_gather_{i}")) if i in raw_operands
+            else encode(spec, count, name + f"_encode_{i}")
             for i, (count, spec) in enumerate(zip(elements[:-1], precision.operand_specs, strict=True))
         )
     )
@@ -166,6 +204,8 @@ def prepare_precision_c_package(precision, compiled, name, *, target_source, run
         helpers=helpers,
         source_dtype=source_dtype,
         source_input_indices=tuple(source_inputs.index(key) for key in precision.record()["inputs"]),
+        raw_operands=raw_operands,
+        raw_output=raw_output,
     )
     return {
         **io_record,

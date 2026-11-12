@@ -63,6 +63,7 @@ int bind(atlas_host_read32 read, atlas_host_write32 write, atlas_tile_write put,
   return {name}_bind(&context, &host, (atlas_tile_memory_io){{put,get,0}}, 20u);
 }}
 int run(const void *const *inputs, void *const *outputs) {{ return {name}_run(&context, inputs, outputs); }}
+size_t completed_regions(void) {{ return context.state.completed; }}
 ''')
     library = output / f"{name}.so"
     subprocess.run(["cc", "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-frounding-math",
@@ -72,7 +73,10 @@ int run(const void *const *inputs, void *const *outputs) {{ return {name}_run(&c
 
 
 def execute_application(artifact: Path, source, inputs, output: Path, *, max_instructions=20_000_000):
-    """Return ``(status, outputs, census, runtime_record)`` for one invocation."""
+    """Return ``(status, outputs, census, runtime_record)`` for one invocation.
+
+    The census also records ``completed_regions`` (calls finished before return).
+    """
     for path in (str(ROOT), str(_merlin_tools())):
         if path not in sys.path:
             sys.path.insert(0, path)
@@ -110,5 +114,7 @@ def execute_application(artifact: Path, source, inputs, output: Path, *, max_ins
     in_ptrs = (ct.c_void_p * len(inputs))(*(value.ctypes.data for value in inputs))
     out_ptrs = (ct.c_void_p * len(outputs))(*(value.ctypes.data for value in outputs))
     status = host.run(in_ptrs, out_ptrs)
+    host.completed_regions.restype = ct.c_size_t
+    completed = int(host.completed_regions())
     record = runtime.finish()
-    return status, outputs, transfer_census(record), record
+    return status, outputs, {**transfer_census(record), "completed_regions": completed}, record
