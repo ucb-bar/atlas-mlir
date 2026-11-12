@@ -70,6 +70,26 @@ class BlockedReuseTest(unittest.TestCase):
         self.assertIsNone(blocked_a_rows(scalar_plan(64, 64, 64, scalar_weight_exponent=False)))
         self.assertEqual(operand_reuse(scalar_plan(32, 64, 64)), ('resident-a', None))
 
+    def test_batched_heads_stage_each_block_once_and_compile(self):
+        # Attention-shaped batched loops: per-head (rank-3) or shared weights.
+        for per_head in (True, False):
+            with self.subTest(per_head=per_head):
+                source = source_request(m=50, n=163, k=64, batch=(15,))
+                source = replace(source, nodes=tuple(
+                    replace(node, type=TensorType((), 'i32', 'raw-bit-pattern')) if node.id == 'sw' else
+                    replace(node, type=TensorType((15, 163, 64), 'i8', 'raw-bit-pattern')) if node.id == 'w' and per_head else node
+                    for node in source.nodes))
+                plan = prepare_source(source)
+                self.assertEqual(operand_reuse(plan), ('blocked-a-vmem', 2))
+                _, virtual = generate(plan)
+                self.assertIn('^blk_b_header', virtual)
+                self.assertEqual(virtual.count('"atlas.virtual_dma_load_bf16"'), 2)
+                full = subprocess.run([str(BIN/'atlas-opt'), '--atlas-compile=program-size-limit-bytes=65536', '-'],
+                                      input=virtual, capture_output=True, text=True, timeout=120)
+                self.assertEqual(full.returncode, 0, full.stderr[-3000:])
+        self.assertEqual(generated_dma((2, 6, 2), 2, batch=15)['transfer_bytes'],
+                         15 * (2 * 2 + 6 * 2) * 1024 + (15 * 12 + 2) * 2048)
+
     def test_generated_dma_reduces_weight_reloads_by_block(self):
         self.assertEqual(generated_dma((32, 24, 24), 16)['transfer_bytes'],
                          768 * 1024 + 2 * 24 * 24 * 1024 + (768 + 2) * 2048)
