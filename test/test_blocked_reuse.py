@@ -53,10 +53,13 @@ class BlockedReuseTest(unittest.TestCase):
         self.assertFalse(needs_extended_frame(8, 24))
         self.assertFalse(needs_extended_frame(2, 23))
         self.assertEqual(blocked_a_rows(scalar_plan(96, 64, 64)), 3)
-        # One M tile already streams W once; 25 K tiles exceed the register panel;
-        # per-row weight exponents keep the existing restoration path.
+        # Long K is chunked; 384 unrolled products per column bound the block.
+        self.assertEqual(blocked_a_rows(scalar_plan(64, 64, 800)), 2)
+        self.assertEqual(blocked_a_rows(scalar_plan(50, 720, 2048)), 2)
+        self.assertEqual(blocked_a_rows(scalar_plan(1024, 64, 2048)), 4)
+        # One M tile already streams W once; per-row weight exponents keep the
+        # existing restoration path.
         self.assertIsNone(blocked_a_rows(scalar_plan(32, 64, 64)))
-        self.assertIsNone(blocked_a_rows(scalar_plan(64, 64, 800)))
         self.assertIsNone(blocked_a_rows(scalar_plan(64, 64, 64, scalar_weight_exponent=False)))
         self.assertEqual(operand_reuse(scalar_plan(32, 64, 64)), ('resident-a', None))
 
@@ -68,7 +71,7 @@ class BlockedReuseTest(unittest.TestCase):
         self.assertEqual(generated_dma((32, 24, 24))['transfer_bytes'], 21_237_760)
 
     def test_every_tile_product_keeps_row_column_and_k_order(self):
-        for shape in ((64, 64, 64), (96, 64, 768), (50, 96, 720)):
+        for shape in ((64, 64, 64), (96, 64, 768), (50, 96, 720), (64, 64, 1600)):
             with self.subTest(shape=shape):
                 plan = scalar_plan(*shape)
                 layout, virtual = generate(plan, raw=True)
@@ -94,6 +97,16 @@ class BlockedReuseTest(unittest.TestCase):
                 self.assertEqual(by_row, {row: list(range(kc)) for row in range(rows)})
                 # Weight is pushed once per K tile and row pair.
                 self.assertEqual(virtual.count('"atlas.virtual_mxu_load_weight"'), kc*((rows + 1)//2))
+                # Each later 24-tile weight chunk reseeds every row from the
+                # partial sum saved by the previous chunk, in chunk order.
+                chunks = list(range(24, kc, 24))
+                carries = re.findall(r'%blk_carry(\d+)_(\d+)_s, %blk_carry\d+_\d+ = "atlas.virtual_restore"', virtual)
+                partials = re.findall(r'%blk_yc(\d+)_(\d+)_s = "atlas.virtual_save"', virtual)
+                expected = sorted((row, start) for start in chunks for row in range(rows))
+                self.assertEqual(sorted((int(r), int(c)) for r, c in carries), expected)
+                self.assertEqual(sorted((int(r), int(c) + 24) for r, c in partials), expected)
+                for row, start in expected:
+                    self.assertRegex(virtual, rf'"atlas.virtual_mxu_load_acc_bf16"\(%\S+, %blk_carry{row}_{start}\)')
 
     def test_extended_frame_marker_is_dram_mode_only(self):
         plan = scalar_plan(64, 64, 64)
