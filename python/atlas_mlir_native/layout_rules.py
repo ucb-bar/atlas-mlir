@@ -1,0 +1,53 @@
+"""Atlas facts for Merlin layout propagation (pure dimension permutations).
+
+* A per-tensor activation quantizer (``reduce = tensor``, one exponent row)
+  encodes each element independently given one exponent: its codes output is
+  permutation-equivariant and its scalar exponent output is invariant. Any
+  per-axis quantizer is neither, so propagation stops before it.
+* An already-quantized contraction (``prequantized_contraction``) reads its
+  code operands through ``lhs/rhs_storage_permutation``; the host tile packer
+  addresses the stored bytes with the composed strides, so a permutation of a
+  code operand is absorbed without moving data.
+"""
+
+from .source_translation import PERMUTATION_KEYS, storage_permutation
+
+_QUANTIZER_OPS = {"atlas.quantize_act.codes": "equivariant", "atlas.quantize_act.exponent": "invariant"}
+_CONTRACTION = "prequantized_contraction"
+
+
+def _per_tensor(node):
+    attrs = dict(node.attrs)
+    return (attrs.get("semantic_kind") == "static_activation_quantizer" and attrs.get("reduce") == "tensor"
+            and attrs.get("rows") == 1 and attrs.get("mode") == "static")
+
+
+class AtlasLayoutRules:
+    identity = "atlas.layout_rules.v1"
+
+    def equivariant(self, node):
+        return _QUANTIZER_OPS.get(node.op) == "equivariant" and _per_tensor(node)
+
+    def invariant(self, node):
+        return (_QUANTIZER_OPS.get(node.op) == "invariant" and _per_tensor(node) and node.type.shape == ())
+
+    def absorb(self, node, index, read, operand):
+        attrs = dict(node.attrs)
+        if attrs.get("semantic_kind") != _CONTRACTION or index not in (0, 2) or len(node.inputs) not in (4, 5):
+            return None
+        rank = len(operand.type.shape)
+        key = PERMUTATION_KEYS[index // 2]
+        try:
+            previous = storage_permutation(node.attrs, key, rank)
+        except ValueError:
+            return None
+        columns = tuple(row.index(1) for row in read.coefficients)
+        composed = tuple(previous[column] for column in columns)
+        attrs[key] = ",".join(str(value) for value in composed)
+        if composed == tuple(range(rank)):
+            del attrs[key]
+        inputs = list(node.inputs)
+        inputs[index] = operand.id
+        from dataclasses import replace
+
+        return replace(node, inputs=tuple(inputs), attrs=tuple(sorted(attrs.items())))

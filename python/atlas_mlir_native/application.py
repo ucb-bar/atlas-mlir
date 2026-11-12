@@ -276,6 +276,15 @@ class AtlasApplicationAdapter:
         return application_binding(name, regions, interface)
 
     @property
+    def layout_propagation_rules(self):
+        """Target facts letting Merlin absorb pure permutations into code operands."""
+        if not self.already_quantized:
+            return None
+        from .layout_rules import AtlasLayoutRules
+
+        return AtlasLayoutRules()
+
+    @property
     def source_operation_translators(self):
         from .source_translation import (
             translate_prequantized_contraction, translate_activation_quantizer,

@@ -5,7 +5,7 @@ MXU contraction restores their sum at readout. No weight encoder is involved.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from math import prod
@@ -107,6 +107,7 @@ class QuantizedPlan:
     epilogue_contract_operand: int | None = None
     epilogue_other_id: str | None = None
     epilogue_other_dtype: str | None = None
+    permutations: tuple | None = None
 
     @property
     def output_id(self):
@@ -122,6 +123,9 @@ class QuantizedPlan:
             k_order="K32 MXU1 reset followed by explicit ordered BF16 seeded continuation",
             padding="positive zero, logical operands unchanged", reset_request_digest=self.reset.digest(),
             continuation_request_digest=self.continuation.digest())
+        if self.permutations is not None:
+            record["operand_storage_permutations"] = [list(perm) for perm in self.permutations]
+            record["operand_layout"] = "logical (batch, row, K) read through storage strides; no byte movement"
         if self.epilogue_precision is not None:
             record.update(schema="atlas.already_quantized_epilogue.v1", epilogue=dict(
                 precision=self.epilogue_precision.record(), contract_operand=self.epilogue_contract_operand,
@@ -163,7 +167,11 @@ def prepare_source(source):
         _fail("already-quantized contraction bias requires a separate checked BF16 addition")
     if result.type.dtype not in ("bf16","f32"):
         _fail("already-quantized result requires BF16 or f32")
-    a,b = (source.node(key) for key in intake.operand_ids)
+    from .source_translation import logical_type
+    permutations = intake.permutations
+    a,b = (replace(source.node(key), type=logical_type(source.node(key).type, perm))
+           for key, perm in zip(intake.operand_ids, permutations, strict=True))
+    identity = all(perm == tuple(range(len(perm))) for perm in permutations)
     # The first implementation accepts identical batch prefixes, and a shared
     # rank-two qlinear weight. Other broadcasts require an explicit layout op.
     batch = a.type.shape[:-2]
@@ -179,7 +187,8 @@ def prepare_source(source):
             valid_codes(np.frombuffer(bytes.fromhex(binding.data_hex),dtype=np.uint8))
     return QuantizedPlan(source,intake.output_id,intake.operand_ids,intake.exponent_ids,
         tuple(node.id for node in source.nodes if node.effect in ("input","constant")),tuple(batch),
-        intake.m,intake.n,intake.k,result.type.dtype,_body(source,False),_body(source,True))
+        intake.m,intake.n,intake.k,result.type.dtype,_body(source,False),_body(source,True),
+        permutations=None if identity else permutations)
 
 
 def _native_bodies(plan):
@@ -197,6 +206,24 @@ def compile_source(snapshot, source, *, target_source, destination, limits):
             target_source=target_source,destination=destination/role,limits=limits,allow_staging=False)
     (destination/"already-quantized-plan.json").write_text(json.dumps(plan.record(),sort_keys=True,indent=2)+"\n")
     return plan
+
+
+def _storage_offset(storage_shape, perm, batch, row, k):
+    """C byte offset of logical (batch..., row, k) in an operand stored with ``perm``."""
+    rank = len(storage_shape)
+    strides = [prod(storage_shape[j + 1:]) for j in range(rank)]
+    logical = [0] * rank
+    for position, dimension in enumerate(perm):
+        logical[dimension] = storage_shape[position]
+    stride = {perm[position]: strides[position] for position in range(rank)}
+    terms = [f"({row})*{stride[rank - 2]}u", f"({k})*{stride[rank - 1]}u"]
+    batch_shape = logical[:-2]
+    if batch != "0u":
+        for index, extent in enumerate(batch_shape):
+            if extent > 1:
+                inner = prod(batch_shape[index + 1:])
+                terms.append(f"((({batch})/{inner}u)%{extent}u)*{stride[index]}u")
+    return "+".join(terms)
 
 
 def prepare_c_package(source, compiled, name, *, target_source):
@@ -230,7 +257,10 @@ def prepare_c_package(source, compiled, name, *, target_source):
     m,n,k,batches = plan.m,plan.n,plan.k,prod(plan.batch_shape)
     inputs = [source.node(key) for key in plan.input_ids]
     sizes = [prod(node.type.shape)*{"i8":1,"ui8":1,"u8":1,"fp8_e4m3":1,"i32":4,"si32":4,"bf16":2,"f32":4}[node.type.dtype] for node in inputs]
-    a,b = (source.node(key) for key in plan.operand_ids)
+    from .source_translation import logical_type
+    stored = tuple(source.node(key) for key in plan.operand_ids)
+    perms = plan.permutations or tuple(tuple(range(len(node.type.shape))) for node in stored)
+    a,b = (replace(node, type=logical_type(node.type, perm)) for node, perm in zip(stored, perms, strict=True))
     ia,ib = (plan.input_ids.index(key) for key in plan.operand_ids)
     iea,ieb = (plan.input_ids.index(key) for key in plan.exponent_ids)
     def exp_index(key,operand,row):
@@ -244,6 +274,12 @@ def prepare_c_package(source, compiled, name, *, target_source):
     lhs_scan = exp_index(plan.exponent_ids[0],a,"row")
     rhs_scan = exp_index(plan.exponent_ids[1],b,"column")
     wb = "batch" if b.type.shape[:-2] else "0u"
+    if plan.permutations is None:
+        a_at = f"(batch*{m}u+first_m+row)*{k}u+first_k+c"
+        b_at = f"({wb}*{n}u+first_n+row)*{k}u+first_k+c"
+    else:
+        a_at = _storage_offset(stored[0].type.shape, perms[0], "batch", "first_m+row", "first_k+c")
+        b_at = _storage_offset(stored[1].type.shape, perms[1], wb, "first_n+row", "first_k+c")
     output_bytes = batches*m*n*(2 if plan.output_dtype=="bf16" else 4)
     raw,converted,count = 8192,output_bytes,len(inputs)
     runtime = target_source/"runtime"
@@ -353,8 +389,8 @@ int {name}_source_dispatch(void *context,const void *const *inputs,void *const *
       for (size_t first_k=0;first_k<{k}u;first_k+=32u) {{
         __builtin_memset(region->workspace,0,2048u);
         for (size_t row=0;row<32u;++row) for (size_t c=0;c<32u;++c) if (first_k+c<{k}u) {{
-          if (first_m+row<{m}u) region->workspace[row*32u+c]=a[(batch*{m}u+first_m+row)*{k}u+first_k+c];
-          if (first_n+row<{n}u) region->workspace[1024u+row*32u+c]=b[({wb}*{n}u+first_n+row)*{k}u+first_k+c];
+          if (first_m+row<{m}u) region->workspace[row*32u+c]=a[{a_at}];
+          if (first_n+row<{n}u) region->workspace[1024u+row*32u+c]=b[{b_at}];
         }}
         {dispatch}
         for (size_t i=0;i<2048u;i+=2u) {{
