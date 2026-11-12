@@ -181,9 +181,12 @@ class ExponentRestorationTest(unittest.TestCase):
         self.assertFalse(instruction_bound(source,machine,expanded)['admitted'])
 
     def test_mxu1_scalar_exponent_resident_a_preserves_every_ordered_k_tile(self):
+        from unittest import mock
         from atlas_mlir_native.quantized_loop import virtual_source
+        # Two M tiles now select blocked VMEM reuse by default; pin the
+        # narrower A-resident route this test covers.
         for k in (64, 768):
-            with self.subTest(k=k):
+            with self.subTest(k=k), mock.patch.dict(os.environ, {'ATLAS_QLOOP_REUSE': 'resident-a'}):
                 source = source_request(m=64, n=64, k=k, batch=())
                 source = replace(source, nodes=tuple(
                     replace(node, type=TensorType((), 'i32', 'raw-bit-pattern'))

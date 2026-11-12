@@ -1,0 +1,136 @@
+"""Blocked activation-VMEM / weight-column reuse for counted MXU1 qlinear loops."""
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import unittest
+
+from atlas_mlir_native.already_quantized import prepare_source
+from atlas_mlir_native.blocked_reuse import blocked_a_rows, generated_dma, needs_extended_frame, virtual_blocked
+from atlas_mlir_native.exponent_restoration import Restoration
+from atlas_mlir_native.restoration_budget import fallback_tiles
+from atlas_mlir_native.quantized_loop import execution_layout, operand_reuse, virtual_source
+from atlas_mlir_native.restoration_budget import instruction_bound
+from merlin.semantic_compiler.codegen import CodegenOptions, codegen_options
+from merlin.semantic_compiler.model import TensorType
+from test_already_quantized import source_request
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = Path(os.environ.get('ATLAS_OOT_BIN_DIR', ROOT/'build/bin'))
+
+
+def scalar_plan(m, n, k, *, scalar_weight_exponent=True):
+    source = source_request(m=m, n=n, k=k, batch=())
+    if scalar_weight_exponent:
+        source = replace(source, nodes=tuple(
+            replace(node, type=TensorType((), 'i32', 'raw-bit-pattern')) if node.id == 'sw' else node
+            for node in source.nodes))
+    return prepare_source(source)
+
+
+def generate(plan, *, raw=False):
+    with codegen_options(CodegenOptions(program_size_limit_bytes=65536, io_memory_bytes=1 << 26)):
+        layout = execution_layout(plan)
+        if not raw:
+            return layout, virtual_source(plan, layout)
+        # Unprinted emitter text keeps the SSA names used by the order checks.
+        counts = tuple((value + 31)//32 for value in (plan.m, plan.n, plan.k))
+        restoration = Restoration(plan, layout, scalar_fallback=bool(fallback_tiles(plan)))
+        return layout, virtual_blocked(counts, tuple(layout['input_addresses'][:2]), layout['output_addresses'][0],
+                                       rows=layout['operand_reuse_rows'], restoration=restoration,
+                                       output_window_bytes=layout['output_bytes']+layout['status_bytes'])
+
+
+class BlockedReuseTest(unittest.TestCase):
+    def test_policy_selects_largest_fitting_dividing_block(self):
+        self.assertEqual(blocked_a_rows(scalar_plan(64, 64, 64)), 2)
+        self.assertEqual(blocked_a_rows(scalar_plan(50, 2048, 720)), 2)
+        # Sixteen 24-tile rows need the opt-in frame ending at 1 MiB; eight fit bank 2.
+        self.assertEqual(blocked_a_rows(scalar_plan(1024, 768, 768)), 16)
+        self.assertTrue(needs_extended_frame(16, 24))
+        self.assertFalse(needs_extended_frame(8, 24))
+        self.assertFalse(needs_extended_frame(2, 23))
+        self.assertEqual(blocked_a_rows(scalar_plan(96, 64, 64)), 3)
+        # One M tile already streams W once; 25 K tiles exceed the register panel;
+        # per-row weight exponents keep the existing restoration path.
+        self.assertIsNone(blocked_a_rows(scalar_plan(32, 64, 64)))
+        self.assertIsNone(blocked_a_rows(scalar_plan(64, 64, 800)))
+        self.assertIsNone(blocked_a_rows(scalar_plan(64, 64, 64, scalar_weight_exponent=False)))
+        self.assertEqual(operand_reuse(scalar_plan(32, 64, 64)), ('resident-a', None))
+
+    def test_generated_dma_reduces_weight_reloads_by_block(self):
+        self.assertEqual(generated_dma((32, 24, 24), 16)['transfer_bytes'],
+                         768 * 1024 + 2 * 24 * 24 * 1024 + (768 + 2) * 2048)
+        self.assertEqual(generated_dma((32, 24, 24), 8)['transfer_bytes'],
+                         768 * 1024 + 4 * 24 * 24 * 1024 + (768 + 2) * 2048)
+        self.assertEqual(generated_dma((32, 24, 24))['transfer_bytes'], 21_237_760)
+
+    def test_every_tile_product_keeps_row_column_and_k_order(self):
+        for shape in ((64, 64, 64), (96, 64, 768), (50, 96, 720)):
+            with self.subTest(shape=shape):
+                plan = scalar_plan(*shape)
+                layout, virtual = generate(plan, raw=True)
+                rows = layout['operand_reuse_rows']
+                self.assertEqual(layout['operand_reuse'], 'blocked-a-vmem')
+                kc = (shape[2] + 31)//32
+                # One block of activation tiles, one weight column, two hoisted exponent pages.
+                self.assertEqual(virtual.count('"atlas.virtual_dma_load_fp8"'), rows*kc + kc)
+                self.assertEqual(virtual.count('"atlas.virtual_dma_load_bf16"'), 2)
+                saves = re.findall(r'"atlas.virtual_save"\(%\S+, %blk_a(\d+)_(\d+), %blk_al(\d+)\)', virtual)
+                self.assertEqual([(int(i), int(k), int(t)) for i, k, t in saves],
+                                 [(t//kc, t % kc, t) for t in range(rows*kc)])
+                products = re.findall(r'%blk_acc(\d+)_(\d+)_s, %blk_acc\d+_\d+ = "atlas.virtual_mxu_(reset|accumulate)"'
+                                      r'\(%\S+, %blk_x(\d+)_(\d+), %blk_wt(\d+)_(\d+)', virtual)
+                self.assertEqual(len(products), rows*kc)
+                by_row = {}
+                for row, k, kind, a_row, a_k, pair, w_k in products:
+                    self.assertEqual((row, k), (a_row, a_k))
+                    self.assertEqual(k, w_k)
+                    self.assertEqual(int(pair), int(row) - int(row) % 2)
+                    self.assertEqual(kind, 'reset' if k == '0' else 'accumulate')
+                    by_row.setdefault(int(row), []).append(int(k))
+                self.assertEqual(by_row, {row: list(range(kc)) for row in range(rows)})
+                # Weight is pushed once per K tile and row pair.
+                self.assertEqual(virtual.count('"atlas.virtual_mxu_load_weight"'), kc*((rows + 1)//2))
+
+    def test_extended_frame_marker_is_dram_mode_only(self):
+        plan = scalar_plan(64, 64, 64)
+        _, virtual = generate(plan)
+        self.assertNotIn('atlas.dram_extended_spill_frame', virtual)
+        marked = virtual.replace('atlas.retain_bf16_accumulators', 'atlas.retain_bf16_accumulators, atlas.dram_extended_spill_frame', 1)
+        full = subprocess.run([str(BIN/'atlas-opt'), '--atlas-compile=program-size-limit-bytes=65536', '-'],
+                              input=marked, capture_output=True, text=True, timeout=120)
+        self.assertEqual(full.returncode, 0, full.stderr[-3000:])
+        self.assertIn('atlas.dram_extended_spill_frame', full.stdout.split('\n', 1)[0])
+        self.assertIn('frame_words_available = 126976', full.stdout)
+        timing = subprocess.run([str(BIN/'atlas-opt'), '--verify-atlas-timing', '-'],
+                                input=full.stdout, capture_output=True, text=True, timeout=60)
+        self.assertEqual(timing.returncode, 0, timing.stderr[-3000:])
+        bad = marked.replace('atlas.dram_extended_spill_frame', 'atlas.dram_extended_spill_frame = 1 : i32', 1)
+        rejected = subprocess.run([str(BIN/'atlas-opt'), '--atlas-compile', '-'],
+                                  input=bad, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('extended spill frame is a unit marker', rejected.stderr)
+
+    def test_registered_pipeline_timing_and_instruction_bound(self):
+        for shape in ((64, 64, 64), (96, 64, 768)):
+            with self.subTest(shape=shape):
+                plan = scalar_plan(*shape)
+                _, virtual = generate(plan)
+                full = subprocess.run([str(BIN/'atlas-opt'), '--atlas-compile=program-size-limit-bytes=65536', '-'],
+                                      input=virtual, capture_output=True, text=True, timeout=120)
+                self.assertEqual(full.returncode, 0, full.stderr[-3000:])
+                timing = subprocess.run([str(BIN/'atlas-opt'), '--verify-atlas-timing', '-'],
+                                        input=full.stdout, capture_output=True, text=True, timeout=60)
+                self.assertEqual(timing.returncode, 0, timing.stderr[-3000:])
+                emitted = subprocess.run([str(BIN/'atlas-emit'), '--program-json', '-'],
+                                         input=full.stdout, capture_output=True, text=True, timeout=60)
+                self.assertEqual(emitted.returncode, 0, emitted.stderr[-3000:])
+                bound = instruction_bound(virtual, full.stdout, json.loads(emitted.stdout))
+                self.assertTrue(bound['admitted'])
+
+
+if __name__ == '__main__':
+    unittest.main()
