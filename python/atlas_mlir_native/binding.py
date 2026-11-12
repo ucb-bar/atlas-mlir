@@ -1242,12 +1242,51 @@ def _virtual_from_selected(graph, order: tuple[int, ...], names: list[str | None
     return "\n".join(lines) + "\n"
 
 
+_PROFILE_PROLOGUE = (("atlas.csr", {"kind": "rrs", "address": 0xC00, "dst": 30, "source": 0}),
+                     ("atlas.csr", {"kind": "rrw", "address": 0xC11, "dst": 0, "source": 30}))
+_PROFILE_EPILOGUE = (("atlas.csr", {"kind": "rrs", "address": 0xC00, "dst": 30, "source": 0}),
+                     ("atlas.csr", {"kind": "rrs", "address": 0xC11, "dst": 31, "source": 0}),
+                     ("atlas.alu_reg", {"kind": "sub", "dst": 30, "lhs": 30, "rhs": 31}),
+                     ("atlas.csr", {"kind": "rrw", "address": 0xC11, "dst": 0, "source": 30}))
+
+
+def _without_kernel_cycle_profile(program: dict) -> dict:
+    """Remove the registered DBG1/C00 cycle instrumentation before effect replay.
+
+    Admitted only when the invocation selected profiling, and only as the exact
+    two-instruction prologue at entry and four-instruction epilogue before the
+    final trap. Instrumentation touches only C00/DBG1 and x30/x31, so the
+    stripped stream must carry every observable effect unchanged.
+    """
+    rows = program.get("instructions")
+    if not isinstance(rows, list):
+        return program
+    tagged = [index for index, row in enumerate(rows)
+              if isinstance(row.get("fields"), dict) and row["fields"].get("atlas.kernel_cycle_profile")]
+    if not tagged:
+        return program
+    if not kernel_cycle_profile_selected():
+        raise NativeCompilationError("unqualified_target", "unselected kernel cycle instrumentation in stream")
+    expected = [0, 1, *range(len(rows) - 5, len(rows) - 1)]
+
+    def matches(row, pattern):
+        operation, fields = pattern
+        return row.get("operation") == operation and all(row["fields"].get(k) == v for k, v in fields.items())
+
+    if (tagged != expected
+            or not all(matches(rows[i], p) for i, p in zip(expected, (*_PROFILE_PROLOGUE, *_PROFILE_EPILOGUE),
+                                                             strict=True))):
+        raise NativeCompilationError("unqualified_target", "kernel cycle instrumentation differs from registered form")
+    return {**program, "instructions": [row for index, row in enumerate(rows) if index not in set(tagged)]}
+
+
 def _tile_effects(program: dict) -> list[tuple]:
     """Replay scalar addresses and observable operations from structured words.
 
     This check reads the emitted stream, independently of virtual placement and
     of the OOT schedule verifier. It admits only the diagnostic tile families.
     """
+    program = _without_kernel_cycle_profile(program)
     allowed = {
         "atlas.dma_config", "atlas.alu_imm", "atlas.upper", "atlas.dma",
         "atlas.dma_wait", "atlas.vload", "atlas.vstore", "atlas.delay",

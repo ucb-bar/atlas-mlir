@@ -55,3 +55,35 @@ class NativeProfileOptionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProfileStreamReplayTest(unittest.TestCase):
+    def _program(self, option):
+        import json
+
+        virtual = (EXAMPLES / "virtual_k_loop.mlir").read_text()
+        machine = run("atlas-opt", virtual, option)
+        self.assertEqual(machine.returncode, 0, machine.stderr)
+        emitted = run("atlas-emit", machine.stdout, "--program-json")
+        self.assertEqual(emitted.returncode, 0, emitted.stderr)
+        return json.loads(emitted.stdout)
+
+    def test_registered_instrumentation_strips_to_the_functional_stream(self):
+        from atlas_mlir_native.binding import _without_kernel_cycle_profile
+        from merlin.semantic_compiler.target_binding import NativeCompilationError
+
+        plain = self._program("--atlas-compile")
+        profiled = self._program("--atlas-compile=profile-kernel-cycles=true")
+        self.assertIs(_without_kernel_cycle_profile(plain), plain)
+        with self.assertRaisesRegex(NativeCompilationError, "unselected"):
+            _without_kernel_cycle_profile(profiled)
+        with codegen_options(CodegenOptions(profile_kernel_cycles=True)):
+            stripped = _without_kernel_cycle_profile(profiled)
+            key = lambda row: (row["operation"], {k: v for k, v in row["fields"].items()  # noqa: E731
+                                                   if k != "atlas.virtual_cfg_block"})
+            self.assertEqual(len(stripped["instructions"]), len(plain["instructions"]))
+            self.assertEqual([key(r) for r in stripped["instructions"]], [key(r) for r in plain["instructions"]])
+            tampered = dict(profiled, instructions=[dict(r, fields=dict(r["fields"])) for r in profiled["instructions"]])
+            tampered["instructions"][1]["fields"]["address"] = 0xC10
+            with self.assertRaisesRegex(NativeCompilationError, "registered form"):
+                _without_kernel_cycle_profile(tampered)
