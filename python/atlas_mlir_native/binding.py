@@ -263,6 +263,7 @@ _BASE_PIPELINES = {
     "optimized": ("--atlas-compile",),
 }
 KERNEL_CYCLE_PROFILE_OPTION = "profile-kernel-cycles=true"
+C00_MARKER_OPTION = "profile-c00-markers=true"
 
 
 def kernel_cycle_profile_selected() -> bool:
@@ -284,7 +285,11 @@ class _NativePipelines(Mapping):
     def __getitem__(self, name):
         stages = _BASE_PIPELINES[name]
         if kernel_cycle_profile_selected():
-            return tuple(f"{stage}={KERNEL_CYCLE_PROFILE_OPTION}" for stage in stages)
+            from merlin.semantic_compiler.codegen import current_codegen_options
+
+            option = (C00_MARKER_OPTION if getattr(current_codegen_options(), "kernel_cycle_markers", None)
+                      == "c00-pair-v1" else KERNEL_CYCLE_PROFILE_OPTION)
+            return tuple(f"{stage}={option}" for stage in stages)
         return stages
 
     def __iter__(self):
@@ -1267,15 +1272,18 @@ def _without_kernel_cycle_profile(program: dict) -> dict:
         return program
     if not kernel_cycle_profile_selected():
         raise NativeCompilationError("unqualified_target", "unselected kernel cycle instrumentation in stream")
-    expected = [0, 1, *range(len(rows) - 5, len(rows) - 1)]
+    from merlin.semantic_compiler.codegen import current_codegen_options
+
+    c00 = getattr(current_codegen_options(), "kernel_cycle_markers", None) == "c00-pair-v1"
+    expected = [0, len(rows) - 2] if c00 else [0, 1, *range(len(rows) - 5, len(rows) - 1)]
+    patterns = (_PROFILE_PROLOGUE[0], _PROFILE_EPILOGUE[0]) if c00 else (*_PROFILE_PROLOGUE, *_PROFILE_EPILOGUE)
 
     def matches(row, pattern):
         operation, fields = pattern
         return row.get("operation") == operation and all(row["fields"].get(k) == v for k, v in fields.items())
 
     if (tagged != expected
-            or not all(matches(rows[i], p) for i, p in zip(expected, (*_PROFILE_PROLOGUE, *_PROFILE_EPILOGUE),
-                                                             strict=True))):
+            or not all(matches(rows[i], p) for i, p in zip(expected, patterns, strict=True))):
         raise NativeCompilationError("unqualified_target", "kernel cycle instrumentation differs from registered form")
     return {**program, "instructions": [row for index, row in enumerate(rows) if index not in set(tagged)]}
 

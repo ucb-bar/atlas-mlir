@@ -21,6 +21,11 @@ struct AtlasCompileOptions : PassPipelineOptions<AtlasCompileOptions> {
       *this, "profile-kernel-cycles", llvm::cl::init(false),
       llvm::cl::desc("Publish an in-program 32-bit kernel cycle delta to DBG1; "
                      "the host may read the separately cleared instret MMIO counter")};
+  Option<bool> profileC00Markers{
+      *this, "profile-c00-markers", llvm::cl::init(false),
+      llvm::cl::desc("Read C00 once at kernel entry and once before the final "
+                     "ECALL, writing no CSR; an external ROI counter toggles "
+                     "on C00 reads (FireSim whole-application profiling)")};
   Option<bool> preciseResidentSlots{
       *this, "precise-resident-slots", llvm::cl::init(false),
       llvm::cl::desc("Let virtual scheduling move proven pinned full-resident "

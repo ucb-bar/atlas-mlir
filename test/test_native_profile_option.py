@@ -87,3 +87,32 @@ class ProfileStreamReplayTest(unittest.TestCase):
             tampered["instructions"][1]["fields"]["address"] = 0xC10
             with self.assertRaisesRegex(NativeCompilationError, "registered form"):
                 _without_kernel_cycle_profile(tampered)
+
+
+class C00MarkerProfileTest(unittest.TestCase):
+    def test_c00_pair_reads_counter_twice_and_writes_no_csr(self):
+        import json
+        from atlas_mlir_native.binding import _without_kernel_cycle_profile
+        from merlin.semantic_compiler.target_binding import NativeCompilationError
+
+        virtual = (EXAMPLES / "virtual_k_loop.mlir").read_text()
+        with codegen_options(CodegenOptions(profile_kernel_cycles=True, kernel_cycle_markers="c00-pair-v1")):
+            self.assertEqual(NATIVE_PIPELINES["optimized"], ("--atlas-compile=profile-c00-markers=true",))
+            machine = _run([str(BIN / "atlas-opt"), *NATIVE_PIPELINES["optimized"], "-"], input_text=virtual)
+            self.assertIn('atlas.kernel_cycle_profile = "c00-pair-v1"', machine)
+            program = json.loads(run("atlas-emit", machine, "--program-json").stdout)
+            csrs = [row["fields"] for row in program["instructions"] if row["operation"] == "atlas.csr"]
+            markers = [f for f in csrs if f.get("atlas.kernel_cycle_profile")]
+            self.assertEqual([(f["kind"], f["address"], f["dst"], f["source"]) for f in markers],
+                             [("rrs", 0xC00, 30, 0)] * 2)
+            self.assertFalse([f for f in csrs if f["address"] in (0xC10, 0xC11) and f["kind"] != "rrs"
+                              and not f.get("atlas.complete")])
+            self.assertEqual(program["instructions"][0]["fields"]["address"], 0xC00)
+            self.assertEqual(program["instructions"][-1]["operation"], "atlas.trap")
+            plain = json.loads(run("atlas-emit", _run([str(BIN / "atlas-opt"), "--atlas-compile", "-"],
+                                                     input_text=virtual), "--program-json").stdout)
+            stripped = _without_kernel_cycle_profile(program)
+            self.assertEqual(len(stripped["instructions"]), len(plain["instructions"]))
+        with codegen_options(CodegenOptions(profile_kernel_cycles=True)):
+            with self.assertRaises(NativeCompilationError):
+                _without_kernel_cycle_profile(program)
