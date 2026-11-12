@@ -132,7 +132,9 @@ def virtual_source(plan, layout):
     if route == 'blocked-a-vmem':
         virtual = virtual_blocked(Geometry.counts, tuple(layout['input_addresses'][:2]), layout['output_addresses'][0],
                                   rows=rows, restoration=restoration,
-                                  output_window_bytes=layout['output_bytes']+layout['status_bytes'])
+                                  output_window_bytes=layout['output_bytes']+layout['status_bytes'],
+                                  batch_count=prod(plan.batch_shape),
+                                  shared_weight=not plan.source.node(plan.operand_ids[1]).type.shape[:-2])
         return rematerialize_scalar_constants(virtual)
     resident_a = route == 'resident-a'
     kc = Geometry.counts[2]

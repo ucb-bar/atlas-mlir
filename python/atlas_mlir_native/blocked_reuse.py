@@ -87,8 +87,9 @@ def blocked_a_rows(plan):
     the opt-in frame ending at 1 MiB.
     """
     mc, nc, kc = ((value + 31) // 32 for value in (plan.m, plan.n, plan.k))
-    if (prod(plan.batch_shape) != 1 or mc < 2 or kc < 1 or
-            plan.source.node(plan.operand_ids[1]).type.shape[:-2] or
+    weight_batch = plan.source.node(plan.operand_ids[1]).type.shape[:-2]
+    if (mc < 2 or kc < 1 or
+            (weight_batch and prod(weight_batch) != prod(plan.batch_shape)) or
             getattr(plan, "epilogue_precision", None) is not None or
             not all(geometry["mode"] == "scalar" for geometry in exponent_geometry(plan))):
         return None
@@ -99,18 +100,19 @@ def blocked_a_rows(plan):
     return None
 
 
-def generated_dma(counts, rows=None):
+def generated_dma(counts, rows=None, batch=1):
     """Generated Atlas DMA commands/bytes for one launch (scalar exponents hoisted)."""
     mc, nc, kc = counts
-    a_loads = mc * kc
-    w_loads = (mc // rows if rows else mc) * nc * kc
-    stores, exponents = mc * nc, 2
+    a_loads = batch * mc * kc
+    w_loads = batch * (mc // rows if rows else mc) * nc * kc
+    stores, exponents = batch * mc * nc, 2
     return dict(activation_1k_loads=a_loads, weight_1k_loads=w_loads, output_2k_stores=stores,
                 exponent_2k_loads=exponents, transfer_commands=a_loads + w_loads + stores + exponents,
                 transfer_bytes=(a_loads + w_loads) * 1024 + (stores + exponents) * 2048)
 
 
-def virtual_blocked(counts, addresses, output, *, rows, restoration, output_window_bytes):
+def virtual_blocked(counts, addresses, output, *, rows, restoration, output_window_bytes,
+                    batch_count=1, shared_weight=True):
     """Emit typed virtual operations for the blocked schedule."""
     mc, nc, kc = counts
     if rows < 2 or mc % rows or kc < 1 or rows > MAX_BLOCK_ROWS or rows * kc > IMEM_BLOCK_PRODUCTS:
@@ -179,7 +181,7 @@ def virtual_blocked(counts, addresses, output, *, rows, restoration, output_wind
             f"    cf.br ^blk_z_header(%blk_refuse_s, %zero_b, %y_initial : {STATE}, i32, i32)",
             f"  ^blk_z_header(%blk_zs: {STATE}, %blk_z: i32, %blk_zy: i32):",
         ]
-        c("blk_z_count", mc * nc)
+        c("blk_z_count", batch_count * mc * nc)
         c("blk_z_bytes", tile_y)
         c("blk_z_one", 1)
         lines += [
@@ -196,14 +198,35 @@ def virtual_blocked(counts, addresses, output, *, rows, restoration, output_wind
             f"  ^blk_admit(%blk_admit_s: {STATE}):",
         ]
         entry_state = "blk_admit_s"
+    a_origin, w_origin, y_origin, m_exit = "a_initial", "w_initial", "y_initial", "blk_done"
+    if batch_count > 1:
+        # Each batch (attention head) stages its own activation block and
+        # streams its own (or the shared) weight columns once per block.
+        # A shared weight keeps its constant base; only per-batch weights are
+        # carried as a proven nonwrapping address induction.
+        wb_arg = "" if shared_weight else ", %w_initial"
+        wb_par = "" if shared_weight else ", %blk_wb: i32"
+        wb_ty = "" if shared_weight else ", i32"
+        lines += [
+            f"    cf.br ^blk_b_header(%{entry_state}, %zero_b, %a_initial{wb_arg}, %y_initial : {STATE}, i32, i32{wb_ty}, i32)",
+            f"  ^blk_b_header(%blk_bs: {STATE}, %blk_b: i32, %blk_ab: i32{wb_par}, %blk_yb: i32):",
+        ]
+        c("blk_b_count", batch_count)
+        lines += [
+            "    %blk_b_more = arith.cmpi ult, %blk_b, %blk_b_count : i32",
+            f"    cf.cond_br %blk_b_more, ^blk_b_body(%blk_bs : {STATE}), ^blk_done(%blk_bs : {STATE})",
+            f"  ^blk_b_body(%blk_bb: {STATE}):",
+        ]
+        entry_state, a_origin, y_origin, m_exit = "blk_bb", "blk_ab", "blk_yb", "blk_b_next"
+        w_origin = "w_initial" if shared_weight else "blk_wb"
     lines += [
-        f"    cf.br ^blk_m_header(%{entry_state}, %zero_b, %a_initial, %y_initial, %zero_b : {STATE}, i32, i32, i32, i32)",
+        f"    cf.br ^blk_m_header(%{entry_state}, %zero_b, %{a_origin}, %{y_origin}, %zero_b : {STATE}, i32, i32, i32, i32)",
         f"  ^blk_m_header(%blk_ms: {STATE}, %blk_m: i32, %blk_arow: i32, %blk_yrow: i32, %blk_mrow: i32):",
     ]
     c("blk_m_count", mc // rows)
     lines += [
         "    %blk_m_more = arith.cmpi ult, %blk_m, %blk_m_count : i32",
-        f"    cf.cond_br %blk_m_more, ^blk_m_body(%blk_ms : {STATE}), ^blk_done(%blk_ms : {STATE})",
+        f"    cf.cond_br %blk_m_more, ^blk_m_body(%blk_ms : {STATE}), ^{m_exit}(%blk_ms : {STATE})",
         f"  ^blk_m_body(%blk_mb: {STATE}):",
     ]
     # Stage the activation block once: rows*kc contiguous source tiles.
@@ -220,7 +243,7 @@ def virtual_blocked(counts, addresses, output, *, rows, restoration, output_wind
         state = effect("save", state, f"blk_as{t}_s", [f"blk_a{i}_{k}", f"blk_al{t}"], [SLOT, FP8])
     c("zero_n", 0)
     lines += [
-        f"    cf.br ^blk_n_header(%{state}, %zero_n, %w_initial, %blk_yrow : {STATE}, i32, i32, i32)",
+        f"    cf.br ^blk_n_header(%{state}, %zero_n, %{w_origin}, %blk_yrow : {STATE}, i32, i32, i32)",
         f"  ^blk_n_header(%blk_ns: {STATE}, %n: i32, %blk_wcol: i32, %blk_ycol: i32):",
     ]
     c("blk_n_count", nc)
@@ -345,6 +368,23 @@ def virtual_blocked(counts, addresses, output, *, rows, restoration, output_wind
         "    %blk_mrow_next = arith.addi %blk_mrow, %blk_m_rstep : i32",
         f"    cf.br ^blk_m_header(%blk_mn, %blk_m_next_i, %blk_arow_next, %blk_yrow_next, %blk_mrow_next : "
         f"{STATE}, i32, i32, i32, i32)",
+    ]
+    if batch_count > 1:
+        c("blk_b_one", 1)
+        c("blk_b_astep", mc * kc * tile_a)
+        c("blk_b_ystep", mc * nc * tile_y)
+        lines += [
+            f"  ^blk_b_next(%blk_bn: {STATE}):",
+            "    %blk_b_next_i = arith.addi %blk_b, %blk_b_one : i32",
+            "    %blk_ab_next = arith.addi %blk_ab, %blk_b_astep : i32",
+            "    %blk_yb_next = arith.addi %blk_yb, %blk_b_ystep : i32",
+        ]
+        if not shared_weight:
+            c("blk_b_wstep", nc * kc * tile_w)
+            lines.append("    %blk_wb_next = arith.addi %blk_wb, %blk_b_wstep : i32")
+        lines.append(f"    cf.br ^blk_b_header(%blk_bn, %blk_b_next_i, %blk_ab_next{'' if shared_weight else ', %blk_wb_next'}, "
+                     f"%blk_yb_next : {STATE}, i32, i32{'' if shared_weight else ', i32'}, i32)")
+    lines += [
         f"  ^blk_done(%end: {STATE}):",
         *restoration.finish("end"),
         "  }",
