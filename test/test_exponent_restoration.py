@@ -86,7 +86,10 @@ class ExponentRestorationTest(unittest.TestCase):
             replace(node,type=TensorType((),'i32','raw-bit-pattern')) if node.id=='sw' else node
             for node in source.nodes))
         plan = prepare_source(source)
-        virtual = virtual_source(plan,execution_layout(plan))
+        from unittest import mock
+        # Pin the counted resident image; blocked reuse also hoists factors.
+        with mock.patch.dict(os.environ, {'ATLAS_QLOOP_REUSE': 'resident-a'}):
+            virtual = virtual_source(plan,execution_layout(plan))
         self.assertEqual(virtual.count('"atlas.virtual_dma_load_bf16"'),2)
         self.assertEqual(virtual.count('"atlas.virtual_save"(%restore_static_'),2)
         machine,physical = compile_fixture(virtual)

@@ -38,7 +38,7 @@ def generate(plan, *, raw=False):
             return layout, virtual_source(plan, layout)
         # Unprinted emitter text keeps the SSA names used by the order checks.
         counts = tuple((value + 31)//32 for value in (plan.m, plan.n, plan.k))
-        restoration = Restoration(plan, layout, scalar_fallback=bool(fallback_tiles(plan)))
+        restoration = Restoration(plan, layout, scalar_fallback=bool(fallback_tiles(plan)), hoist_factors=True)
         return layout, virtual_blocked(counts, tuple(layout['input_addresses'][:2]), layout['output_addresses'][0],
                                        rows=layout['operand_reuse_rows'], restoration=restoration,
                                        output_window_bytes=layout['output_bytes']+layout['status_bytes'])
@@ -114,6 +114,19 @@ class BlockedReuseTest(unittest.TestCase):
                 self.assertEqual(sorted((int(r), int(c) + 24) for r, c in partials), expected)
                 for row, start in expected:
                     self.assertRegex(virtual, rf'"atlas.virtual_mxu_load_acc_bf16"\(%\S+, %blk_carry{row}_{start}\)')
+
+    def test_scalar_exponent_factors_and_verdict_are_hoisted_once(self):
+        plan = scalar_plan(96, 64, 768)
+        _, virtual = generate(plan, raw=True)
+        entry, loops = virtual.split('^blk_m_header(', 1)
+        # Both broadcast factors are reduced once, before any loop; each tile
+        # only restores them, multiplies twice and reads the launch verdict.
+        self.assertEqual(entry.count('kind = "col_sum"'), 2)
+        self.assertEqual(entry.count('kind = "row_sum"'), 2)
+        self.assertNotIn('"atlas.virtual_vpu_reduce"', loops)
+        self.assertEqual(loops.count('%restore_verdict'), 1)
+        self.assertEqual(loops.count('kind = "mul"'), 2)
+        self.assertIn('atlas.exponent_restoration_guard = "normal_pow2_v1"', loops)
 
     def test_extended_frame_marker_is_dram_mode_only(self):
         plan = scalar_plan(64, 64, 64)
