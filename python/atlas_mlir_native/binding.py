@@ -13,6 +13,7 @@ import os
 import struct
 import subprocess
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -257,10 +258,43 @@ def check_io_memory_manifest(manifest):
         raise ValueError("compiled I/O window differs from the selected memory configuration")
 
 
-NATIVE_PIPELINES = {
+_BASE_PIPELINES = {
     "mandatory": ("--atlas-compile-unscheduled",),
     "optimized": ("--atlas-compile",),
 }
+KERNEL_CYCLE_PROFILE_OPTION = "profile-kernel-cycles=true"
+
+
+def kernel_cycle_profile_selected() -> bool:
+    """Whether this invocation's codegen options request profiled images."""
+    from merlin.semantic_compiler.codegen import current_codegen_options
+
+    return getattr(current_codegen_options(), "profile_kernel_cycles", False) is True
+
+
+class _NativePipelines(Mapping):
+    """Registered pipeline arguments under the invocation's codegen options.
+
+    Every native image (emitted program and its qualification lowering) is
+    compiled through this table, so selecting kernel cycle profiling adds the
+    registered lowering option to all of them and to every recorded argv,
+    tool-reuse key and receipt. Pipeline names stay the timing policy names.
+    """
+
+    def __getitem__(self, name):
+        stages = _BASE_PIPELINES[name]
+        if kernel_cycle_profile_selected():
+            return tuple(f"{stage}={KERNEL_CYCLE_PROFILE_OPTION}" for stage in stages)
+        return stages
+
+    def __iter__(self):
+        return iter(_BASE_PIPELINES)
+
+    def __len__(self):
+        return len(_BASE_PIPELINES)
+
+
+NATIVE_PIPELINES = _NativePipelines()
 NATIVE_CHECKS = ("--verify-atlas-generated-schedule", "--verify-atlas-machine-stream")
 
 
@@ -957,9 +991,14 @@ def _run(command: list[str], *, input_text: str, diagnostics: list[str] | None =
 
     budget = current_codegen_options().program_size_limit_bytes
     if budget is not None:
+        lowering = ("--lower-atlas-virtual-to-machine", "--atlas-compile", "--atlas-compile-unscheduled",
+                    "--atlas-compile-lower")
+        # A pipeline may already carry options (kernel cycle profiling); MLIR
+        # pass options are space separated inside one argument.
         command = [
-            f"{arg}=program-size-limit-bytes={budget}"
-            if arg in ("--lower-atlas-virtual-to-machine", "--atlas-compile", "--atlas-compile-unscheduled", "--atlas-compile-lower")
+            f"{arg}=program-size-limit-bytes={budget}" if arg in lowering
+            else f"{arg} program-size-limit-bytes={budget}"
+            if arg.partition("=")[0] in lowering and arg.partition("=")[2]
             else arg
             for arg in command
         ]
@@ -2807,7 +2846,8 @@ def _check_mxu_dag_timing(program: dict) -> None:
 
 
 class AtlasNativeBinding:
-    codegen_capabilities = ("reduction_unroll", "tuning_profile", "program_size_limit_bytes", "io_memory_bytes")
+    codegen_capabilities = ("reduction_unroll", "tuning_profile", "program_size_limit_bytes", "io_memory_bytes",
+                            "profile_kernel_cycles")
 
     @staticmethod
     def tuning_key(snapshot, request, fixed_inputs, fixed_outputs, limits):
