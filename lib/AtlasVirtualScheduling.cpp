@@ -29,6 +29,7 @@
 #include <random>
 #include <string>
 #include <tuple>
+#include <utility>
 
 using namespace mlir;
 using namespace mlir::atlas;
@@ -75,9 +76,31 @@ bool isImplicitMemory(Operation *op) {
 // other work can move across them. DMA ordering and slot limits are edges of
 // their own (buildGraph, SlotPool). An operation missing from the table is a
 // full barrier.
-Effects effectsOf(Operation *op) {
+// A full-resident pinned input/output slot has a fixed, verified VMEM span.
+// Its read or write can move past unrelated work; the graph below preserves
+// every dependence between overlapping spans. Other slot accesses remain
+// barriers because their address or lifetime may be allocator-owned.
+std::optional<std::pair<uint64_t, uint64_t>> preciseResidentSpan(
+    Operation *op, bool enabled) {
+  if (!enabled || !isa<VirtualRestoreOp, VirtualSaveOp>(op))
+    return std::nullopt;
+  auto function = op->getParentOfType<func::FuncOp>();
+  if (!function || !usesAtlasFullResidentVMEM(function))
+    return std::nullopt;
+  auto slot = atlasAccessedSlot(op).getDefiningOp<VirtualSlotOp>();
+  if (!slot || !slot.getPinned() || slot.getSlotWord() < 0 ||
+      !(isa<VirtualRestoreOp>(op) ? slot.getPurpose() == "input"
+                                  : slot.getPurpose() == "output"))
+    return std::nullopt;
+  uint64_t begin = uint64_t(slot.getSlotWord()) * 4;
+  return std::make_pair(begin, begin + uint64_t(slot.getWords()) * 4);
+}
+
+Effects effectsOf(Operation *op, bool preciseResidentSlots) {
   Effects e;
   e.reads = bit(kBarrier);
+  if (preciseResidentSpan(op, preciseResidentSlots))
+    return e;
   if (isa<VirtualPackFP8Op, VirtualPackRoundTripBF16Op, VirtualRawPackFP8Op>(op))
     e.writes = bit(kPack);
   else if (auto load = dyn_cast<VirtualMXULoadWeightOp>(op))
@@ -158,7 +181,7 @@ SmallVector<Operation *> freeOperations(Block &block) {
 
 // Fails, with an error, on a block whose transfers or MXU chains break the
 // rules the verifier enforces, since no order of it could be checked.
-FailureOr<BlockGraph> buildGraph(Block &block) {
+FailureOr<BlockGraph> buildGraph(Block &block, bool preciseResidentSlots) {
   BlockGraph g;
   g.nodes = freeOperations(block);
   unsigned n = g.nodes.size();
@@ -189,7 +212,7 @@ FailureOr<BlockGraph> buildGraph(Block &block) {
   // does, orders after its last writer and every reader since.
   std::vector<Effects> effects;
   for (Operation *op : g.nodes)
-    effects.push_back(effectsOf(op));
+    effects.push_back(effectsOf(op, preciseResidentSlots));
   for (unsigned r = 0; r < kNumPseudo; ++r) {
     std::optional<unsigned> writer;
     SmallVector<unsigned> readers;
@@ -205,6 +228,25 @@ FailureOr<BlockGraph> buildGraph(Block &block) {
         writer = i;
       } else if (reads) {
         readers.push_back(i);
+      }
+    }
+  }
+  // Preserve source order for overlapping fixed resident slots whenever at
+  // least one access writes. External slots are normally disjoint, but this
+  // also protects repeated saves to one output slot and any alias admitted
+  // by a future verifier.
+  if (preciseResidentSlots) {
+    for (unsigned i = 0; i < n; ++i) {
+      auto left = preciseResidentSpan(g.nodes[i], true);
+      if (!left)
+        continue;
+      for (unsigned j = i + 1; j < n; ++j) {
+        auto right = preciseResidentSpan(g.nodes[j], true);
+        if (right && left->first < right->second &&
+            right->first < left->second &&
+            (isa<VirtualSaveOp>(g.nodes[i]) ||
+             isa<VirtualSaveOp>(g.nodes[j])))
+          edge(i, j);
       }
     }
   }
@@ -900,8 +942,9 @@ void reorder(Block &block, ArrayRef<Operation *> ops) {
 LogicalResult scheduleBlock(Block &block, unsigned index,
                             const Liveness &liveness,
                             const KindCounts &capacity,
-                            std::optional<unsigned> randomSeed) {
-  FailureOr<BlockGraph> graph = buildGraph(block);
+                            std::optional<unsigned> randomSeed,
+                            bool preciseResidentSlots) {
+  FailureOr<BlockGraph> graph = buildGraph(block, preciseResidentSlots);
   if (failed(graph))
     return failure();
   const BlockGraph &g = *graph;
@@ -956,6 +999,14 @@ struct ScheduleAtlasVirtualPass
       llvm::cl::desc("Pick a random legal order instead, for soundness "
                      "testing; negative disables"),
       llvm::cl::init(-1)};
+  Option<bool> preciseResidentSlots{
+      *this, "precise-resident-slots", llvm::cl::init(false),
+      llvm::cl::desc("Schedule proven pinned full-resident input/output slot "
+                     "accesses by physical VMEM span instead of as barriers")};
+
+  explicit ScheduleAtlasVirtualPass(bool enabled) {
+    preciseResidentSlots = enabled;
+  }
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
@@ -973,7 +1024,8 @@ struct ScheduleAtlasVirtualPass
       Liveness liveness(function);
       unsigned index = 0;
       for (Block &block : function.getBody())
-        if (failed(scheduleBlock(block, index++, liveness, capacity, seed)))
+        if (failed(scheduleBlock(block, index++, liveness, capacity, seed,
+                                 preciseResidentSlots)))
           return signalPassFailure();
     }
     // Every order the dependence graph allows must verify, so a failure here
@@ -992,6 +1044,7 @@ void mlir::atlas::registerScheduleAtlasVirtualPass() {
   PassRegistration<ScheduleAtlasVirtualPass>();
 }
 
-std::unique_ptr<Pass> mlir::atlas::createScheduleAtlasVirtualPass() {
-  return std::make_unique<ScheduleAtlasVirtualPass>();
+std::unique_ptr<Pass> mlir::atlas::createScheduleAtlasVirtualPass(
+    bool preciseResidentSlots) {
+  return std::make_unique<ScheduleAtlasVirtualPass>(preciseResidentSlots);
 }

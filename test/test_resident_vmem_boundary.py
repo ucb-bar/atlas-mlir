@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import unittest
 
 from test_virtual_lowering import BIN, run
@@ -85,6 +86,30 @@ class ResidentVMEMBoundaryTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("atlas.resident_full_vmem", result.stdout)
         self.assertNotIn("atlas.dma", result.stdout)
+
+    def test_precise_resident_slots_can_reorder_disjoint_input_reads(self) -> None:
+        text = source().replace(
+            "attributes {atlas.resident_vmem}",
+            "attributes {atlas.resident_vmem, atlas.resident_full_vmem}",
+        )
+        a_line = next(i for i, row in enumerate(text.splitlines(), 1) if "%s1, %a =" in row)
+        w_line = next(i for i, row in enumerate(text.splitlines(), 1) if "%s2, %w =" in row)
+
+        def positions(option: str) -> dict[int, int]:
+            result = run("atlas-opt", text, option, "--mlir-print-debuginfo")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            checked = run("atlas-opt", result.stdout, "--verify-atlas-virtual-stream")
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            lines = [int(n) for n in re.findall(r'loc\("<stdin>":(\d+):\d+\)', result.stdout)]
+            return {line: i for i, line in enumerate(lines)}
+
+        conservative = positions("--schedule-atlas-virtual=random-seed=1")
+        precise = positions("--schedule-atlas-virtual=random-seed=1 precise-resident-slots=true")
+        self.assertLess(conservative[a_line], conservative[w_line])
+        self.assertLess(precise[w_line], precise[a_line])
+        compiled = run("atlas-opt", text, "--atlas-compile=precise-resident-slots=true")
+        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+        self.assertEqual(run("atlas-emit", compiled.stdout).returncode, 0)
 
     def test_full_resident_contract_rejects_scratch_tail_bounds_and_alias(self) -> None:
         base = (
