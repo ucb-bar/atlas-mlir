@@ -21,6 +21,10 @@ struct AtlasCompileOptions : PassPipelineOptions<AtlasCompileOptions> {
       *this, "profile-kernel-cycles", llvm::cl::init(false),
       llvm::cl::desc("Publish an in-program 32-bit kernel cycle delta to DBG1; "
                      "the host may read the separately cleared instret MMIO counter")};
+  Option<bool> preciseResidentSlots{
+      *this, "precise-resident-slots", llvm::cl::init(false),
+      llvm::cl::desc("Let virtual scheduling move proven pinned full-resident "
+                     "VMEM slot accesses across independent work")};
 };
 
 // --atlas-compile: one virtual function to timed machine IR, with every
