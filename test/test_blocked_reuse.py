@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import unittest
+from unittest import mock
 
 from atlas_mlir_native.already_quantized import prepare_source
 from atlas_mlir_native.blocked_reuse import blocked_a_rows, generated_dma, needs_extended_frame, virtual_blocked
@@ -47,8 +48,14 @@ class BlockedReuseTest(unittest.TestCase):
     def test_policy_selects_largest_fitting_dividing_block(self):
         self.assertEqual(blocked_a_rows(scalar_plan(64, 64, 64)), 2)
         self.assertEqual(blocked_a_rows(scalar_plan(50, 2048, 720)), 2)
-        # Sixteen 24-tile rows need the opt-in frame ending at 1 MiB; eight fit bank 2.
-        self.assertEqual(blocked_a_rows(scalar_plan(1024, 768, 768)), 16)
+        # The default 192-product body keeps native-route tool calls in budget;
+        # the explicit 384-product build uses sixteen rows and the opt-in frame.
+        self.assertEqual(blocked_a_rows(scalar_plan(1024, 768, 768)), 8)
+        with mock.patch.dict(os.environ, {'ATLAS_QLOOP_BLOCK_PRODUCTS': '384'}):
+            self.assertEqual(blocked_a_rows(scalar_plan(1024, 768, 768)), 16)
+            self.assertEqual(blocked_a_rows(scalar_plan(1024, 64, 2048)), 4)
+        with mock.patch.dict(os.environ, {'ATLAS_QLOOP_BLOCK_PRODUCTS': '385'}), self.assertRaises(ValueError):
+            blocked_a_rows(scalar_plan(1024, 768, 768))
         self.assertTrue(needs_extended_frame(16, 24))
         self.assertFalse(needs_extended_frame(8, 24))
         self.assertFalse(needs_extended_frame(2, 23))
@@ -56,7 +63,7 @@ class BlockedReuseTest(unittest.TestCase):
         # Long K is chunked; 384 unrolled products per column bound the block.
         self.assertEqual(blocked_a_rows(scalar_plan(64, 64, 800)), 2)
         self.assertEqual(blocked_a_rows(scalar_plan(50, 720, 2048)), 2)
-        self.assertEqual(blocked_a_rows(scalar_plan(1024, 64, 2048)), 4)
+        self.assertEqual(blocked_a_rows(scalar_plan(1024, 64, 2048)), 2)
         # One M tile already streams W once; per-row weight exponents keep the
         # existing restoration path.
         self.assertIsNone(blocked_a_rows(scalar_plan(32, 64, 64)))
