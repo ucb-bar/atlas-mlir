@@ -301,7 +301,7 @@ def _virtual(
     entry_state = "start"
     if restoration is not None:
         lines.extend(restoration.entry())
-        entry_state = "restore_start"
+        entry_state = restoration.start_state
     for i, (base, tile_stride, batch_stride) in enumerate(exponent_pages):
         c(page_name(i, "base"), base)
     c("zero_m", 0)

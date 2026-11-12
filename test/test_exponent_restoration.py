@@ -42,7 +42,7 @@ def raw_fixture(plan, layout):
              f'%start = "atlas.virtual_start"() : () -> {S}',*restoration.entry(),c('zero_m',0),c('input_base',DRAM_BASE),c('output_base',out)]
     for i, page in enumerate(pages):
         lines.append(c('page_base'+str(i), page[0]))
-    lines += [f'cf.br ^batch_header(%restore_start, %zero_m, %input_base, %output_base{initial} : {S}, i32, i32, i32{types})',
+    lines += [f'cf.br ^batch_header(%{restoration.start_state}, %zero_m, %input_base, %output_base{initial} : {S}, i32, i32, i32{types})',
              f'^batch_header(%bs: {S}, %batch: i32, %raw_address: i32, %batch_y: i32{params}):',c('batch_count',batches),
              '%more = arith.cmpi ult, %batch, %batch_count : i32',
              f'cf.cond_br %more, ^batch_body(%bs : {S}), ^all_done(%bs : {S})',
@@ -79,6 +79,20 @@ def compile_fixture(source):
 
 @unittest.skipUnless((BIN/'atlas-opt').is_file(), 'Atlas compiler binaries unavailable')
 class ExponentRestorationTest(unittest.TestCase):
+    def test_scalar_exponent_pages_load_once_for_the_counted_image(self):
+        from atlas_mlir_native.quantized_loop import virtual_source
+        source = source_request(m=64,n=96,k=65,batch=())
+        source = replace(source,nodes=tuple(
+            replace(node,type=TensorType((),'i32','raw-bit-pattern')) if node.id=='sw' else node
+            for node in source.nodes))
+        plan = prepare_source(source)
+        virtual = virtual_source(plan,execution_layout(plan))
+        self.assertEqual(virtual.count('"atlas.virtual_dma_load_bf16"'),2)
+        self.assertEqual(virtual.count('"atlas.virtual_save"(%restore_static_'),2)
+        machine,physical = compile_fixture(virtual)
+        self.assertIn('atlas.dma',machine)
+        self.assertLess(len(physical['instructions']),65536//4)
+
     def test_counter_freshness_distinguishes_dynamic_iterations_with_equal_writer_sets(self):
         from atlas_mlir_native.restoration_budget import _fresh_counter_read, _natural_loops
         # Equal global {seed,update} writer IDs do not distinguish a load made

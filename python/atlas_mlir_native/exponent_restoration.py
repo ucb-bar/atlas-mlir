@@ -114,7 +114,7 @@ def _entry():
     ]
 
 
-def _tile(plan, layout, *, output_address="ytile", exponent_addresses=("restore_lpage", "restore_rpage"), input_state="ss", output_state="stored", logical_rows=True):
+def _tile(plan, layout, *, output_address="ytile", exponent_addresses=("restore_lpage", "restore_rpage"), input_state="ss", output_state="stored", logical_rows=True, hoisted_scalar_pages=False):
     """Replace a completed tile store with restoration followed by that store."""
     e = Emitter('restore')
     epilogue = getattr(plan, 'epilogue_precision', None)
@@ -132,9 +132,10 @@ def _tile(plan, layout, *, output_address="ytile", exponent_addresses=("restore_
     mt = 'm' if (plan.m + 31)//32 > 1 else zero
     nt = 'n' if (plan.n + 31)//32 > 1 else zero
     e.effect('save', ['restore_data', 'result'], [SLOT, BF16])
-    for which, address in zip(('lhs', 'rhs'), exponent_addresses, strict=True):
-        value = e.effect('dma_load_bf16', [address, e.const(2048)], ['i32', 'i32'], BF16)
-        e.effect('save', ['restore_'+which, value], [SLOT, BF16])
+    if not hoisted_scalar_pages:
+        for which, address in zip(('lhs', 'rhs'), exponent_addresses, strict=True):
+            value = e.effect('dma_load_bf16', [address, e.const(2048)], ['i32', 'i32'], BF16)
+            e.effect('save', ['restore_'+which, value], [SLOT, BF16])
     invalid = e.load('restore_status', zero)
     entry_state = e.state
     e.emit(f'cf.br ^restore_word_header(%{entry_state}, %{zero}, %{invalid} : {STATE}, i32, i32)')
@@ -279,13 +280,14 @@ def _vector_entry():
     return lines+e.lines
 
 
-def _vector_tile(plan, layout, *, output_address, exponent_addresses, scalar_fallback=True):
+def _vector_tile(plan, layout, *, output_address, exponent_addresses, scalar_fallback=True, hoisted_scalar_pages=False):
     """Build separable exact factors and choose the proven normal fast path."""
     e=Emitter('restore_factor')
     e.state='ss'
-    for which,address in zip(('lhs','rhs'),exponent_addresses,strict=True):
-        value=e.effect('dma_load_bf16',[address,e.const(2048)],['i32','i32'],BF16)
-        e.effect('save',['restore_'+which,value],[SLOT,BF16])
+    if not hoisted_scalar_pages:
+        for which,address in zip(('lhs','rhs'),exponent_addresses,strict=True):
+            value=e.effect('dma_load_bf16',[address,e.const(2048)],['i32','i32'],BF16)
+            e.effect('save',['restore_'+which,value],[SLOT,BF16])
     zero_tile=e.name('zero')
     e.emit(f'%{zero_tile} = "atlas.virtual_vpu_splat"() {{bits = 0 : i32}} : () -> {BF16}')
     for slot in ('restore_factor_lhs','restore_factor_rhs0','restore_factor_rhs1'):
@@ -369,7 +371,8 @@ def _vector_tile(plan, layout, *, output_address, exponent_addresses, scalar_fal
     e.lines.append(f'  ^restore_scalar(%restore_scalar_s: {STATE}):')
     if scalar_fallback:
         e.lines += _tile(plan,layout,output_address=output_address,exponent_addresses=exponent_addresses,
-                         input_state='restore_scalar_s',output_state='restore_scalar_stored')
+                         input_state='restore_scalar_s',output_state='restore_scalar_stored',
+                         hoisted_scalar_pages=hoisted_scalar_pages)
     else:
         # The successful numerical domain is explicitly narrowed in the
         # execution plan. Never publish a value for an unavailable fallback:
@@ -389,6 +392,11 @@ class Restoration:
         self.plan, self.layout = plan, layout
         self.vector, self.logical_rows = vector, logical_rows
         self.scalar_fallback = scalar_fallback
+        # A scalar page is one immutable input window for the whole launch.
+        # The existing restore slots stay live until the final output tile.
+        self.hoisted_scalar_pages = (prod(plan.batch_shape) == 1 and
+                                     all(geometry['mode'] == 'scalar' for geometry in exponent_geometry(plan)))
+        self.start_state = 'restore_start'
 
     def pages(self):
         return tuple((address, 2048 if geometry['mode'] == 'row' else 0,
@@ -396,12 +404,24 @@ class Restoration:
                      for address, geometry in zip(self.layout['exponent_addresses'], exponent_geometry(self.plan), strict=True))
 
     def entry(self):
-        return _vector_entry() if self.vector else _entry()
+        self.start_state = 'restore_start'
+        lines = _vector_entry() if self.vector else _entry()
+        if self.hoisted_scalar_pages:
+            e = Emitter('restore_static')
+            e.state = self.start_state
+            for which,address in zip(('lhs','rhs'),self.layout['exponent_addresses'],strict=True):
+                value = e.effect('dma_load_bf16',[e.const(address),e.const(2048)],['i32','i32'],BF16)
+                e.effect('save',['restore_'+which,value],[SLOT,BF16])
+            self.start_state = e.state
+            lines.extend(e.lines)
+        return lines
 
     def tile(self, **kwargs):
         if self.vector:
-            return _vector_tile(self.plan, self.layout, scalar_fallback=self.scalar_fallback, **kwargs)
-        return _tile(self.plan, self.layout, logical_rows=self.logical_rows, **kwargs)
+            return _vector_tile(self.plan, self.layout, scalar_fallback=self.scalar_fallback,
+                                hoisted_scalar_pages=self.hoisted_scalar_pages, **kwargs)
+        return _tile(self.plan, self.layout, logical_rows=self.logical_rows,
+                     hoisted_scalar_pages=self.hoisted_scalar_pages, **kwargs)
 
     def finish(self, state):
         e = Emitter('restore_finish')
