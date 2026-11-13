@@ -13,10 +13,9 @@
   no interpretation of stored bits) into the dense output buffer.
 
 The table is not in the per-launch I/O window. It lives at a fixed read-only
-device address (``RESIDENT_PARAMETER_BASE``, reserved above the residency
-arena) and is declared as a ``bind_resident_inputs`` entry. Until the
-application binds resident parameters once at ``bind_parameters``, the region C
-dispatch writes the table bytes there before every launch. Index admission
+device address (``RESIDENT_PARAMETER_BASE`` = the device memory map's reserved
+prefix embedding range) and is declared as a ``bind_resident_inputs`` entry; the
+application writes it once from ``bind_parameters``. Index admission
 (``0 <= id < R`` for every signed i64) happens in C before any device write, so
 an out-of-range id refuses the invocation without writing the output. That
 matches the host contract (``failure_writes_output: false``).
@@ -36,10 +35,12 @@ from merlin.semantic_compiler.target_binding import NativeCompilationError, veri
 from .binding import (DRAM_BASE, NATIVE_CHECKS, RTL_REVISION, TARGET_IDENTITY, TILE_BYTES, _native_pipeline,
                       _run, _scheduled_virtual_pipeline, dram_slots)
 
-# Fixed read-only resident parameter range (contract with the device residency
-# track): [0xF4B00000, 2**32). It is never allocated by arena liveness reuse.
-RESIDENT_PARAMETER_BASE = 0xF4B00000
-RESIDENT_PARAMETER_LIMIT = 1 << 32
+from .device_memory import EMBEDDING_BASE, EMBEDDING_END
+
+# Reserved read-only prefix embedding range of the device memory map. The
+# application writes the bound table there once, from bind_parameters.
+RESIDENT_PARAMETER_BASE = EMBEDDING_BASE
+RESIDENT_PARAMETER_LIMIT = EMBEDDING_END
 DMA_BYTES = 2048          # one BF16 tile of raw bytes per transfer
 IDS_PER_SLOT = DMA_BYTES // 8
 _WIDTHS = {"f32": 4, "f64": 8, "bf16": 2, "fp8_e4m3": 1}
@@ -86,7 +87,7 @@ class EmbeddingPlan:
 
     def bind_resident_inputs(self):
         return [dict(node=self.table.id, address=self.table_address, bytes=self.table_bytes, encoding="dense",
-                     upload="per-invocation-until-bind-hook")]
+                     upload="bind_parameters")]
 
     def record(self):
         return dict(schema="atlas.embedding_device.v1", source_request_digest=self.source.digest(),
@@ -300,8 +301,7 @@ int {name}_source_dispatch(void *opaque,const void *const *inputs,void *const *o
     int64_t index; memcpy(&index,(const uint8_t *)inputs[{ids}]+8u*i,8u);
     if (index<0 || (uint64_t)index>={plan.rows}ULL) return {upper}_INVALID;
   }}
-  /* Resident read-only table: uploaded per invocation until the application binds it once. */
-  if (region->io.write(region->io.context,{plan.table_address}ULL,inputs[{table}],{plan.table_bytes}u)) return {upper}_MEMORY_ERROR;
+  /* The resident read-only table was written once by the application's bind_parameters. */
   if (region->io.write(region->io.context,{DRAM_BASE}ULL,inputs[{ids}],{plan.index_bytes}u)) return {upper}_MEMORY_ERROR;
 ''' + (f"  if (region->io.write(region->io.context,{DRAM_BASE + plan.index_bytes}ULL,{name}_zero,{pad}u)) return {upper}_MEMORY_ERROR;\n" if pad else "") + f'''  atlas_host_result status=atlas_host_ensure_loaded(region->host,{name}_words,{len(binary)//4}u);
   if (status==ATLAS_HOST_OK) status=atlas_host_start(region->host,region->buffers,3u);

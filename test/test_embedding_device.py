@@ -47,7 +47,7 @@ class EmbeddingDeviceAdmissionTest(unittest.TestCase):
         self.assertEqual(plan.row_chunks, ((0, 2048), (2048, 1792)))
         self.assertEqual(plan.record()["bind_resident_inputs"],
                          [dict(node="table", address=RESIDENT_PARAMETER_BASE, bytes=189_235_200, encoding="dense",
-                               upload="per-invocation-until-bind-hook")])
+                               upload="bind_parameters")])
 
     def test_refuses_ragged_rows_constant_tables_changed_contracts_and_oversized_tables(self):
         source = request()
