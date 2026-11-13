@@ -21,12 +21,46 @@ GUARDED_SOFTMAX_POLICY = "bf16-tiled-masked-row-softmax-empty-zero-v1"
 SOFTMAX_DOMAIN = "bf16-signed-zero-or-normal-exp8-to132-abs-at-most32-v1"
 ROWSPAN80_DOMAIN = "bf16-row-relative-span80-pad32-v1"
 ROWSPAN80_MAX_COLUMNS = 1024
+CLAMPED_TAIL_DOMAIN = "bf16-row-relative-clamped-tail-pad32-v1"
+CLAMPED_TAIL_FLOOR = -80
+CLAMPED_TAIL_FLOOR_CODE = 0xC2A0
+ROW_RELATIVE_DOMAINS = frozenset({ROWSPAN80_DOMAIN, CLAMPED_TAIL_DOMAIN})
+SCORE_DOMAINS = frozenset({SOFTMAX_DOMAIN, *ROW_RELATIVE_DOMAINS})
+CLAMPED_TAIL_SEMANTICS = """\
+bf16-row-relative-clamped-tail-pad32-v1 (selected, not inferred).
+
+Admission (host C preflight and prepare_inputs, identical predicates):
+BF16 signed zero, or a normal score with |x| <= 128 and biased exponent
+8..134 (the span80 code range); every row nonempty; kept row maximum M in
+[-32, 48]. There is no span limit. At most 1024 columns.
+
+Device: d = x - M under the selected subtract primitive (binary32 RNE,
+then BF16 chop), d' = max(d, -80) (one VPU max per element, exact), then
+the unchanged span80 exp / tree-sum / reciprocal / product route.
+
+Proof obligations.
+(1) Identity on span <= 80 rows. If M - min(x) <= 80 exactly, every exact
+    difference is >= -80. The subtract rounding is monotone and fixes the
+    BF16 value -80, so d >= -80; padding gives -32 - M >= -80 since M <= 48.
+    Hence d' = d on every lane, every later primitive sees identical
+    operands, and outputs are byte-identical to bf16-row-relative-span80.
+(2) Bounded change on wider rows (exact arithmetic). Only lanes with
+    x - M < -80 change. Each unnormalized term changes by < e^-80 < 2^-115,
+    so the row sum changes by |dS| < 1024*e^-80 < 1024*2^-115. Both sums are
+    >= 1 (the maximum lane contributes e^0 = 1), so every probability
+    changes by |de_i|/S' + (e_i/S)|dS|/S' < 1025*e^-80 < 2^-105 absolute.
+(3) Primitive domains are those already proved for span80: d' in [-80, 0],
+    so exp stays normal and the minimum probability e^-80/1024 > 2^-126.
+(4) A clamped lane's probability is below 2^-105. A static FP8 quantizer
+    consumer (as before PV) rounds such a value to zero, exactly as it does
+    the unclamped value; no FP8 code changes.
+"""
 
 
 def score_domain(request):
     attrs = dict(request.nodes[0].attrs)
     domain = attrs.get("input_domain")
-    if domain not in {SOFTMAX_DOMAIN, ROWSPAN80_DOMAIN}:
+    if domain not in SCORE_DOMAINS:
         raise ValueError("unsupported row-softmax score domain")
     return domain
 
@@ -47,11 +81,11 @@ def prepare_row_softmax(request):
         or request.lowering_policy != "diagnostic"
         or len(request.nodes) != (3 if masked else 2)
         or len(request.nodes[0].type.shape) != 2
-        or request.nodes[0].attrs not in {(("input_domain", SOFTMAX_DOMAIN),), (("input_domain", ROWSPAN80_DOMAIN),)}
+        or request.nodes[0].attrs not in {(("input_domain", domain),) for domain in SCORE_DOMAINS}
         or request.nodes[0].type.dtype != "bf16"
         or request.nodes[0].type.shape[1] > (
             ROWSPAN80_MAX_COLUMNS
-            if request.nodes[0].attrs == (("input_domain", ROWSPAN80_DOMAIN),)
+            if dict(request.nodes[0].attrs)["input_domain"] in ROW_RELATIVE_DOMAINS
             else 65536
         )
         or request.boundary_layouts
@@ -92,6 +126,11 @@ def prepare_row_softmax(request):
         pad_element=struct.pack("<H", 0xC200),
         empty_rows_zero=empty_rows_zero,
         sum_order="balanced_pairwise" if balanced else "left_to_right",
+        difference_floor=(
+            struct.pack("<H", CLAMPED_TAIL_FLOOR_CODE)
+            if dict(request.nodes[0].attrs)["input_domain"] == CLAMPED_TAIL_DOMAIN
+            else None
+        ),
     )
 
 
@@ -106,6 +145,8 @@ def prepare_inputs(plan, source: bytes, keep: bytes | None = None):
     At most 1024 columns in the row-relative domain keep the minimum final
     probability normal under the selected reciprocal and product primitives.
     Padding is masked after exponentiation and cannot affect normalization.
+    The clamped-tail domain admits the same codes and maxima with no span
+    limit; its device clamp and proof are stated in CLAMPED_TAIL_SEMANTICS.
     """
     if plan != prepare_row_softmax(plan.source):
         raise ValueError(
@@ -113,7 +154,8 @@ def prepare_inputs(plan, source: bytes, keep: bytes | None = None):
         )
     if type(source) is not bytes or len(source) != plan.shape[0] * plan.shape[1] * 2:
         raise ValueError("softmax source bytes differ from its complete shape")
-    relative = score_domain(plan.source) == ROWSPAN80_DOMAIN
+    domain = score_domain(plan.source)
+    relative = domain in ROW_RELATIVE_DOMAINS
     for (code,) in struct.iter_unpack("<H", source):
         magnitude = code & 0x7FFF
         limit, exponent_limit = (0x4300, 134) if relative else (0x4200, 132)
@@ -125,19 +167,20 @@ def prepare_inputs(plan, source: bytes, keep: bytes | None = None):
                 raise ValueError("masked scores must use the selected finite padding value")
     if relative:
         validate_row_span80(source, plan.shape, keep if plan.masked else None, empty_rows_zero=plan.empty_rows_zero,
-                            masked=plan.masked)
+                            masked=plan.masked, maximum_span=80 if domain == ROWSPAN80_DOMAIN else None)
     return tuple(
         {name: pack_bf16_pair_halves(payload) for name, payload in group.items()}
         for group in materialize_row_softmax_inputs(plan, source, keep)
     )
 
 
-def validate_row_span80(source, shape, keep=None, *, empty_rows_zero=False, masked=False):
+def validate_row_span80(source, shape, keep=None, *, empty_rows_zero=False, masked=False, maximum_span=80):
     """Prove row-relative bounds exactly on already-encoded BF16 values.
 
     Fraction prevents a tiny positive maximum and -80 minimum from silently
     passing when their mathematical difference rounds to 80 in host float.
     The caller validates finite code ranges before invoking this check.
+    maximum_span=None is the clamped-tail domain: maxima only, no span.
     """
     rows, columns = shape
     if columns > ROWSPAN80_MAX_COLUMNS:
@@ -161,5 +204,6 @@ def validate_row_span80(source, shape, keep=None, *, empty_rows_zero=False, mask
                 continue
             raise ValueError("row-relative softmax needs a nonempty row")
         maximum, minimum = max(values), min(values)
-        if not -32 <= maximum <= 48 or Fraction(maximum)-Fraction(minimum) > 80:
-            raise ValueError("softmax row is outside the selected row-relative span80 domain")
+        if not -32 <= maximum <= 48 or (
+                maximum_span is not None and Fraction(maximum)-Fraction(minimum) > maximum_span):
+            raise ValueError("softmax row is outside the selected row-relative score domain")
