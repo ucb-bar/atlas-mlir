@@ -284,3 +284,26 @@ def test_resident_rhs_compiles_at_its_arena_addresses_and_uploads_once(tmp_path)
         assert f"io.write(region->io.context,{address}u" not in dispatch
         assert f"io.write(region->io.context,{address}u" in upload
         assert f"{{{address}u," in dispatch  # still declared as a device-read buffer
+
+
+def test_device_memory_map_lists_shared_placements_once_and_refuses_overlap():
+    from atlas_mlir_native.device_memory import EMBEDDING_BASE, PARAMETER_BASE, memory_map
+
+    def rows(*ranges, nodes=("w", "e")):
+        return [{"description": {"resident_parameters": {"ranges": [list(r) for r in ranges],
+                                                         "arguments": list(nodes)}}}]
+
+    shared = rows((PARAMETER_BASE, 4096), (PARAMETER_BASE + 4096, 2048)) * 2
+    record = memory_map(shared)
+    assert record["parameter_bytes"] == 6144 and len(record["parameter_placements"]) == 2
+    roles = [row["role"] for row in record["fixed_ranges"]]
+    assert roles == ["region_io_window", "activation_arena", "parameter_arena", "reserved_prefix_embedding_table"]
+    for bad, message in (
+        (rows((PARAMETER_BASE, 8192), (PARAMETER_BASE + 4096, 2048)), "overlap"),
+        (rows((PARAMETER_BASE - 2048, 2048), (PARAMETER_BASE, 2048)), "leaves the parameter arena"),
+        (rows((EMBEDDING_BASE - 2048, 4096), (PARAMETER_BASE, 2048)), "leaves the parameter arena"),
+        (rows((PARAMETER_BASE, 2048), (PARAMETER_BASE + 2048, 2048)) + rows(
+            (PARAMETER_BASE, 2048), (PARAMETER_BASE + 2048, 2048), nodes=("x", "e")), "share one device placement"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            memory_map(bad)

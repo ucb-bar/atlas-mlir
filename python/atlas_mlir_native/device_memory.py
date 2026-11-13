@@ -80,3 +80,45 @@ def region_device_parameters(alternative):
     """Return a region's ``{rhs, rhs_exponent}`` parameter placement, or ``None``."""
     value = dict(alternative.metadata).get("device_parameters")
     return None if value is None else json.loads(value)
+
+
+def memory_map(regions):
+    """Return the application's device address map; refuse overlapping placements.
+
+    Lists the fixed ranges and every region's device parameter placement (shared
+    placements once). Parameter ranges must stay inside the parameter arena and
+    be pairwise disjoint unless identical (one shared upload site per range is
+    enough; identical uploads write identical bytes).
+    """
+    from .binding import DRAM_BASE, TILE_BYTES, dram_slots
+    from .device_representation import arena_base
+
+    window_end = DRAM_BASE + dram_slots() * TILE_BYTES
+    parameters = {}
+    for row in regions:
+        resident = row.get("description", {}).get("resident_parameters")
+        if resident is None:
+            continue
+        for (address, size), node in zip(resident["ranges"], resident["arguments"], strict=True):
+            if not (PARAMETER_BASE <= address and address + size <= EMBEDDING_BASE):
+                raise ValueError("device parameter placement leaves the parameter arena")
+            previous = parameters.setdefault((address, size), node)
+            if previous != node:
+                raise ValueError("two parameters share one device placement")
+    ranges = sorted(parameters)
+    for (a, n), (b, _) in zip(ranges, ranges[1:]):
+        if a + n > b:
+            raise ValueError("device parameter placements overlap")
+    return {
+        "schema": "atlas.device_memory_map.v1",
+        "address_bits": 32,
+        "fixed_ranges": [
+            {"role": "region_io_window", "address": DRAM_BASE, "bytes": window_end - DRAM_BASE},
+            {"role": "activation_arena", "address": arena_base(), "bytes": PARAMETER_BASE - arena_base()},
+            {"role": "parameter_arena", "address": PARAMETER_BASE, "bytes": EMBEDDING_BASE - PARAMETER_BASE},
+            {"role": "reserved_prefix_embedding_table", "address": EMBEDDING_BASE, "bytes": EMBEDDING_BYTES},
+        ],
+        "parameter_placements": [{"node": parameters[key], "address": key[0], "bytes": key[1]} for key in ranges],
+        "parameter_bytes": sum(size for _, size in ranges),
+        "highest_address": max([DRAM_BASE + (window_end - DRAM_BASE)] + [a + n for a, n in ranges]),
+    }

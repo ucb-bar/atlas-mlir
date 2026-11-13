@@ -4,6 +4,8 @@ from merlin.compile.semantic_application import ApplicationCBinding
 
 
 def application_binding(name, regions, interface):
+    from .device_memory import memory_map
+
     external = interface.get("model_parameters")
     raw = max(1, *(row["description"].get("workspace_bytes", 0) for row in regions))
     converted = max(1, *(row["description"].get("source_workspace_bytes", 0) for row in regions))
@@ -169,5 +171,7 @@ int {name}_recover({name}_context *ctx) {{
             "host_float_abi": "lp64d",
             "device_context_ownership": "caller",
             **({"bind_parameters": name + "_bind_parameters"} if external else {}),
+            **({"device_memory_map": memory_map(regions)}
+               if any("resident_parameters" in row.get("description", {}) for row in regions) else {}),
         },
     )
