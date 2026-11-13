@@ -5,10 +5,14 @@ reference for device-resident buffers: later routes must reproduce these output
 digests and remove ``between_launches`` traffic.
 """
 
+import json
 import os
+from pathlib import Path
 from hashlib import sha256
 
 import device_resident_fixtures as fixtures
+
+ROOT = Path(__file__).resolve().parents[1]
 import pytest
 
 # Staged-route output SHA-256 for deterministic seed-0 inputs.
@@ -201,3 +205,82 @@ def test_raw_tile_admission_refuses_where_the_staged_route_refuses(tmp_path):
     assert results[0][1] == 4
     # The resident route admits on device, finishes, then refuses publication.
     assert results[2][0] == results[0][0] and results[2][1] == len(manifest["regions"])
+
+
+def placed_quantized_plan(declared):
+    from atlas_mlir_native.application import AtlasApplicationAdapter
+    from merlin.compile.application_plan import application_plan
+    from merlin.semantic_compiler.codegen import CodegenOptions, codegen_options
+
+    source, policy = fixtures.load("quantized_linear")
+    adapter = AtlasApplicationAdapter({**policy, "device_parameters": "fp8-weights-at-bind-v1"},
+                                      original_source_sha256=policy["source_sha256"])
+    adapter.declare_application_parameters(declared(source))
+    with codegen_options(CodegenOptions(io_memory_bytes=64 * 1024 * 1024)):
+        return source, adapter, application_plan(source, adapter)
+
+
+def quantized_operands(source, item):
+    from atlas_mlir_native.already_quantized import prepare_source
+    from merlin.compile.semantic_regions import extract_semantic_region
+
+    pure = [node.id for node in source.nodes if node.effect == "pure"]
+    plan = prepare_source(extract_semantic_region(source, tuple(pure[i] for i in item.nodes)))
+    return plan.operand_ids[1], plan.exponent_ids[1]
+
+
+def test_device_parameters_place_only_declared_rhs_operands_in_the_parameter_arena():
+    from atlas_mlir_native.device_memory import EMBEDDING_BASE, PARAMETER_BASE, region_device_parameters
+
+    def rhs_inputs(source):
+        _, _, plan = placed_quantized_plan(lambda source: ())
+        item = next(i for i in plan.selected if dict(i.metadata)["kind"] == "already_quantized")
+        return quantized_operands(source, item)
+
+    source, _, plan = placed_quantized_plan(lambda source: ())
+    assert not any(region_device_parameters(item) for item in plan.selected)  # nothing declared
+    source, _, plan = placed_quantized_plan(lambda source: rhs_inputs(source)[:1])
+    assert not any(region_device_parameters(item) for item in plan.selected)  # exponent not a parameter
+    source, _, plan = placed_quantized_plan(rhs_inputs)
+    placed = [region_device_parameters(item) for item in plan.selected if region_device_parameters(item)]
+    assert len(placed) == 1
+    rhs, exponent = placed[0]["rhs"], placed[0]["rhs_exponent"]
+    assert PARAMETER_BASE <= rhs < exponent < EMBEDDING_BASE and rhs % 2048 == exponent % 2048 == 0
+
+
+@pytest.mark.skipif(not os.environ.get("ATLAS_OOT_BIN_DIR"), reason="select native Atlas tools")
+def test_resident_rhs_compiles_at_its_arena_addresses_and_uploads_once(tmp_path):
+    from atlas_mlir_native.device_memory import region_device_parameters
+    from merlin.compile.semantic_regions import outline_semantic_regions
+    from merlin.semantic_compiler.codegen import CodegenOptions, codegen_options
+    from merlin.semantic_compiler.search import SearchLimits
+    from test_looped_mnk import build_snapshot
+
+    def rhs_inputs(source):
+        _, _, plan = placed_quantized_plan(lambda source: ())
+        return quantized_operands(source, next(i for i in plan.selected
+                                               if dict(i.metadata)["kind"] == "already_quantized"))
+
+    source, adapter, plan = placed_quantized_plan(rhs_inputs)
+    outlined = outline_semantic_regions(source, entry="app", plan=plan)
+    selected = {item.id: item for item in plan.selected}
+    index, (key, region) = next((i, row) for i, row in enumerate(outlined.regions)
+                                if region_device_parameters(selected[row[0]]))
+    placement = region_device_parameters(selected[key])
+    with codegen_options(CodegenOptions(io_memory_bytes=64 * 1024 * 1024)):
+        snapshot = build_snapshot(tmp_path / "snapshot")
+        adapter.compile_region(snapshot, region, selected[key], "region_000", tmp_path, ROOT, SearchLimits())
+        exported = adapter.export_region(region, selected[key], "region_000", tmp_path, ROOT)
+    execution = json.loads((tmp_path / "region_000" / "execution_plan.json").read_text())
+    assert execution["input_addresses"][1] == placement["rhs"]
+    assert execution["exponent_addresses"][1] == placement["rhs_exponent"]
+    assert execution["output_addresses"][0] < placement["rhs"]  # window keeps LHS, output and status only
+    resident = exported.description["resident_parameters"]
+    assert resident["arguments"] == list(rhs_inputs(source))
+    code = b"".join(exported.files.values()).decode(errors="replace")
+    dispatch = code[code.index("int region_000_source_dispatch(void *context"):]
+    upload = code[code.index("int region_000_bind_resident_parameters(void *context"):]
+    for address in (placement["rhs"], placement["rhs_exponent"]):
+        assert f"io.write(region->io.context,{address}u" not in dispatch
+        assert f"io.write(region->io.context,{address}u" in upload
+        assert f"{{{address}u," in dispatch  # still declared as a device-read buffer

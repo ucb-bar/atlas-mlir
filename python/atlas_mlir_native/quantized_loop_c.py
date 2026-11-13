@@ -42,6 +42,7 @@ def prepare_c_package(source, compiled, name, *, target_source):
     if KernelRequest.from_record(json.loads((compiled/"source-request.json").read_text())).digest() != source.digest():
         raise ValueError("already-quantized native source differs from its publication")
     execution = json.loads((compiled/"execution_plan.json").read_text())
+    resident = execution.get('resident_rhs')
     if execution != execution_layout(plan):
         raise ValueError("already-quantized loop execution ABI differs from its publication")
     if sha256((target_source/"docs/selected-variant-inventory.json").read_bytes()).hexdigest() != manifest["target_inventory_sha256"]:
@@ -108,6 +109,8 @@ int {name}_bind({name}_context *,atlas_host *,atlas_tile_memory_io,void *,size_t
 int {name}_source_bind({name}_source_context *,{name}_context *,void *,size_t);
 int {name}_source_dispatch(void *,const void *const *,void *const *);
 """
+    if resident is not None:
+        declarations += f"int {name}_bind_resident_parameters(void *,const void *,const void *);\n"
     arrays=program_array(name+"_words",binary)
     addresses=execution["input_addresses"]
     out=execution["output_addresses"][0]
@@ -115,8 +118,16 @@ int {name}_source_dispatch(void *,const void *const *,void *const *);
                     *zip(execution['exponent_addresses'], exponent_offsets, exponent_bytes, strict=True)]
     if extra_bytes:
         write_inputs.append((addresses[2],extra_offset,extra_bytes))
+    # A device-resident RHS (tiles and exponent pages) was written once at
+    # parameter binding: the device still reads it, the launch never writes it.
+    if resident is not None and (resident['rhs_address'], resident['rhs_exponent_address']) != (
+            addresses[1], execution['exponent_addresses'][1]):
+        raise ValueError('resident RHS placement differs from its execution ABI')
+    uploads = [write_inputs[1], write_inputs[3]] if resident is not None else []
     writes = '\n'.join(f'  if (region->io.write(region->io.context,{address}u,region->workspace+{offset}u,{size}u)) return 3;'
-                       for address, offset, size in write_inputs)
+                       for address, offset, size in write_inputs if (address, offset, size) not in uploads)
+    upload_writes = '\n'.join(f'  if (region->io.write(region->io.context,{address}u,region->workspace+{offset}u,{size}u)) return 3;'
+                              for address, offset, size in uploads)
     buffers = ',\n      '.join(f'{{{address}u,{size}u,ATLAS_HOST_DEVICE_READ}}' for address, _, size in write_inputs)
     buffers += f',\n      {{{out}u,{device_output_bytes}u,ATLAS_HOST_DEVICE_WRITE}},\n      {{{execution["status_address"]}u,{execution["status_bytes"]}u,ATLAS_HOST_DEVICE_WRITE}}'
     launch=f"""
@@ -147,10 +158,39 @@ int {name}_source_dispatch(void *,const void *const *,void *const *);
   for (size_t page=0;page<{geometry['pages']}u;++page)
     __builtin_memcpy(region->workspace+{offset}u+page*2048u,(const uint8_t *)inputs[{index}]+page*4u,4u);
 """)
+    rhs_packing = f"""
+  for (size_t batch=0;batch<{rhs_batches}u;++batch) for (size_t nt=0;nt<{nc}u;++nt)
+    for (size_t kt=0;kt<{kc}u;++kt) for (size_t row=0;row<32u && nt*32u+row<{n}u;++row)
+      for (size_t c=0;c<32u && kt*32u+c<{k}u;++c)
+        region->workspace[{lhs_bytes}u+((batch*{nc}u+nt)*{kc}u+kt)*1024u+row*32u+c]=b[(batch*{n}u+nt*32u+row)*{k}u+kt*32u+c];
+"""
+    upload = ''
+    if resident is not None:
+        upload = f"""
+/* Parameter binding: check and pack the immutable RHS FP8 codes and exponent
+ * pages once and write them to their call-site device arena addresses. */
+int {name}_bind_resident_parameters(void *context,const void *rhs,const void *rhs_exponent) {{
+  {name}_source_context *ctx=context;
+  if (!ctx || !ctx->region || !ctx->region->host || !ctx->region->workspace || !rhs || !rhs_exponent) return 1;
+  {name}_context *region=ctx->region;
+  if (region->host->active) return 4;
+  const void *inputs[{count}]={{0}};
+  inputs[{ib}]=rhs; inputs[{ieb}]=rhs_exponent;
+  const uint8_t *b=rhs;
+  for (size_t i=0;i<{prod(b.type.shape)}u;++i)
+    if (!(b[i]==0u || (b[i]>=8u && b[i]<=126u) || (b[i]>=136u && b[i]<=254u))) return 2;
+  __builtin_memset(region->workspace+{lhs_bytes}u,0,{rhs_bytes}u);
+  __builtin_memset(region->workspace+{exponent_offsets[1]}u,0,{exponent_bytes[1]}u);
+{rhs_packing}{pack_exponents[1]}{upload_writes}
+  return 0;
+}}
+"""
+        pack_exponents[1] = ''
+        rhs_packing = ''
     exponent_packing = ''.join(pack_exponents)
     storing = ("uint16_t value=(uint16_t)word; __builtin_memcpy(ctx->workspace+index*2u,&value,2u);" if plan.output_dtype=="bf16"
         else "uint32_t value=word<<16; __builtin_memcpy(ctx->workspace+index*4u,&value,4u);")
-    implementation=extra_encoder+arrays+f"""
+    implementation=extra_encoder+arrays+upload+f"""
 static int {name}_range(const void *p,size_t n) {{ return p && n && (uintptr_t)p<=UINTPTR_MAX-n; }}
 static int {name}_overlap(const void *a,size_t an,const void *b,size_t bn) {{ return (uintptr_t)a<(uintptr_t)b+bn && (uintptr_t)b<(uintptr_t)a+an; }}
 int {name}_bind({name}_context *ctx,atlas_host *host,atlas_tile_memory_io io,void *scratch,size_t bytes,size_t polls) {{
@@ -190,8 +230,8 @@ int {name}_source_dispatch(void *context,const void *const *inputs,void *const *
   }}
   for (size_t table=5u;table<7u;++table) for (size_t r=0;r<5u;++r)
     if ({name}_overlap(reserved[table],reserved_sizes[table],reserved[r],reserved_sizes[r])) return 1;
-  const uint8_t *a=inputs[{ia}],*b=inputs[{ib}];
-  for (size_t which=0;which<2u;++which) {{
+  const uint8_t *a=inputs[{ia}],*b=inputs[{ib}];{"(void)b;" if resident is not None else ""}
+  for (size_t which=0;which<{1 if resident is not None else 2}u;++which) {{
     const uint8_t *v=which?b:a; size_t size=which?{prod(b.type.shape)}u:{prod(a.type.shape)}u;
     for (size_t i=0;i<size;++i) if (!(v[i]==0u || (v[i]>=8u && v[i]<=126u) || (v[i]>=136u && v[i]<=254u))) return 2;
   }}
@@ -201,11 +241,7 @@ int {name}_source_dispatch(void *context,const void *const *inputs,void *const *
     for (size_t kt=0;kt<{kc}u;++kt) for (size_t row=0;row<32u && mt*32u+row<{m}u;++row)
       for (size_t c=0;c<32u && kt*32u+c<{k}u;++c)
         region->workspace[((batch*{mc}u+mt)*{kc}u+kt)*1024u+row*32u+c]=a[(batch*{m}u+mt*32u+row)*{k}u+kt*32u+c];
-  for (size_t batch=0;batch<{rhs_batches}u;++batch) for (size_t nt=0;nt<{nc}u;++nt)
-    for (size_t kt=0;kt<{kc}u;++kt) for (size_t row=0;row<32u && nt*32u+row<{n}u;++row)
-      for (size_t c=0;c<32u && kt*32u+c<{k}u;++c)
-        region->workspace[{lhs_bytes}u+((batch*{nc}u+nt)*{kc}u+kt)*1024u+row*32u+c]=b[(batch*{n}u+nt*32u+row)*{k}u+kt*32u+c];
-{exponent_packing}
+{rhs_packing}{exponent_packing}
 {extra_packing}
 {launch}
   for (size_t batch=0;batch<{batches}u;++batch) for (size_t first_m=0;first_m<{m}u;first_m+=32u)
@@ -232,6 +268,13 @@ int {name}_source_dispatch(void *context,const void *const *inputs,void *const *
         rejection_status=dict(address=execution["status_address"],bytes=4,success=0,rejection=1),
         precision_plan=plan.record(),input_node_ids=list(plan.input_ids),output_node_ids=[plan.output_id],
         source_interface=dict(workspace_bytes=converted,failure_output="unchanged",completion="synchronous"),**runtime_record)
+    if resident is not None:
+        record['resident_parameters'] = dict(
+            function=name+'_bind_resident_parameters', arguments=[plan.operand_ids[1], plan.exponent_ids[1]],
+            ranges=[[resident['rhs_address'], resident['rhs_bytes']],
+                    [resident['rhs_exponent_address'], resident['rhs_exponent_bytes']]],
+            encoding='checked FP8 E4M3 codes in 32x32 K-major tiles; exponent pages',
+            lifetime='written once at parameter binding; read-only to every launch')
     if plan.epilogue_precision is not None:
         record.update(kind='quantized_epilogue',schema='atlas.quantized_epilogue_c_package.v1',
             epilogue=dict(precision=plan.epilogue_precision.record(),contract_operand=plan.epilogue_contract_operand,

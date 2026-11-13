@@ -71,6 +71,21 @@ int {name}_recover({name}_context *);
     inputs = ",".join(f"(const float *)inputs[{i}]" for i in range(len(interface["inputs"]))) or "0"
     outputs = ",".join(f"(float *)outputs[{i}]" for i in range(len(interface["outputs"])))
     typed = "" if mixed else (f"  const float *typed_inputs[]={{{inputs}}};\n  float *typed_outputs[]={{{outputs}}};\n")
+    # Device-resident parameters: each region packs its immutable operands
+    # once and writes them to their device arena placement. A failed upload
+    # unbinds the parameters, so no invocation can run with stale weights.
+    uploads = ""
+    if external:
+        offsets = {row["node_id"]: row["offset"] for row in external["ports"]}
+        for i, row in enumerate(regions):
+            resident = row.get("description", {}).get("resident_parameters")
+            if resident is None:
+                continue
+            arguments = ",".join(f"(const unsigned char *)data+{offsets[key]}u" for key in resident["arguments"])
+            uploads += (f"\n  if ({resident['function']}(&ctx->source_{i},{arguments})) "
+                        f"{{ ctx->parameters=({name}_parameters){{0}}; return -4; }}")
+    elif any("resident_parameters" in row.get("description", {}) for row in regions):
+        raise ValueError("device-resident parameters need bound application parameters")
     parameter_bind = f"""
 int {name}_bind_parameters({name}_context *ctx,const void *data,size_t bytes) {{
   if (!ctx || !ctx->host || !data || bytes!={external['payload_bytes']}u ||
@@ -79,7 +94,9 @@ int {name}_bind_parameters({name}_context *ctx,const void *data,size_t bytes) {{
   if ((uintptr_t)data<(uintptr_t)ctx+sizeof(*ctx) && (uintptr_t)ctx<(uintptr_t)data+bytes) return -1;
   if ((uintptr_t)data<(uintptr_t)ctx->host+sizeof(*ctx->host) &&
       (uintptr_t)ctx->host<(uintptr_t)data+bytes) return -1;
-  return {name}_parameters_bind(&ctx->parameters,data,bytes);
+  int status={name}_parameters_bind(&ctx->parameters,data,bytes);
+  if (status) return status;{uploads}
+  return 0;
 }}
 """ if external else ""
     if status_page is None:

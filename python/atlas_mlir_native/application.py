@@ -165,6 +165,8 @@ class AtlasApplicationAdapter:
         if any(row.representation.placement == DEVICE_DRAM
                for row in (*getattr(alternative, "inputs", ()), *getattr(alternative, "outputs", ()))):
             return False
+        if "device_parameters" in dict(alternative.metadata):
+            return False  # call-site parameter addresses: no canonical body sharing
         return dict(alternative.metadata)["kind"] in {
             "exact_float_device", "layout_device", "activation_quantize_device", "pointwise", "pointwise_math", "reduction",
             "masked_softmax", "already_quantized"}
@@ -297,6 +299,17 @@ class AtlasApplicationAdapter:
         self.original_source_sha256 = original_source_sha256
         self.application_buffers = None
         self.byte_views = None
+        if "device_parameters" in policy:
+            from .device_memory import DEVICE_PARAMETERS
+
+            if policy["device_parameters"] != DEVICE_PARAMETERS:
+                raise NativeCompilationError("unsupported_semantics", "device parameter policy differs")
+            self.__init__({key: value for key, value in policy.items() if key != "device_parameters"},
+                          original_source_sha256=original_source_sha256)
+            self.device_parameters = policy["device_parameters"]
+            return
+        self.device_parameters = None
+        self.application_parameter_ids = ()
         if "byte_views" in policy:
             from merlin.compile.byte_views import BYTE_VIEW_POLICY
 
@@ -1514,6 +1527,10 @@ class AtlasApplicationAdapter:
             (),
             CycleInterval.unknown("structural first-valid; no performance claim"),
         )
+        if self.device_parameters is not None:
+            from .device_memory import place_device_parameters
+
+            plan = place_device_parameters(self, source, plan)
         if self.byte_views is not None:
             # Contiguous byte-range layouts become views of their operand's
             # storage (proof in merlin.compile.byte_views); no copy region.
@@ -1646,7 +1663,18 @@ class AtlasApplicationAdapter:
             return False
         return True
 
+    def declare_application_parameters(self, node_ids):
+        """Merlin hook: the application inputs bound once as immutable parameters."""
+        self.application_parameter_ids = tuple(sorted(node_ids))
+
     def compile_region(self, snapshot, region, alternative, name, segments, target_source, limits):
+        from .device_memory import region_device_parameters
+        from .quantized_loop import resident_rhs
+
+        with resident_rhs(region_device_parameters(alternative)):
+            return self._compile_region(snapshot, region, alternative, name, segments, target_source, limits)
+
+    def _compile_region(self, snapshot, region, alternative, name, segments, target_source, limits):
         kind = dict(alternative.metadata)["kind"]
         if kind in {"rne_add", "softmax_value", "mxu1_contraction", "hierarchical_rmsnorm"}:
             module, selected = self._extra_precision(kind, region)
@@ -1783,6 +1811,13 @@ class AtlasApplicationAdapter:
         return self.export_region(region, alternative, name, segments, target_source)
 
     def export_region(self, region, alternative, name, segments, target_source):
+        from .device_memory import region_device_parameters
+        from .quantized_loop import resident_rhs
+
+        with resident_rhs(region_device_parameters(alternative)):
+            return self._export_region(region, alternative, name, segments, target_source)
+
+    def _export_region(self, region, alternative, name, segments, target_source):
         kind = dict(alternative.metadata)["kind"]
         if kind == "host_bf16_linear":
             from merlin.compile.c_bf16_linear import emit_c
