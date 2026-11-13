@@ -4,6 +4,8 @@ Only raw bytes cross the host boundary. The common compiler allocates and times
 these operations and verifies its six ordinary source contracts.
 """
 from __future__ import annotations
+import contextvars
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from math import prod, gcd
@@ -32,6 +34,20 @@ def _flatten(mapping, shape, width):
                   for j in range(mapping.loop_rank)))
 
 
+# Session-resident operands (``session_inputs`` policy): node id -> call-site
+# device address, uploaded once per session; the launch never writes them.
+_RESIDENT_INPUTS = contextvars.ContextVar("atlas_layout_resident_inputs", default=None)
+
+
+@contextmanager
+def resident_inputs(placement):
+    token = _RESIDENT_INPUTS.set(placement)
+    try:
+        yield
+    finally:
+        _RESIDENT_INPUTS.reset(token)
+
+
 @dataclass(frozen=True)
 class LayoutPlan:
     source: object
@@ -45,9 +61,21 @@ class LayoutPlan:
         return tuple(prod(node.type.shape) * self.width for node in self.operands)
 
     @property
+    def resident_inputs(self):
+        """Operand node id -> call-site device address of session-resident operands."""
+        resident = _RESIDENT_INPUTS.get() or {}
+        return {node.id: resident[node.id] for node in self.operands if node.id in resident}
+
+    @property
     def input_addresses(self):
-        sizes = self.input_bytes
-        return tuple(DRAM_BASE + sum(_aligned(n) for n in sizes[:i]) for i in range(len(sizes)))
+        resident, cursor, addresses = self.resident_inputs, DRAM_BASE, []
+        for node, size in zip(self.operands, self.input_bytes, strict=True):
+            if node.id in resident:
+                addresses.append(resident[node.id])
+            else:
+                addresses.append(cursor)
+                cursor += _aligned(size)
+        return tuple(addresses)
 
     @property
     def output_bytes(self):
@@ -55,7 +83,9 @@ class LayoutPlan:
 
     @property
     def output_address(self):
-        return DRAM_BASE + sum(_aligned(n) for n in self.input_bytes)
+        resident = self.resident_inputs
+        return DRAM_BASE + sum(_aligned(n) for node, n in zip(self.operands, self.input_bytes, strict=True)
+                               if node.id not in resident)
 
     @property
     def physical_bytes(self):
@@ -72,6 +102,8 @@ class LayoutPlan:
                     output_bytes=self.physical_bytes, logical_output_bytes=self.output_bytes,
                     workspace_bytes=self.workspace_bytes, segments=list(self.segments),
                     launches_per_invocation=1, runtime_arithmetic="none; raw-byte transport only",
+                    **({"session_resident_inputs": dict(sorted(self.resident_inputs.items()))}
+                       if self.resident_inputs else {}),
                     weight_conversion="none", padding="private input tail zero-filled; output tail private")
 
 
@@ -495,6 +527,10 @@ def prepare_c_package(source, compiled, name, *, target_source, runtime_linkage=
             pointer = f"inputs[{port}]"
             checks.extend((f"!{name}_valid({pointer},{size}u)",
                            f"{name}_overlap({pointer},{size}u,outputs[0],{plan.output_bytes}u)"))
+        if node.id in plan.resident_inputs:
+            if size % 32 or node.effect != "input":
+                raise ValueError("session-resident layout operands must be 32-byte input payloads")
+            continue  # uploaded once per session by the application's bind_session
         writes.append(f"if (region->io.write(region->io.context,{address}ULL,{pointer},{size}u)) return {upper}_MEMORY_ERROR;")
         if size % 32:
             writes.append(f"if (region->io.write(region->io.context,{address + size}ULL,{name}_zero,{_aligned(size)-size}u)) return {upper}_MEMORY_ERROR;")
@@ -560,4 +596,9 @@ int {name}_source_dispatch(void *opaque,const void *const *inputs,void *const *o
                   source_dispatch_function=name + "_source_dispatch", dispatch_function=name + "_source_dispatch",
                   input_node_ids=inputs, output_node_ids=list(source.outputs), launches_per_invocation=1,
                   layout_device_plan=plan.record(), native_manifest_sha256=sha256((compiled / "manifest.json").read_bytes()).hexdigest(), **runtime)
+    if plan.resident_inputs:
+        record["session_resident_inputs"] = [
+            {"node": node.id, "address": address, "bytes": size, "encoding": "dense"}
+            for node, address, size in zip(plan.operands, plan.input_addresses, plan.input_bytes, strict=True)
+            if node.id in plan.resident_inputs]
     return record, files
