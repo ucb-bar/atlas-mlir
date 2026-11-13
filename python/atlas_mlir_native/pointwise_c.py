@@ -142,7 +142,8 @@ def prepare_precision_c_package(precision, compiled, name, *, target_source, run
     if binary != b"".join(row["word_u32"].to_bytes(4, "little") for row in replayed["instructions"]):
         raise ValueError("pointwise encoded program differs from source lowering")
     elements = [prod(node.type.shape) for node in request.nodes]
-    source_dtype = source.nodes[-1].type.dtype
+    output_dtype = source.nodes[-1].type.dtype
+    source_dtype = getattr(precision, "input_dtype", output_dtype)
     encode = render_bf16_codes_c if source_dtype == "bf16" else render_f32_array_c
     source_inputs = tuple(node.id for node in source.nodes if node.effect in {"input", "constant"})
     helpers = (
@@ -165,6 +166,7 @@ def prepare_precision_c_package(precision, compiled, name, *, target_source, run
         tile_bytes=plan.tile_bytes,
         helpers=helpers,
         source_dtype=source_dtype,
+        output_dtype=output_dtype,
         source_input_indices=tuple(source_inputs.index(key) for key in precision.record()["inputs"]),
     )
     return {
