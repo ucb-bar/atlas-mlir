@@ -59,6 +59,16 @@ def prepare_c_package(source, compiled, name, *, target_source):
     output_bytes = batches*m*n*(2 if plan.output_dtype=="bf16" else 4)
     mc,nc,kc = ((value+31)//32 for value in (m,n,k))
     rhs_batches = batches if b.type.shape[:-2] else 1
+    b_at = f"(batch*{n}u+nt*32u+row)*{k}u+kt*32u+c"
+    if getattr(plan, 'permutations', None) is not None:
+        # Admitted only for an identity LHS and an RHS final-axes swap: read
+        # each logical (batch, N, K) code through the stored strides.
+        from .already_quantized import _storage_offset
+        from .quantized_loop_sizing import counted_reads_permutation
+        if not counted_reads_permutation(plan):
+            raise ValueError('counted packer cannot read this operand storage permutation')
+        b_at = _storage_offset(b.type.shape, plan.permutations[1], "batch" if b.type.shape[:-2] else "0u",
+                               "nt*32u+row", "kt*32u+c")
     lhs_bytes,rhs_bytes = execution["input_buffer_bytes"][:2]
     device_output_bytes = execution["output_bytes"]
     exponent_bytes = execution['exponent_buffer_bytes']
@@ -204,7 +214,7 @@ int {name}_source_dispatch(void *context,const void *const *inputs,void *const *
   for (size_t batch=0;batch<{rhs_batches}u;++batch) for (size_t nt=0;nt<{nc}u;++nt)
     for (size_t kt=0;kt<{kc}u;++kt) for (size_t row=0;row<32u && nt*32u+row<{n}u;++row)
       for (size_t c=0;c<32u && kt*32u+c<{k}u;++c)
-        region->workspace[{lhs_bytes}u+((batch*{nc}u+nt)*{kc}u+kt)*1024u+row*32u+c]=b[(batch*{n}u+nt*32u+row)*{k}u+kt*32u+c];
+        region->workspace[{lhs_bytes}u+((batch*{nc}u+nt)*{kc}u+kt)*1024u+row*32u+c]=b[{b_at}];
 {exponent_packing}
 {extra_packing}
 {launch}

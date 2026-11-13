@@ -136,6 +136,24 @@ def _retain_checked(directory, record):
     return Sizing(directory,payload,files)
 
 
+def counted_reads_permutation(plan):
+    """Whether the counted packer reads this plan's code storage permutation.
+
+    Only an identity LHS with an RHS whose final two axes are swapped (stored
+    [..., K, N] for logical [..., N, K], such as attention V codes) is read
+    through storage strides; batch axes keep their order, so every batch-shape
+    fact of the stored RHS holds for the logical one. ATLAS_QLOOP_COUNTED_RHS_SWAP=0
+    restores the K32 refusal.
+    """
+    perms = getattr(plan, 'permutations', None)
+    if perms is None or os.environ.get('ATLAS_QLOOP_COUNTED_RHS_SWAP', '1') == '0':
+        return False
+    lhs, rhs = (tuple(int(axis) for axis in perm) for perm in perms)
+    rank = len(rhs)
+    return (lhs == tuple(range(len(lhs))) and rank >= 2
+            and rhs == tuple(range(rank - 2)) + (rank - 1, rank - 2))
+
+
 def size_counted(plan, *, target_source=None, limits=None):
     """Return a retained, checked route decision at the current exact settings."""
     from .quantized_loop import _execution_geometry, execution_layout, virtual_source
@@ -151,9 +169,10 @@ def size_counted(plan, *, target_source=None, limits=None):
                 native_publication=False)
     if end > DRAM_BASE+window:
         return Sizing(None,_json(dict(base,route='k32_tiles',reason='selected_dram_window')))
-    if getattr(plan, 'permutations', None) is not None:
+    if getattr(plan, 'permutations', None) is not None and not counted_reads_permutation(plan):
         # The counted device loop addresses operands in logical (batch, row, K)
-        # order; permuted code storage is honored only by the K32 tile packer.
+        # order; its host packer reads only an RHS final-axes swap through the
+        # storage strides. Other permuted code storage stays on the K32 packer.
         return Sizing(None,_json(dict(base,route='k32_tiles',reason='operand_storage_permutation')))
     virtual = virtual_source(plan,execution_layout(plan))
     tools = Path(os.environ.get('ATLAS_OOT_BIN_DIR',target_source/'build/bin'))
@@ -540,7 +559,7 @@ def selected_route(plan, compiled):
         if reason == 'selected_dram_window':
             admitted = end > DRAM_BASE+dram_slots()*TILE_BYTES
         elif reason == 'operand_storage_permutation':
-            admitted = getattr(plan, 'permutations', None) is not None
+            admitted = getattr(plan, 'permutations', None) is not None and not counted_reads_permutation(plan)
         elif reason in {'untimed_instruction_bound','physical_instruction_bound'}:
             key = 'untimed_instruction_bound' if reason.startswith('untimed') else 'physical_instruction_bound'
             value = sizing.get(key)
