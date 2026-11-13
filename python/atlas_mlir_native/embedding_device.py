@@ -92,6 +92,9 @@ class EmbeddingPlan:
         return dict(schema="atlas.embedding_device.v1", source_request_digest=self.source.digest(),
                     index_node=self.indices.id, table_node=self.table.id, rows=self.rows, row_bytes=self.row_bytes,
                     count=self.count, index_address=DRAM_BASE, index_payload_bytes=_aligned(self.index_bytes),
+                    # Complete device footprint in the common plan vocabulary: ids, resident table, output.
+                    input_addresses=[DRAM_BASE, self.table_address],
+                    input_payload_bytes=[_aligned(self.index_bytes), self.table_bytes],
                     output_addresses=[self.output_address], output_bytes=self.output_bytes,
                     table_address=self.table_address, table_bytes=self.table_bytes,
                     bind_resident_inputs=self.bind_resident_inputs(), row_chunks=[list(c) for c in self.row_chunks],
