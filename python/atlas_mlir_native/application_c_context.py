@@ -47,6 +47,15 @@ def application_binding(name, regions, interface):
         if not staging or [row["id"] for row in staging] != list(interface["outputs"]):
             raise ValueError("device-resident publication needs every result's size")
     result_bytes = sum(row["bytes"] for row in staging) if staging else 0
+    # Region-declared dense parameter uploads (``bind_resident_inputs``): the
+    # application writes each parameter's payload bytes once, at binding, to its
+    # fixed device address (for example the reserved prefix embedding table).
+    bind_inputs = sorted({(row["node"], row["address"], row["bytes"], row["encoding"])
+                          for region in regions for row in region.get("description", {}).get("bind_resident_inputs", ())})
+    if bind_inputs:
+        from .device_memory import check_bind_resident_inputs
+
+        check_bind_resident_inputs(bind_inputs, external)
     public = f"""
 /* Zero-initialize and keep this context alive through completion or recovery.
  * It contains all private region scratch; prefer static storage on bare metal.
@@ -61,7 +70,8 @@ typedef struct {{
   _Alignas(64) unsigned char device_scratch[{raw}];
   _Alignas(64) unsigned char conversion_scratch[{converted}];
   _Alignas(64) unsigned char workspace[{max(1, interface["workspace_bytes"])}];
-{f"  atlas_tile_memory_io io;{chr(10)}  _Alignas(64) unsigned char result_staging[{result_bytes}];" if status_page is not None else ""}
+{"  atlas_tile_memory_io io;" if status_page is not None or bind_inputs else ""}
+{f"  _Alignas(64) unsigned char result_staging[{result_bytes}];" if status_page is not None else ""}
 }} {name}_context;
 int {name}_bind({name}_context *,atlas_host *,atlas_tile_memory_io,size_t max_polls);
 {f"int {name}_bind_parameters({name}_context *,const void *,size_t);" if external else ""}
@@ -79,6 +89,9 @@ int {name}_recover({name}_context *);
     uploads = ""
     if external:
         offsets = {row["node_id"]: row["offset"] for row in external["ports"]}
+        for node, address, size, _ in bind_inputs:
+            uploads += (f"\n  if (ctx->io.write(ctx->io.context,{address}u,(const unsigned char *)data+{offsets[node]}u,"
+                        f"{size}u)) {{ ctx->parameters=({name}_parameters){{0}}; return -4; }}")
         for i, row in enumerate(regions):
             resident = row.get("description", {}).get("resident_parameters")
             if resident is None:
@@ -143,7 +156,7 @@ int {name}_bind({name}_context *ctx,atlas_host *host,atlas_tile_memory_io io,siz
   if (ctx->state.active || host->active) return -2;
 {chr(10).join(initialization)}
   ctx->host=host;
-{"  ctx->io=io;" if status_page is not None else "  (void)io;"}
+{"  ctx->io=io;" if status_page is not None or bind_inputs else "  (void)io;"}
   ctx->state=({name}_driver_state){{0}};
 {chr(10).join(f"  ctx->items[{i}]={value};" for i, value in enumerate(pointers))}
   ctx->dispatch=({name}_driver_contexts){{ctx->items,{len(regions)}}};
@@ -172,6 +185,7 @@ int {name}_recover({name}_context *ctx) {{
             "device_context_ownership": "caller",
             **({"bind_parameters": name + "_bind_parameters"} if external else {}),
             **({"device_memory_map": memory_map(regions)}
-               if any("resident_parameters" in row.get("description", {}) for row in regions) else {}),
+               if any("resident_parameters" in row.get("description", {})
+                      or "bind_resident_inputs" in row.get("description", {}) for row in regions) else {}),
         },
     )

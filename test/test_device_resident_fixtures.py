@@ -307,3 +307,23 @@ def test_device_memory_map_lists_shared_placements_once_and_refuses_overlap():
     ):
         with pytest.raises(ValueError, match=message):
             memory_map(bad)
+
+
+def test_bind_resident_inputs_must_be_whole_dense_parameters_in_reserved_ranges():
+    from atlas_mlir_native.device_memory import EMBEDDING_BASE, PARAMETER_BASE, check_bind_resident_inputs
+
+    parameters = {"ports": [{"node_id": "arg51", "nbytes": 189_235_200}, {"node_id": "arg7", "nbytes": 4096}]}
+    check_bind_resident_inputs([("arg51", EMBEDDING_BASE, 189_235_200, "dense")], parameters)
+    check_bind_resident_inputs([("arg7", PARAMETER_BASE, 4096, "dense")], parameters)
+    for rows in (
+        [("arg51", EMBEDDING_BASE, 1024, "dense")],  # partial payload
+        [("arg51", EMBEDDING_BASE, 189_235_200, "fp8")],  # re-encoded
+        [("arg9", PARAMETER_BASE, 4096, "dense")],  # not a bound parameter
+        [("arg7", 0x94000000, 4096, "dense")],  # activation arena
+        [("arg7", EMBEDDING_BASE - 2048, 4096, "dense")],  # straddles the reservation
+        [("arg7", PARAMETER_BASE, 4096, "dense"), ("arg7", PARAMETER_BASE + 4096, 4096, "dense")],  # two homes
+    ):
+        with pytest.raises(ValueError):
+            check_bind_resident_inputs(rows, parameters)
+    with pytest.raises(ValueError):
+        check_bind_resident_inputs([("arg7", PARAMETER_BASE, 4096, "dense")], None)

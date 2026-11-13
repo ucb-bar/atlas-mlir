@@ -105,6 +105,11 @@ def memory_map(regions):
             previous = parameters.setdefault((address, size), node)
             if previous != node:
                 raise ValueError("two parameters share one device placement")
+    for row in regions:
+        for item in row.get("description", {}).get("bind_resident_inputs", ()):
+            previous = parameters.setdefault((item["address"], item["bytes"]), item["node"])
+            if previous != item["node"]:
+                raise ValueError("two parameters share one device placement")
     ranges = sorted(parameters)
     for (a, n), (b, _) in zip(ranges, ranges[1:]):
         if a + n > b:
@@ -122,3 +127,30 @@ def memory_map(regions):
         "parameter_bytes": sum(size for _, size in ranges),
         "highest_address": max([DRAM_BASE + (window_end - DRAM_BASE)] + [a + n for a, n in ranges]),
     }
+
+
+def check_bind_resident_inputs(rows, parameters):
+    """Check region ``bind_resident_inputs`` declarations against the bound parameters.
+
+    Each row ``(node, address, bytes, encoding)`` must name a bound parameter
+    whose complete dense payload (``encoding == "dense"``, equal byte count) is
+    written to a fixed address inside the parameter arena or the reserved
+    embedding range; distinct rows must not overlap, and one node has one
+    placement.
+    """
+    if parameters is None:
+        raise ValueError("bind-time device inputs need bound application parameters")
+    ports = {row["node_id"]: row for row in parameters["ports"]}
+    nodes = {}
+    for node, address, size, encoding in rows:
+        port = ports.get(node)
+        if port is None or encoding != "dense" or size != port["nbytes"] or address % PAGE:
+            raise ValueError(f"bind-time device input {node!r} differs from its bound parameter")
+        inside = (PARAMETER_BASE <= address and address + size <= EMBEDDING_BASE) or (
+            EMBEDDING_BASE <= address and address + size <= EMBEDDING_END)
+        if not inside or nodes.setdefault(node, address) != address:
+            raise ValueError(f"bind-time device input {node!r} placement is outside its range or not unique")
+    spans = sorted((address, size) for _, address, size, _ in rows)
+    for (a, n), (b, _) in zip(spans, spans[1:]):
+        if a + n > b:
+            raise ValueError("bind-time device inputs overlap")
