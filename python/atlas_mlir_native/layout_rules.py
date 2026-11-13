@@ -120,8 +120,21 @@ class AtlasValueRules:
     quantizer is computed once and its codes fan out to every reader.
     """
 
-    identity = "atlas.value_rules.v1"
+    identity = "atlas.value_rules.v2"
     _QUANTIZER = ("atlas.quantize_act.codes", "atlas.quantize_act.exponent")
+
+    def distributive(self, node):
+        """Elementwise operations that commute with slicing their single operand (concat sinking)."""
+        if node.effect != "pure" or len(node.inputs) != 1:
+            return False
+        # Static quantizer codes are elementwise too, but a sliced quantizer needs its own
+        # exponent output, which only one slice could publish; the sink stops before it.
+        return node.op == "f32_to_bf16"
+
+    def data_independent(self, node):
+        """A static quantizer's exponent output is its static exponent, whatever the operand data."""
+        return (node.effect == "pure" and node.op == "atlas.quantize_act.exponent" and len(node.inputs) == 1
+                and dict(node.attrs).get("mode") == "static")
 
     def mergeable(self, node):
         if node.effect != "pure":
