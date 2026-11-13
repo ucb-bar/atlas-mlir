@@ -276,7 +276,7 @@ class AtlasApplicationAdapter:
 
     @staticmethod
     def application_binding(name, regions, interface):
-        if regions and all(row["placement"] == "host" for row in regions):
+        if regions and all(row["placement"] in ("host", "view") for row in regions):
             return None
         from .application_c_context import application_binding
 
@@ -296,6 +296,16 @@ class AtlasApplicationAdapter:
     def __init__(self, policy, *, original_source_sha256):
         self.original_source_sha256 = original_source_sha256
         self.application_buffers = None
+        self.byte_views = None
+        if "byte_views" in policy:
+            from merlin.compile.byte_views import BYTE_VIEW_POLICY
+
+            if policy["byte_views"] != BYTE_VIEW_POLICY:
+                raise NativeCompilationError("unsupported_semantics", "byte view policy differs")
+            self.__init__({key: value for key, value in policy.items() if key != "byte_views"},
+                          original_source_sha256=original_source_sha256)
+            self.byte_views = policy["byte_views"]
+            return
         if "application_buffers" in policy:
             from .device_representation import APPLICATION_BUFFER_POLICIES
 
@@ -1504,6 +1514,12 @@ class AtlasApplicationAdapter:
             (),
             CycleInterval.unknown("structural first-valid; no performance claim"),
         )
+        if self.byte_views is not None:
+            # Contiguous byte-range layouts become views of their operand's
+            # storage (proof in merlin.compile.byte_views); no copy region.
+            from merlin.compile.byte_views import select_byte_views
+
+            plan = select_byte_views(source, plan)
         if self.application_buffers is not None:
             from .device_representation import propagate_application_buffers
 

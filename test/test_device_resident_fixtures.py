@@ -125,7 +125,7 @@ def test_route_executes_bit_identically_with_census(name, mode, tmp_path):
     status, outputs, census, _ = execute_application(tmp_path / "app", source, inputs, tmp_path / "run")
     assert status == 0
     assert sha256(outputs[0].tobytes()).hexdigest() == STAGED_OUTPUTS[name]
-    assert census["device_launches"] >= len([row for row in manifest["regions"] if row["placement"] != "host"])
+    assert census["device_launches"] >= len([row for row in manifest["regions"] if row["placement"] == "accelerator"])
     between = census["phases"]["between_launches"]
     assert between["write_bytes"] > 0 and between["read_bytes"] > 0
     if mode == "device-resident-v1":
@@ -137,6 +137,46 @@ def test_route_executes_bit_identically_with_census(name, mode, tmp_path):
         assert STAGED_BETWEEN[name][1] - between["read_bytes"] == resident
     else:
         assert (between["write_bytes"], between["read_bytes"]) == STAGED_BETWEEN[name]
+
+
+BYTE_VIEWS = {"byte_views": "byte-range-views-v1"}
+
+
+def test_byte_view_policy_replaces_only_proven_layout_regions():
+    from atlas_mlir_native.application import AtlasApplicationAdapter
+    from merlin.compile.application_plan import application_plan
+    from merlin.semantic_compiler.codegen import CodegenOptions, codegen_options
+    from merlin.semantic_compiler.target_binding import NativeCompilationError
+
+    source, policy = fixtures.load("norm")
+    with pytest.raises(NativeCompilationError, match="byte view policy differs"):
+        AtlasApplicationAdapter({**policy, "byte_views": "v0"}, original_source_sha256=policy["source_sha256"])
+    adapter = AtlasApplicationAdapter({**policy, **BYTE_VIEWS, "application_buffers": "device-resident-v1"},
+                                      original_source_sha256=policy["source_sha256"])
+    assert (adapter.byte_views, adapter.application_buffers) == ("byte-range-views-v1", "device-resident-v1")
+    with codegen_options(CodegenOptions(io_memory_bytes=64 * 1024 * 1024)):
+        staged, viewed = plan_for("norm")[1], application_plan(source, adapter)
+    changed = [(a, b) for a, b in zip(staged.selected, viewed.selected, strict=True) if a.placement != b.placement]
+    assert [dict(a.metadata)["kind"] for a, _ in changed] == ["layout_device", "layout_device"]
+    assert all((b.placement, dict(b.metadata)["byte_offset"]) == ("view", "0") for _, b in changed)
+
+
+@needs_model
+@pytest.mark.parametrize("mode", MODES)
+def test_byte_views_drop_layout_launches_bit_identically(mode, tmp_path):
+    from application_execution import compile_application, execute_application
+
+    source, policy = fixtures.load("norm")
+    policy = {**policy, **BYTE_VIEWS, **({"application_buffers": mode} if mode else {})}
+    manifest = compile_application(source, policy, tmp_path / "app")
+    views = [row for row in manifest["regions"] if row["placement"] == "view"]
+    assert len(views) == 2 and not any(row["native_programs"] for row in views)
+    inputs = fixtures.inputs_for(source, manifest["application_interface"])
+    status, outputs, census, _ = execute_application(tmp_path / "app", source, inputs, tmp_path / "run")
+    assert status == 0 and sha256(outputs[0].tobytes()).hexdigest() == STAGED_OUTPUTS["norm"]
+    between = census["phases"]["between_launches"]
+    staged = STAGED_BETWEEN["norm"]
+    assert between["write_bytes"] < staged[0] and between["read_bytes"] < staged[1]
 
 
 @needs_model

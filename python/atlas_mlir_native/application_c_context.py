@@ -9,7 +9,7 @@ def application_binding(name, regions, interface):
     converted = max(1, *(row["description"].get("source_workspace_bytes", 0) for row in regions))
     declarations, initialization, pointers = [], [], []
     for i, row in enumerate(regions):
-        if row["placement"] == "host":
+        if row["placement"] in ("host", "view"):  # host C or a byte view: no device context
             pointers.append("0")
             continue
         data = row["description"]
