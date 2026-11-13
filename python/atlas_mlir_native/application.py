@@ -1206,6 +1206,10 @@ class AtlasApplicationAdapter:
                 from .scalar_broadcast import prepare_source
 
                 prepare_source(region)
+            elif kind == "embedding_device":
+                from .embedding_device import prepare_source
+
+                prepare_source(region)
             elif kind == "already_quantized":
                 prepare_already_quantized_contraction(region)
             elif kind == "host_bf16_linear":
@@ -1437,6 +1441,8 @@ class AtlasApplicationAdapter:
                 add((node.id,), "contraction")
             elif node.op == "gather" and self._is_scalar_broadcast(source, node):
                 add((node.id,), "scalar_broadcast")
+            elif node.op == "embedding_lookup" and self._supports_device_source(source, node, "embedding_device"):
+                add((node.id,), "embedding_device")
             elif self.already_quantized and node.op in self.host_layouts and self._supports_device_source(source, node, "layout_device"):
                 add((node.id,), "layout_device")
             elif node.op in self.host_layouts:
@@ -1607,9 +1613,10 @@ class AtlasApplicationAdapter:
 
     @staticmethod
     def _supports_device_source(source, node, kind):
-        from . import layout_device, exact_float_application
+        from . import embedding_device, layout_device, exact_float_application
 
-        prepare = layout_device.prepare_source if kind == "layout_device" else exact_float_application.prepare_plan
+        prepare = {"layout_device": layout_device.prepare_source, "embedding_device": embedding_device.prepare_source,
+                   "exact_float_device": exact_float_application.prepare_plan}[kind]
         try:
             prepare(extract_semantic_region(source, (node.id,)))
         except ValueError:
@@ -1632,11 +1639,11 @@ class AtlasApplicationAdapter:
             module, selected = self._extra_precision(kind, region)
             module.compile_source(snapshot, region, **selected, target_source=target_source,
                                   destination=segments / name, limits=limits)
-        elif kind in {"vector_quantize", "layout_device", "exact_float_device"}:
-            from . import vector_quantize, layout_device, exact_float_application
+        elif kind in {"vector_quantize", "layout_device", "exact_float_device", "embedding_device"}:
+            from . import vector_quantize, layout_device, exact_float_application, embedding_device
 
             module = {"vector_quantize": vector_quantize, "layout_device": layout_device,
-                      "exact_float_device": exact_float_application}[kind]
+                      "exact_float_device": exact_float_application, "embedding_device": embedding_device}[kind]
             module.compile_source(snapshot, region, target_source=target_source,
                                   destination=segments / name, limits=limits)
         elif kind == "activation_quantize_device":
@@ -1813,6 +1820,13 @@ class AtlasApplicationAdapter:
             from .activation_quantize_application import prepare_c_package
 
             return prepare_c_package(region, segments / name, name, target_source=target_source)
+        if kind == "embedding_device":
+            from .embedding_device import prepare_c_package
+
+            record, files = prepare_c_package(region, segments / name, name, target_source=target_source)
+            return CompiledCRegion(name + "_source_dispatch", name + ".h",
+                tuple(record["input_node_ids"]), region.outputs, files, RUNTIME_SHARED_FILES,
+                ("segments/" + name,), record)
         if kind == "scalar_broadcast":
             from .scalar_broadcast import prepare_c_package
 

@@ -140,6 +140,18 @@ private:
         return I32AddressSpan{uint32_t(a->first << shift->first),uint32_t(a->last << shift->last)};
       }
     }
+    // A data-dependent DMA offset: a bounded scalar shifted left by a constant
+    // of at least five is a 32-byte multiple at every value, so the endpoint
+    // alignment checks of every DMA verifier remain complete for its sums.
+    if (!scalar) if (auto shift = value.getDefiningOp<arith::ShLIOp>()) {
+      auto distance = provenI32(shift.getRhs());
+      if (!distance || *distance < 5 || *distance >= 32) return std::nullopt;
+      scalar = true;
+      auto operand = prove(shift.getLhs());
+      scalar = false;
+      if (!operand || (uint64_t(operand->last) << *distance) > UINT32_MAX) return std::nullopt;
+      return I32AddressSpan{operand->first << *distance, operand->last << *distance};
+    }
     if (auto add = value.getDefiningOp<arith::AddIOp>()) {
       if (add.getOverflowFlags() != arith::IntegerOverflowFlags::none)
         return std::nullopt;

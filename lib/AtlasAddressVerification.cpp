@@ -228,6 +228,17 @@ private:
     if (auto n = literal(id)) return I32AddressSpan{*n,*n};
     const auto &v = values[id];
     if (unsignedRange) if (auto selected = maskedSelect(id,useBlock)) return selected;
+    // Mirrors the live analysis: a bounded unsigned scalar shifted left by a
+    // literal of at least five is a 32-byte multiple at every value.
+    if (!unsignedRange && v.def == "arith.shli" && v.operands.size() == 2) {
+      auto distance = literal(v.operands[1]);
+      if (!distance || *distance < 5 || *distance >= 32) return std::nullopt;
+      unsignedRange = true;
+      auto a = prove(v.operands[0],useBlock);
+      unsignedRange = false;
+      if (!a || (uint64_t(a->last) << *distance) > UINT32_MAX) return std::nullopt;
+      return I32AddressSpan{a->first << *distance,a->last << *distance};
+    }
     if (v.def == "arith.addi" && v.operands.size() == 2) {
       auto a = prove(v.operands[0],useBlock), b = prove(v.operands[1],useBlock);
       if (a && b && uint64_t(a->last)+b->last <= UINT32_MAX)
