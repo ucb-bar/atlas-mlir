@@ -1,0 +1,441 @@
+{
+ "flow_request_digest": "ccb138e80e02f48fcf20816a7ffe13f79c98299564cfb135fb8e620faec974a3",
+ "name": "quantized_linear",
+ "precision_policy": {
+  "already_quantized": "atlas-already-quantized-e4m3-signed-exponents-mxu1-model47-v1",
+  "already_quantized_mask": "bf16-minfinite-zero-rowspan80-nonempty-v1",
+  "bf16_pointwise": "bf16-bounded-pointwise-rne-v1",
+  "contraction": {
+   "operand_scale_exponents": [
+    0,
+    0
+   ],
+   "policy": "f32-scaled-e4m3-rne-positive-zero-ordered-bf16-mxu0-v1"
+  },
+  "epilogues": [
+   "relu"
+  ],
+  "gelu": "f32-to-bf16-bounded-tanh-gelu-cube-chop-v1",
+  "guarded_masked_softmax": "bf16-tiled-masked-row-softmax-empty-zero-v1",
+  "host_float_arithmetic": [
+   "f32_neg",
+   "bf16_neg",
+   "bf16_add",
+   "bf16_sub"
+  ],
+  "host_float_casts": [
+   "f32_to_bf16",
+   "bf16_to_f32"
+  ],
+  "host_integer_ops": [
+   "i64_add"
+  ],
+  "host_predicates": [
+   "mask",
+   "select"
+  ],
+  "host_support": [
+   "transpose",
+   "reshape",
+   "copy",
+   "gather",
+   "concat"
+  ],
+  "masked_softmax": "bf16-tiled-masked-row-softmax-zero-neginf-v1",
+  "pointwise": "f32-to-bf16-bounded-pointwise-rne-chop-v1",
+  "pointwise_math": "f32-to-bf16-positive-denominator-lut-div-rsqrt-v1",
+  "reduction": "bf16-adjacent-fp32-tree-rne-seeded-tile-sum-ltr-chop-v1",
+  "row_softmax": "bf16-tiled-row-softmax-ltr-fp32-rne-chop-rcp-lut-v1",
+  "schema": "atlas.diagnostic_application_precision.v19",
+  "select_keep_masked_softmax": "i1-true-keeps-finite-sentinel-nonempty-to-bf16-mask-v1",
+  "sigmoid": "f32-to-bf16-bounded-sigmoid-exp-recip-v1",
+  "source_constant_math": {
+   "dependencies": [
+    {
+     "name": "mpfr",
+     "sha256": "2156351fa3dedd04a7381c6ac7a8a26efa2d6fb08b80f8a2d644ccdd653710ae",
+     "version": "4.2.1"
+    },
+    {
+     "name": "gmp",
+     "sha256": "0ccdfb6d6f5c039465f6d002cf7e4c072d48ac6a2cffc8dd6c748dec31592804",
+     "version": "6.3.0"
+    }
+   ],
+   "element_budget": 131072,
+   "helper_sha256": "3bd1c034e95ecaf408d4746338c7fdae5c50f008c3477ca26743ad8f79f35a02",
+   "max_precision_bits": 1024,
+   "max_rounds": 8,
+   "policy": "positive-power-and-constant-unary-correct-rne-mpfr-v1",
+   "schema": "merlin.constant_math_precision.v1"
+  },
+  "source_exp": "f32-to-bf16-bounded32-exp-lut-v1",
+  "source_sha256": "de398afb198f11048c242053d45d655af4b3425f6ff3005f0ba91c5a22b8ccee",
+  "target_identity": "atlas-rtl-0079c0541111197741a231c002e3843fa6f545b2:movement-mxu01-vpu-pack-tile-v24"
+ },
+ "regions": [
+  "region_192",
+  "region_193",
+  "region_195",
+  "region_196"
+ ],
+ "schema": "atlas.device_resident_fixture.v1",
+ "source": {
+  "constants": [],
+  "input_storages": {
+   "arg795": "external",
+   "arg796": "external",
+   "arg797": "external",
+   "arg809": "external"
+  },
+  "lowering_policy": "diagnostic",
+  "nodes": [
+   {
+    "attrs": {},
+    "effect": "input",
+    "id": "arg795",
+    "index_maps": [],
+    "inputs": [],
+    "op": "input",
+    "type": {
+     "dtype": "i8",
+     "numerical_policy": "signed-i8",
+     "shape": [
+      720,
+      32
+     ]
+    }
+   },
+   {
+    "attrs": {},
+    "effect": "input",
+    "id": "arg796",
+    "index_maps": [],
+    "inputs": [],
+    "op": "input",
+    "type": {
+     "dtype": "i32",
+     "numerical_policy": "i32-wrap-k-ascending",
+     "shape": []
+    }
+   },
+   {
+    "attrs": {},
+    "effect": "input",
+    "id": "arg797",
+    "index_maps": [],
+    "inputs": [],
+    "op": "input",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      720
+     ]
+    }
+   },
+   {
+    "attrs": {},
+    "effect": "input",
+    "id": "arg809",
+    "index_maps": [],
+    "inputs": [],
+    "op": "input",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50,
+      32
+     ]
+    }
+   },
+   {
+    "attrs": {
+     "numeric_semantics": "f32-to-bf16-rne-v1"
+    },
+    "effect": "pure",
+    "id": "op193r0_s0",
+    "index_maps": [
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     }
+    ],
+    "inputs": [
+     "arg809"
+    ],
+    "op": "f32_to_bf16",
+    "type": {
+     "dtype": "bf16",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50,
+      32
+     ]
+    }
+   },
+   {
+    "attrs": {
+     "code_dtype": "uint8",
+     "dequantization": "e4m3(code)*2^exponent",
+     "exponent_dtype": "int32",
+     "mode": "static",
+     "prov._pattern_hint": "quantize",
+     "prov.aten": "atlas.quantize_act.default",
+     "prov.fqn": "model.action_in_proj",
+     "prov.module": "model",
+     "prov.op": "quantize",
+     "prov.orig_dtype": "uint8",
+     "prov.origin_node_ids": "[\"g:original:root:n877\", \"g:quantized:root:n877\"]",
+     "prov.source_node_ids": "[\"g:prepared:root:n877\"]",
+     "prov.trace_role": "lowering",
+     "reduce": "tensor",
+     "rows": 1,
+     "rule": "ref",
+     "semantic_kind": "static_activation_quantizer",
+     "static_exp": -6,
+     "tag": "",
+     "weight_format": "atlas_e4m3"
+    },
+    "effect": "pure",
+    "id": "op194r0",
+    "index_maps": [],
+    "inputs": [
+     "op193r0_s0"
+    ],
+    "op": "atlas.quantize_act.codes",
+    "type": {
+     "dtype": "i8",
+     "numerical_policy": "signed-i8",
+     "shape": [
+      1,
+      50,
+      32
+     ]
+    }
+   },
+   {
+    "attrs": {
+     "code_dtype": "uint8",
+     "dequantization": "e4m3(code)*2^exponent",
+     "exponent_dtype": "int32",
+     "mode": "static",
+     "prov._pattern_hint": "quantize",
+     "prov.aten": "atlas.quantize_act.default",
+     "prov.fqn": "model.action_in_proj",
+     "prov.module": "model",
+     "prov.op": "quantize",
+     "prov.orig_dtype": "uint8",
+     "prov.origin_node_ids": "[\"g:original:root:n877\", \"g:quantized:root:n877\"]",
+     "prov.source_node_ids": "[\"g:prepared:root:n877\"]",
+     "prov.trace_role": "lowering",
+     "reduce": "tensor",
+     "rows": 1,
+     "rule": "ref",
+     "semantic_kind": "static_activation_quantizer",
+     "static_exp": -6,
+     "tag": "",
+     "weight_format": "atlas_e4m3"
+    },
+    "effect": "pure",
+    "id": "op194r1",
+    "index_maps": [],
+    "inputs": [
+     "op193r0_s0"
+    ],
+    "op": "atlas.quantize_act.exponent",
+    "type": {
+     "dtype": "i32",
+     "numerical_policy": "i32-wrap-k-ascending",
+     "shape": []
+    }
+   },
+   {
+    "attrs": {
+     "bias_order": "after_output_cast",
+     "code_dtype": "uint8",
+     "dequantization": "e4m3(code)*2^exponent",
+     "exponent_dtype": "int32",
+     "output_dtype": "float32",
+     "output_rescale": "2^(lhs_exp+rhs_exp)",
+     "prov._pattern_hint": "matmul",
+     "prov.aten": "atlas.qlinear.default",
+     "prov.family": "contraction",
+     "prov.fqn": "model.action_in_proj",
+     "prov.module": "model",
+     "prov.op": "matmul",
+     "prov.orig_dtype": "float32",
+     "prov.origin_node_ids": "[\"g:original:root:n880\", \"g:quantized:root:n880\"]",
+     "prov.source_node_ids": "[\"g:prepared:root:n880\"]",
+     "prov.trace_role": "lowering",
+     "rhs_transposed": "true",
+     "semantic_kind": "prequantized_contraction",
+     "weight_format": "atlas_e4m3"
+    },
+    "effect": "pure",
+    "id": "op195r0",
+    "index_maps": [],
+    "inputs": [
+     "op194r0",
+     "op194r1",
+     "arg795",
+     "arg796"
+    ],
+    "op": "atlas.qlinear",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50,
+      720
+     ]
+    }
+   },
+   {
+    "attrs": {
+     "numeric_semantics": "ieee754-f32-add-rne-v1"
+    },
+    "effect": "pure",
+    "id": "op197r0",
+    "index_maps": [
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     }
+    ],
+    "inputs": [
+     "op195r0",
+     "arg797"
+    ],
+    "op": "f32_add",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50,
+      720
+     ]
+    }
+   }
+  ],
+  "output_storages": [
+   "external"
+  ],
+  "outputs": [
+   "op197r0"
+  ],
+  "schema": "merlin.semantic_kernel.v2",
+  "source_identity": "a44b0dab5077de7cc6e273afd10d4b919a0d1c9743734aa6d754661de54d034f",
+  "target_identity": "atlas-rtl-0079c0541111197741a231c002e3843fa6f545b2:movement-mxu01-vpu-pack-tile-v24"
+ }
+}

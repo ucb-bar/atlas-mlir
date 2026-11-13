@@ -42,15 +42,80 @@ def prepare_c_package(
     bf16_policy=None,
     rne_add_policy=None,
     exp_policy=None,
+    raw_inputs=frozenset(),
+    raw_output=False,
+    resident_inputs=None,
+    resident_output=None,
 ):
     precision = prepare_source(source, allow_math=allow_math, bf16_policy=bf16_policy,
                                rne_add_policy=rne_add_policy, exp_policy=exp_policy)
     return prepare_precision_c_package(precision, compiled, name, target_source=target_source,
-                                       runtime_linkage=runtime_linkage)
+                                       runtime_linkage=runtime_linkage, raw_inputs=raw_inputs,
+                                       raw_output=raw_output, resident_inputs=resident_inputs or {},
+                                       resident_output=resident_output)
 
 
-def prepare_precision_c_package(precision, compiled, name, *, target_source, runtime_linkage="separate"):
-    """Replay a precision-owned target and render its explicit source operands."""
+def resident_boundaries(precision, resident_inputs, resident_output, execution):
+    """Per-call-site boundary configurations of a pointwise region's resident ports.
+
+    Returns ``(directory, configuration, operand)`` rows; ``operand`` is the
+    operand index of an admission or ``None`` for the published result.
+    """
+    from .device_representation import publish_status_address
+    from .resident_boundary import configuration, finite_ranges
+
+    full_plan, _, streaming = prepare_execution_plan(precision.request)
+    if (resident_inputs or resident_output) and streaming:
+        raise ValueError("streamed pointwise regions have no device-resident ports")
+    rows, uses = [], {}
+    for operand, (key, spec) in enumerate(zip(precision.record()["inputs"], precision.operand_specs, strict=True)):
+        if key in resident_inputs:
+            address, height, width, status = resident_inputs[key]
+            # Each admitting operand owns one status page of its consumer's block.
+            status += 2048 * uses.get(key, 0)
+            uses[key] = uses.get(key, 0) + 1
+            if (height, width) != full_plan.shape:
+                raise ValueError("resident input geometry differs from the pointwise iteration space")
+            rows.append((f"boundary_admit_{operand}", configuration(
+                role="admit", source=address, destination=execution["input_addresses"][operand],
+                status=status, rows=height, cols=width, ranges=finite_ranges(spec),
+                pad=int.from_bytes(full_plan.input_pad(operand), "little"),
+                target_identity=precision.request.target_identity), operand))
+    if resident_output is not None:
+        address, height, width = resident_output
+        if (height, width) != full_plan.shape:
+            raise ValueError("resident output geometry differs from the pointwise iteration space")
+        rows.append(("boundary_publish", configuration(
+            role="publish", source=execution["output_addresses"][0], destination=address,
+            status=publish_status_address(), rows=height, cols=width,
+            target_identity=precision.request.target_identity), None))
+    return rows
+
+
+def render_tile_gather_c(plan, prefix):
+    """Dense logical BF16 codes of a full ``plan.shape`` view held as device pair tiles."""
+    m, n = plan.shape
+    columns = plan.tile_counts[1]
+    return f"""static void {prefix}(uint8_t *dense,const uint8_t *tiles) {{
+  for (size_t row=0;row<{m}u;++row) for (size_t col=0;col<{n}u;++col) {{
+    size_t r=row%32u,c=col%32u;
+    size_t at=((row/32u)*{columns}u+col/32u)*2048u+(c/16u)*1024u+(r*16u+c%16u)*2u;
+    __builtin_memcpy(dense+(row*{n}u+col)*2u,tiles+at,2u);
+  }}
+}}
+"""
+
+
+def prepare_precision_c_package(precision, compiled, name, *, target_source, runtime_linkage="separate",
+                                raw_inputs=frozenset(), raw_output=False, resident_inputs=None,
+                                resident_output=None):
+    """Replay a precision-owned target and render its explicit source operands.
+
+    ``raw_inputs`` (source input IDs) and ``raw_output`` select ports carried as
+    device BF16 pair tiles. A raw input is gathered and admitted by the raw
+    BF16 code check of its operand's spec, which ``bf16_passthrough`` proves
+    equal to the f32 encode of the exactly widened codes.
+    """
     source = precision.source
     request = precision.request
     arity = len(request.nodes) - 1
@@ -146,11 +211,37 @@ def prepare_precision_c_package(precision, compiled, name, *, target_source, run
     source_dtype = getattr(precision, "input_dtype", output_dtype)
     encode = render_bf16_codes_c if source_dtype == "bf16" else render_f32_array_c
     source_inputs = tuple(node.id for node in source.nodes if node.effect in {"input", "constant"})
+    operand_sources = precision.record()["inputs"]
+    raw_operands = frozenset(i for i, key in enumerate(operand_sources) if key in raw_inputs)
+    from .resident_boundary import load_boundary
+
+    resident_inputs = resident_inputs or {}
+    if set(raw_inputs) & set(resident_inputs) or (raw_output and resident_output is not None):
+        raise ValueError("a port is either host tiles or device resident")
+    resident = {}
+    for directory, config, operand in resident_boundaries(precision, resident_inputs, resident_output, execution):
+        binary_words, footprint = load_boundary(compiled.parent / f"{compiled.name}_{directory}", config,
+                                                target_source=target_source)
+        resident["output" if operand is None else operand] = (directory, binary_words, footprint)
+    if source_dtype != "f32" and resident:
+        raise ValueError("device-resident pointwise ports need f32 source values")
+    if (not set(raw_inputs) <= set(operand_sources) or (raw_operands or raw_output) and source_dtype != "f32"
+            or (raw_operands or raw_output) and full_plan.tile_shape != (32, 32)):
+        raise ValueError("pointwise raw tile ports need f32 source values in 32x32 BF16 tiles")
+    from merlin.semantic_compiler.model import pointwise_identity_maps
+
+    identity = pointwise_identity_maps(len(full_plan.logical_shape), 1)[0]
+    for i in raw_operands:
+        if (full_plan.input_shape(i) != full_plan.shape or request.nodes[i].type.shape != full_plan.logical_shape
+                or full_plan.input_map(i) != identity):
+            raise ValueError("a raw tile input needs an identity view of the full iteration space")
     helpers = (
         render_pointwise_c(full_plan, name)
         + "\n"
         + "\n".join(
-            encode(spec, count, name + f"_encode_{i}")
+            (render_bf16_codes_c(spec, count, name + f"_encode_{i}")
+             + render_tile_gather_c(full_plan, name + f"_gather_{i}")) if i in raw_operands
+            else encode(spec, count, name + f"_encode_{i}")
             for i, (count, spec) in enumerate(zip(elements[:-1], precision.operand_specs, strict=True))
         )
     )
@@ -168,9 +259,13 @@ def prepare_precision_c_package(precision, compiled, name, *, target_source, run
         source_dtype=source_dtype,
         output_dtype=output_dtype,
         source_input_indices=tuple(source_inputs.index(key) for key in precision.record()["inputs"]),
+        raw_operands=raw_operands,
+        raw_output=raw_output,
+        resident={key: value[1:] for key, value in resident.items()},
     )
     return {
         **io_record,
+        **({"resident_programs": [value[0] for value in resident.values()]} if resident else {}),
         "precision_plan": precision.record(),
         **({"streaming": streaming} if streaming else {}),
         "input_node_ids": list(source_inputs),

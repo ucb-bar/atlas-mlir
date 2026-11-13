@@ -1,6 +1,8 @@
 """Target-owned counted tile loops for unchanged quantized operands."""
 from __future__ import annotations
 
+import contextvars
+from contextlib import contextmanager
 from dataclasses import asdict
 from hashlib import sha256
 import json
@@ -70,6 +72,30 @@ def uses_tiled_fallback(plan):
     return False
 
 
+# Device-resident right operand (``device_parameters`` policy): call-site
+# arena addresses of the packed RHS FP8 tiles and its exponent pages. They are
+# placed once at parameter binding and leave the region's I/O window.
+_RESIDENT_RHS = contextvars.ContextVar("atlas_quantized_resident_rhs", default=None)
+
+
+@contextmanager
+def resident_rhs(placement):
+    """Compile/export one call site with ``placement = {rhs, rhs_exponent}`` addresses."""
+    token = _RESIDENT_RHS.set(None if placement is None else (int(placement['rhs']), int(placement['rhs_exponent'])))
+    try:
+        yield
+    finally:
+        _RESIDENT_RHS.reset(token)
+
+
+def rhs_device_bytes(plan):
+    """Packed RHS tile and exponent-page bytes of the counted frame."""
+    nc, kc = ((value + 31)//32 for value in (plan.n, plan.k))
+    rhs = plan.source.node(plan.operand_ids[1])
+    batches = prod(plan.batch_shape) if rhs.type.shape[:-2] else 1
+    return batches*nc*kc*1024, exponent_geometry(plan)[1]['bytes']
+
+
 def _execution_geometry(plan):
     """Derive the single counted frame used by selection and publication."""
     batch = prod(plan.batch_shape)
@@ -77,12 +103,20 @@ def _execution_geometry(plan):
     rhs = plan.source.node(plan.operand_ids[1])
     sizes = [batch*mc*kc*1024, (batch if rhs.type.shape[:-2] else 1)*nc*kc*1024]
     output_bytes = batch*mc*nc*2048
-    addresses = [DRAM_BASE, DRAM_BASE + ((sizes[0]+2047)//2048)*2048]
-    cursor = addresses[1] + ((sizes[1]+2047)//2048)*2048
     exponents = exponent_geometry(plan)
     exponent_bytes = [geometry['bytes'] for geometry in exponents]
-    exponent_addresses = [cursor, cursor+exponent_bytes[0]]
-    output = exponent_addresses[1]+exponent_bytes[1]
+    resident = _RESIDENT_RHS.get()
+    if resident is None:
+        addresses = [DRAM_BASE, DRAM_BASE + ((sizes[0]+2047)//2048)*2048]
+        cursor = addresses[1] + ((sizes[1]+2047)//2048)*2048
+        exponent_addresses = [cursor, cursor+exponent_bytes[0]]
+        output = exponent_addresses[1]+exponent_bytes[1]
+    else:
+        # The window keeps LHS, its exponent pages, output and status.
+        addresses = [DRAM_BASE, resident[0]]
+        cursor = DRAM_BASE + ((sizes[0]+2047)//2048)*2048
+        exponent_addresses = [cursor, resident[1]]
+        output = cursor+exponent_bytes[0]
     status = output+output_bytes
     end = status+2048
     epilogue = getattr(plan, 'epilogue_precision', None)
@@ -96,6 +130,10 @@ def _execution_geometry(plan):
                      input_conversion=epilogue.operand_specs[1-plan.epilogue_contract_operand].record(),
                      contraction_conversion=epilogue.operand_specs[plan.epilogue_contract_operand].record()))
         end += output_bytes
+    if resident is not None:
+        extra['resident_rhs'] = dict(rhs_address=resident[0], rhs_bytes=sizes[1],
+                                     rhs_exponent_address=resident[1], rhs_exponent_bytes=exponent_bytes[1],
+                                     placement='device parameter arena; written once at parameter binding')
     return dict(input_addresses=addresses, input_buffer_bytes=sizes,
                 exponent_addresses=exponent_addresses, exponent_buffer_bytes=exponent_bytes,
                 exponent_layouts=exponents, output_addresses=[output], output_bytes=output_bytes,

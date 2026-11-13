@@ -158,6 +158,15 @@ class AtlasApplicationAdapter:
     def supports_region_materialization(region, alternative):
         # Other kinds retain their complete original compilation path until
         # their own binding contract and byte-equality gates are available.
+        # Device-resident ports add per-call-site boundary images: compile them
+        # with their original region (no canonical body sharing yet).
+        from merlin.xdsl_dialects.lowering.global_plan import DEVICE_DRAM
+
+        if any(row.representation.placement == DEVICE_DRAM
+               for row in (*getattr(alternative, "inputs", ()), *getattr(alternative, "outputs", ()))):
+            return False
+        if "device_parameters" in dict(alternative.metadata):
+            return False  # call-site parameter addresses: no canonical body sharing
         return dict(alternative.metadata)["kind"] in {
             "exact_float_device", "layout_device", "activation_quantize_device", "pointwise", "pointwise_math", "reduction",
             "masked_softmax", "already_quantized"}
@@ -269,7 +278,7 @@ class AtlasApplicationAdapter:
 
     @staticmethod
     def application_binding(name, regions, interface):
-        if regions and all(row["placement"] == "host" for row in regions):
+        if regions and all(row["placement"] in ("host", "view") for row in regions):
             return None
         from .application_c_context import application_binding
 
@@ -306,6 +315,37 @@ class AtlasApplicationAdapter:
 
     def __init__(self, policy, *, original_source_sha256):
         self.original_source_sha256 = original_source_sha256
+        self.application_buffers = None
+        self.byte_views = None
+        if "device_parameters" in policy:
+            from .device_memory import DEVICE_PARAMETERS
+
+            if policy["device_parameters"] != DEVICE_PARAMETERS:
+                raise NativeCompilationError("unsupported_semantics", "device parameter policy differs")
+            self.__init__({key: value for key, value in policy.items() if key != "device_parameters"},
+                          original_source_sha256=original_source_sha256)
+            self.device_parameters = policy["device_parameters"]
+            return
+        self.device_parameters = None
+        self.application_parameter_ids = ()
+        if "byte_views" in policy:
+            from merlin.compile.byte_views import BYTE_VIEW_POLICY
+
+            if policy["byte_views"] != BYTE_VIEW_POLICY:
+                raise NativeCompilationError("unsupported_semantics", "byte view policy differs")
+            self.__init__({key: value for key, value in policy.items() if key != "byte_views"},
+                          original_source_sha256=original_source_sha256)
+            self.byte_views = policy["byte_views"]
+            return
+        if "application_buffers" in policy:
+            from .device_representation import APPLICATION_BUFFER_POLICIES
+
+            if policy["application_buffers"] not in APPLICATION_BUFFER_POLICIES:
+                raise NativeCompilationError("unsupported_semantics", "application buffer policy differs")
+            self.__init__({key: value for key, value in policy.items() if key != "application_buffers"},
+                          original_source_sha256=original_source_sha256)
+            self.application_buffers = policy["application_buffers"]
+            return
         self.host_preparation_scope = None
         if "host_preparation_scope" in policy:
             from .host_unary_preparation import SCOPE_POLICY
@@ -1506,11 +1546,26 @@ class AtlasApplicationAdapter:
             node.id for node in pure if node.op == "source_f32_matmul_unqualified"
         }:
             raise NativeCompilationError("unsupported_semantics", "Atlas E8M0 scale census differs from source")
-        return GlobalPlan(
+        plan = GlobalPlan(
             tuple(sorted(regions, key=lambda item: item.nodes)),
             (),
             CycleInterval.unknown("structural first-valid; no performance claim"),
         )
+        if self.device_parameters is not None:
+            from .device_memory import place_device_parameters
+
+            plan = place_device_parameters(self, source, plan)
+        if self.byte_views is not None:
+            # Contiguous byte-range layouts become views of their operand's
+            # storage (proof in merlin.compile.byte_views); no copy region.
+            from merlin.compile.byte_views import select_byte_views
+
+            plan = select_byte_views(source, plan)
+        if self.application_buffers is not None:
+            from .device_representation import propagate_application_buffers
+
+            plan = propagate_application_buffers(self, source, plan)
+        return plan
 
     @staticmethod
     def _is_vector_quantizer(source, keys):
@@ -1633,7 +1688,18 @@ class AtlasApplicationAdapter:
             return False
         return True
 
+    def declare_application_parameters(self, node_ids):
+        """Merlin hook: the application inputs bound once as immutable parameters."""
+        self.application_parameter_ids = tuple(sorted(node_ids))
+
     def compile_region(self, snapshot, region, alternative, name, segments, target_source, limits):
+        from .device_memory import region_device_parameters
+        from .quantized_loop import resident_rhs
+
+        with resident_rhs(region_device_parameters(alternative)):
+            return self._compile_region(snapshot, region, alternative, name, segments, target_source, limits)
+
+    def _compile_region(self, snapshot, region, alternative, name, segments, target_source, limits):
         kind = dict(alternative.metadata)["kind"]
         if kind in {"rne_add", "softmax_value", "mxu1_contraction", "hierarchical_rmsnorm"}:
             module, selected = self._extra_precision(kind, region)
@@ -1753,9 +1819,30 @@ class AtlasApplicationAdapter:
                 destination=segments / name,
                 limits=limits,
             )
+            from .device_representation import tile_ports_of
+
+            _, _, resident_inputs, resident_output = tile_ports_of(alternative, region)
+            if resident_inputs or resident_output:
+                if kind == "reduction":
+                    raise NativeCompilationError("unsupported_semantics", "reduction regions have no resident ports")
+                from .pointwise_c import resident_boundaries
+                from .resident_boundary import compile_boundary
+
+                execution = json.loads((segments / name / "execution_plan.json").read_text())
+                for directory, config, _ in resident_boundaries(precision, resident_inputs, resident_output,
+                                                                execution):
+                    # Program sets forbid nested segments: boundaries are siblings.
+                    compile_boundary(segments / f"{name}_{directory}", config, target_source=target_source)
         return self.export_region(region, alternative, name, segments, target_source)
 
     def export_region(self, region, alternative, name, segments, target_source):
+        from .device_memory import region_device_parameters
+        from .quantized_loop import resident_rhs
+
+        with resident_rhs(region_device_parameters(alternative)):
+            return self._export_region(region, alternative, name, segments, target_source)
+
+    def _export_region(self, region, alternative, name, segments, target_source):
         kind = dict(alternative.metadata)["kind"]
         if kind == "host_bf16_linear":
             from merlin.compile.c_bf16_linear import emit_c
@@ -1888,13 +1975,20 @@ class AtlasApplicationAdapter:
             else:
                 from .reduction_c import prepare_c_package
 
+            from .device_representation import tile_ports_of
+
+            raw_inputs, raw_output, resident_inputs, resident_output = tile_ports_of(alternative, region)
+            if kind == "reduction" and (raw_inputs or raw_output or resident_inputs or resident_output):
+                raise NativeCompilationError("unsupported_semantics", "reduction regions have no BF16 tile ports")
             record, files = prepare_c_package(
                 region,
                 segments / name,
                 name,
                 target_source=target_source,
                 **(
-                    {"allow_math": kind == "pointwise_math", "bf16_policy": self.bf16_pointwise, "exp_policy": self.source_exp_policy, "rne_add_policy": self.qualified_rne_add if region.nodes[-1].op in {"f32_add", "bf16_add"} else None}
+                    {"allow_math": kind == "pointwise_math", "bf16_policy": self.bf16_pointwise, "exp_policy": self.source_exp_policy, "rne_add_policy": self.qualified_rne_add if region.nodes[-1].op in {"f32_add", "bf16_add"} else None,
+                     "raw_inputs": raw_inputs, "raw_output": raw_output,
+                     "resident_inputs": resident_inputs, "resident_output": resident_output}
                     if kind != "reduction"
                     else {"reduction_policy": self.reduction_policy}
                 ),
@@ -1906,7 +2000,7 @@ class AtlasApplicationAdapter:
                 tuple(record["output_node_ids"]),
                 files,
                 RUNTIME_SHARED_FILES,
-                ("segments/" + name,),
+                ("segments/" + name,) + tuple(f"segments/{name}_{path}" for path in record.get("resident_programs", ())),
                 {
                     "kind": kind,
                     "context_type": name + "_context",
