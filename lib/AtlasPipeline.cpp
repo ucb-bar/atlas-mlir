@@ -33,6 +33,10 @@ namespace {
 struct InstrumentAtlasKernelCyclesPass
     : PassWrapper<InstrumentAtlasKernelCyclesPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(InstrumentAtlasKernelCyclesPass)
+  // c00Only: one `csrrs x30, C00, x0` at entry and one before each ECALL, no
+  // CSR writes. Otherwise the DBG1 delta form below.
+  explicit InstrumentAtlasKernelCyclesPass(bool c00Only = false) : c00Only(c00Only) {}
+  bool c00Only;
   StringRef getArgument() const final { return "instrument-atlas-kernel-cycles"; }
   void runOnOperation() override {
     ModuleOp module = getOperation();
@@ -83,9 +87,9 @@ struct InstrumentAtlasKernelCyclesPass
     // edge must skip the one-time entry snapshot. A direct edge to ECALL is
     // unsupported because it would bypass completion and the tail snapshot.
     std::vector<int64_t> shifted(ops.size());
-    int64_t added = 2;
+    int64_t added = c00Only ? 1 : 2;
     for (size_t pc = 0; pc < ops.size(); ++pc) {
-      if (isa<TrapOp>(ops[pc])) added += 4;
+      if (isa<TrapOp>(ops[pc])) added += c00Only ? 1 : 4;
       shifted[pc] = int64_t(pc) + added;
     }
     OpBuilder builder(module.getContext());
@@ -119,6 +123,19 @@ struct InstrumentAtlasKernelCyclesPass
     Operation *first = ops.front();
     Value state = first->getOperand(0);
     insertCSR(first, state, "rrs", cycleReg, 0, cycleCSR);
+    if (c00Only) {
+      first->setOperand(0, state);
+      for (Operation *original : ops) {
+        auto trap = dyn_cast<TrapOp>(original);
+        if (!trap) continue;
+        state = trap.getState();
+        insertCSR(trap, state, "rrs", cycleReg, 0, cycleCSR);
+        trap.setOperand(state);
+      }
+      module->setAttr(kAtlasKernelCycleProfile, builder.getStringAttr("c00-pair-v1"));
+      if (failed(relaxAtlasBranches(module))) signalPassFailure();
+      return;
+    }
     insertCSR(first, state, "rrw", 0, cycleReg, dbg1CSR);
     first->setOperand(0, state);
 
@@ -208,8 +225,12 @@ void buildSpillStage(OpPassManager &pm, bool scheduled,
 void buildLowerStage(OpPassManager &pm, const AtlasCompileOptions &options) {
   pm.addPass(createLowerAtlasVirtualToMachinePass(options.allocationReport,
                                                 options.programSizeLimit));
-  if (options.profileKernelCycles)
-    pm.addPass(std::make_unique<InstrumentAtlasKernelCyclesPass>());
+  if (options.profileKernelCycles && options.profileC00Markers) {
+    pm.addPass(std::make_unique<InstrumentAtlasKernelCyclesPass>(true));
+  } else if (options.profileKernelCycles || options.profileC00Markers) {
+    pm.addPass(std::make_unique<InstrumentAtlasKernelCyclesPass>(
+        bool(options.profileC00Markers)));
+  }
 }
 
 // Each transfer's wait goes before what needs it done; the generated-schedule

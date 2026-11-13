@@ -151,6 +151,10 @@ def size_counted(plan, *, target_source=None, limits=None):
                 native_publication=False)
     if end > DRAM_BASE+window:
         return Sizing(None,_json(dict(base,route='k32_tiles',reason='selected_dram_window')))
+    if getattr(plan, 'permutations', None) is not None:
+        # The counted device loop addresses operands in logical (batch, row, K)
+        # order; permuted code storage is honored only by the K32 tile packer.
+        return Sizing(None,_json(dict(base,route='k32_tiles',reason='operand_storage_permutation')))
     virtual = virtual_source(plan,execution_layout(plan))
     tools = Path(os.environ.get('ATLAS_OOT_BIN_DIR',target_source/'build/bin'))
     identity = _identity(plan,virtual,target_source,tools,limits)
@@ -279,7 +283,8 @@ def size_counted(plan, *, target_source=None, limits=None):
 
 
 def _evidence_names(reason, record):
-    if reason == 'selected_dram_window':
+    if reason in {'selected_dram_window', 'operand_storage_permutation'}:
+        # Both are decided from the source plan alone; no checked leaf exists.
         return ()
     names = ['source-virtual.mlir','resource.json']
     if reason in {'untimed_instruction_bound','physical_instruction_bound'}:
@@ -534,6 +539,8 @@ def selected_route(plan, compiled):
         reason = route['reason']
         if reason == 'selected_dram_window':
             admitted = end > DRAM_BASE+dram_slots()*TILE_BYTES
+        elif reason == 'operand_storage_permutation':
+            admitted = getattr(plan, 'permutations', None) is not None
         elif reason in {'untimed_instruction_bound','physical_instruction_bound'}:
             key = 'untimed_instruction_bound' if reason.startswith('untimed') else 'physical_instruction_bound'
             value = sizing.get(key)

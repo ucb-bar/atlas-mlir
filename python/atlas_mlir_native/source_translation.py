@@ -6,7 +6,7 @@ remain provider responsibilities.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from merlin.semantic_compiler.linalg_recognition import _type
@@ -111,6 +111,31 @@ def _check_exponent(exp, code):
         raise ValueError("prequantized exponent cannot vary along the contraction K dimension")
 
 
+PERMUTATION_KEYS = ("lhs_storage_permutation", "rhs_storage_permutation")
+
+
+def storage_permutation(attrs, key, rank):
+    """Storage dim j holds logical dim perm[j]; absent means identity."""
+    text = dict(attrs).get(key)
+    if text is None:
+        return tuple(range(rank))
+    if not isinstance(text, str) or not text or any(part.strip() != part or not part.isdecimal()
+                                                     for part in text.split(",")):
+        raise ValueError("operand storage permutation must be a comma-separated dimension list")
+    perm = tuple(int(part) for part in text.split(","))
+    if sorted(perm) != list(range(rank)):
+        raise ValueError("operand storage permutation must cover every dimension once")
+    return perm
+
+
+def logical_type(storage, perm):
+    """Contraction-order type of an operand stored with ``perm``."""
+    shape = [0] * len(perm)
+    for position, dimension in enumerate(perm):
+        shape[dimension] = storage.shape[position]
+    return replace(storage, shape=tuple(shape))
+
+
 def _check_contraction(node, types):
     a = dict(node.attrs)
     required = {
@@ -118,7 +143,7 @@ def _check_contraction(node, types):
         "dequantization": "e4m3(code)*2^exponent", "rhs_transposed": "true",
         "output_rescale": "2^(lhs_exp+rhs_exp)", "bias_order": "after_output_cast",
     }
-    allowed = {*required, "weight_format", "output_dtype", "pop_shift"}
+    allowed = {*required, "weight_format", "output_dtype", "pop_shift", *PERMUTATION_KEYS}
     if "pop_shift" in a and (type(a["pop_shift"]) is not int or a["pop_shift"] != 0):
         raise ValueError("already-quantized intake requires unfolded zero pop_shift")
     if any(a.get(key) != value for key, value in required.items()) or any(
@@ -129,6 +154,8 @@ def _check_contraction(node, types):
     if expected_dtype != node.type.dtype or node.type.numerical_policy != "raw-bit-pattern":
         raise ValueError("prequantized contraction output dtype differs from its metadata")
     lhs, lhs_exp, rhs, rhs_exp = types[:4]
+    lhs = logical_type(lhs, storage_permutation(a, PERMUTATION_KEYS[0], len(lhs.shape)))
+    rhs = logical_type(rhs, storage_permutation(a, PERMUTATION_KEYS[1], len(rhs.shape)))
     if lhs.dtype != "i8" or rhs.dtype != "i8" or len(lhs.shape) < 2 or len(rhs.shape) < 2 or lhs.shape[-1] != rhs.shape[-1]:
         raise ValueError("prequantized contraction needs raw byte NT operands with matching K")
     _check_exponent(lhs_exp, lhs)
@@ -162,6 +189,12 @@ class AlreadyQuantizedContraction:
     batch_shape: tuple[int, ...]
     input_ids: tuple[str, ...]
     source_digest: str
+
+    @property
+    def permutations(self):
+        """Storage permutations of the two code operands (identity when absent)."""
+        ranks = tuple(len(self.source.node(key).type.shape) for key in self.operand_ids)
+        return tuple(storage_permutation(self.attrs, key, rank) for key, rank in zip(PERMUTATION_KEYS, ranks))
 
     def record(self):
         return {

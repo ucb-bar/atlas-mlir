@@ -276,6 +276,24 @@ class AtlasApplicationAdapter:
         return application_binding(name, regions, interface)
 
     @property
+    def layout_propagation_rules(self):
+        """Target facts letting Merlin absorb pure permutations into code operands."""
+        if not self.already_quantized:
+            return None
+        from .layout_rules import AtlasLayoutRules
+
+        return AtlasLayoutRules()
+
+    @property
+    def representation_rules(self):
+        """BF16-exact producers Merlin may narrow instead of re-converting."""
+        if not self.already_quantized:
+            return None
+        from .layout_rules import AtlasRepresentationRules
+
+        return AtlasRepresentationRules()
+
+    @property
     def source_operation_translators(self):
         from .source_translation import (
             translate_prequantized_contraction, translate_activation_quantizer,
@@ -317,6 +335,19 @@ class AtlasApplicationAdapter:
             # contract, and never infers a constant from a floating input type.
             self.host_preparation_scope = json.loads(json.dumps(scope))
             return
+        if "select_keep_masked_softmax" in policy:
+            from .select_masked_softmax import SELECT_KEEP_MASK_POLICY
+
+            if policy["select_keep_masked_softmax"] != SELECT_KEEP_MASK_POLICY:
+                raise NativeCompilationError("unsupported_semantics", "select-keep masked softmax policy differs")
+            self.__init__({key: value for key, value in policy.items() if key != "select_keep_masked_softmax"},
+                          original_source_sha256=original_source_sha256)
+            if not self.masked_softmax:
+                raise NativeCompilationError("unsupported_semantics",
+                                             "select-keep masked softmax needs a selected masked softmax policy")
+            self.select_keep_masked_softmax = True
+            return
+        self.select_keep_masked_softmax = False
         if "activation_quantizer" in policy:
             route = policy["activation_quantizer"]
             if route not in {"host", "device"}:
@@ -1191,13 +1222,15 @@ class AtlasApplicationAdapter:
                     operand_scale_exponents=self._contraction_exponents(region),
                     epilogue=epilogue,
                 )
-            elif kind in {"softmax", "masked_softmax", "guarded_softmax", "finite_guarded_additive_softmax"}:
+            elif kind in {"softmax", "masked_softmax", "guarded_softmax", "finite_guarded_additive_softmax",
+                          "select_keep_masked_softmax"}:
                 lower_semantic_softmax(
                     region, allow_masked=kind != "softmax",
                     allow_guarded=kind == "guarded_softmax",
                     allow_additive_guarded=kind == "finite_guarded_additive_softmax",
                     masked_policy=self.masked_softmax_policy,
                     score_domain=self.already_quantized_score_domain,
+                    allow_select_keep=kind == "select_keep_masked_softmax",
                 )
             elif kind in {"pointwise", "pointwise_math"}:
                 from .pointwise import prepare_source
@@ -1329,6 +1362,17 @@ class AtlasApplicationAdapter:
                 except (KeyError, ValueError):
                     continue
                 add(guarded.computations, "guarded_softmax")
+        if self.select_keep_masked_softmax:
+            from .select_masked_softmax import recognize_select_keep_masked_row_softmax
+
+            for node in pure:
+                if node.op != "f32_div" or node.id in claimed:
+                    continue
+                try:
+                    keep_masked = recognize_select_keep_masked_row_softmax(source, node.id)
+                except (KeyError, ValueError):
+                    continue
+                add(keep_masked.computations, "select_keep_masked_softmax")
         for node in pure:
             if node.op != "f32_div" or node.id in claimed:
                 continue
@@ -1651,6 +1695,7 @@ class AtlasApplicationAdapter:
             "masked_softmax",
             "guarded_softmax",
             "finite_guarded_additive_softmax",
+            "select_keep_masked_softmax",
         }:
             from .row_loop import compile_row_loop
 
@@ -1659,6 +1704,7 @@ class AtlasApplicationAdapter:
                 allow_additive_guarded=kind == "finite_guarded_additive_softmax",
                 masked_policy=self.masked_softmax_policy,
                 score_domain=self.already_quantized_score_domain,
+                allow_select_keep=kind == "select_keep_masked_softmax",
             )
             compile_row_loop(
                 snapshot,
@@ -1946,6 +1992,7 @@ class AtlasApplicationAdapter:
             "masked_softmax",
             "guarded_softmax",
             "finite_guarded_additive_softmax",
+            "select_keep_masked_softmax",
         }:
             from .softmax_c import _prepare_c_package
 
@@ -1954,6 +2001,7 @@ class AtlasApplicationAdapter:
                 allow_additive_guarded=kind == "finite_guarded_additive_softmax",
                 masked_policy=self.masked_softmax_policy,
                 score_domain=self.already_quantized_score_domain,
+                allow_select_keep=kind == "select_keep_masked_softmax",
             )
             record, files = _prepare_c_package(
                 precision.request,
@@ -1962,7 +2010,8 @@ class AtlasApplicationAdapter:
                 target_source=target_source,
                 runtime_linkage="separate",
                 semantic_source=region,
-                allow_masked=kind == "masked_softmax",
+                allow_masked=kind in {"masked_softmax", "select_keep_masked_softmax"},
+                allow_select_keep=kind == "select_keep_masked_softmax",
                 allow_guarded=kind == "guarded_softmax",
                 allow_additive_guarded=kind == "finite_guarded_additive_softmax",
                 masked_policy=self.masked_softmax_policy,
@@ -1970,13 +2019,15 @@ class AtlasApplicationAdapter:
                 finite_sentinel_bits=self.already_quantized_mask_sentinel if kind == "masked_softmax" else None,
                 score_domain=self.already_quantized_score_domain,
             )
+            constant_keep = getattr(precision.source_region, "constant_keep", None) is not None
             inputs = (
                 (precision.source_region.scores, precision.source_region.mask)
-                if kind
+                if not constant_keep and kind
                 in {
                     "masked_softmax",
                     "guarded_softmax",
                     "finite_guarded_additive_softmax",
+                    "select_keep_masked_softmax",
                 }
                 else (precision.source_region.scores,)
             )

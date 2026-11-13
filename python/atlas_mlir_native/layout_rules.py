@@ -1,0 +1,95 @@
+"""Atlas facts for Merlin layout propagation (pure dimension permutations).
+
+* A per-tensor activation quantizer (``reduce = tensor``, one exponent row)
+  encodes each element independently given one exponent: its codes output is
+  permutation-equivariant and its scalar exponent output is invariant. Any
+  per-axis quantizer is neither, so propagation stops before it.
+* An already-quantized contraction (``prequantized_contraction``) reads its
+  code operands through ``lhs/rhs_storage_permutation``; the host tile packer
+  addresses the stored bytes with the composed strides, so a permutation of a
+  code operand is absorbed without moving data.
+"""
+
+from .source_translation import PERMUTATION_KEYS, storage_permutation
+
+_QUANTIZER_OPS = {"atlas.quantize_act.codes": "equivariant", "atlas.quantize_act.exponent": "invariant"}
+_CONTRACTION = "prequantized_contraction"
+
+
+def _per_tensor(node):
+    attrs = dict(node.attrs)
+    return (attrs.get("semantic_kind") == "static_activation_quantizer" and attrs.get("reduce") == "tensor"
+            and attrs.get("rows") == 1 and attrs.get("mode") == "static")
+
+
+class AtlasLayoutRules:
+    identity = "atlas.layout_rules.v1"
+
+    def equivariant(self, node):
+        return _QUANTIZER_OPS.get(node.op) == "equivariant" and _per_tensor(node)
+
+    def invariant(self, node):
+        return (_QUANTIZER_OPS.get(node.op) == "invariant" and _per_tensor(node) and node.type.shape == ())
+
+    def absorb(self, node, index, read, operand):
+        attrs = dict(node.attrs)
+        if attrs.get("semantic_kind") != _CONTRACTION or index not in (0, 2) or len(node.inputs) not in (4, 5):
+            return None
+        rank = len(operand.type.shape)
+        key = PERMUTATION_KEYS[index // 2]
+        try:
+            previous = storage_permutation(node.attrs, key, rank)
+        except ValueError:
+            return None
+        columns = tuple(row.index(1) for row in read.coefficients)
+        if previous == tuple(range(rank)) and rank >= 2:
+            # Prefer DMA-friendly residual layouts: keep the stored innermost
+            # dimension innermost and absorb at most the final two-axis swap.
+            # The counted MXU1 routes then keep an identity-ordered operand.
+            from dataclasses import replace as _replace
+            from merlin.semantic_compiler.model import IndexMap
+
+            inputs = list(node.inputs)
+            inputs[index] = operand.id
+            if columns[-1] == rank - 1:
+                return _replace(node, inputs=tuple(inputs)), read
+            if columns[-1] == rank - 2:
+                swap = tuple(range(rank - 2)) + (rank - 1, rank - 2)
+                residual = IndexMap(read.loop_rank, tuple(
+                    tuple(row[swap[j]] for j in range(rank)) for row in read.coefficients), read.offsets)
+                attrs[key] = ",".join(str(value) for value in swap)
+                return _replace(node, inputs=tuple(inputs), attrs=tuple(sorted(attrs.items()))), residual
+        composed = tuple(previous[column] for column in columns)
+        attrs[key] = ",".join(str(value) for value in composed)
+        if composed == tuple(range(rank)):
+            del attrs[key]
+        inputs = list(node.inputs)
+        inputs[index] = operand.id
+        from dataclasses import replace
+
+        return replace(node, inputs=tuple(inputs), attrs=tuple(sorted(attrs.items())))
+
+
+class AtlasRepresentationRules:
+    """BF16-exact producers that can emit BF16 directly.
+
+    The already-quantized contraction restores every MXU1 readout to a BF16
+    word; its F32 output is that word widened, so without a fused bias (bias
+    order after output cast) it is BF16-exact and may emit ``bfloat16``.
+    """
+
+    identity = "atlas.representation_rules.v1"
+
+    def bf16_exact(self, node):
+        attrs = dict(node.attrs)
+        return (attrs.get("semantic_kind") == _CONTRACTION and attrs.get("output_dtype") == "float32"
+                and len(node.inputs) == 4 and node.type.dtype == "f32")
+
+    def narrow(self, node):
+        if not self.bf16_exact(node):
+            return None
+        from dataclasses import replace
+
+        attrs = dict(node.attrs)
+        attrs["output_dtype"] = "bfloat16"
+        return replace(node, attrs=tuple(sorted(attrs.items())), type=replace(node.type, dtype="bf16"))

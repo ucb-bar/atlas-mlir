@@ -12,11 +12,17 @@ import json
 from math import prod
 from pathlib import Path
 
+from merlin.semantic_compiler.model import IndexMap
 from merlin.semantic_compiler.target_binding import verify_native_publication
 from . import layout_device as device
 
 MAX_XLU_TILES = 256
 MAX_CONCAT_BYTES = 524288
+MAX_SCALAR_ROW_BYTES = 128
+# Aligned DMA runs per output-sliced child. Measured counted layouts use about
+# 41 dynamic instructions per run, so a child stays near half the default
+# 1,000,000-instruction bound; every child still proves its own bound.
+MAX_DMA_RUNS = 12288
 
 
 def _json(value):
@@ -30,14 +36,17 @@ class PrefixSchedule:
     launches: tuple
     matrix_shapes: tuple
     prefix_shape: tuple
+    tail_rank: int = 2
+    output_slices: bool = False
 
     def record(self):
-        return dict(schema="atlas.layout_prefix_schedule.v1", source_request_digest=self.plan.source.digest(),
+        record = dict(schema="atlas.layout_prefix_schedule.v1", source_request_digest=self.plan.source.digest(),
             operation=self.plan.output.op, original_attributes=dict(self.plan.output.attrs),
             original_index_maps=[mapping.record() for mapping in self.plan.output.index_maps],
-            prefix_shape=list(self.prefix_shape), prefix_order="dense row-major complete matrices",
+            prefix_shape=list(self.prefix_shape), prefix_order=("dense row-major complete matrices" if self.tail_rank == 2
+                                                            else "dense row-major complete rows"),
             input_matrix_shapes=[list(shape) for shape in self.matrix_shapes],
-            output_matrix_shape=list(self.plan.output.type.shape[-2:]), element_bytes=self.plan.width,
+            output_matrix_shape=list(self.plan.output.type.shape[-self.tail_rank:]), element_bytes=self.plan.width,
             max_xlu_tiles=MAX_XLU_TILES, max_concat_bytes=MAX_CONCAT_BYTES,
             input_bytes=list(self.plan.input_bytes), output_bytes=self.plan.output_bytes,
             input_node_ids=[key for key, _ in self.plan.source.input_storages],
@@ -47,18 +56,94 @@ class PrefixSchedule:
             launches=list(self.launches), launches_per_invocation=len(self.launches),
             runtime_arithmetic="none; exact byte intervals only", weight_conversion="none",
             publication="copy complete private output only after every child succeeds")
+        if self.tail_rank == 1:
+            record.update(tail_rank=1, max_scalar_row_bytes=MAX_SCALAR_ROW_BYTES)
+        if self.output_slices:
+            record.update(prefix_order="dense row-major output slices of one affine read; each child reads the "
+                          "complete input", max_dma_runs=MAX_DMA_RUNS, output_slice_axis=len(self.prefix_shape) - 1)
+        return record
+
+
+def _output_slices(plan):
+    """Slice one large aligned-DMA affine read along its leading output axis.
+
+    Children are ``gather`` reads of the complete input with the original
+    coefficients and offsets shifted by the slice start, so each writes one
+    contiguous output interval. Only the per-launch instruction proof changes
+    scope; no element is converted, and coverage is checked by contiguity.
+    """
+    shape = plan.output.type.shape
+    if (plan.output.op not in {"gather", "transpose"} or len(plan.operands) != 1 or len(plan.segments) != 1
+            or plan.segments[0]["mode"] != "dma" or prod(plan.segments[0]["counts"]) <= MAX_DMA_RUNS):
+        return None
+    axis = next((i for i, n in enumerate(shape) if n > 1), None)
+    if axis is None or axis >= len(shape) - 1:
+        return None
+    runs_per_index = prod(plan.segments[0]["counts"]) // shape[axis]
+    capacity = MAX_DMA_RUNS // max(1, runs_per_index)
+    if capacity < 1 or capacity >= shape[axis]:
+        return None
+    mapping, operand = plan.output.index_maps[0], plan.operands[0]
+    column = tuple(row[axis] for row in mapping.coefficients)
+    row_bytes = prod(shape[axis + 1:]) * plan.width
+    bodies, launches = [], []
+    for first in range(0, shape[axis], capacity):
+        length = min(capacity, shape[axis] - first)
+        read = IndexMap(mapping.loop_rank, mapping.coefficients,
+                        tuple(offset + first * c for offset, c in zip(mapping.offsets, column, strict=True)))
+        child_shape = (*shape[:axis], length, *shape[axis + 1:])
+        output = replace(plan.output, op="gather", attrs=(),
+                         index_maps=(read, plan.output.index_maps[1]),
+                         type=replace(plan.output.type, shape=child_shape))
+        body = replace(plan.source, nodes=(operand, output), constants=(),
+                       source_identity="atlas.layout_output_slice.v1:" + plan.source.digest())
+        child = device.prepare_source(body)
+        if len(child.segments) != 1 or child.segments[0]["mode"] != "dma":
+            raise ValueError("output slice no longer lowers to aligned DMA runs")
+        bodies.append(body)
+        launches.append(dict(body_index=len(bodies) - 1, first_matrix=first, matrix_count=length,
+            inputs=[dict(node_id=operand.id, offset_bytes=0, bytes=plan.input_bytes[0])], constants=[],
+            output_offset_bytes=first * row_bytes, output_bytes=length * row_bytes))
+    position = 0
+    for launch in launches:
+        if launch["output_offset_bytes"] != position:
+            raise ValueError("layout output slices overlap or leave a gap")
+        position += launch["output_bytes"]
+    if position != plan.output_bytes:
+        raise ValueError("layout output slices do not cover the source output")
+    return PrefixSchedule(plan, tuple(bodies), tuple(launches), (tuple(operand.type.shape),),
+                          tuple(shape[:axis + 1]), len(shape) - axis - 1, output_slices=True)
 
 
 def prepare_plan(plan):
     """Return a bounded complete-prefix construction, or the ordinary leaf path."""
     shape = plan.output.type.shape
+    if plan.operands and plan.operands[0].effect == "input" and plan.source.constants == ():
+        sliced = _output_slices(plan)
+        if sliced is not None:
+            return sliced
     if len(shape) < 3:
         return None
-    prefix = tuple(shape[:-2])
+    row_gather = False
+    if (plan.output.op == "gather" and len(plan.operands) == 1 and len(shape) >= 3
+            and len(plan.segments) == 1 and plan.segments[0]["mode"] == "scalar"
+            and plan.operands[0].type.shape[:-1] == shape[:-1]
+            and len(plan.output.index_maps) == 2):
+        mapping = plan.output.index_maps[0]
+        rank = len(shape)
+        row_gather = (mapping.coefficients == tuple(tuple(int(i == j) for j in range(rank))
+                                                    for i in range(rank))
+                      and mapping.offsets[:-1] == (0,) * (rank - 1)
+                      and 0 <= mapping.offsets[-1]
+                      and mapping.offsets[-1] + shape[-1] <= plan.operands[0].type.shape[-1])
+    tail_rank = 1 if row_gather else 2
+    prefix = tuple(shape[:-tail_rank])
     count = prod(prefix)
-    if count <= 1 or any(tuple(node.type.shape[:-2]) != prefix for node in plan.operands):
+    if count <= 1 or any(tuple(node.type.shape[:-tail_rank]) != prefix for node in plan.operands):
         return None
-    if (plan.output.op == "transpose" and plan.width == 1
+    if row_gather:
+        capacity = MAX_SCALAR_ROW_BYTES // (shape[-1] * plan.width)
+    elif (plan.output.op == "transpose" and plan.width == 1
             and len(plan.segments) == 1 and plan.segments[0]["mode"] == "xlu"):
         matrix_tiles = prod(shape[-2:]) // 1024
         capacity = MAX_XLU_TILES // matrix_tiles
@@ -70,16 +155,16 @@ def prepare_plan(plan):
     # refuses an excessive instruction bound. It is never split to reset proofs.
     if capacity < 1 or count <= capacity:
         return None
-    matrix_shapes = tuple(tuple(node.type.shape[-2:]) for node in plan.operands)
+    matrix_shapes = tuple(tuple(node.type.shape[-tail_rank:]) for node in plan.operands)
     constants = {binding.node_id: binding for binding in plan.source.constants}
     bodies, seen, launches = [], {}, []
-    output_matrix_bytes = prod(shape[-2:]) * plan.width
+    output_matrix_bytes = prod(shape[-tail_rank:]) * plan.width
     for first in range(0, count, capacity):
         length = min(capacity, count - first)
         child_prefix = (*((1,) * (len(prefix) - 1)), length)
         nodes = [replace(node, type=replace(node.type, shape=(*child_prefix, *matrix_shape)))
                  for node, matrix_shape in zip(plan.operands, matrix_shapes, strict=True)]
-        output = replace(plan.output, type=replace(plan.output.type, shape=(*child_prefix, *shape[-2:])))
+        output = replace(plan.output, type=replace(plan.output.type, shape=(*child_prefix, *shape[-tail_rank:])))
         child_constants = []
         spans, constant_spans = [], []
         for original, child, matrix_shape in zip(plan.operands, nodes, matrix_shapes, strict=True):
@@ -112,7 +197,7 @@ def prepare_plan(plan):
         position += launch["output_bytes"]
     if position != plan.output_bytes:
         raise ValueError("layout prefix intervals do not cover the source output")
-    return PrefixSchedule(plan, tuple(bodies), tuple(launches), matrix_shapes, prefix)
+    return PrefixSchedule(plan, tuple(bodies), tuple(launches), matrix_shapes, prefix, tail_rank)
 
 
 def compile_source(snapshot, source, schedule, *, target_source, destination, limits):

@@ -133,7 +133,8 @@ def prepare_plan(source):
                  and count * 3 + 32 <= dram_slots() * TILE_BYTES else STATIC_CHUNK_ELEMENTS)
         for first in range(0, count, chunk):
             length = min(chunk, count - first)
-            spans.append((first, length, 0, 1, (length,)))
+            body_length = (length + 31) // 32 * 32 if x.type.dtype == "bf16" else length
+            spans.append((first, length, 0, 1, (body_length,)))
     else:
         k = x.type.shape[-1]
         total_rows = count // k
@@ -176,7 +177,8 @@ def prepare_plan(source):
         if shape not in shapes:
             shapes[shape] = len(bodies)
             bodies.append(_body(source, x, codes, exponents, attrs, shape))
-        launches.append(dict(body_index=shapes[shape], input_offset_bytes=first * (2 if x.type.dtype == "bf16" else 4),
+        launches.append(dict(body_index=shapes[shape], body_elements=prod(shape),
+                             input_offset_bytes=first * (2 if x.type.dtype == "bf16" else 4),
                              input_bytes=length * (2 if x.type.dtype == "bf16" else 4),
                              code_offset_bytes=first, code_bytes=length,
                              exponent_offset_bytes=exp_first * 4, exponent_bytes=exp_count * 4))
@@ -288,7 +290,11 @@ def prepare_c_package(region, compiled, name, *, target_source, runtime_linkage=
     maximum = max(row.description["workspace_bytes"] for row in lowered)
     code_at, exp_at = maximum, maximum + plan.count
     exp_bytes = prod(plan.exponents.type.shape) * 4
-    workspace_bytes = maximum + plan.count + exp_bytes
+    padded_calls = [call for call in plan.launches if call["body_elements"] != call["code_bytes"]]
+    padded_input_bytes = max((call["body_elements"] * plan.width for call in padded_calls), default=0)
+    padded_code_bytes = max((call["body_elements"] for call in padded_calls), default=0)
+    pad_input_at, pad_code_at = exp_at + exp_bytes, exp_at + exp_bytes + padded_input_bytes
+    workspace_bytes = pad_code_at + padded_code_bytes
     upper = name.upper()
     fields = "\n".join(f"  {name}_body_{index:03d}_context body_{index}; {name}_body_{index:03d}_source_context source_{index};" for index in range(len(lowered)))
     bind_calls = []
@@ -300,9 +306,26 @@ def prepare_c_package(region, compiled, name, *, target_source, runtime_linkage=
     for call in plan.launches:
         index = call["body_index"]
         inner = name + f"_body_{index:03d}"
-        output_values = {plan.codes.id: f"region->workspace+{code_at + call['code_offset_bytes']}u",
+        padded = call["body_elements"] != call["code_bytes"]
+        output_values = {plan.codes.id: f"region->workspace+{pad_code_at if padded else code_at + call['code_offset_bytes']}u",
                          plan.exponents.id: f"region->workspace+{exp_at + call['exponent_offset_bytes']}u"}
-        launch_code.append("  { const void *body_inputs[1]={(const uint8_t *)inputs[0]+" + str(call["input_offset_bytes"]) + "u}; void *body_outputs[2]={" + ",".join(output_values[key] for key in region.outputs) + f"}}; int result={inner}_source_dispatch(&region->source_{index},body_inputs,body_outputs); if (result) return result; }}")
+        if padded:
+            prefix = (f"  {{ for (uint32_t byte=0u; byte<{call['body_elements'] * plan.width}u; ++byte) "
+                      f"region->workspace[{pad_input_at}u+byte]=byte<{call['input_bytes']}u ? "
+                      f"((const uint8_t *)inputs[0])[{call['input_offset_bytes']}u+byte] : 0u; ")
+            input_value = f"region->workspace+{pad_input_at}u"
+        else:
+            prefix = "  { "
+            input_value = f"(const uint8_t *)inputs[0]+{call['input_offset_bytes']}u"
+        launch = (prefix + f"const void *body_inputs[1]={{{input_value}}}; void *body_outputs[2]={{"
+                  + ",".join(output_values[key] for key in region.outputs)
+                  + f"}}; int result={inner}_source_dispatch(&region->source_{index},body_inputs,body_outputs); "
+                  + "if (result) return result; ")
+        if padded:
+            launch += (f"for (uint32_t byte=0u; byte<{call['code_bytes']}u; ++byte) "
+                       f"region->workspace[{code_at + call['code_offset_bytes']}u+byte]="
+                       f"region->workspace[{pad_code_at}u+byte]; ")
+        launch_code.append(launch + "}")
     offsets = {plan.codes.id: code_at, plan.exponents.id: exp_at}
     from .slice_dispatch import render_slice_dispatch
     declarations, implementation = render_slice_dispatch(

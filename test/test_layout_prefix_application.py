@@ -16,7 +16,7 @@ from atlas_mlir_native import layout_device as device
 from atlas_mlir_native import layout_prefix_application as prefix
 from merlin.semantic_compiler.codegen import CodegenOptions, codegen_options
 from merlin.semantic_compiler.model import ConstantBinding, IndexMap
-from test_layout_device import request
+from test_layout_device import request, reference
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get('ATLAS_OOT_BIN_DIR', ROOT / 'build/bin'))
@@ -39,6 +39,8 @@ def arrays(source):
 
 def expected(source, raw):
     p = device.prepare_source(source)
+    if p.output.op == 'gather':
+        return reference(source, raw)
     operands = [np.frombuffer(value, dtype=np.dtype(f'V{p.width}')).reshape(node.type.shape)
                 for node, value in zip(p.operands, raw, strict=True)]
     if p.output.op == 'transpose':
@@ -54,6 +56,28 @@ class PrefixCase(unittest.TestCase):
 
 
 class PrefixScheduleTest(PrefixCase):
+    def test_ragged_mask_row_gather_uses_complete_rows_and_preserves_bytes(self):
+        source = request('gather', ((1, 50, 163),), (1, 50, 113), dtype='i1',
+            mapping=IndexMap(3, ((1,0,0),(0,1,0),(0,0,1)), (0,0,50)))
+        plan = device.prepare_source(source)
+        schedule = prefix.prepare_plan(plan)
+        self.assertEqual(len(schedule.bodies), 1)
+        self.assertEqual(len(schedule.launches), 50)
+        self.assertEqual(schedule.bodies[0].nodes[-1].type.shape, (1, 1, 113))
+        rng = np.random.default_rng(513)
+        raw = rng.integers(0, 2, size=plan.input_bytes[0], dtype=np.uint8).tobytes()
+        result = bytearray(plan.output_bytes)
+        for launch in schedule.launches:
+            span = launch['inputs'][0]
+            body = schedule.bodies[launch['body_index']]
+            operand = raw[span['offset_bytes']:span['offset_bytes'] + span['bytes']]
+            data = device.prepare_source(body)
+            self.assertEqual(data.output_bytes, 113)
+            start = launch['output_offset_bytes']
+            result[start:start + 113] = operand[50:163]
+        oracle = np.frombuffer(raw, dtype=np.uint8).reshape((1, 50, 163))[:, :, 50:163]
+        self.assertEqual(bytes(result), oracle.copy().tobytes())
+
     def test_real_geometries_reuse_one_complete_matrix_body(self):
         for source in (transpose(), concat()):
             plan = device.prepare_source(source)
@@ -107,6 +131,27 @@ class PrefixScheduleTest(PrefixCase):
 
 @unittest.skipUnless((BIN/'atlas-opt').is_file(),'select built Atlas tools')
 class PrefixCompilationTest(PrefixCase):
+    def test_ragged_mask_row_gather_compiles_one_reused_image_and_c(self):
+        source = request('gather', ((1, 50, 163),), (1, 50, 113), dtype='i1',
+            mapping=IndexMap(3, ((1,0,0),(0,1,0),(0,0,1)), (0,0,50)))
+        with tempfile.TemporaryDirectory(prefix='atlas-mask-row-gather-') as directory:
+            root = Path(directory)
+            compiled = root/'compiled'
+            manifest = device.compile_source(None, source, target_source=ROOT,
+                destination=compiled, limits=None)
+            self.assertEqual(manifest['schema'], 'atlas.layout_prefix_application.v1')
+            self.assertEqual(len(manifest['segments']), 1)
+            self.assertLess((compiled/'segments/body_000/program.bin').stat().st_size, 65536)
+            record, files = device.prepare_c_package(source, compiled, 'mask_rows', target_source=ROOT)
+            self.assertEqual(record['launches_per_invocation'], 50)
+            self.assertEqual(record['device_launch_schedule']['total_launches'], 50)
+            for filename, data in files.items():
+                path = root/filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-fsyntax-only',
+                            'mask_rows.c','runtime/atlas_host.c'], cwd=root, check=True, capture_output=True)
+
     def test_only_mandatory_layout_uses_full_finalizer_coverage(self):
         from atlas_mlir_native.binding import NATIVE_CHECKS
         from merlin.semantic_compiler.target_binding import NativeCompilationError
@@ -233,6 +278,13 @@ int run(int mode,atlas_host_read32 read,atlas_host_write32 write,atlas_tile_writ
         for source in (transpose(),reversed_ports):
             with self.subTest(operation=source.nodes[-1].op):self.run_case(source,arrays(source))
 
+    def test_ragged_mask_row_gather_matches_source_bytes_and_guarded_publication(self):
+        source = request('gather', ((1, 50, 163),), (1, 50, 113), dtype='i1',
+            mapping=IndexMap(3, ((1,0,0),(0,1,0),(0,0,1)), (0,0,50)))
+        rng = np.random.default_rng(513)
+        raw = rng.integers(0, 2, size=8150, dtype=np.uint8).tobytes()
+        self.run_case(source, [raw])
+
     def test_zero_runtime_input_constant_dispatch_and_guard_failures(self):
         source=transpose(heads=4,rows=32,columns=32);raw=arrays(source)
         operand=replace(source.nodes[0],op='constant',effect='constant')
@@ -242,3 +294,64 @@ int run(int mode,atlas_host_read32 read,atlas_host_write32 write,atlas_tile_writ
 
 
 if __name__=='__main__':unittest.main()
+
+
+def patchify(channels=3, grid=32, kernel=16):
+    """Patch receptive-field reorder [1,C,G,K,G,K] -> [1,G,G,C,K,K] in F32 (64-byte DMA runs)."""
+    mapping = IndexMap(6, ((1,0,0,0,0,0),(0,0,0,1,0,0),(0,1,0,0,0,0),(0,0,0,0,1,0),(0,0,1,0,0,0),(0,0,0,0,0,1)),
+                       (0,)*6)
+    return request('transpose', ((1, channels, grid, kernel, grid, kernel),),
+                   (1, grid, grid, channels, kernel, kernel), dtype='f32', mapping=mapping)
+
+
+class OutputSliceScheduleTest(PrefixCase):
+    def test_large_dma_transpose_slices_output_rows_with_shifted_complete_reads(self):
+        source = patchify(channels=3, grid=4, kernel=8)
+        plan = device.prepare_source(source)
+        self.assertEqual(plan.segments[0]['mode'], 'dma')
+        self.assertIsNone(prefix.prepare_plan(plan))
+        with patch.object(prefix, 'MAX_DMA_RUNS', 100):
+            schedule = prefix.prepare_plan(plan)
+        self.assertTrue(schedule.output_slices)
+        self.assertEqual([launch['matrix_count'] for launch in schedule.launches], [1, 1, 1, 1])
+        raw = arrays(source)
+        operand = np.frombuffer(raw[0], dtype='<u4').reshape(1, 3, 4, 8, 4, 8)
+        oracle = operand.transpose(0, 2, 4, 1, 3, 5).copy().tobytes()
+        result = bytearray(plan.output_bytes)
+        for launch in schedule.launches:
+            body = schedule.bodies[launch['body_index']]
+            self.assertEqual(body.nodes[-1].op, 'gather')
+            self.assertEqual(launch['inputs'], [dict(node_id='input_0', offset_bytes=0, bytes=plan.input_bytes[0])])
+            data = reference(body, raw)
+            start = launch['output_offset_bytes']
+            self.assertEqual(len(data), launch['output_bytes'])
+            result[start:start + len(data)] = data
+        self.assertEqual(bytes(result), oracle)
+
+    def test_scalar_or_small_layouts_keep_the_leaf_path(self):
+        with patch.object(prefix, 'MAX_DMA_RUNS', 1):
+            self.assertIsNone(prefix.prepare_plan(device.prepare_source(
+                request('transpose', ((5, 8),), (8, 5), dtype='i8', mapping=IndexMap(2, ((0, 1), (1, 0)), (0, 0))))))
+
+
+@unittest.skipUnless((BIN/'atlas-opt').is_file(),'select built Atlas tools')
+class OutputSliceCompilationTest(PrefixCase):
+    def test_full_patchify_geometry_compiles_bounded_slices_and_c(self):
+        source = patchify()
+        with tempfile.TemporaryDirectory(prefix='atlas-patchify-slices-') as directory:
+            root = Path(directory)
+            compiled = root/'compiled'
+            manifest = device.compile_source(None, source, target_source=ROOT, destination=compiled, limits=None)
+            self.assertEqual(manifest['schema'], 'atlas.layout_prefix_application.v1')
+            self.assertEqual(manifest['launches_per_invocation'], len(manifest['segments']))
+            for row in manifest['segments']:
+                bound = json.loads((compiled/row['path']/'layout-instruction-bound.json').read_text())
+                self.assertTrue(bound['admitted'])
+            record, files = device.prepare_c_package(source, compiled, 'patchify', target_source=ROOT)
+            self.assertEqual(record['launches_per_invocation'], len(manifest['segments']))
+            for filename, data in files.items():
+                path = root/filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-fsyntax-only',
+                            'patchify.c','runtime/atlas_host.c'], cwd=root, check=True, capture_output=True)

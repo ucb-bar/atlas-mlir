@@ -13,6 +13,7 @@ import os
 import struct
 import subprocess
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -257,10 +258,48 @@ def check_io_memory_manifest(manifest):
         raise ValueError("compiled I/O window differs from the selected memory configuration")
 
 
-NATIVE_PIPELINES = {
+_BASE_PIPELINES = {
     "mandatory": ("--atlas-compile-unscheduled",),
     "optimized": ("--atlas-compile",),
 }
+KERNEL_CYCLE_PROFILE_OPTION = "profile-kernel-cycles=true"
+C00_MARKER_OPTION = "profile-c00-markers=true"
+
+
+def kernel_cycle_profile_selected() -> bool:
+    """Whether this invocation's codegen options request profiled images."""
+    from merlin.semantic_compiler.codegen import current_codegen_options
+
+    return getattr(current_codegen_options(), "profile_kernel_cycles", False) is True
+
+
+class _NativePipelines(Mapping):
+    """Registered pipeline arguments under the invocation's codegen options.
+
+    Every native image (emitted program and its qualification lowering) is
+    compiled through this table, so selecting kernel cycle profiling adds the
+    registered lowering option to all of them and to every recorded argv,
+    tool-reuse key and receipt. Pipeline names stay the timing policy names.
+    """
+
+    def __getitem__(self, name):
+        stages = _BASE_PIPELINES[name]
+        if kernel_cycle_profile_selected():
+            from merlin.semantic_compiler.codegen import current_codegen_options
+
+            option = (C00_MARKER_OPTION if getattr(current_codegen_options(), "kernel_cycle_markers", None)
+                      == "c00-pair-v1" else KERNEL_CYCLE_PROFILE_OPTION)
+            return tuple(f"{stage}={option}" for stage in stages)
+        return stages
+
+    def __iter__(self):
+        return iter(_BASE_PIPELINES)
+
+    def __len__(self):
+        return len(_BASE_PIPELINES)
+
+
+NATIVE_PIPELINES = _NativePipelines()
 NATIVE_CHECKS = ("--verify-atlas-generated-schedule", "--verify-atlas-machine-stream")
 
 
@@ -957,15 +996,25 @@ def _run(command: list[str], *, input_text: str, diagnostics: list[str] | None =
 
     budget = current_codegen_options().program_size_limit_bytes
     if budget is not None:
+        lowering = ("--lower-atlas-virtual-to-machine", "--atlas-compile", "--atlas-compile-unscheduled",
+                    "--atlas-compile-lower")
+        # A pipeline may already carry options (kernel cycle profiling); MLIR
+        # pass options are space separated inside one argument.
         command = [
-            f"{arg}=program-size-limit-bytes={budget}"
-            if arg in ("--lower-atlas-virtual-to-machine", "--atlas-compile", "--atlas-compile-unscheduled", "--atlas-compile-lower")
+            f"{arg}=program-size-limit-bytes={budget}" if arg in lowering
+            else f"{arg} program-size-limit-bytes={budget}"
+            if arg.partition("=")[0] in lowering and arg.partition("=")[2]
             else arg
             for arg in command
         ]
+    selected_timeout = os.environ.get("ATLAS_OOT_TOOL_TIMEOUT_SECONDS", "30")
+    if not selected_timeout.isdecimal() or not 1 <= int(selected_timeout) <= 120:
+        raise NativeCompilationError("unsupported_semantics", "Atlas tool timeout must be an integer from 1 to 120 seconds")
+    timeout_seconds = int(selected_timeout)
     def invoke():
         try:
-            result = subprocess.run(command, input=input_text, text=True, capture_output=True, timeout=30, check=False)
+            result = subprocess.run(command, input=input_text, text=True, capture_output=True,
+                                    timeout=timeout_seconds, check=False)
         except subprocess.TimeoutExpired as exc:
             raise NativeCompilationError("search_timeout", f"Atlas tool timed out: {exc}") from exc
         except OSError as exc:
@@ -986,7 +1035,7 @@ def _run(command: list[str], *, input_text: str, diagnostics: list[str] | None =
         stat = tool.stat()
         identity = dict(command=command, executable_sha256=_tool_digest(
             str(tool.resolve()), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns),
-            timeout_seconds=30)
+            timeout_seconds=timeout_seconds)
         payload = cached_tool_output(namespace="atlas.pure_tool.v1", input_bytes=input_text.encode(),
                                      compilation_identity=identity, invoke=invoke)
     else:
@@ -1198,12 +1247,54 @@ def _virtual_from_selected(graph, order: tuple[int, ...], names: list[str | None
     return "\n".join(lines) + "\n"
 
 
+_PROFILE_PROLOGUE = (("atlas.csr", {"kind": "rrs", "address": 0xC00, "dst": 30, "source": 0}),
+                     ("atlas.csr", {"kind": "rrw", "address": 0xC11, "dst": 0, "source": 30}))
+_PROFILE_EPILOGUE = (("atlas.csr", {"kind": "rrs", "address": 0xC00, "dst": 30, "source": 0}),
+                     ("atlas.csr", {"kind": "rrs", "address": 0xC11, "dst": 31, "source": 0}),
+                     ("atlas.alu_reg", {"kind": "sub", "dst": 30, "lhs": 30, "rhs": 31}),
+                     ("atlas.csr", {"kind": "rrw", "address": 0xC11, "dst": 0, "source": 30}))
+
+
+def _without_kernel_cycle_profile(program: dict) -> dict:
+    """Remove the registered DBG1/C00 cycle instrumentation before effect replay.
+
+    Admitted only when the invocation selected profiling, and only as the exact
+    two-instruction prologue at entry and four-instruction epilogue before the
+    final trap. Instrumentation touches only C00/DBG1 and x30/x31, so the
+    stripped stream must carry every observable effect unchanged.
+    """
+    rows = program.get("instructions")
+    if not isinstance(rows, list):
+        return program
+    tagged = [index for index, row in enumerate(rows)
+              if isinstance(row.get("fields"), dict) and row["fields"].get("atlas.kernel_cycle_profile")]
+    if not tagged:
+        return program
+    if not kernel_cycle_profile_selected():
+        raise NativeCompilationError("unqualified_target", "unselected kernel cycle instrumentation in stream")
+    from merlin.semantic_compiler.codegen import current_codegen_options
+
+    c00 = getattr(current_codegen_options(), "kernel_cycle_markers", None) == "c00-pair-v1"
+    expected = [0, len(rows) - 2] if c00 else [0, 1, *range(len(rows) - 5, len(rows) - 1)]
+    patterns = (_PROFILE_PROLOGUE[0], _PROFILE_EPILOGUE[0]) if c00 else (*_PROFILE_PROLOGUE, *_PROFILE_EPILOGUE)
+
+    def matches(row, pattern):
+        operation, fields = pattern
+        return row.get("operation") == operation and all(row["fields"].get(k) == v for k, v in fields.items())
+
+    if (tagged != expected
+            or not all(matches(rows[i], p) for i, p in zip(expected, patterns, strict=True))):
+        raise NativeCompilationError("unqualified_target", "kernel cycle instrumentation differs from registered form")
+    return {**program, "instructions": [row for index, row in enumerate(rows) if index not in set(tagged)]}
+
+
 def _tile_effects(program: dict) -> list[tuple]:
     """Replay scalar addresses and observable operations from structured words.
 
     This check reads the emitted stream, independently of virtual placement and
     of the OOT schedule verifier. It admits only the diagnostic tile families.
     """
+    program = _without_kernel_cycle_profile(program)
     allowed = {
         "atlas.dma_config", "atlas.alu_imm", "atlas.upper", "atlas.dma",
         "atlas.dma_wait", "atlas.vload", "atlas.vstore", "atlas.delay",
@@ -2802,7 +2893,8 @@ def _check_mxu_dag_timing(program: dict) -> None:
 
 
 class AtlasNativeBinding:
-    codegen_capabilities = ("reduction_unroll", "tuning_profile", "program_size_limit_bytes", "io_memory_bytes")
+    codegen_capabilities = ("reduction_unroll", "tuning_profile", "program_size_limit_bytes", "io_memory_bytes",
+                            "profile_kernel_cycles")
 
     @staticmethod
     def tuning_key(snapshot, request, fixed_inputs, fixed_outputs, limits):
