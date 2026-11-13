@@ -357,3 +357,61 @@ def test_model_wide_rows_match_f32_within_the_stated_bound(compiled_routes, seed
     # by < 2^-105 in exact arithmetic); clamped lanes are within 2^-105.
     assert np.all(np.abs(got - exact) <= _route_envelope(exact) + 2.0**-105)
     assert np.abs(got - exact)[clamped].max() < 2.0**-105
+
+
+_C_PROBE = r'''
+#include "layer.h"
+static uint32_t r32(void *c, uintptr_t a) { (void)c; (void)a; return 0; }
+static void w32(void *c, uintptr_t a, uint32_t w) { (void)c; (void)a; (void)w; }
+static int wfail(void *c, uintptr_t a, const uint8_t *s, size_t n) { (void)c; (void)a; (void)s; (void)n; return 1; }
+static int rfail(void *c, uintptr_t a, uint8_t *d, size_t n) { (void)c; (void)a; (void)d; (void)n; return 1; }
+static uint8_t workspace[LAYER_WORKSPACE_BYTES], out[LAYER_BYTES];
+int probe(const uint8_t *in) {
+  atlas_host host = {0};
+  layer_context ctx;
+  atlas_tile_memory_io io = {wfail, rfail, 0};
+  host.mmio.read32 = r32; host.mmio.write32 = w32;
+  if (layer_bind(&ctx, &host, io, workspace, sizeof workspace, 1) != LAYER_OK) return -1;
+  return (int)layer_run(&ctx, in, out, 0);
+}
+'''
+
+
+@pytest.mark.parametrize('domain', [ROWSPAN80_DOMAIN, CLAMPED_TAIL_DOMAIN])
+def test_generated_c_run_refuses_exactly_like_prepare_inputs(model_snapshot, domain):
+    """The generated row-loop C entry returns INPUT_DOMAIN (kernel_status 2) before any device I/O."""
+    compiler = shutil.which('cc') or shutil.which('gcc')
+    if compiler is None:
+        pytest.skip('a C compiler is required')
+    from atlas_mlir_native.row_loop import compile_row_loop
+    from atlas_mlir_native.softmax_c import prepare_c_package
+    from merlin.semantic_compiler.search import SearchLimits
+    from test_looped_mnk import ROOT
+
+    shape = (33, 64)
+    with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as temporary:
+        root = Path(temporary) / 'case'
+        compile_row_loop(model_snapshot, plan(shape, domain).source, target_source=ROOT, destination=root,
+                         limits=SearchLimits())
+        _, files = prepare_c_package(root / 'source-request.json', root, 'layer', target_source=ROOT,
+                                     score_domain=domain)
+        package = Path(temporary) / 'c-package'
+        for filename, data in files.items():
+            (package / filename).parent.mkdir(parents=True, exist_ok=True)
+            (package / filename).write_bytes(data)
+        (package / 'probe.c').write_text(_C_PROBE)
+        library = package / 'libprobe.so'
+        subprocess.run([compiler, '-std=c11', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC', '-I', str(package),
+                        str(package / 'layer.c'), str(package / 'probe.c'), '-o', str(library)],
+                       check=True, capture_output=True)
+        probe = ctypes.CDLL(str(library)).probe
+        base = [12.0, -20.0] + [0.0] * (shape[1] - 2)
+        for row in ([40, -43], [48, -72], [42.75, -40.5], [-32.25, -40], [48.25, 0], [129, 0], [2.0**-120, 0]):
+            scores = payload(base * 5 + (row + [0.0] * (shape[1] - 2)) + base * (shape[0] - 6))
+            try:
+                prepare_inputs(plan(shape, domain), scores)
+                admitted = True
+            except ValueError:
+                admitted = False
+            status = probe(scores)
+            assert status >= 0 and (status != 2) == admitted, (row, status)
