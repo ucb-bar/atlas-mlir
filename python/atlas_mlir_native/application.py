@@ -1276,6 +1276,10 @@ class AtlasApplicationAdapter:
                     score_domain=self.already_quantized_score_domain,
                     allow_select_keep=kind == "select_keep_masked_softmax",
                 )
+            elif kind == "pointwise_quantize_chain":
+                from .pointwise_quantize_chain import prepare
+
+                prepare(region, **self._chain_policy())
             elif kind in {"pointwise", "pointwise_math"}:
                 from .pointwise import prepare_source
 
@@ -1366,11 +1370,18 @@ class AtlasApplicationAdapter:
         for node in pure:
             if node.id in self.mxu1_contraction_schedules:
                 add((node.id,), "mxu1_contraction")
+        from . import pointwise_quantize_chain as chain
+
+        if chain.enabled() and self.already_quantized and self.activation_quantizer_route == "device":
+            # Opt-in: a BF16-publishing producer read only by static quantizers
+            # becomes one region before quantizers or singles claim its nodes.
+            for keys in chain.recognize(source, pure, claimed | fused_nodes, self._chain_policy()):
+                add(keys, chain.KIND)
         if self.already_quantized:
             for node in pure:
                 if node.op == "atlas.qconv2d":
                     raise NativeCompilationError("unsupported_semantics", "already-quantized qconv2d intake is unsupported")
-                if node.op == "atlas.quantize_act.codes":
+                if node.op == "atlas.quantize_act.codes" and node.id not in claimed:
                     peers = [item for item in pure if item.op == "atlas.quantize_act.exponent"
                              and item.inputs == node.inputs and item.attrs == node.attrs]
                     if len(peers) != 1:
@@ -1692,6 +1703,10 @@ class AtlasApplicationAdapter:
         """Merlin hook: the application inputs bound once as immutable parameters."""
         self.application_parameter_ids = tuple(sorted(node_ids))
 
+    def _chain_policy(self):
+        return dict(bf16_policy=self.bf16_pointwise, rne_add_policy=self.qualified_rne_add,
+                    exp_policy=self.source_exp_policy)
+
     def compile_region(self, snapshot, region, alternative, name, segments, target_source, limits):
         from .device_memory import region_device_parameters
         from .quantized_loop import resident_rhs
@@ -1701,6 +1716,12 @@ class AtlasApplicationAdapter:
 
     def _compile_region(self, snapshot, region, alternative, name, segments, target_source, limits):
         kind = dict(alternative.metadata)["kind"]
+        if kind == "pointwise_quantize_chain":
+            from . import pointwise_quantize_chain as chain
+
+            chain.compile_group(chain.prepare(region, **self._chain_policy()), snapshot, target_source=target_source,
+                                destination=segments / name, limits=limits)
+            return self.export_region(region, alternative, name, segments, target_source)
         if kind in {"rne_add", "softmax_value", "mxu1_contraction", "hierarchical_rmsnorm"}:
             module, selected = self._extra_precision(kind, region)
             module.compile_source(snapshot, region, **selected, target_source=target_source,
@@ -1844,6 +1865,11 @@ class AtlasApplicationAdapter:
 
     def _export_region(self, region, alternative, name, segments, target_source):
         kind = dict(alternative.metadata)["kind"]
+        if kind == "pointwise_quantize_chain":
+            from . import pointwise_quantize_chain as chain
+
+            return chain.export_group(chain.prepare(region, **self._chain_policy()), segments / name, name,
+                                      target_source=target_source)
         if kind == "host_bf16_linear":
             from merlin.compile.c_bf16_linear import emit_c
 

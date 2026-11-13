@@ -440,7 +440,13 @@ def selected_body_descriptor(plan, directory):
     return names[0]
 
 
-def virtual_program(plan, addresses, output, descriptor):
+def virtual_program(plan, addresses, output, descriptor, *, tail=None):
+    """Return the tile loop; ``tail`` optionally replaces only its result store.
+
+    A tail is ``(store, output_tile_bytes, output_bytes)``: ``store`` consumes
+    ``%r`` and the state named ``{state}``, defines ``%s3``, and writes
+    ``output_tile_bytes`` at ``%op``. The selected tile body is unchanged.
+    """
     composite = isinstance(descriptor, list)
     unary = len(addresses) == 1 if composite else descriptor in _UNARY_RULES
     second_load = len(addresses) == 2
@@ -474,16 +480,26 @@ def virtual_program(plan, addresses, output, descriptor):
             else load + f'    %r = "atlas.virtual_vpu_binary"(%a,{right}) {{kind = "{kind}"}} : ({tensor},{tensor}) -> {tensor}\n'
         )
     stored_state = "%s2" if second_load else "%s1"
+    store = f'    %s3 = "atlas.virtual_dma_store_bf16"({stored_state},%r,%op,%bytes) : ({state},{tensor},i32,i32) -> {state}\n'
+    output_step, output_bytes, step_constant = plan.tile_bytes, plan.packed_bytes, ""
+    if tail is not None:
+        text, output_step, output_bytes = tail
+        if (type(output_step) is not int or not 0 < output_step <= plan.tile_bytes
+                or type(output_bytes) is not int or output_bytes <= 0):
+            raise ValueError("pointwise tail store geometry differs")
+        store = text.format(state=stored_state)
+        step_constant = f"    %ostep = arith.constant {output_step} : i32\n"
     if plan.compact_broadcasts:
-        return _broadcast_virtual_program(plan, addresses, output, operation, stored_state)
+        return _broadcast_virtual_program(plan, addresses, output, operation, stored_state,
+                                          store=store, output_step=output_step, output_bytes=output_bytes)
     second_step = "    %bn = arith.addi %bp, %bytes : i32\n" if second_load else ""
     second_next = ",%bn" if second_load else ""
 
     return f"""module {{
-  func.func @pointwise() -> {state} attributes {{atlas.input_dram_base = {addresses[0]} : i64, atlas.output_dram_base = {output} : i64, atlas.output_dram_bytes = {plan.packed_bytes} : i64}} {{
+  func.func @pointwise() -> {state} attributes {{atlas.input_dram_base = {addresses[0]} : i64, atlas.output_dram_base = {output} : i64, atlas.output_dram_bytes = {output_bytes} : i64}} {{
     %s = "atlas.virtual_start"() : () -> {state}
     %zero = arith.constant 0 : i32
-    %abase = arith.constant {signed(addresses[0])} : i32
+{step_constant}    %abase = arith.constant {signed(addresses[0])} : i32
 {second_base}    %obase = arith.constant {signed(output)} : i32
     cf.br ^loop(%s,%zero,%abase{second_arg},%obase : {state},i32,i32{second_type},i32)
   ^loop(%token: {state},%i: i32,%ap: i32{second_param},%op: i32):
@@ -493,11 +509,10 @@ def virtual_program(plan, addresses, output, descriptor):
   ^body(%t: {state}):
     %bytes = arith.constant {plan.tile_bytes} : i32
     %s1, %a = "atlas.virtual_dma_load_bf16"(%t,%ap,%bytes) : ({state},i32,i32) -> ({state},{tensor})
-{operation}    %s3 = "atlas.virtual_dma_store_bf16"({stored_state},%r,%op,%bytes) : ({state},{tensor},i32,i32) -> {state}
-    %one = arith.constant 1 : i32
+{operation}{store}    %one = arith.constant 1 : i32
     %next = arith.addi %i, %one : i32
     %an = arith.addi %ap, %bytes : i32
-{second_step}    %on = arith.addi %op, %bytes : i32
+{second_step}    %on = arith.addi %op, {"%ostep" if tail is not None else "%bytes"} : i32
     cf.br ^loop(%s3,%next,%an{second_next},%on : {state},i32,i32{second_type},i32)
   ^done(%end: {state}):
     return %end : {state}
@@ -506,7 +521,7 @@ def virtual_program(plan, addresses, output, descriptor):
 """
 
 
-def _broadcast_virtual_program(plan, addresses, output, operation, stored_state):
+def _broadcast_virtual_program(plan, addresses, output, operation, stored_state, *, store, output_step, output_bytes):
     """Use row/column induction variables; no division or expanded tile table."""
     state, tensor = "!atlas.virtual_state", "!atlas.virtual_bf16"
     names = ("a", "b")[:len(addresses)]
@@ -521,8 +536,9 @@ def _broadcast_virtual_program(plan, addresses, output, operation, stored_state)
 
     zero, one = constant(0, "zero"), constant(1, "one")
     constant(plan.tile_bytes, "bytes")
+    step = constant(output_step, "ostep") if output_step != plan.tile_bytes else "%bytes"
     rows, columns = (constant(count, hint) for count, hint in zip(plan.tile_counts, ("rows", "columns")))
-    output_row_step = constant(plan.tile_counts[1] * plan.tile_bytes, "output_row_step")
+    output_row_step = constant(plan.tile_counts[1] * output_step, "output_row_step")
     output_base = constant(output, "obase")
     bases = [constant(address, name + "base") for name, address in zip(names, addresses, strict=True)]
     strides = [plan.input_tile_strides(i) for i in range(len(names))]
@@ -553,7 +569,7 @@ def _broadcast_virtual_program(plan, addresses, output, operation, stored_state)
     row_updates = "\n".join(f"    %{names[i]}rownext = arith.addi %{names[i]}row, {row_steps[i]} : i32"
                             for i in row_ids)
     return f"""module {{
-  func.func @pointwise() -> {state} attributes {{atlas.input_dram_base = {addresses[0]} : i64, atlas.output_dram_base = {output} : i64, atlas.output_dram_bytes = {plan.packed_bytes} : i64}} {{
+  func.func @pointwise() -> {state} attributes {{atlas.input_dram_base = {addresses[0]} : i64, atlas.output_dram_base = {output} : i64, atlas.output_dram_bytes = {output_bytes} : i64}} {{
     %s = "atlas.virtual_start"() : () -> {state}
 {chr(10).join(declarations)}
     cf.br ^rows_loop(%s,{initial_rows} : {row_types})
@@ -567,10 +583,9 @@ def _broadcast_virtual_program(plan, addresses, output, operation, stored_state)
     cf.cond_br %more_columns, ^body(%coltoken : {state}), ^advance_row(%coltoken : {state})
   ^body(%t: {state}):
     %s1, %a = "atlas.virtual_dma_load_bf16"(%t,{input_pointers[0]},%bytes) : ({state},i32,i32) -> ({state},{tensor})
-{operation}    %s3 = "atlas.virtual_dma_store_bf16"({stored_state},%r,%op,%bytes) : ({state},{tensor},i32,i32) -> {state}
-    %next_column = arith.addi %j, {one} : i32
+{operation}{store}    %next_column = arith.addi %j, {one} : i32
 {column_updates}
-    %on = arith.addi %op, %bytes : i32
+    %on = arith.addi %op, {step} : i32
     cf.br ^columns_loop(%s3,{next_columns} : {column_types})
   ^advance_row(%rowtoken: {state}):
     %next_row = arith.addi %i, {one} : i32
