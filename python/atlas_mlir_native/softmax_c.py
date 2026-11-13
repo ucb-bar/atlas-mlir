@@ -20,7 +20,8 @@ from .binding import (
     dram_slots,
 )
 from .layout import pack_bf16_pair_halves
-from .row_softmax import prepare_row_softmax, SOFTMAX_DOMAIN, ROWSPAN80_DOMAIN, ROWSPAN80_MAX_COLUMNS, score_domain as request_score_domain
+from .row_softmax import (prepare_row_softmax, SOFTMAX_DOMAIN, ROWSPAN80_DOMAIN, ROWSPAN80_MAX_COLUMNS,
+                          ROW_RELATIVE_DOMAINS, CLAMPED_TAIL_FLOOR, score_domain as request_score_domain)
 from .softmax_precision import MASKED_SOFTMAX_POLICY
 
 
@@ -99,7 +100,8 @@ def _prepare_c_package(
     plan = prepare_row_softmax(source)
     if request_score_domain(source) != score_domain:
         raise ValueError("selected C score domain differs from the checked softmax source")
-    relative = score_domain == ROWSPAN80_DOMAIN
+    relative = score_domain in ROW_RELATIVE_DOMAINS
+    maximum_span = 80 if score_domain == ROWSPAN80_DOMAIN else None
     if row_compilations is None and row_loop_compilation is None and (compiled / "manifest.json").is_file():
         if json.loads(member(compiled, "manifest.json")).get("schema") == "atlas.row_loop_compilation.v1":
             row_loop_compilation = compiled
@@ -359,6 +361,7 @@ def _prepare_c_package(
         )
         publications.append((root, manifest, manifest_bytes, region.request.digest()))
     program_count = len(selected_rows)
+    constant_slots = max(1, *(len(region.request.constants) for region in selected_rows))
     batched_loop = row_loop is not None and row_loop.launches > 1
     row_start = ("image->start_row" if row_loop is None else
                  "(start_group+group)*32u" if batched_loop else "group*32u")
@@ -411,7 +414,7 @@ static void {name}_pack_keep_tile(uint8_t *out,const uint8_t *in,size_t start,si
         from merlin.compile.c_softmax_mask import render_bf16_row_span_preflight
 
         row_domain_helper = render_bf16_row_span_preflight(
-            m, n, name, maximum_lower_bound=-32, maximum_upper_bound=48, maximum_span=80,
+            m, n, name, maximum_lower_bound=-32, maximum_upper_bound=48, maximum_span=maximum_span,
             masked=plan.masked, empty_rows_zero=plan.empty_rows_zero,
         )
         row_domain_check = f"  if ({name}_row_span(in,{ 'keep' if plan.masked else '0'})) return {upper}_INPUT_DOMAIN;\n"
@@ -488,8 +491,8 @@ typedef struct {{
   size_t count, start_row;
   uintptr_t inputs[{input_tiles}], outputs[{columns}];
   size_t constant_count;
-  const uint8_t *constants[1];
-  uintptr_t constant_addresses[1];
+  const uint8_t *constants[{constant_slots}];
+  uintptr_t constant_addresses[{constant_slots}];
   size_t buffer_count;
   atlas_host_buffer buffers[{slots}];
 }} {name}_image;
@@ -651,7 +654,10 @@ Standalone-core evidence does not qualify an integrated SoC or FPGA bitstream.
         **({"score_domain": score_domain,
             "input_preflight": {"all_scores": "signed-zero-or-normal-exp-at-least8-abs-at-most128",
                                 "maximum_columns": ROWSPAN80_MAX_COLUMNS,
-                                "kept_row_maximum": [-32, 48], "exact_kept_row_span_at_most": 80,
+                                "kept_row_maximum": [-32, 48],
+                                **({"exact_kept_row_span_at_most": 80} if maximum_span is not None else
+                                   {"exact_kept_row_span": "unbounded",
+                                    "device_difference_floor": CLAMPED_TAIL_FLOOR}),
                                 "before_device_io": True}} if relative else {}),
         "tiling": plan.record(),
         "images": images,

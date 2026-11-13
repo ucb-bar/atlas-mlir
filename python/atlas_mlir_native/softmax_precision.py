@@ -34,12 +34,13 @@ from .graph_precision import DiagnosticGraphPrecision
 from .row_softmax import (
     BALANCED_MASKED_SOFTMAX_POLICY, GUARDED_SOFTMAX_POLICY,
     MASKED_SOFTMAX_POLICY, SOFTMAX_DOMAIN, SOFTMAX_POLICY,
-    ROWSPAN80_DOMAIN, ROWSPAN80_MAX_COLUMNS,
+    ROWSPAN80_DOMAIN, ROWSPAN80_MAX_COLUMNS, CLAMPED_TAIL_DOMAIN, ROW_RELATIVE_DOMAINS, SCORE_DOMAINS,
 )
 
 INPUT_POLICY = "f32-to-bf16-rne-bounded-row-scores-v1"
 FINITE_GUARDED_ADDITIVE_MASK_POLICY = "f32-zero-or-ff333332-nonempty-to-bf16-mask-v1"
 ROWSPAN80_INPUT_POLICY = "f32-to-bf16-rne-row-relative-span80-pad32-v1"
+CLAMPED_TAIL_INPUT_POLICY = "f32-to-bf16-rne-row-relative-clamped-tail-pad32-v1"
 
 
 def input_spec(score_domain=SOFTMAX_DOMAIN):
@@ -49,11 +50,12 @@ def input_spec(score_domain=SOFTMAX_DOMAIN):
     Values that round outside them are rejected. No small-normal flushing is
     introduced; f32 values that naturally round to BF16 signed zero stay zero.
     """
-    if score_domain not in {SOFTMAX_DOMAIN, ROWSPAN80_DOMAIN}:
+    if score_domain not in SCORE_DOMAINS:
         raise ValueError("unsupported row-softmax score domain")
-    relative = score_domain == ROWSPAN80_DOMAIN
+    relative = score_domain in ROW_RELATIVE_DOMAINS
     return FloatBoundarySpec(
-        ROWSPAN80_INPUT_POLICY if relative else INPUT_POLICY,
+        {ROWSPAN80_DOMAIN: ROWSPAN80_INPUT_POLICY, CLAMPED_TAIL_DOMAIN: CLAMPED_TAIL_INPUT_POLICY}.get(
+            score_domain, INPUT_POLICY),
         "bf16",
         "encode",
         admitted_code_ranges=(
@@ -117,7 +119,8 @@ def lower_semantic_softmax(
         if allow_masked or allow_additive_guarded
         else SOFTMAX_POLICY,
         "output_conversion": "bf16-to-f32-exact-v1",
-        **({"maximum_columns": ROWSPAN80_MAX_COLUMNS} if score_domain == ROWSPAN80_DOMAIN else {}),
+        **({"maximum_columns": ROWSPAN80_MAX_COLUMNS} if score_domain in ROW_RELATIVE_DOMAINS else {}),
+        **({"difference_floor": -80} if score_domain == CLAMPED_TAIL_DOMAIN else {}),
     }
     if allow_additive_guarded:
         selected["mask_admission"] = FINITE_GUARDED_ADDITIVE_MASK_POLICY
@@ -166,8 +169,8 @@ def _lower_graph(
     except (ValueError, KeyError) as error:
         raise LinalgBridgeError(str(error)) from error
     score = graph.node(region.scores)
-    if score_domain == ROWSPAN80_DOMAIN and region.matrix_shape[1] > ROWSPAN80_MAX_COLUMNS:
-        raise LinalgBridgeError("row-relative span80 domain supports at most 1024 columns")
+    if score_domain in ROW_RELATIVE_DOMAINS and region.matrix_shape[1] > ROWSPAN80_MAX_COLUMNS:
+        raise LinalgBridgeError("row-relative score domain supports at most 1024 columns")
     masked = isinstance(region, MaskedRowSoftmaxSource)
     finite_additive = isinstance(region, GuardedAdditiveMaskedRowSoftmaxSource)
     select_keep = isinstance(region, SelectKeepMaskedRowSoftmaxSource)

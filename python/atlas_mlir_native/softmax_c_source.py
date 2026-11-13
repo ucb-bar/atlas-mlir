@@ -14,7 +14,7 @@ from merlin.semantic_compiler.precision_transform import BoundaryConversion
 
 from .select_masked_softmax import SelectKeepMaskedRowSoftmaxSource, render_select_keep_inputs
 from .softmax_precision import input_spec, lower_source_softmax
-from .row_softmax import SOFTMAX_DOMAIN, ROWSPAN80_DOMAIN, ROWSPAN80_MAX_COLUMNS
+from .row_softmax import SOFTMAX_DOMAIN, ROW_RELATIVE_DOMAINS, ROWSPAN80_MAX_COLUMNS
 
 
 def prepare_source_c_package(
@@ -65,8 +65,8 @@ def render_source_interface(precision, name: str, raw_workspace: int, *, finite_
     if dict(precision.request.nodes[0].attrs).get("input_domain") != score_domain:
         raise ValueError("source interface score domain differs from the checked precision plan")
     shape = precision.request.nodes[0].type.shape
-    if score_domain == ROWSPAN80_DOMAIN and shape[1] > ROWSPAN80_MAX_COLUMNS:
-        raise ValueError("row-relative span80 domain supports at most 1024 columns")
+    if score_domain in ROW_RELATIVE_DOMAINS and shape[1] > ROWSPAN80_MAX_COLUMNS:
+        raise ValueError("row-relative score domain supports at most 1024 columns")
     count = shape[0] * shape[1]
     masked = hasattr(precision.source_region, "mask")
     select_keep = isinstance(precision.source_region, SelectKeepMaskedRowSoftmaxSource)
@@ -201,7 +201,7 @@ int {name}_source_dispatch(void *ctx, const void *const *inputs, void *const *ou
         "output_dtype": "f32",
         "precision_plan": precision.record(),
         **({"additive_mask": {"zero_keeps": True, "finite_exclusion_bits": finite_sentinel_bits,
-                              "scores": "finite absolute value at most 128" if score_domain == ROWSPAN80_DOMAIN else "finite absolute value at most 32",
+                              "scores": "finite absolute value at most 128" if score_domain in ROW_RELATIVE_DOMAINS else "finite absolute value at most 32",
                               "rows": "nonempty"}}
            if finite_sentinel_bits is not None else {}),
     }

@@ -31,7 +31,9 @@ from .application_precision import (
 from .binding import TARGET_IDENTITY, AtlasNativeBinding
 from .c_runtime import RUNTIME_SHARED_FILES
 from .gelu import is_source_gelu
-from .row_softmax import MASKED_SOFTMAX_POLICY, SOFTMAX_POLICY, SOFTMAX_DOMAIN
+from .row_softmax import (
+    CLAMPED_TAIL_DOMAIN, MASKED_SOFTMAX_POLICY, ROWSPAN80_DOMAIN, SOFTMAX_POLICY, SOFTMAX_DOMAIN,
+)
 from .softmax_precision import lower_semantic_softmax
 from .publication_options import publication_options
 
@@ -295,6 +297,10 @@ class AtlasApplicationAdapter:
                    ("atlas.qlinear", "atlas.qk_matmul", "atlas.pv_matmul")},
                 "atlas.quantize_act": translate_activation_quantizer}
 
+    def _score_domain(self, kind):
+        """Unmasked whole-row softmax may select its own row-relative domain."""
+        return self.unmasked_score_domain if kind == "softmax" else self.already_quantized_score_domain
+
     def __init__(self, policy, *, original_source_sha256):
         self.original_source_sha256 = original_source_sha256
         self.application_buffers = None
@@ -405,6 +411,7 @@ class AtlasApplicationAdapter:
         self.already_quantized = False
         self.already_quantized_mask_sentinel = None
         self.already_quantized_score_domain = SOFTMAX_DOMAIN
+        self.unmasked_score_domain = SOFTMAX_DOMAIN
         self.source_exp_policy = None
         if "already_quantized" in policy:
             if policy["already_quantized"] != ALREADY_QUANTIZED_POLICY:
@@ -421,7 +428,14 @@ class AtlasApplicationAdapter:
                 "bf16-minfinite-zero-bounded32-nonempty-v1", "bf16-minfinite-zero-rowspan80-nonempty-v1"
             }:
                 raise NativeCompilationError("unsupported_semantics", "already-quantized finite mask policy differs")
-            remove = {"already_quantized", "already_quantized_mask", "source_exp", *(("bf16_pointwise",) if extra_bf16 is not None else ())}
+            selected_unmasked = policy.get("unmasked_softmax_score_domain")
+            if "unmasked_softmax_score_domain" in policy and (
+                selected_mask != "bf16-minfinite-zero-rowspan80-nonempty-v1"
+                or selected_unmasked not in {ROWSPAN80_DOMAIN, CLAMPED_TAIL_DOMAIN}
+            ):
+                raise NativeCompilationError("unsupported_semantics", "unmasked softmax score domain differs")
+            remove = {"already_quantized", "already_quantized_mask", "source_exp", "unmasked_softmax_score_domain",
+                      *(("bf16_pointwise",) if extra_bf16 is not None else ())}
             if extra_bf16 is not None:
                 from .pointwise import BF16_POINTWISE_POLICY
 
@@ -438,7 +452,10 @@ class AtlasApplicationAdapter:
             if selected_mask is not None:
                 self.already_quantized_mask_sentinel = 0xff7f0000
                 if selected_mask == "bf16-minfinite-zero-rowspan80-nonempty-v1":
-                    self.already_quantized_score_domain = "bf16-row-relative-span80-pad32-v1"
+                    self.already_quantized_score_domain = ROWSPAN80_DOMAIN
+                    # Unmasked whole-row softmax defaults to the clamped tail:
+                    # byte-identical on span <= 80 rows, admits wider rows.
+                    self.unmasked_score_domain = selected_unmasked or CLAMPED_TAIL_DOMAIN
             self.already_quantized = True
             return
         if policy.get("schema") == "atlas.diagnostic_normalization_application_precision.v1":
@@ -1261,7 +1278,7 @@ class AtlasApplicationAdapter:
                     allow_guarded=kind == "guarded_softmax",
                     allow_additive_guarded=kind == "finite_guarded_additive_softmax",
                     masked_policy=self.masked_softmax_policy,
-                    score_domain=self.already_quantized_score_domain,
+                    score_domain=self._score_domain(kind),
                     allow_select_keep=kind == "select_keep_masked_softmax",
                 )
             elif kind in {"pointwise", "pointwise_math"}:
@@ -1762,7 +1779,7 @@ class AtlasApplicationAdapter:
                 region, allow_masked=kind != "softmax", allow_guarded=kind == "guarded_softmax",
                 allow_additive_guarded=kind == "finite_guarded_additive_softmax",
                 masked_policy=self.masked_softmax_policy,
-                score_domain=self.already_quantized_score_domain,
+                score_domain=self._score_domain(kind),
                 allow_select_keep=kind == "select_keep_masked_softmax",
             )
             compile_row_loop(
@@ -2088,7 +2105,7 @@ class AtlasApplicationAdapter:
                 region, allow_masked=kind != "softmax", allow_guarded=kind == "guarded_softmax",
                 allow_additive_guarded=kind == "finite_guarded_additive_softmax",
                 masked_policy=self.masked_softmax_policy,
-                score_domain=self.already_quantized_score_domain,
+                score_domain=self._score_domain(kind),
                 allow_select_keep=kind == "select_keep_masked_softmax",
             )
             record, files = _prepare_c_package(
@@ -2105,7 +2122,7 @@ class AtlasApplicationAdapter:
                 masked_policy=self.masked_softmax_policy,
                 row_loop_compilation=segments / name,
                 finite_sentinel_bits=self.already_quantized_mask_sentinel if kind == "masked_softmax" else None,
-                score_domain=self.already_quantized_score_domain,
+                score_domain=self._score_domain(kind),
             )
             constant_keep = getattr(precision.source_region, "constant_keep", None) is not None
             inputs = (
