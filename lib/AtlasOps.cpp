@@ -212,6 +212,11 @@ std::optional<uint32_t> mlir::atlas::provenI32(Value value) {
   return constantI32(value, constants);
 }
 
+std::optional<uint32_t> mlir::atlas::provenI32(
+    Value value, llvm::DenseMap<Value, std::optional<uint32_t>> &memo) {
+  return constantI32(value, memo);
+}
+
 static LogicalResult verifyVirtualDMAAttributes(Operation *op) {
   if (op->hasAttr("channel"))
     return op->emitOpError("virtual DMA does not select a physical channel");
