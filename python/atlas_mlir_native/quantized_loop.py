@@ -15,7 +15,7 @@ from .binding import (DRAM_BASE, TILE_BYTES, MXU1_CAP448_POLICY, NATIVE_CHECKS,
 from .looped_tiling import _virtual
 from .exponent_restoration import exponent_geometry, Restoration, fast_factor_range
 from .restoration_budget import fallback_tiles, instruction_bound
-from .blocked_reuse import blocked_a_rows, virtual_blocked
+from .blocked_reuse import blocked_a_rows, virtual_blocked, weight_stream_enabled
 
 
 def _resident_a_policy(plan):
@@ -109,6 +109,8 @@ def execution_layout(plan):
     return dict(schema="atlas.quantized_loop_execution.v1", operation="mxu1_cap448_looped_ordered",
                 operand_reuse=operand_reuse(plan)[0],
                 **({'operand_reuse_rows': operand_reuse(plan)[1]} if operand_reuse(plan)[1] else {}),
+                **({'operand_reuse_schedule': 'weight-stream-v1'}
+                   if operand_reuse(plan)[0] == 'blocked-a-vmem' and weight_stream_enabled() else {}),
                 **geometry,
                 status_encoding='little-endian u32: 0=admitted; 1=exponent, readout, or fallback resource/domain refusal',
                 restoration_admission=dict(scalar_fallback_tile_budget=fallback_tiles(plan),

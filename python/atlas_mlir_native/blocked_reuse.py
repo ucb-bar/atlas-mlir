@@ -57,6 +57,94 @@ IMEM_BLOCK_PRODUCTS = 16 * 24
 MAX_BLOCK_ROWS = 16
 
 
+# Weight streaming (opt-in ATLAS_QLOOP_WEIGHT_STREAM=1). Lowering launches a
+# virtual DMA load at its source position and defers the staging VLOAD (the
+# DMA wait) to the tile's first use, or to a launch reusing its staging
+# window, or to the block terminator. Scratch-slot save/restore are
+# scheduling barriers, so the source order below is the issue order. The
+# streamed schedule therefore places each weight load where it should launch:
+# chunk j+1's loads are spread over chunk j's MXU steps, so the DMA engine
+# keeps streaming while the MXU works on registers already loaded.
+STREAM_CHUNK_TILES = 12
+# Activation-block staging keeps this many loads launched ahead of their save
+# (one per staging window), instead of waiting on each transfer in turn.
+STAGING_LOOKAHEAD = 8
+
+
+def weight_stream_enabled():
+    value = os.environ.get('ATLAS_QLOOP_WEIGHT_STREAM', '')
+    if value not in ('', '0', '1'):
+        raise ValueError('ATLAS_QLOOP_WEIGHT_STREAM must be 0 or 1')
+    return value == '1'
+
+
+def stream_plan(rows, kc):
+    """Issue plan for one (block, column) body of the streamed schedule.
+
+    Returns ``(chunks, prologue, after)``: K chunks in source order, the weight
+    tiles loaded before the first MXU step, and for each MXU step (chunk,
+    pair, k in chunk-major order) the tiles loaded right after it.
+
+    One row pair consumes each weight tile once, so a single chunk is
+    streamed with a fixed lookahead. Several pairs reuse a chunk's tiles, so
+    chunk j+1 is loaded, evenly spread, during chunk j's steps; partial sums
+    cross chunk boundaries through the rows' BF16 result slots, the same
+    per-tile readout boundary as the unstreamed schedule's long-K chunks.
+
+    The plan is checked, not assumed: every tile is loaded exactly once, in
+    K order, before its first use, and at most W_CHUNK_TILES weight registers
+    are live at any point (the unstreamed schedule's register budget).
+    """
+    pairs = (rows + 1) // 2
+    if pairs == 1:
+        chunks = [range(0, kc)]
+        lookahead = min(kc, STREAM_CHUNK_TILES)
+        prologue = list(range(lookahead))
+        after = [[k + lookahead] if k + lookahead < kc else [] for k in range(kc)]
+    else:
+        count = -(-kc // STREAM_CHUNK_TILES)
+        bounds = [kc * j // count for j in range(count + 1)]
+        chunks = [range(bounds[j], bounds[j + 1]) for j in range(count)]
+        prologue = list(chunks[0])
+        after = []
+        for j, chunk in enumerate(chunks):
+            steps = pairs * len(chunk)
+            following = list(chunks[j + 1]) if j + 1 < len(chunks) else []
+            slots = [[] for _ in range(steps)]
+            for index, tile in enumerate(following):
+                slots[index * steps // len(following)].append(tile)
+            after += slots
+    _check_stream_plan(rows, kc, chunks, prologue, after)
+    return chunks, prologue, after
+
+
+def _check_stream_plan(rows, kc, chunks, prologue, after):
+    pairs = (rows + 1) // 2
+    steps = [(j, p, k) for j, chunk in enumerate(chunks) for p in range(pairs) for k in chunk]
+    if [k for chunk in chunks for k in chunk] != list(range(kc)) or len(after) != len(steps):
+        raise ValueError("weight stream plan does not cover K in order")
+    issued = prologue + [k for tiles in after for k in tiles]
+    if issued != list(range(kc)):
+        raise ValueError("weight stream plan must load every K tile once, in order")
+    last_use = {}
+    for index, (_, _, k) in enumerate(steps):
+        last_use[k] = index
+    loaded = set(prologue)
+    live = len(prologue)
+    peak = live
+    for index, (_, _, k) in enumerate(steps):
+        if k not in loaded:
+            raise ValueError("weight stream plan uses a tile before loading it")
+        if last_use[k] == index:
+            live -= 1
+        loaded.update(after[index])
+        live += len(after[index])
+        peak = max(peak, live)
+    if peak > W_CHUNK_TILES:
+        raise ValueError(f"weight stream plan holds {peak} weight registers (> {W_CHUNK_TILES})")
+    return peak
+
+
 def max_block_products():
     value = int(os.environ.get('ATLAS_QLOOP_BLOCK_PRODUCTS', DEFAULT_BLOCK_PRODUCTS))
     if not 2 <= value <= IMEM_BLOCK_PRODUCTS:
@@ -112,9 +200,17 @@ def generated_dma(counts, rows=None, batch=1):
 
 
 def virtual_blocked(counts, addresses, output, *, rows, restoration, output_window_bytes,
-                    batch_count=1, shared_weight=True):
-    """Emit typed virtual operations for the blocked schedule."""
+                    batch_count=1, shared_weight=True, stream=None):
+    """Emit typed virtual operations for the blocked schedule.
+
+    ``stream`` (default: ATLAS_QLOOP_WEIGHT_STREAM) selects the streamed issue
+    order of stream_plan; every row's MXU chain, readout boundary, restoration
+    and store are the same operations either way.
+    """
     mc, nc, kc = counts
+    if stream is None:
+        stream = weight_stream_enabled()
+    plan = stream_plan(rows, kc) if stream else None
     if rows < 2 or mc % rows or kc < 1 or rows > MAX_BLOCK_ROWS or rows * kc > IMEM_BLOCK_PRODUCTS:
         raise ValueError("blocked activation reuse needs a dividing block of 2..16 rows and at most 384 products per column")
     if block_words(rows, kc) > _budget(EXTENDED_SPILL_FRAME_WORDS):
@@ -231,16 +327,21 @@ def virtual_blocked(counts, addresses, output, *, rows, restoration, output_wind
     ]
     # Stage the activation block once: rows*kc contiguous source tiles.
     state, pointer = "blk_mb", "blk_arow"
-    for t in range(rows * kc):
-        i, k = divmod(t, kc)
-        if t:
-            c(f"blk_ap{t}_step", tile_a)
-            lines.append(f"    %blk_ap{t} = arith.addi %{pointer}, %blk_ap{t}_step : i32")
-            pointer = f"blk_ap{t}"
-        c(f"blk_al{t}_bytes", tile_a)
-        state = effect("dma_load_fp8", state, f"blk_al{t}_s", [pointer, f"blk_al{t}_bytes"], ["i32", "i32"],
-                       (f"blk_al{t}", FP8))
-        state = effect("save", state, f"blk_as{t}_s", [f"blk_a{i}_{k}", f"blk_al{t}"], [SLOT, FP8])
+    # Streamed: keep STAGING_LOOKAHEAD loads launched ahead of each save.
+    lookahead = STAGING_LOOKAHEAD if stream else 0
+    for t in range(rows * kc + lookahead):
+        if t < rows * kc:
+            if t:
+                c(f"blk_ap{t}_step", tile_a)
+                lines.append(f"    %blk_ap{t} = arith.addi %{pointer}, %blk_ap{t}_step : i32")
+                pointer = f"blk_ap{t}"
+            c(f"blk_al{t}_bytes", tile_a)
+            state = effect("dma_load_fp8", state, f"blk_al{t}_s", [pointer, f"blk_al{t}_bytes"], ["i32", "i32"],
+                           (f"blk_al{t}", FP8))
+        s = t - lookahead
+        if s >= 0:
+            i, k = divmod(s, kc)
+            state = effect("save", state, f"blk_as{s}_s", [f"blk_a{i}_{k}", f"blk_al{s}"], [SLOT, FP8])
     c("zero_n", 0)
     lines += [
         f"    cf.br ^blk_n_header(%{state}, %zero_n, %{w_origin}, %blk_yrow : {STATE}, i32, i32, i32)",
@@ -259,55 +360,88 @@ def virtual_blocked(counts, addresses, output, *, rows, restoration, output_wind
     if inline:
         state = effect("restore", state, "blk_fl_s", ["restore_factor_lhs"], [SLOT], ("blk_fl", BF16))
         state = effect("restore", state, "blk_fr_s", ["restore_factor_rhs0"], [SLOT], ("blk_fr", BF16))
-    for start in range(0, kc, W_CHUNK_TILES):
-        chunk = range(start, min(start + W_CHUNK_TILES, kc))
-        last_chunk = chunk.stop == kc
-        for k in chunk:
-            if k:
-                c(f"blk_wp{k}_step", tile_w)
-                lines.append(f"    %blk_wp{k} = arith.addi %{pointer}, %blk_wp{k}_step : i32")
-                pointer = f"blk_wp{k}"
-            c(f"blk_w{k}_bytes", tile_w)
-            state = effect("dma_load_fp8", state, f"blk_w{k}_s", [pointer, f"blk_w{k}_bytes"], ["i32", "i32"],
-                           (f"blk_w{k}", FP8))
-        for first in range(0, rows, 2):
-            pair = list(range(first, min(first + 2, rows)))
-            value = {}
-            if start:
-                for i in pair:
-                    carried = f"blk_carry{i}_{start}"
-                    state = effect("restore", state, carried + "_s", [f"blk_y{i}"], [SLOT], (carried, BF16))
-                    value[i] = carried
+    cursor = {"state": state, "pointer": pointer}
+
+    def load_weight_tile(k):
+        if k:
+            c(f"blk_wp{k}_step", tile_w)
+            lines.append(f"    %blk_wp{k} = arith.addi %{cursor['pointer']}, %blk_wp{k}_step : i32")
+            cursor["pointer"] = f"blk_wp{k}"
+        c(f"blk_w{k}_bytes", tile_w)
+        cursor["state"] = effect("dma_load_fp8", cursor["state"], f"blk_w{k}_s", [cursor["pointer"], f"blk_w{k}_bytes"],
+                                 ["i32", "i32"], (f"blk_w{k}", FP8))
+
+    def carry_in(pair, start, value):
+        for i in pair:
+            carried = f"blk_carry{i}_{start}"
+            cursor["state"] = effect("restore", cursor["state"], carried + "_s", [f"blk_y{i}"], [SLOT], (carried, BF16))
+            value[i] = carried
+
+    def product_step(first, pair, k, value):
+        weight = f"blk_wt{first}_{k}"
+        state = effect("mxu_load_weight", cursor["state"], weight + "_s", [f"blk_w{k}"], [FP8], (weight, weight_t), unit)
+        for i in pair:
+            act = f"blk_x{i}_{k}"
+            state = effect("restore", state, act + "_s", [f"blk_a{i}_{k}"], [SLOT], (act, FP8))
+            acc = f"blk_acc{i}_{k}"
+            if k == 0:
+                state = effect("mxu_reset", state, acc + "_s", [act, weight], [FP8, weight_t], (acc, acc_t))
+            else:
+                seed = f"blk_seed{i}_{k}"
+                state = effect("mxu_load_acc_bf16", state, seed + "_s", [value[i]], [BF16], (seed, acc_t), unit)
+                state = effect("mxu_accumulate", state, acc + "_s", [act, weight, seed],
+                               [FP8, weight_t, acc_t], (acc, acc_t))
+            result = f"blk_r{i}_{k}"
+            state = effect("mxu_readout_bf16", state, result + "_s", [acc], [acc_t], (result, BF16))
+            value[i] = result
+        cursor["state"] = state
+
+    def carry_out(pair, start, last_chunk, value):
+        for i in pair:
+            if inline and last_chunk:
+                # (result * lhs) * rhs, exactly the hoisted vector restoration.
+                lines.append(f'    %blk_o{i}_l = "atlas.virtual_vpu_binary"(%{value[i]}, %blk_fl) {{kind = "mul"}} : ({BF16}, {BF16}) -> {BF16}')
+                lines.append(f'    %blk_o{i} = "atlas.virtual_vpu_binary"(%blk_o{i}_l, %blk_fr) {{kind = "mul"}} : ({BF16}, {BF16}) -> {BF16}')
+                c(f"blk_o{i}_offset", i * nc * tile_y)
+                lines.append(f"    %blk_o{i}_addr = arith.addi %blk_ycol, %blk_o{i}_offset : i32")
+                c(f"blk_o{i}_bytes", tile_y)
+                cursor["state"] = effect("dma_store_bf16", cursor["state"], f"blk_o{i}_s",
+                                         [f"blk_o{i}", f"blk_o{i}_addr", f"blk_o{i}_bytes"], [BF16, "i32", "i32"])
+                continue
+            stem = f"blk_ys{i}" if last_chunk else f"blk_yc{i}_{start}"
+            cursor["state"] = effect("save", cursor["state"], stem + "_s", [f"blk_y{i}", value[i]], [SLOT, BF16])
+
+    if plan is None:
+        chunks = [range(start, min(start + W_CHUNK_TILES, kc)) for start in range(0, kc, W_CHUNK_TILES)]
+        for chunk in chunks:
             for k in chunk:
-                weight = f"blk_wt{first}_{k}"
-                state = effect("mxu_load_weight", state, weight + "_s", [f"blk_w{k}"], [FP8], (weight, weight_t), unit)
-                for i in pair:
-                    act = f"blk_x{i}_{k}"
-                    state = effect("restore", state, act + "_s", [f"blk_a{i}_{k}"], [SLOT], (act, FP8))
-                    acc = f"blk_acc{i}_{k}"
-                    if k == 0:
-                        state = effect("mxu_reset", state, acc + "_s", [act, weight], [FP8, weight_t], (acc, acc_t))
-                    else:
-                        seed = f"blk_seed{i}_{k}"
-                        state = effect("mxu_load_acc_bf16", state, seed + "_s", [value[i]], [BF16], (seed, acc_t), unit)
-                        state = effect("mxu_accumulate", state, acc + "_s", [act, weight, seed],
-                                       [FP8, weight_t, acc_t], (acc, acc_t))
-                    result = f"blk_r{i}_{k}"
-                    state = effect("mxu_readout_bf16", state, result + "_s", [acc], [acc_t], (result, BF16))
-                    value[i] = result
-            for i in pair:
-                if inline and last_chunk:
-                    # (result * lhs) * rhs, exactly the hoisted vector restoration.
-                    lines.append(f'    %blk_o{i}_l = "atlas.virtual_vpu_binary"(%{value[i]}, %blk_fl) {{kind = "mul"}} : ({BF16}, {BF16}) -> {BF16}')
-                    lines.append(f'    %blk_o{i} = "atlas.virtual_vpu_binary"(%blk_o{i}_l, %blk_fr) {{kind = "mul"}} : ({BF16}, {BF16}) -> {BF16}')
-                    c(f"blk_o{i}_offset", i * nc * tile_y)
-                    lines.append(f"    %blk_o{i}_addr = arith.addi %blk_ycol, %blk_o{i}_offset : i32")
-                    c(f"blk_o{i}_bytes", tile_y)
-                    state = effect("dma_store_bf16", state, f"blk_o{i}_s", [f"blk_o{i}", f"blk_o{i}_addr", f"blk_o{i}_bytes"],
-                                   [BF16, "i32", "i32"])
-                    continue
-                stem = f"blk_ys{i}" if last_chunk else f"blk_yc{i}_{start}"
-                state = effect("save", state, stem + "_s", [f"blk_y{i}", value[i]], [SLOT, BF16])
+                load_weight_tile(k)
+            for first in range(0, rows, 2):
+                pair = list(range(first, min(first + 2, rows)))
+                value = {}
+                if chunk.start:
+                    carry_in(pair, chunk.start, value)
+                for k in chunk:
+                    product_step(first, pair, k, value)
+                carry_out(pair, chunk.start, chunk.stop == kc, value)
+    else:
+        chunks, prologue, after = plan
+        for k in prologue:
+            load_weight_tile(k)
+        step = 0
+        for chunk in chunks:
+            for first in range(0, rows, 2):
+                pair = list(range(first, min(first + 2, rows)))
+                value = {}
+                if chunk.start:
+                    carry_in(pair, chunk.start, value)
+                for k in chunk:
+                    product_step(first, pair, k, value)
+                    for tile in after[step]:
+                        load_weight_tile(tile)
+                    step += 1
+                carry_out(pair, chunk.start, chunk.stop == kc, value)
+    state = cursor["state"]
     if inline:
         lines.append(f"    cf.br ^blk_n_next(%{state} : {STATE})")
     else:

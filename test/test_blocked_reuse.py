@@ -9,7 +9,9 @@ import unittest
 from unittest import mock
 
 from atlas_mlir_native.already_quantized import prepare_source
-from atlas_mlir_native.blocked_reuse import blocked_a_rows, generated_dma, needs_extended_frame, virtual_blocked
+from atlas_mlir_native.blocked_reuse import (W_CHUNK_TILES, _check_stream_plan, blocked_a_rows, generated_dma,
+                                             needs_extended_frame, stream_plan, virtual_blocked,
+                                             weight_stream_enabled)
 from atlas_mlir_native.exponent_restoration import Restoration
 from atlas_mlir_native.restoration_budget import fallback_tiles
 from atlas_mlir_native.quantized_loop import execution_layout, operand_reuse, virtual_source
@@ -190,6 +192,102 @@ class BlockedReuseTest(unittest.TestCase):
                 self.assertEqual(emitted.returncode, 0, emitted.stderr[-3000:])
                 bound = instruction_bound(virtual, full.stdout, json.loads(emitted.stdout))
                 self.assertTrue(bound['admitted'])
+
+
+class WeightStreamTest(unittest.TestCase):
+    """Opt-in streamed issue order (ATLAS_QLOOP_WEIGHT_STREAM=1)."""
+
+    def test_plan_bounds_registers_and_loads_each_tile_once_in_order(self):
+        # One pair: a single chunk with a 12-tile lookahead, no carries.
+        chunks, prologue, after = stream_plan(2, 23)
+        self.assertEqual(chunks, [range(0, 23)])
+        self.assertEqual(prologue, list(range(12)))
+        self.assertEqual(after[0], [12])
+        self.assertEqual(after[10], [22])
+        self.assertEqual(after[11:], [[]] * 12)
+        # Several pairs: balanced <=12-tile chunks; chunk j+1 spread over chunk j.
+        chunks, prologue, after = stream_plan(8, 24)
+        self.assertEqual(chunks, [range(0, 12), range(12, 24)])
+        self.assertEqual(prologue, list(range(12)))
+        self.assertEqual([i for i, tiles in enumerate(after) if tiles], list(range(0, 48, 4)))
+        self.assertEqual(stream_plan(2, 30)[0], [range(0, 30)])
+        self.assertEqual([len(c) for c in stream_plan(4, 30)[0]], [10, 10, 10])
+        for rows, kc in ((2, 1), (2, 64), (3, 5), (8, 24), (16, 24), (4, 64), (6, 13)):
+            with self.subTest(rows=rows, kc=kc):
+                chunks, prologue, after = stream_plan(rows, kc)
+                self.assertLessEqual(_check_stream_plan(rows, kc, chunks, prologue, after), W_CHUNK_TILES)
+
+    def test_plan_checker_refuses_bad_plans(self):
+        chunks, prologue, after = stream_plan(8, 24)
+        late = [list(t) for t in after]
+        late[0], late[-1] = [], late[0]
+        with self.assertRaises(ValueError):
+            _check_stream_plan(8, 24, chunks, prologue, late)  # loads out of order
+        with self.assertRaises(ValueError):
+            _check_stream_plan(8, 24, chunks, prologue[:-1], after)  # tile 11 never loaded
+        with self.assertRaisesRegex(ValueError, 'holds 26 weight registers'):
+            # Two 13-tile chunks live at once exceed the 24-register budget.
+            _check_stream_plan(8, 26, [range(0, 13), range(13, 26)], list(range(13)),
+                               [list(range(13, 26))] + [[] for _ in range(4 * 26 - 1)])
+
+    def test_streamed_ir_keeps_every_chain_and_issues_loads_before_use(self):
+        for shape in ((96, 64, 768), (50, 96, 720), (64, 64, 1600), (128, 64, 64)):
+            with self.subTest(shape=shape):
+                plan = scalar_plan(*shape)
+                with mock.patch.dict(os.environ, {'ATLAS_QLOOP_WEIGHT_STREAM': '0'}):
+                    _, legacy = generate(plan, raw=True)
+                with mock.patch.dict(os.environ, {'ATLAS_QLOOP_WEIGHT_STREAM': '1'}):
+                    layout, streamed = generate(plan, raw=True)
+                rows, kc = layout['operand_reuse_rows'], (shape[2] + 31)//32
+                self.assertEqual(layout['operand_reuse_schedule'], 'weight-stream-v1')
+                key = lambda text: sorted(re.findall(r'"atlas\.virtual_[a-z_0-9]+"', text))
+                # Same operations; the only additions are chunk carries.
+                chunks = stream_plan(rows, kc)[0]
+                extra = (len(chunks) - 1) * rows - (len(range(24, kc, 24)) * rows)
+                self.assertEqual(len(key(streamed)), len(key(legacy)) + 2 * extra)
+                products = re.findall(r'%blk_acc(\d+)_(\d+)_s, %blk_acc\d+_\d+ = "atlas.virtual_mxu_(reset|accumulate)"', streamed)
+                by_row = {}
+                for row, k, kind in products:
+                    self.assertEqual(kind, 'reset' if k == '0' else 'accumulate')
+                    by_row.setdefault(int(row), []).append(int(k))
+                self.assertEqual(by_row, {row: list(range(kc)) for row in range(rows)})
+                body = streamed.split('^blk_n_body(', 1)[1].split('^blk_n_next(', 1)[0]
+                loads = [int(k) for k in re.findall(r'%blk_w(\d+)_s, %blk_w\d+ = "atlas.virtual_dma_load_fp8"', body)]
+                self.assertEqual(loads, list(range(kc)))
+                for k in range(kc):
+                    self.assertLess(body.index(f'%blk_w{k}_s, %blk_w{k} ='), body.index(f', %blk_w{k})'))
+                # Some weight load is issued after an MXU product of the same
+                # column whenever K exceeds one chunk or lookahead.
+                if any(stream_plan(rows, kc)[2]):
+                    self.assertLess(body.index('"atlas.virtual_mxu_reset"'), body.rindex('"atlas.virtual_dma_load_fp8"'))
+                # Activation staging keeps eight loads launched ahead of their saves.
+                stage = streamed.split('^blk_m_body(', 1)[1].split('^blk_n_header(', 1)[0]
+                order = re.findall(r'^ +%blk_a(l|s)(\d+)_s\b', stage, re.M)
+                ahead = min(rows * kc, 8)
+                self.assertEqual(order[:ahead], [('l', str(t)) for t in range(ahead)])
+                self.assertEqual(order[ahead + (rows * kc > 8)], ('s', '0'))
+                self.assertEqual(sorted(order), sorted([('l', str(t)) for t in range(rows * kc)] +
+                                                       [('s', str(t)) for t in range(rows * kc)]))
+
+    def test_streamed_registered_pipeline_timing_and_instruction_bound(self):
+        for shape in ((50, 96, 720), (128, 64, 768)):
+            with self.subTest(shape=shape), mock.patch.dict(os.environ, {'ATLAS_QLOOP_WEIGHT_STREAM': '1'}):
+                plan = scalar_plan(*shape)
+                _, virtual = generate(plan)
+                full = subprocess.run([str(BIN/'atlas-opt'), '--atlas-compile=program-size-limit-bytes=65536', '-'],
+                                      input=virtual, capture_output=True, text=True, timeout=120)
+                self.assertEqual(full.returncode, 0, full.stderr[-3000:])
+                timing = subprocess.run([str(BIN/'atlas-opt'), '--verify-atlas-timing', '-'],
+                                        input=full.stdout, capture_output=True, text=True, timeout=60)
+                self.assertEqual(timing.returncode, 0, timing.stderr[-3000:])
+                emitted = subprocess.run([str(BIN/'atlas-emit'), '--program-json', '-'],
+                                         input=full.stdout, capture_output=True, text=True, timeout=60)
+                self.assertEqual(emitted.returncode, 0, emitted.stderr[-3000:])
+                self.assertTrue(instruction_bound(virtual, full.stdout, json.loads(emitted.stdout))['admitted'])
+
+    def test_switch_is_validated(self):
+        with mock.patch.dict(os.environ, {'ATLAS_QLOOP_WEIGHT_STREAM': 'yes'}), self.assertRaises(ValueError):
+            weight_stream_enabled()
 
 
 if __name__ == '__main__':
