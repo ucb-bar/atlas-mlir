@@ -81,7 +81,8 @@ _RESIDENT_RHS = contextvars.ContextVar("atlas_quantized_resident_rhs", default=N
 @contextmanager
 def resident_rhs(placement):
     """Compile/export one call site with ``placement = {rhs, rhs_exponent}`` addresses."""
-    token = _RESIDENT_RHS.set(None if placement is None else (int(placement['rhs']), int(placement['rhs_exponent'])))
+    token = _RESIDENT_RHS.set(None if placement is None else (int(placement['rhs']), int(placement['rhs_exponent']),
+                                                               placement.get('binding', 'parameters')))
     try:
         yield
     finally:
@@ -133,7 +134,9 @@ def _execution_geometry(plan):
     if resident is not None:
         extra['resident_rhs'] = dict(rhs_address=resident[0], rhs_bytes=sizes[1],
                                      rhs_exponent_address=resident[1], rhs_exponent_bytes=exponent_bytes[1],
-                                     placement='device parameter arena; written once at parameter binding')
+                                     binding=resident[2],
+                                     placement='device parameter arena; written once at '
+                                               + ('parameter binding' if resident[2] == 'parameters' else 'session binding'))
     return dict(input_addresses=addresses, input_buffer_bytes=sizes,
                 exponent_addresses=exponent_addresses, exponent_buffer_bytes=exponent_bytes,
                 exponent_layouts=exponents, output_addresses=[output], output_bytes=output_bytes,
