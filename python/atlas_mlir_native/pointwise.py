@@ -90,8 +90,63 @@ class PointwisePrecision:
         }
 
 
+NARROWED_OPS = frozenset({"f32_add", "f32_sub", "f32_mul"})
+
+
+def narrowed_f32_twin(source):
+    """The F32 twin of a representation-folded pointwise producer, or None.
+
+    Representation folding narrows an F32 add/sub/mul whose BF16-computed
+    result is consumed only through BF16-exact movement and RNE narrowing:
+    the producer keeps its F32 operands, input conversion and BF16 arithmetic
+    and publishes that BF16 result directly instead of its exact widening.
+    """
+    output = source.nodes[-1]
+    if (output.type.dtype != "bf16" or output.op not in NARROWED_OPS or output.effect != "pure"
+            or source.outputs != (output.id,)
+            or any(node.type.dtype != "f32" for node in source.nodes[:-1])):
+        return None
+    return replace(source, nodes=(*source.nodes[:-1], replace(output, type=replace(output.type, dtype="f32"))))
+
+
+@dataclass(frozen=True)
+class NarrowedPrecision:
+    """Precision of a narrowed producer: its F32 twin's, with a BF16 result."""
+
+    source: KernelRequest
+    base: object
+
+    @property
+    def request(self):
+        return self.base.request
+
+    @property
+    def operand_specs(self):
+        return self.base.operand_specs
+
+    @property
+    def input_dtype(self):
+        return "f32"
+
+    def record(self):
+        record = dict(self.base.record())
+        record.update(
+            schema="atlas.narrowed_pointwise_precision.v1",
+            source_request_digest=self.source.digest(),
+            f32_twin_request_digest=self.base.source.digest(),
+            output_conversion="bf16-narrowed: publish the BF16 result; RNE narrowing of its exact F32 widening is the identity",
+        )
+        return record
+
+
 def prepare_source(source, *, allow_math=False, bf16_policy=None, rne_add_policy=None, exp_policy=None):
     from .application_precision import is_source_relu
+
+    twin = narrowed_f32_twin(source)
+    if twin is not None:
+        return NarrowedPrecision(source, prepare_source(
+            twin, allow_math=allow_math, bf16_policy=bf16_policy,
+            rne_add_policy=rne_add_policy if source.nodes[-1].op == "f32_add" else None, exp_policy=exp_policy))
 
     if source.nodes[-1].op == "source_f32_exp_unqualified":
         from .source_exp import prepare_source as prepare_exp

@@ -78,18 +78,34 @@ class AtlasRepresentationRules:
     order after output cast) it is BF16-exact and may emit ``bfloat16``.
     """
 
-    identity = "atlas.representation_rules.v1"
+    identity = "atlas.representation_rules.v2"
 
-    def bf16_exact(self, node):
+    def _contraction(self, node):
         attrs = dict(node.attrs)
         return (attrs.get("semantic_kind") == _CONTRACTION and attrs.get("output_dtype") == "float32"
                 and len(node.inputs) == 4 and node.type.dtype == "f32")
 
+    @staticmethod
+    def _pointwise(node):
+        # Atlas computes F32 add/sub/mul as BF16 pointwise arithmetic on encoded
+        # operands and widens the BF16 result exactly (pointwise and qualified
+        # RNE-add precision plans), so the published F32 value is BF16-exact.
+        from .pointwise import NARROWED_OPS
+
+        return (node.op in NARROWED_OPS and node.effect == "pure" and len(node.inputs) == 2
+                and node.type.dtype == "f32" and node.type.numerical_policy == "raw-bit-pattern"
+                and dict(node.attrs) == {"numeric_semantics": f"ieee754-f32-{node.op[4:]}-rne-v1"})
+
+    def bf16_exact(self, node):
+        return self._contraction(node) or self._pointwise(node)
+
     def narrow(self, node):
-        if not self.bf16_exact(node):
-            return None
         from dataclasses import replace
 
+        if self._pointwise(node):
+            return replace(node, type=replace(node.type, dtype="bf16"))
+        if not self._contraction(node):
+            return None
         attrs = dict(node.attrs)
         attrs["output_dtype"] = "bfloat16"
         return replace(node, attrs=tuple(sorted(attrs.items())), type=replace(node.type, dtype="bf16"))
