@@ -167,22 +167,30 @@ if __name__ == '__main__':
 
 
 class PermutedRouteSelectionTest(unittest.TestCase):
-    def test_counted_and_row_block_routes_refuse_permuted_storage(self):
-        import json as _json
-        from atlas_mlir_native.quantized_loop_sizing import size_counted
+    def test_counted_route_reads_only_an_rhs_final_axes_swap(self):
+        import os
+        from atlas_mlir_native.quantized_loop_sizing import counted_reads_permutation, size_counted
         from atlas_mlir_native.quantized_row_blocks import NoFittingRowBlock, prepare_schedule
 
-        source = contraction((1, 2, 3, 37), (1, 2, 37, 5), (1, 2, 3, 5), rhs_storage_permutation='0,1,3,2')
-        sizing = size_counted(native.prepare_source(source))
-        self.assertEqual(_json.loads(sizing.payload)['route'] if hasattr(sizing, 'payload') else sizing.record()['route'],
-                         'k32_tiles')
+        swap = contraction((1, 2, 3, 37), (1, 2, 37, 5), (1, 2, 3, 5), rhs_storage_permutation='0,1,3,2')
+        both = contraction((1, 3, 2, 37), (1, 2, 37, 5), (1, 2, 3, 5),
+                           lhs_storage_permutation='0,2,1,3', rhs_storage_permutation='0,1,3,2')
+        self.assertTrue(counted_reads_permutation(native.prepare_source(swap)))
+        self.assertFalse(counted_reads_permutation(native.prepare_source(both)))
+        sizing = size_counted(native.prepare_source(both))
+        self.assertEqual(sizing.record()['route'], 'k32_tiles')
         self.assertEqual(sizing.record()['reason'], 'operand_storage_permutation')
+        with patch.dict(os.environ, {'ATLAS_QLOOP_COUNTED_RHS_SWAP': '0'}):
+            self.assertFalse(counted_reads_permutation(native.prepare_source(swap)))
+            sizing = size_counted(native.prepare_source(swap))
+            self.assertEqual(sizing.record()['reason'], 'operand_storage_permutation')
         with self.assertRaises(NoFittingRowBlock):
-            prepare_schedule(source)
+            prepare_schedule(swap)
 
 
 @unittest.skipUnless(__import__('os').environ.get('MERLIN_NATIVE_SNAPSHOT'), 'select a native snapshot')
 class PermutedQuantizedLoopPublicationTest(unittest.TestCase):
+    @patch.dict(__import__('os').environ, {'ATLAS_QLOOP_COUNTED_RHS_SWAP': '0'})
     def test_permuted_contraction_publishes_and_replays_the_k32_route(self):
         from atlas_mlir_native import quantized_loop
         from atlas_mlir_native.quantized_loop_sizing import selected_route
