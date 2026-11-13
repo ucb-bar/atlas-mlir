@@ -294,6 +294,15 @@ class AtlasApplicationAdapter:
         return AtlasLayoutRules()
 
     @property
+    def value_numbering_rules(self):
+        """Deterministic operations whose equal instances Merlin may compute once."""
+        if not self.already_quantized:
+            return None
+        from .layout_rules import AtlasValueRules
+
+        return AtlasValueRules()
+
+    @property
     def representation_rules(self):
         """BF16-exact producers Merlin may narrow instead of re-converting."""
         if not self.already_quantized:

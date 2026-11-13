@@ -109,3 +109,23 @@ class AtlasRepresentationRules:
         attrs = dict(node.attrs)
         attrs["output_dtype"] = "bfloat16"
         return replace(node, attrs=tuple(sorted(attrs.items())), type=replace(node.type, dtype="bf16"))
+
+
+class AtlasValueRules:
+    """Operations Atlas evaluates as deterministic functions of operands and attributes.
+
+    Merlin's value numbering merges equal instances (same operation, operand
+    values, semantic attributes and type): the exact F32 -> BF16 conversion and
+    the static activation quantizer's code and exponent outputs. A merged
+    quantizer is computed once and its codes fan out to every reader.
+    """
+
+    identity = "atlas.value_rules.v1"
+    _QUANTIZER = ("atlas.quantize_act.codes", "atlas.quantize_act.exponent")
+
+    def mergeable(self, node):
+        if node.effect != "pure":
+            return False
+        if node.op == "f32_to_bf16":
+            return len(node.inputs) == 1
+        return node.op in self._QUANTIZER and dict(node.attrs).get("mode") == "static"
