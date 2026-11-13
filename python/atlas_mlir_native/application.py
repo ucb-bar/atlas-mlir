@@ -310,6 +310,16 @@ class AtlasApplicationAdapter:
             return
         self.device_parameters = None
         self.application_parameter_ids = ()
+        self.session_input_ids = ()
+        if "session_inputs" in policy:
+            selected = policy["session_inputs"]
+            if (not isinstance(selected, list) or not selected or len(set(selected)) != len(selected)
+                    or any(not isinstance(key, str) or not key for key in selected)):
+                raise NativeCompilationError("unsupported_semantics", "session inputs must be distinct node ids")
+            self.__init__({key: value for key, value in policy.items() if key != "session_inputs"},
+                          original_source_sha256=original_source_sha256)
+            self.session_input_ids = tuple(sorted(selected))
+            return
         if "byte_views" in policy:
             from merlin.compile.byte_views import BYTE_VIEW_POLICY
 

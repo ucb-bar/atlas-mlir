@@ -56,6 +56,19 @@ def application_binding(name, regions, interface):
         from .device_memory import check_bind_resident_inputs
 
         check_bind_resident_inputs(bind_inputs, external)
+    # Session inputs: invocation inputs the caller keeps unchanged for a session
+    # of invocations. {name}_bind_session uploads their device encoding once per
+    # session (same input array as {name}_run); {name}_run refuses until bound.
+    session_uploads = ""
+    for i, row in enumerate(regions):
+        resident = row.get("description", {}).get("resident_parameters")
+        if resident is None or resident.get("binding") != "session":
+            continue
+        if any(key not in interface["inputs"] for key in resident["arguments"]):
+            raise ValueError("session-resident operands must be invocation inputs")
+        arguments = ",".join(f"inputs[{interface['inputs'].index(key)}]" for key in resident["arguments"])
+        session_uploads += (f"\n  if ({resident['function']}(&ctx->source_{i},{arguments})) "
+                            f"{{ ctx->session_bound=0; return -4; }}")
     public = f"""
 /* Zero-initialize and keep this context alive through completion or recovery.
  * It contains all private region scratch; prefer static storage on bare metal.
@@ -72,10 +85,12 @@ typedef struct {{
   _Alignas(64) unsigned char workspace[{max(1, interface["workspace_bytes"])}];
 {"  atlas_tile_memory_io io;" if status_page is not None or bind_inputs else ""}
 {f"  _Alignas(64) unsigned char result_staging[{result_bytes}];" if status_page is not None else ""}
+{"  int session_bound;" if session_uploads else ""}
 }} {name}_context;
 int {name}_bind({name}_context *,atlas_host *,atlas_tile_memory_io,size_t max_polls);
 {f"int {name}_bind_parameters({name}_context *,const void *,size_t);" if external else ""}
 int {name}_run({name}_context *,const void *const *inputs,void *const *outputs);
+{f"int {name}_bind_session({name}_context *,const void *const *inputs);" if session_uploads else ""}
 /* After the platform has completed/reset the device, discard a failed call. */
 int {name}_recover({name}_context *);
 """
@@ -94,12 +109,13 @@ int {name}_recover({name}_context *);
                         f"{size}u)) {{ ctx->parameters=({name}_parameters){{0}}; return -4; }}")
         for i, row in enumerate(regions):
             resident = row.get("description", {}).get("resident_parameters")
-            if resident is None:
+            if resident is None or resident.get("binding", "parameters") != "parameters":
                 continue
             arguments = ",".join(f"(const unsigned char *)data+{offsets[key]}u" for key in resident["arguments"])
             uploads += (f"\n  if ({resident['function']}(&ctx->source_{i},{arguments})) "
                         f"{{ ctx->parameters=({name}_parameters){{0}}; return -4; }}")
-    elif any("resident_parameters" in row.get("description", {}) for row in regions):
+    elif any(row.get("description", {}).get("resident_parameters", {}).get("binding", "parameters") == "parameters"
+             for row in regions if "resident_parameters" in row.get("description", {})):
         raise ValueError("device-resident parameters need bound application parameters")
     parameter_bind = f"""
 int {name}_bind_parameters({name}_context *ctx,const void *data,size_t bytes) {{
@@ -114,9 +130,19 @@ int {name}_bind_parameters({name}_context *ctx,const void *data,size_t bytes) {{
   return 0;
 }}
 """ if external else ""
+    session_guard = "\n  if (!ctx->session_bound) return -5; /* bind this session's inputs first */" if session_uploads else ""
+    session_bind = f"""
+int {name}_bind_session({name}_context *ctx,const void *const *inputs) {{
+  if (!ctx || !ctx->host || !inputs) return -1;
+  if (ctx->state.active || ctx->host->active) return -2;
+  ctx->session_bound=0;{session_uploads}
+  ctx->session_bound=1;
+  return 0;
+}}
+""" if session_uploads else ""
     if status_page is None:
         run_function = f"""int {name}_run({name}_context *ctx,const void *const *inputs,void *const *outputs) {{
-  if (!ctx || !ctx->host || !outputs{" || !inputs" if interface["inputs"] else ""}) return -1;
+  if (!ctx || !ctx->host || !outputs{" || !inputs" if interface["inputs"] else ""}) return -1;{session_guard}
 {typed}  return {name}_invoke(&ctx->state,ctx->workspace,sizeof(ctx->workspace),
       {"&ctx->parameters," if external else ""}
       {"inputs,outputs" if mixed else "typed_inputs,typed_outputs"},&ctx->dispatch);
@@ -129,7 +155,7 @@ int {name}_bind_parameters({name}_context *ctx,const void *data,size_t bytes) {{
         copies = "\n".join(f"  __builtin_memcpy(outputs[{i}],ctx->result_staging+{start}u,{row['bytes']}u);"
                            for i, (start, row) in enumerate(zip(starts, staging, strict=True)))
         run_function = f"""int {name}_run({name}_context *ctx,const void *const *inputs,void *const *outputs) {{
-  if (!ctx || !ctx->host || !outputs{" || !inputs" if interface["inputs"] else ""}) return -1;
+  if (!ctx || !ctx->host || !outputs{" || !inputs" if interface["inputs"] else ""}) return -1;{session_guard}
   /* Every admission rewrites its own status page, so no clearing is needed:
    * a nonzero invoke status returns before the pages are read. */
   static const uint64_t pages[{max(1, len(pages))}]={{{",".join(f"{page}u" for page in pages) or "0"}}};
@@ -162,7 +188,7 @@ int {name}_bind({name}_context *ctx,atlas_host *host,atlas_tile_memory_io io,siz
   ctx->dispatch=({name}_driver_contexts){{ctx->items,{len(regions)}}};
   return 0;
 }}
-{run_function}{parameter_bind}
+{run_function}{parameter_bind}{session_bind}
 int {name}_recover({name}_context *ctx) {{
   if (!ctx || !ctx->host || ctx->host->active) return -1;
   ctx->state=({name}_driver_state){{0}};
@@ -184,6 +210,12 @@ int {name}_recover({name}_context *ctx) {{
             "host_float_abi": "lp64d",
             "device_context_ownership": "caller",
             **({"bind_parameters": name + "_bind_parameters"} if external else {}),
+            **({"bind_session": name + "_bind_session",
+                "session_inputs": sorted({key for row in regions
+                                         for key in row.get("description", {}).get("resident_parameters", {})
+                                         .get("arguments", ())
+                                         if row["description"]["resident_parameters"].get("binding") == "session"})}
+               if session_uploads else {}),
             **({"device_memory_map": memory_map(regions)}
                if any("resident_parameters" in row.get("description", {})
                       or "bind_resident_inputs" in row.get("description", {}) for row in regions) else {}),

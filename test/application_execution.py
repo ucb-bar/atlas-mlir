@@ -64,7 +64,8 @@ int bind(atlas_host_read32 read, atlas_host_write32 write, atlas_tile_write put,
 }}
 int run(const void *const *inputs, void *const *outputs) {{ return {name}_run(&context, inputs, outputs); }}
 size_t completed_regions(void) {{ return context.state.completed; }}
-''')
+''' + (f"int bind_session(const void *const *inputs) {{ return {name}_bind_session(&context, inputs); }}\n"
+       if interface.get("platform_binding", {}).get("bind_session") else ""))
     library = output / f"{name}.so"
     subprocess.run(["cc", "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-frounding-math",
                     "-ffp-contract=off", "-shared", "-fPIC", "-I", str(header.parent), str(source), str(shim),
@@ -82,7 +83,9 @@ def _model_memory(plans):
                                  plan.get("input_payload_bytes", plan.get("input_buffer_bytes", []))):
             if type(address) is int and type(size) is int:
                 end = max(end, address + size)
-    return end - 0x90000000
+        for address, size in zip(plan.get("exponent_addresses", []), plan.get("exponent_buffer_bytes", [])):
+            end = max(end, address + size)  # device-resident RHS exponent pages
+    return -(-(end - 0x90000000) // 2048) * 2048
 
 
 def execute_application(artifact: Path, source, inputs, output: Path, *, max_instructions=20_000_000,
@@ -127,6 +130,11 @@ def execute_application(artifact: Path, source, inputs, output: Path, *, max_ins
     host.run.argtypes = [ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p)]
     in_ptrs = (ct.c_void_p * len(inputs))(*(value.ctypes.data for value in inputs))
     out_ptrs = (ct.c_void_p * len(outputs))(*(value.ctypes.data for value in outputs))
+    if hasattr(host, "bind_session"):
+        # Session inputs are uploaded once per session, before the first run.
+        host.bind_session.argtypes = [ct.POINTER(ct.c_void_p)]
+        if host.bind_session(in_ptrs):
+            raise AssertionError("generated application session binding failed")
     status = host.run(in_ptrs, out_ptrs)
     host.completed_regions.restype = ct.c_size_t
     completed = int(host.completed_regions())

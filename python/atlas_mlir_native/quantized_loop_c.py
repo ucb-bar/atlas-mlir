@@ -274,6 +274,7 @@ int {name}_source_dispatch(void *context,const void *const *inputs,void *const *
             ranges=[[resident['rhs_address'], resident['rhs_bytes']],
                     [resident['rhs_exponent_address'], resident['rhs_exponent_bytes']]],
             encoding='checked FP8 E4M3 codes in 32x32 K-major tiles; exponent pages',
+            binding=resident.get('binding', 'parameters'),
             lifetime='written once at parameter binding; read-only to every launch')
     if plan.epilogue_precision is not None:
         record.update(kind='quantized_epilogue',schema='atlas.quantized_epilogue_c_package.v1',

@@ -61,6 +61,12 @@ def place_device_parameters(adapter, source, plan):
     from .quantized_loop import rhs_device_bytes
 
     parameters = set(getattr(adapter, "application_parameter_ids", ()))
+    # Session inputs: invocation inputs the caller promises to keep unchanged
+    # for a session of invocations (for example a flow preamble's frontier);
+    # uploaded once per session by {app}_bind_session instead of at binding.
+    session = set(getattr(adapter, "session_input_ids", ()))
+    if parameters & session or any(source.node(key).effect != "input" for key in session):
+        raise ValueError("session inputs must be invocation inputs, not bound parameters")
     pure = [node.id for node in source.nodes if node.effect == "pure"]
     placements, cursor, selected = {}, PARAMETER_BASE, []
     for item in plan.selected:
@@ -70,14 +76,18 @@ def place_device_parameters(adapter, source, plan):
             continue
         quantized = prepare_source(extract_semantic_region(source, tuple(pure[index] for index in item.nodes)))
         rhs, rhs_exponent = quantized.operand_ids[1], quantized.exponent_ids[1]
-        if rhs not in parameters or rhs_exponent not in parameters:
+        if {rhs, rhs_exponent} <= parameters:
+            binding = "parameters"
+        elif {rhs, rhs_exponent} <= session:
+            binding = "session"
+        else:
             selected.append(item)
             continue
         tiles, pages = rhs_device_bytes(quantized)
         key = json.dumps([rhs, rhs_exponent, tiles, pages, quantized.n, quantized.k,
                           exponent_geometry(quantized)[1]], sort_keys=True)
         if key not in placements:
-            placements[key] = {"rhs": cursor, "rhs_exponent": cursor + _aligned(tiles)}
+            placements[key] = {"rhs": cursor, "rhs_exponent": cursor + _aligned(tiles), "binding": binding}
             cursor += _aligned(tiles) + _aligned(pages)
             if cursor > EMBEDDING_BASE:
                 raise ValueError("device parameters exceed the parameter arena")
