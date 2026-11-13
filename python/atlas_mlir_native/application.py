@@ -1289,6 +1289,10 @@ class AtlasApplicationAdapter:
                 from .pointwise_quantize_chain import prepare
 
                 prepare(region, **self._chain_policy())
+            elif kind == "pointwise_vmem_chain":
+                from .pointwise_vmem_chain import prepare
+
+                prepare(region, **self._chain_policy())
             elif kind in {"pointwise", "pointwise_math"}:
                 from .pointwise import prepare_source
 
@@ -1381,10 +1385,16 @@ class AtlasApplicationAdapter:
                 add((node.id,), "mxu1_contraction")
         from . import pointwise_quantize_chain as chain
 
-        if chain.enabled() and self.already_quantized and self.activation_quantizer_route == "device":
-            # Opt-in: a BF16-publishing producer read only by static quantizers
-            # becomes one region before quantizers or singles claim its nodes.
-            for keys in chain.recognize(source, pure, claimed | fused_nodes, self._chain_policy()):
+        if (chain.enabled() and self.already_quantized and self.activation_quantizer_route == "device"
+                and not getattr(self, "_chain_probe", False)):
+            # Opt-in: fuse only nodes the unfused plan selects as single
+            # pointwise or device-quantizer regions, before anything claims them.
+            from . import pointwise_vmem_chain as vmem
+
+            free = self._chain_free(source) - claimed - fused_nodes
+            for keys in vmem.recognize(source, pure, free, self._chain_policy()):
+                add(keys, vmem.KIND)
+            for keys in chain.recognize(source, pure, claimed | fused_nodes | (set(indices) - free), self._chain_policy()):
                 add(keys, chain.KIND)
         if self.already_quantized:
             for node in pure:
@@ -1712,6 +1722,17 @@ class AtlasApplicationAdapter:
         """Merlin hook: the application inputs bound once as immutable parameters."""
         self.application_parameter_ids = tuple(sorted(node_ids))
 
+    def _chain_free(self, source):
+        self._chain_probe = True
+        try:
+            base = self.plan(source)
+        finally:
+            self._chain_probe = False
+        pure = [node for node in source.nodes if node.effect == "pure"]
+        return {pure[index].id for row in base.selected
+                if (dict(row.metadata)["kind"] == "pointwise" and len(row.nodes) == 1)
+                or dict(row.metadata)["kind"] == "activation_quantize_device" for index in row.nodes}
+
     def _chain_policy(self):
         return dict(bf16_policy=self.bf16_pointwise, rne_add_policy=self.qualified_rne_add,
                     exp_policy=self.source_exp_policy)
@@ -1725,9 +1746,10 @@ class AtlasApplicationAdapter:
 
     def _compile_region(self, snapshot, region, alternative, name, segments, target_source, limits):
         kind = dict(alternative.metadata)["kind"]
-        if kind == "pointwise_quantize_chain":
-            from . import pointwise_quantize_chain as chain
+        if kind in {"pointwise_quantize_chain", "pointwise_vmem_chain"}:
+            from . import pointwise_quantize_chain, pointwise_vmem_chain
 
+            chain = pointwise_vmem_chain if kind == "pointwise_vmem_chain" else pointwise_quantize_chain
             chain.compile_group(chain.prepare(region, **self._chain_policy()), snapshot, target_source=target_source,
                                 destination=segments / name, limits=limits)
             return self.export_region(region, alternative, name, segments, target_source)
@@ -1874,9 +1896,10 @@ class AtlasApplicationAdapter:
 
     def _export_region(self, region, alternative, name, segments, target_source):
         kind = dict(alternative.metadata)["kind"]
-        if kind == "pointwise_quantize_chain":
-            from . import pointwise_quantize_chain as chain
+        if kind in {"pointwise_quantize_chain", "pointwise_vmem_chain"}:
+            from . import pointwise_quantize_chain, pointwise_vmem_chain
 
+            chain = pointwise_vmem_chain if kind == "pointwise_vmem_chain" else pointwise_quantize_chain
             return chain.export_group(chain.prepare(region, **self._chain_policy()), segments / name, name,
                                       target_source=target_source)
         if kind == "host_bf16_linear":
