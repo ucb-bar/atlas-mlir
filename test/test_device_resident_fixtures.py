@@ -327,3 +327,20 @@ def test_bind_resident_inputs_must_be_whole_dense_parameters_in_reserved_ranges(
             check_bind_resident_inputs(rows, parameters)
     with pytest.raises(ValueError):
         check_bind_resident_inputs([("arg7", PARAMETER_BASE, 4096, "dense")], None)
+
+
+def test_device_memory_map_admits_only_the_qualified_target_device_range():
+    from atlas_mlir_native import device_memory
+
+    record = device_memory.memory_map([])
+    assert record["admission"]["device_range"] == [0x80000000, 0x80000000]
+    assert record["admission"]["host_ranges"] == [[0x80000000, 0x10000000], [0x100000000, 0x80000000]]
+    end = max(row["address"] + row["bytes"] for row in record["fixed_ranges"])
+    assert end <= 1 << 32 and min(row["address"] for row in record["fixed_ranges"]) >= 0x90000000
+    original = device_memory.EMBEDDING_BYTES
+    try:
+        device_memory.EMBEDDING_BYTES = (1 << 32) - device_memory.EMBEDDING_BASE + 2048  # crosses 4 GiB
+        with pytest.raises(ValueError, match="admitted target DRAM"):
+            device_memory.memory_map([])
+    finally:
+        device_memory.EMBEDDING_BYTES = original

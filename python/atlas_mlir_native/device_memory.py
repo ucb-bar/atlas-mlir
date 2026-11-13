@@ -25,6 +25,16 @@ EMBEDDING_END = EMBEDDING_BASE + EMBEDDING_BYTES
 DEVICE_LIMIT = 1 << 32
 PAGE = 2048
 
+# FireSim EE290 image (FireSimEE290SimConfig, direct AXI4 to FASED DDR3), qualified
+# reach: unique target DRAM [0x8000_0000, 0x1_8000_0000), aliasing mod 4 GiB
+# above it (chipyard task ee290sim-qualification, dram-reach-receipt.json). Atlas
+# device buffers are further capped below 4 GiB by the 32-bit DMA ABI. Host-side
+# buffers (Rocket ELF, application I/O, workspace) belong in the host ranges.
+TARGET_DRAM = (0x80000000, 0x180000000)
+DEVICE_RANGE = (0x80000000, DEVICE_LIMIT)
+HOST_RANGES = ((0x80000000, 0x90000000), (0x100000000, 0x180000000))
+TARGET_DRAM_RECEIPT = "chipyard ee290sim-qualification/dram-reach-receipt.json"
+
 # Precision-policy value of the ``device_parameters`` key.
 DEVICE_PARAMETERS = "fp8-weights-at-bind-v1"
 
@@ -114,15 +124,30 @@ def memory_map(regions):
     for (a, n), (b, _) in zip(ranges, ranges[1:]):
         if a + n > b:
             raise ValueError("device parameter placements overlap")
+    fixed = [
+        {"role": "region_io_window", "address": DRAM_BASE, "bytes": window_end - DRAM_BASE},
+        {"role": "activation_arena", "address": arena_base(), "bytes": PARAMETER_BASE - arena_base()},
+        {"role": "parameter_arena", "address": PARAMETER_BASE, "bytes": EMBEDDING_BASE - PARAMETER_BASE},
+        {"role": "reserved_prefix_embedding_table", "address": EMBEDDING_BASE, "bytes": EMBEDDING_BYTES},
+    ]
+    # Admission: every device range lies in the target's unique DRAM and below
+    # the 32-bit DMA limit, and never in a host-side range.
+    for row in fixed + [{"address": a, "bytes": n} for a, n in ranges]:
+        start, end = row["address"], row["address"] + row["bytes"]
+        if not (DEVICE_RANGE[0] <= start and end <= DEVICE_RANGE[1]) or any(
+                start < high and low < end for low, high in HOST_RANGES):
+            raise ValueError("device range leaves the admitted target DRAM or enters a host range")
     return {
         "schema": "atlas.device_memory_map.v1",
+        "admission": {
+            "target_dram": [TARGET_DRAM[0], TARGET_DRAM[1] - TARGET_DRAM[0]],
+            "device_range": [DEVICE_RANGE[0], DEVICE_RANGE[1] - DEVICE_RANGE[0]],
+            "host_ranges": [[low, high - low] for low, high in HOST_RANGES],
+            "receipt": TARGET_DRAM_RECEIPT,
+            "checked": "every device range inside device_range and disjoint from host_ranges",
+        },
         "address_bits": 32,
-        "fixed_ranges": [
-            {"role": "region_io_window", "address": DRAM_BASE, "bytes": window_end - DRAM_BASE},
-            {"role": "activation_arena", "address": arena_base(), "bytes": PARAMETER_BASE - arena_base()},
-            {"role": "parameter_arena", "address": PARAMETER_BASE, "bytes": EMBEDDING_BASE - PARAMETER_BASE},
-            {"role": "reserved_prefix_embedding_table", "address": EMBEDDING_BASE, "bytes": EMBEDDING_BYTES},
-        ],
+        "fixed_ranges": fixed,
         "parameter_placements": [{"node": parameters[key], "address": key[0], "bytes": key[1]} for key in ranges],
         "parameter_bytes": sum(size for _, size in ranges),
         "highest_address": max([DRAM_BASE + (window_end - DRAM_BASE)] + [a + n for a, n in ranges]),
