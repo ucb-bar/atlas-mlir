@@ -165,7 +165,7 @@ class AtlasApplicationAdapter:
         if any(row.representation.placement == DEVICE_DRAM
                for row in (*getattr(alternative, "inputs", ()), *getattr(alternative, "outputs", ()))):
             return False
-        if "device_parameters" in dict(alternative.metadata):
+        if {"device_parameters", "device_inputs"} & set(dict(alternative.metadata)):
             return False  # call-site parameter addresses: no canonical body sharing
         return dict(alternative.metadata)["kind"] in {
             "exact_float_device", "layout_device", "activation_quantize_device", "pointwise", "pointwise_math", "reduction",
@@ -1748,10 +1748,11 @@ class AtlasApplicationAdapter:
                     exp_policy=self.source_exp_policy)
 
     def compile_region(self, snapshot, region, alternative, name, segments, target_source, limits):
-        from .device_memory import region_device_parameters
+        from .device_memory import region_device_inputs, region_device_parameters
+        from .layout_device import resident_inputs
         from .quantized_loop import resident_rhs
 
-        with resident_rhs(region_device_parameters(alternative)):
+        with resident_rhs(region_device_parameters(alternative)), resident_inputs(region_device_inputs(alternative)):
             return self._compile_region(snapshot, region, alternative, name, segments, target_source, limits)
 
     def _compile_region(self, snapshot, region, alternative, name, segments, target_source, limits):
@@ -1898,10 +1899,11 @@ class AtlasApplicationAdapter:
         return self.export_region(region, alternative, name, segments, target_source)
 
     def export_region(self, region, alternative, name, segments, target_source):
-        from .device_memory import region_device_parameters
+        from .device_memory import region_device_inputs, region_device_parameters
+        from .layout_device import resident_inputs
         from .quantized_loop import resident_rhs
 
-        with resident_rhs(region_device_parameters(alternative)):
+        with resident_rhs(region_device_parameters(alternative)), resident_inputs(region_device_inputs(alternative)):
             return self._export_region(region, alternative, name, segments, target_source)
 
     def _export_region(self, region, alternative, name, segments, target_source):

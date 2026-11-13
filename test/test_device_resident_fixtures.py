@@ -368,3 +368,47 @@ def test_session_inputs_upload_quantized_rhs_once_and_stay_bit_identical(tmp_pat
                                           if "resident_parameters" in row["description"]))
     assert STAGED_BETWEEN["quantized_linear"][0] - between == placed
     assert census["phases"]["before_first_launch"]["write_bytes"] >= placed
+
+
+def session_concat():
+    """A per-step concat whose first operand is a session-invariant input (flow KV frontier shape class)."""
+    from atlas_mlir_native.binding import TARGET_IDENTITY
+    from merlin.semantic_compiler.model import KernelRequest, SemanticNode, TensorType
+
+    source, policy = fixtures.load("norm")
+    f32 = next(node.type for node in source.nodes if node.effect == "input" and node.type.dtype == "f32")
+    def tensor(*shape):
+        return TensorType(shape, "f32", f32.numerical_policy)
+    request = KernelRequest(
+        (SemanticNode("frontier", "input", (), tensor(1, 113, 64), effect="input"),
+         SemanticNode("suffix", "input", (), tensor(1, 50, 64), effect="input"),
+         SemanticNode("kv", "concat", ("frontier", "suffix"), tensor(1, 163, 64), attrs=(("axis", 1),))),
+        ("kv",), ("external",), (("frontier", "external"), ("suffix", "external")), TARGET_IDENTITY,
+        lowering_policy="diagnostic")
+    return request, policy
+
+
+@needs_model
+def test_session_layout_operand_is_read_in_place_and_bit_identical(tmp_path):
+    import numpy as np
+    from application_execution import compile_application, execute_application
+
+    source, policy = session_concat()
+    staged = compile_application(source, policy, tmp_path / "staged")
+    assert [row["description"]["kind"] for row in staged["regions"]] == ["layout_device"]
+    rng = np.random.default_rng(0)
+    inputs = [rng.standard_normal((1, 113, 64), dtype=np.float32), rng.standard_normal((1, 50, 64), dtype=np.float32)]
+    _, reference, base, _ = execute_application(tmp_path / "staged", source, inputs, tmp_path / "staged-run")
+    resident = compile_application(source, {**policy, "device_parameters": "fp8-weights-at-bind-v1",
+                                            "session_inputs": ["frontier"]}, tmp_path / "resident")
+    row = resident["regions"][0]["description"]["session_resident_inputs"]
+    assert [(item["node"], item["bytes"]) for item in row] == [("frontier", 113 * 64 * 4)]
+    code = "".join(path.read_text() for path in (tmp_path / "resident" / "c-package" / "combined").glob("*.c"))
+    address = row[0]["address"]
+    assert f"region->io.write(region->io.context,{address}ULL" not in code  # never written by a launch
+    assert f"ctx->io.write(ctx->io.context,{address}u,inputs[0]" in code  # once, by bind_session
+    status, outputs, census, _ = execute_application(tmp_path / "resident", source, inputs, tmp_path / "run")
+    assert status == 0 and outputs[0].tobytes() == reference[0].tobytes() == np.concatenate(inputs, 1).tobytes()
+    moved = base["phases"]["before_first_launch"]["write_bytes"] - census["phases"]["before_first_launch"]["write_bytes"]
+    # The frontier is written by bind_session (still before the first launch) and never by the launch itself.
+    assert moved == 0 and census["device_launches"] == base["device_launches"] == 1

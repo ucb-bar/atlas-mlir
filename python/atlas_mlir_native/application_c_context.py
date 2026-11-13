@@ -69,6 +69,15 @@ def application_binding(name, regions, interface):
         arguments = ",".join(f"inputs[{interface['inputs'].index(key)}]" for key in resident["arguments"])
         session_uploads += (f"\n  if ({resident['function']}(&ctx->source_{i},{arguments})) "
                             f"{{ ctx->session_bound=0; return -4; }}")
+    session_dense = sorted({(row["node"], row["address"], row["bytes"]) for region in regions
+                            for row in region.get("description", {}).get("session_resident_inputs", ())})
+    if len({node for node, _, _ in session_dense}) != len(session_dense):
+        raise ValueError("a session-resident input has more than one device placement")
+    for node, address, size in session_dense:
+        if node not in interface["inputs"]:
+            raise ValueError("session-resident operands must be invocation inputs")
+        session_uploads += (f"\n  if (ctx->io.write(ctx->io.context,{address}u,inputs[{interface['inputs'].index(node)}],"
+                            f"{size}u)) {{ ctx->session_bound=0; return -4; }}")
     public = f"""
 /* Zero-initialize and keep this context alive through completion or recovery.
  * It contains all private region scratch; prefer static storage on bare metal.
@@ -83,7 +92,7 @@ typedef struct {{
   _Alignas(64) unsigned char device_scratch[{raw}];
   _Alignas(64) unsigned char conversion_scratch[{converted}];
   _Alignas(64) unsigned char workspace[{max(1, interface["workspace_bytes"])}];
-{"  atlas_tile_memory_io io;" if status_page is not None or bind_inputs else ""}
+{"  atlas_tile_memory_io io;" if status_page is not None or bind_inputs or session_dense else ""}
 {f"  _Alignas(64) unsigned char result_staging[{result_bytes}];" if status_page is not None else ""}
 {"  int session_bound;" if session_uploads else ""}
 }} {name}_context;
@@ -182,7 +191,7 @@ int {name}_bind({name}_context *ctx,atlas_host *host,atlas_tile_memory_io io,siz
   if (ctx->state.active || host->active) return -2;
 {chr(10).join(initialization)}
   ctx->host=host;
-{"  ctx->io=io;" if status_page is not None or bind_inputs else "  (void)io;"}
+{"  ctx->io=io;" if status_page is not None or bind_inputs or session_dense else "  (void)io;"}
   ctx->state=({name}_driver_state){{0}};
 {chr(10).join(f"  ctx->items[{i}]={value};" for i, value in enumerate(pointers))}
   ctx->dispatch=({name}_driver_contexts){{ctx->items,{len(regions)}}};
@@ -214,10 +223,11 @@ int {name}_recover({name}_context *ctx) {{
                 "session_inputs": sorted({key for row in regions
                                          for key in row.get("description", {}).get("resident_parameters", {})
                                          .get("arguments", ())
-                                         if row["description"]["resident_parameters"].get("binding") == "session"})}
+                                         if row["description"]["resident_parameters"].get("binding") == "session"}
+                                        | {node for node, _, _ in session_dense})}
                if session_uploads else {}),
             **({"device_memory_map": memory_map(regions)}
-               if any("resident_parameters" in row.get("description", {})
-                      or "bind_resident_inputs" in row.get("description", {}) for row in regions) else {}),
+               if any({"resident_parameters", "bind_resident_inputs", "session_resident_inputs"}
+                      & set(row.get("description", {})) for row in regions) else {}),
         },
     )

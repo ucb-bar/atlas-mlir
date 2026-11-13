@@ -17,6 +17,7 @@ independently; each allocator checks that it stays inside its own range.
 from __future__ import annotations
 
 import json
+from math import prod
 
 PARAMETER_BASE = 0x98000000
 EMBEDDING_BASE = 0xF4B00000
@@ -71,6 +72,30 @@ def place_device_parameters(adapter, source, plan):
     placements, cursor, selected = {}, PARAMETER_BASE, []
     for item in plan.selected:
         metadata = dict(item.metadata)
+        if metadata["kind"] == "layout_device":
+            # Session-resident dense operands of a layout region (for example a
+            # flow preamble frontier slice concatenated every step): one shared
+            # placement per node, read in place, uploaded by bind_session.
+            region = extract_semantic_region(source, tuple(pure[index] for index in item.nodes))
+            operands = [node for node in region.nodes if node.effect == "input" and node.id in session]
+            if not operands:
+                selected.append(item)
+                continue
+            addresses = {}
+            for node in operands:
+                size = prod(node.type.shape) * _width(node.type.dtype)
+                if size % 32:
+                    raise ValueError("session-resident layout operands need 32-byte payloads")
+                key = json.dumps(["session-dense", node.id, size])
+                if key not in placements:
+                    placements[key] = cursor
+                    cursor += _aligned(size)
+                    if cursor > EMBEDDING_BASE:
+                        raise ValueError("device parameters exceed the parameter arena")
+                addresses[node.id] = placements[key]
+            selected.append(replace(item, metadata=tuple(sorted(
+                (*item.metadata, ("device_inputs", json.dumps(addresses, sort_keys=True)))))))
+            continue
         if metadata["kind"] != "already_quantized":
             selected.append(item)
             continue
@@ -94,6 +119,18 @@ def place_device_parameters(adapter, source, plan):
         selected.append(replace(item, metadata=tuple(sorted(
             (*item.metadata, ("device_parameters", json.dumps(placements[key], sort_keys=True)))))))
     return replace(plan, selected=tuple(selected))
+
+
+def _width(dtype):
+    from merlin.compile.layout_c import _element_bytes
+
+    return _element_bytes(dtype)
+
+
+def region_device_inputs(alternative):
+    """Return a layout region's session-resident ``{node: address}`` placement, or ``None``."""
+    value = dict(alternative.metadata).get("device_inputs")
+    return None if value is None else json.loads(value)
 
 
 def region_device_parameters(alternative):
@@ -126,7 +163,8 @@ def memory_map(regions):
             if previous != node:
                 raise ValueError("two parameters share one device placement")
     for row in regions:
-        for item in row.get("description", {}).get("bind_resident_inputs", ()):
+        description = row.get("description", {})
+        for item in (*description.get("bind_resident_inputs", ()), *description.get("session_resident_inputs", ())):
             previous = parameters.setdefault((item["address"], item["bytes"]), item["node"])
             if previous != item["node"]:
                 raise ValueError("two parameters share one device placement")
