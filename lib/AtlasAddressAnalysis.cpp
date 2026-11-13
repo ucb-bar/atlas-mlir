@@ -33,6 +33,10 @@ private:
   Operation *use;
   bool scalar;
   llvm::DenseSet<Value> active;
+  // Constant folding memo shared by every step of this proof: address chains
+  // are addi chains, and refolding each suffix made one query quadratic.
+  llvm::DenseMap<Value, std::optional<uint32_t>> constants;
+  std::optional<uint32_t> folded(Value value) { return provenI32(value, constants); }
 
   // Recognize an increment without treating wrapping arithmetic as unbounded
   // integer arithmetic. The induction proof below bounds every observed value.
@@ -40,8 +44,8 @@ private:
     auto add = next.getDefiningOp<arith::AddIOp>();
     if (!add || add.getOverflowFlags() != arith::IntegerOverflowFlags::none)
       return std::nullopt;
-    if (add.getLhs() == current) return provenI32(add.getRhs());
-    if (add.getRhs() == current) return provenI32(add.getLhs());
+    if (add.getLhs() == current) return folded(add.getRhs());
+    if (add.getRhs() == current) return folded(add.getLhs());
     return std::nullopt;
   }
 
@@ -50,7 +54,7 @@ private:
     if (auto extend = condition.getDefiningOp<arith::ExtUIOp>()) condition = extend.getIn();
     auto cmp = condition.getDefiningOp<arith::CmpIOp>();
     if (!cmp || cmp.getLhs() != value) return range;
-    auto bound = provenI32(cmp.getRhs());
+    auto bound = folded(cmp.getRhs());
     if (!bound) return range;
     uint32_t first = range ? range->first : 0, last = range ? range->last : UINT32_MAX;
     switch (cmp.getPredicate()) {
@@ -81,7 +85,7 @@ private:
       for (bool swapMask : {false, true}) {
         auto mask = (swapMask ? chosen.getLhs() : chosen.getRhs()).getDefiningOp<arith::SubIOp>();
         auto delta = (swapMask ? chosen.getRhs() : chosen.getLhs()).getDefiningOp<arith::XOrIOp>();
-        if (!mask || !delta || mask.getOverflowFlags() != arith::IntegerOverflowFlags::none || provenI32(mask.getLhs()) != 0u) continue;
+        if (!mask || !delta || mask.getOverflowFlags() != arith::IntegerOverflowFlags::none || folded(mask.getLhs()) != 0u) continue;
         auto predicate = prove(mask.getRhs());
         if (!predicate || predicate->last > 1) continue;
         Value yes;
@@ -96,15 +100,15 @@ private:
   }
 
   std::optional<I32AddressSpan> derive(Value value) {
-    if (auto constant = provenI32(value))
+    if (auto constant = folded(value))
       return I32AddressSpan{*constant, *constant};
     if (scalar) {
       if (value.getType().isInteger(1)) return I32AddressSpan{0,1};
       if (auto select = maskedSelect(value)) return select;
       if (auto ext = value.getDefiningOp<arith::ExtUIOp>()) return prove(ext.getIn());
       if (auto bit = value.getDefiningOp<arith::AndIOp>()) {
-        if (auto mask = provenI32(bit.getRhs())) return I32AddressSpan{0,*mask};
-        if (auto mask = provenI32(bit.getLhs())) return I32AddressSpan{0,*mask};
+        if (auto mask = folded(bit.getRhs())) return I32AddressSpan{0,*mask};
+        if (auto mask = folded(bit.getLhs())) return I32AddressSpan{0,*mask};
         auto a = prove(bit.getLhs()), b = prove(bit.getRhs());
         if (!a && !b) return std::nullopt;
         return I32AddressSpan{0, a && b ? std::min(a->last,b->last) : a ? a->last : b->last};
@@ -172,7 +176,7 @@ private:
     if (!cmp || cmp->getBlock() != header || cmp.getPredicate() != arith::CmpIPredicate::ult)
       return std::nullopt;
     auto counter = dyn_cast<BlockArgument>(cmp.getLhs());
-    auto count = provenI32(cmp.getRhs());
+    auto count = folded(cmp.getRhs());
     if (!counter || counter.getOwner() != header || !count || !*count)
       return std::nullopt;
     SmallVector<Block *> predecessors(header->getPredecessors());
@@ -192,7 +196,7 @@ private:
         initial.getDestOperands().size() != header->getNumArguments() ||
         repeat.getDestOperands().size() != header->getNumArguments())
       return std::nullopt;
-    auto start = provenI32(initial.getDestOperands()[c]);
+    auto start = folded(initial.getDestOperands()[c]);
     auto step = increment(repeat.getDestOperands()[c], counter);
     auto stride = increment(repeat.getDestOperands()[p], pointer);
     if (!start || !step || !*step || !stride || !*stride || (!scalar && *stride % 32))
