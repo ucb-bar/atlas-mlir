@@ -42,7 +42,7 @@ def _requirements():
 INSTALL_URLS = install_urls(_requirements())
 PINS = {
     **{name: re.search(r"[0-9a-f]{40}", url).group() for name, url in INSTALL_URLS.items()},
-    "atlas-torchao": "ce19b4ef057e72e24cec4744ecea7d6adb0920e8",
+    "atlas-torchao": "6400f1258dadc7c14ce623320062adda42cd826f",
     "npu-model": "b97b2f5a97e432141c4ef8504bec396651d77a8f",
 }
 
