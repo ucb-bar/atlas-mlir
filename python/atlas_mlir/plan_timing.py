@@ -91,6 +91,7 @@ def dump(root, out, checker_path, checker_args):
         functional = sys.modules['functional_runtime']
         runtime_type = functional.FunctionalModelRuntime
         results = []
+        execution_launches = []
 
         def replay(timed_runtime):
             instances = []
@@ -107,10 +108,12 @@ def dump(root, out, checker_path, checker_args):
                 functional.FunctionalModelRuntime = runtime_type
             if len(instances) != 1:
                 raise ValueError('expected exactly one emitted application replay')
+            execution_launches.extend(instances[0].launches)
             return instances[0]
 
         record = estimate_compiled_application(out, replay=replay, runtime_type=runtime_type,
                                                memory_model={}, max_cycles=1)
+        record['execution_launches'] = execution_launches
         record['candidate_identity'] = dict(
             application_manifest_sha256=sha256(manifest_bytes).hexdigest(), artifacts=artifacts,
             bundle_manifest_sha256=digest(bundle / 'manifest.json'),
@@ -124,22 +127,23 @@ def dump(root, out, checker_path, checker_args):
 
 
 def time(atlas_root, model_root, dump_dir, out, curve_path=None, link_hz=None, efficiency=None, width_bits=None, *,
-         onchip=None, max_cycles=128_000_000):
+         onchip=None):
     sys.path[:0] = [str(Path(atlas_root) / 'python'), str(model_root)]
     from atlas_mlir.exactness.model_runtime import authenticate_model
-    from atlas_mlir_native.program_cost import estimate_program
+    from atlas_mlir_native.program_cost import estimate_program, launch_cycle_bound
 
     dump_dir, out = Path(dump_dir), Path(out)
     record = json.loads((dump_dir / 'application-launches.json').read_text())
     launches = sorted(dump_dir.glob('launch-[0-9][0-9][0-9][0-9][0-9]'))
-    if len(launches) != record['starts'] or len(launches) != len(record['launches']):
+    if (len(launches) != record['starts'] or len(launches) != len(record['launches'])
+            or len(launches) != len(record['execution_launches'])):
         raise SystemExit('dump does not hold one kept launch per start')
     curve = onchip if onchip is not None else json.loads(Path(curve_path).read_text())
     service = None if link_hz is None else dict(placement='dma-ddr-serial-tandem', clock_hz=int(link_hz),
                                                 width_bits=int(width_bits), protocol_efficiency=efficiency)
     out.mkdir(parents=True, exist_ok=False)
     rows = []
-    for launch in launches:
+    for launch, execution in zip(launches, record['execution_launches']):
         meta = json.loads((launch / 'launch.json').read_text())
         raw, payload, at = (launch / 'input.pages').read_bytes(), bytearray([meta['fill']]) * meta['prefix_bytes'], 0
         for offset, length in meta['runs']:
@@ -149,7 +153,8 @@ def time(atlas_root, model_root, dump_dir, out, curve_path=None, link_hz=None, e
             raise SystemExit('rebuilt input differs from the replayed DRAM prefix')
         estimate = estimate_program(launch / 'program.bin', Path(meta['inventory']), memory_model=curve,
                                     trace_path=os.devnull, pages=((meta['base'], bytes(payload)),),
-                                    max_cycles=max_cycles, link_service=service)
+                                    max_cycles=launch_cycle_bound(execution['instructions'], curve, service),
+                                    max_instructions=execution['instructions'], link_service=service)
         if estimate.inventory_sha256 != meta['inventory_sha256']:
             raise SystemExit('variant inventory changed since the replay')
         rows.append(estimate)

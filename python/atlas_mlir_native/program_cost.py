@@ -35,7 +35,7 @@ class ProgramEstimate:
 
 
 def estimate_program(program, inventory, *, memory_model, trace_path, pages, max_cycles,
-                     link_service=None):
+                     link_service=None, max_instructions=None):
     """Time an emitted binary using RTL numerics and an explicit memory curve.
 
     ``pages`` contains physical address / byte payload pairs from the candidate's
@@ -48,6 +48,8 @@ def estimate_program(program, inventory, *, memory_model, trace_path, pages, max
     """
     if type(max_cycles) is not int or max_cycles <= 0:
         raise ValueError("max_cycles must be a positive integer")
+    if max_instructions is not None and (type(max_instructions) is not int or max_instructions <= 0):
+        raise ValueError("max_instructions must be a positive integer")
     if not isinstance(memory_model, dict):
         raise ValueError("an explicit memory model is required")
     fixed = memory_model.get("fixed_latency_cycles")
@@ -132,7 +134,7 @@ def estimate_program(program, inventory, *, memory_model, trace_path, pages, max
             page_digest.update(payload)
             core.arch_state.write_dram(address, torch.frombuffer(bytearray(payload), dtype=torch.uint8))
         dma_load = dma_store = dma_commands = 0
-        cycles = 0
+        cycles = issued = 0
         while not core.is_finished() and cycles < max_cycles:
             # DMA samples operands before same-edge LSU writeback. Keep the
             # pre-edge registers rather than reading a changed size after tick.
@@ -141,6 +143,10 @@ def estimate_program(program, inventory, *, memory_model, trace_path, pages, max
             cycles += 1
             # Inspect the command that S1 actually issued, including loop trips.
             uop = core.issued_uop
+            if uop is not None:
+                issued += 1
+                if max_instructions is not None and issued > max_instructions:
+                    raise TimeoutError("device estimate exceeded replayed instruction count")
             if uop is not None and uop.insn.mnemonic in {"dma.load", "dma.store"}:
                 size = int(issue_xrf[uop.insn.rs2])
                 if uop.insn.mnemonic == "dma.load":
@@ -170,3 +176,46 @@ def estimate_program(program, inventory, *, memory_model, trace_path, pages, max
         if core is not None:
             core.close()
         logger.close()
+
+
+def launch_cycle_bound(instructions, memory_model, link_service=None):
+    """Conservative serialized budget for the work in a completed replay.
+
+    Charge every replayed instruction for the longest engine operation AND a
+    maximum-size DMA, without overlap. Serializing every beat also bounds DMA
+    arbitration, VMEM reads, command handling, and pipeline drain. This is a
+    watchdog bound only, never a price. Actual elapsed cycles are still measured.
+    """
+    from npu_model.configs.hardware.default import DefaultHardwareConfig
+    from npu_model.hardware.mxu import MXU_OP_LATENCIES
+    from npu_model.hardware.vpu import VPU_OP_LATENCIES
+    from npu_model.hardware.lsu import LSU_OP_LATENCIES
+    from npu_model.hardware.xlu import TRANSPOSE_CYCLES
+
+    if type(instructions) is not int or instructions <= 0:
+        raise ValueError("completed replay instruction count is required")
+    config = DefaultHardwareConfig()
+    # DELAY's architectural immediate is 12 bits. Two pipeline stages surround
+    # execution; the other engine latencies come from the pinned model itself.
+    step = 2 + max((1 << 12), TRANSPOSE_CYCLES, config.arch_state_config.mrf_depth + 3,
+                   *MXU_OP_LATENCIES.values(), *VPU_OP_LATENCIES.values(), *LSU_OP_LATENCIES.values())
+    beats = math.ceil(config.dma_max_transfer_bytes / config.dma_beat_bytes)
+    frequency = Fraction(str(memory_model['frequencyGHz']))
+    if 'fixed_latency_cycles' in memory_model:
+        latency, spacing = memory_model['fixed_latency_cycles'], 1
+    else:
+        curves = list(memory_model['curves'].values())
+        latency = max(Fraction(str(lat)) * frequency for points in curves for _, lat in points)
+        # Curve pacing uses the peak of the current read/write mix. Charge the
+        # slowest mix, rather than the fastest point in the entire document.
+        peak = min(max(Fraction(str(bw)) for bw, _ in points) for points in curves)
+        spacing = config.dma_beat_bytes * frequency * 1000 / peak
+        if memory_model.get('latencyMode') == 'mess':
+            # Mess overflow grows by .02 at most once per issued beat window.
+            latency *= 1 + Fraction(1, 50) * instructions * beats
+    link = 0
+    if link_service is not None:
+        link = (Fraction(config.dma_beat_bytes * 8) * frequency * 1_000_000_000
+                / link_service['clock_hz'] / link_service['width_bits']
+                / Fraction(str(link_service['protocol_efficiency'])))
+    return instructions * (step + beats * (step + math.ceil(latency) + math.ceil(spacing) + math.ceil(link)))
