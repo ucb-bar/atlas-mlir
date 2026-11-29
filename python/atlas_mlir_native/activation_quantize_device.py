@@ -140,7 +140,8 @@ def prove_plan(plan, *, target_source=None, limits=None, _pipeline=None):
     from merlin.compiler.semantic.target_binding import NativeCompilationError
     from .binding import NATIVE_CHECKS, RTL_REVISION, _run, _native_pipeline, _scheduled_virtual_pipeline
     if target_source is None:
-        target_source = Path(__file__).resolve().parents[2]
+        from atlas_mlir.toolchain import data_root
+        target_source = data_root()
     tools=Path(os.environ.get('ATLAS_OOT_BIN_DIR', Path(target_source)/'build/bin'))
     virtual=virtual_program(plan)
     pipeline = _native_pipeline() if _pipeline is None else _pipeline

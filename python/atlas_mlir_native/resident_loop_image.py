@@ -116,7 +116,8 @@ class ResidentLoopImage:
             raise ValueError('resident loop requires one complete counted image')
         verify_native_publication(root, manifest, engine='merlin_native',
                                   request_digest=source.digest(), target_identity=TARGET_IDENTITY)
-        target = Path(target_source) if target_source is not None else Path(__file__).resolve().parents[2]
+        from atlas_mlir.toolchain import data_root
+        target = Path(target_source) if target_source is not None else data_root()
         inventory = target/'docs/selected-variant-inventory.json'
         if sha256(inventory.read_bytes()).hexdigest() != manifest['target_inventory_sha256']:
             raise ValueError('resident template target inventory differs')

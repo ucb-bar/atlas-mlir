@@ -23,15 +23,15 @@ import sys
 import time
 
 if __package__:
-    from .composed_sim import (VMEM_BASE, VMEM_BYTES, _application_runtime, _bind_sources, _build, _model_root,
-                               _payload_elf, _step_runtime, _tool)
+    from .composed_sim import (VMEM_BASE, VMEM_BYTES, _application_runtime, _atlas_root, _bind_sources, _build,
+                               _model_root, _payload_elf, _step_runtime, _tool)
     from .ddr import Transport
     from .kit_manifest import HOST_WINDOW, PAGE, safe_path
     from .run_kit import NumericalError
     from .tcl_rpc import TransportError
 else:
-    from composed_sim import (VMEM_BASE, VMEM_BYTES, _application_runtime, _bind_sources, _build, _model_root,
-                              _payload_elf, _step_runtime, _tool)
+    from composed_sim import (VMEM_BASE, VMEM_BYTES, _application_runtime, _atlas_root, _bind_sources, _build,
+                              _model_root, _payload_elf, _step_runtime, _tool)
     from ddr import Transport
     from kit_manifest import HOST_WINDOW, PAGE, safe_path
     from run_kit import NumericalError
@@ -101,7 +101,7 @@ class SimulatedBoard(Transport):
         request = dict(ddr=str(self.path), ddr_base=self.base, ddr_bytes=self.bytes, entry=entry, tohost=tohost,
                        window=dict(address=window, bytes=span), images=images, record_tag=tag,
                        manifest=str(safe_path(self.bundle / 'manifest.json')),
-                       spike=_tool('SPIKE', 'spike'), atlas_root=str(safe_path(os.environ['ATLAS_ROOT'])),
+                       spike=_tool('SPIKE', 'spike'), atlas_root=str(_atlas_root()),
                        model_root=str(_model_root()), runtime=str(runtime), cache=str(self.root / 'libraries'))
         (self.work / 'request.json').write_text(json.dumps(request))
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',

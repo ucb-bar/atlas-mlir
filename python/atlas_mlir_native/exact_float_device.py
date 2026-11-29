@@ -289,7 +289,8 @@ def machine_program(p):
     import os
     from pathlib import Path
     from .binding import _scheduled_virtual_pipeline, _run
-    tools=Path(os.environ.get("ATLAS_OOT_BIN_DIR",Path(__file__).resolve().parents[2]/"build/bin"))
+    from atlas_mlir.toolchain import data_root
+    tools=Path(os.environ.get("ATLAS_OOT_BIN_DIR",data_root()/"build/bin"))
     return _run([str(tools/"atlas-opt"),*_scheduled_virtual_pipeline(),"-"],input_text=virtual_program(p))
 
 

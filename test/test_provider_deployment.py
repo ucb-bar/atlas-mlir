@@ -987,3 +987,74 @@ def test_a_board_deploy_that_residency_cannot_apply_to_is_placed_exactly_as_with
                       "arena_too_large": (f"the resident arena of {ddr.capacity_bytes} bytes leaves no staging window"
                                           if not host else f"the resident arena of {ddr.capacity_bytes} bytes does "
                                           f"not fit the declared capacity of {size} bytes")}[kind]
+
+
+_INSTALLED = """
+import json, sys
+from pathlib import Path
+from atlas_mlir import toolchain
+from atlas_mlir_native import application_c_context, compiler_interface
+from atlas_mlir.chiprunner import composed_sim
+site = Path(sys.argv[1])
+assert Path(application_c_context.__file__).parent == site / "atlas_mlir_native", application_c_context.__file__
+host, contract = json.loads(sys.stdin.read())
+binding = application_c_context.application_binding("sample", host, contract)
+assert "} atlas_host;" in binding.declarations
+assert ("atlas-runtime", toolchain.data_root() / "runtime", (".c", ".h")) in compiler_interface._source_roots()
+assert composed_sim._atlas_root() == toolchain.data_root()
+# A kit's bench/ runs its copy of composed_sim.py by path, outside the package.
+import importlib.util
+spec = importlib.util.spec_from_file_location("composed_sim", Path(composed_sim.__file__))
+bench = importlib.util.module_from_spec(spec)
+sys.path.insert(0, str(Path(composed_sim.__file__).parent))
+spec.loader.exec_module(bench)
+assert bench._atlas_root() == toolchain.data_root()
+print(toolchain.data_root())
+"""
+
+
+def test_installed_wheel_reads_its_packaged_runtime(tmp_path):
+    """An installed wheel has no source checkout above its packages; its runtime is atlas_mlir/share/runtime."""
+    import os
+    import shutil
+    import sys
+    import tomllib
+    from pathlib import Path
+
+    import merlin
+
+    source = Path(__file__).resolve().parents[1]
+    site = tmp_path / "venv/lib/python3.12/site-packages"
+    skip = shutil.ignore_patterns("__pycache__")
+    for package in ("atlas_mlir", "atlas_mlir_native"):
+        shutil.copytree(source / "python" / package, site / package, ignore=skip)
+    share = site / "atlas_mlir/share"
+    shutil.copytree(source / "runtime", share / "runtime", ignore=skip)
+    for name in ("tools/compile_atlas_linalg_tile.py", "docs/selected-variant-inventory.json"):
+        (share / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source / name, share / name)
+    # What marks the packages as installed: the wheel's build record, and its metadata's requirements.
+    (site / "atlas_mlir/build-record.json").write_text('{"files": {}}')
+    project = tomllib.loads((source / "pyproject.toml").read_text())["project"]
+    (site / "atlas_mlir-0.0.dist-info").mkdir()
+    (site / "atlas_mlir-0.0.dist-info/METADATA").write_text("".join(
+        ["Metadata-Version: 2.1\nName: atlas-mlir\nVersion: 0.0\n"] +
+        [f"Requires-Dist: {row}\n" for row in project["dependencies"]] +
+        [f'Requires-Dist: {row} ; extra == "capture"\n' for row in project["optional-dependencies"]["capture"]]))
+    contract = interface()
+    contract["deployment"] = dict(provider=dict(allocation_alignment=64, host_context_reservation_bytes=4096),
+        allocations=[dict(name=key, address=BASE + offset, bytes=size)
+        for key, offset, size in (("device_scratch", 0, 64), ("conversion_scratch", 64, 64), ("workspace", 128, 512))])
+    env = {key: value for key, value in os.environ.items() if key not in ("ATLAS_ROOT", "ATLAS_OOT_BIN_DIR")}
+    # The caller's import path, without this source tree, so only the installed copies can be imported.
+    kept = [entry for entry in sys.path if entry and not Path(entry).resolve().is_relative_to(source)]
+    env["PYTHONPATH"] = os.pathsep.join((str(site), str(Path(merlin.__file__).parents[1]), *kept))
+    result = subprocess.run([sys.executable, "-c", _INSTALLED, str(site)], input=json.dumps([[regions()[1]], contract]),
+                            capture_output=True, text=True, env=env, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert Path(result.stdout.strip()) == share.resolve()
+    # Every other support-file lookup goes through atlas_mlir.toolchain rather than the source tree's layout.
+    import re
+    layout = re.compile(r"__file__\)\.resolve\(\)\.parents\[|environ\[.ATLAS_ROOT.\]")
+    assert [path.relative_to(site).as_posix() for path in sorted(site.rglob("*.py"))
+            if not path.is_relative_to(share) and layout.search(path.read_text())] == []

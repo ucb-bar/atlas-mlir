@@ -171,7 +171,8 @@ def _size_counted(plan, *, target_source=None, limits=None, operand_reuse=None):
     from .quantized_loop import _execution_geometry, execution_layout, virtual_source
     from .region_composition import compile_virtual_with_receipt
 
-    target_source = Path(target_source or os.environ.get('ATLAS_ROOT', Path(__file__).resolve().parents[2]))
+    from atlas_mlir.toolchain import data_root
+    target_source = Path(target_source or data_root())
     limits = SearchLimits() if limits is None else limits
     from .quantized_operand_reuse import reuse_policy
     operand_reuse = reuse_policy() if operand_reuse is None else operand_reuse
@@ -422,7 +423,8 @@ def publish_route(plan, compiled, sizing, *, target_source=None):
     from .already_quantized import _native_bodies
 
     record = sizing.record()
-    target_source = Path(target_source or os.environ.get('ATLAS_ROOT',Path(__file__).resolve().parents[2]))
+    from atlas_mlir.toolchain import data_root
+    target_source = Path(target_source or data_root())
     tools = Path(os.environ.get('ATLAS_OOT_BIN_DIR',target_source/'build/bin'))
     tool_hashes = {name:_digest(tools/name) for name in ('atlas-opt','atlas-emit')}
     identity = record.get('identity')

@@ -145,9 +145,10 @@ def describe_numerical_families():
 
 def _source_roots():
     """Explicit shallow roots: no repository-wide or hardware traversal."""
-    atlas = Path(__file__).resolve().parents[2]
+    from atlas_mlir.toolchain import data_root
+
     roots = [("atlas-python", Path(__file__).parent, (".py", ".json"))]
-    runtime = atlas / "runtime"
+    runtime = data_root() / "runtime"
     if runtime.is_dir():
         roots.append(("atlas-runtime", runtime, (".c", ".h")))
     return tuple(roots)

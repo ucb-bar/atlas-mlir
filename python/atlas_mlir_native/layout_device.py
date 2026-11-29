@@ -651,7 +651,8 @@ def virtual_transfers(segments, *, input_addresses, output_address, output_bytes
 def prove_plan(plan, *, target_source=None, limits=None):
     """Lower and prove one complete image without publishing any artifacts."""
     if target_source is None:
-        target_source = Path(__file__).resolve().parents[2]
+        from atlas_mlir.toolchain import data_root
+        target_source = data_root()
     from .options import current_codegen_options
     virtual = virtual_program(plan, size_limit=current_codegen_options().program_size_limit_bytes)
     pipeline = _native_pipeline()

@@ -56,13 +56,15 @@ def prepare_c_package(
         return hashlib.sha256(data).hexdigest()
 
     if json.loads(member("manifest.json")).get("schema") == "atlas.native_chunked_mnk_compilation.v1":
+        from atlas_mlir.toolchain import data_root
+
         from .chunked_c import prepare_c_package as prepare_chunked
 
         return prepare_chunked(
             request_path,
             compiled,
             name,
-            target_source=target_source or Path(__file__).resolve().parents[2],
+            target_source=target_source or data_root(),
             runtime_linkage=runtime_linkage,
             compile_inputs=compile_inputs,
             semantic_source=semantic_source,
@@ -204,7 +206,9 @@ def prepare_c_package(
         or binary != b"".join(row["word_u32"].to_bytes(4, "little") for row in program["instructions"])
     ):
         raise ValueError("loop binary differs from the selected instruction words")
-    runtime = (target_source or Path(__file__).resolve().parents[2]) / "runtime"
+    from atlas_mlir.toolchain import data_root
+
+    runtime = (target_source or data_root()) / "runtime"
     # Runtime ownership stays with the explicitly selected target checkout.
     if not (runtime / "atlas_host.h").is_file():
         raise ValueError("selected Atlas runtime sources are unavailable")

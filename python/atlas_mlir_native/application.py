@@ -425,7 +425,9 @@ class AtlasApplicationAdapter(LoopBodyBinding, ResidentParameters, PlatformDeplo
             choice[side] = [names.get(name, name) for name in choice[side]]
         policy = {key: value for key, value in vars(self).items()
                   if key not in {"original_source_sha256", "_resident_loop_packages", "_loop_body_packages"}}
-        tools = Path(os.environ.get("ATLAS_OOT_BIN_DIR", Path(__file__).resolve().parents[2] / "build/bin"))
+        from atlas_mlir.toolchain import data_root
+
+        tools = Path(os.environ.get("ATLAS_OOT_BIN_DIR", data_root() / "build/bin"))
         tool_identities = {}
         for tool in (tools / "atlas-opt", tools / "atlas-emit"):
             if tool.is_file():

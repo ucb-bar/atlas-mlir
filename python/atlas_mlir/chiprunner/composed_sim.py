@@ -35,6 +35,15 @@ VMEM_BYTES = 1536 * 1024
 HOST_BASE, HOST_BYTES = HOST_WINDOW[0], HOST_WINDOW[1] - HOST_WINDOW[0]
 
 
+def _atlas_root():
+    """The Atlas support files (tools/, runtime/, docs/): ATLAS_ROOT if set, else the wheel's share/ or the source tree."""
+    if __package__:
+        from ..toolchain import data_root
+    else:  # run by path, as a kit's bench/ copy is
+        from atlas_mlir.toolchain import data_root
+    return safe_path(data_root())
+
+
 def _hash(path):
     return hashlib.sha256(safe_path(path).read_bytes()).hexdigest()
 
@@ -86,7 +95,7 @@ def _application_runtime():
 def runtime_identity():
     """Identity bound into the resumable runner journal before any execution."""
     root = _model_root()
-    atlas = safe_path(os.environ['ATLAS_ROOT'])
+    atlas = _atlas_root()
     python = _tool('COMPOSED_MODEL_PYTHON', 'python3.14')
     spike = _tool('SPIKE', 'spike')
     decoder = atlas / 'tools' / 'check_program_decode.py'
@@ -191,7 +200,7 @@ class SimTransport:
 
     def _device(self, region, work, timeout):
         root = _model_root()
-        atlas = safe_path(os.environ['ATLAS_ROOT'])
+        atlas = _atlas_root()
         request = dict(program=str(self._member(region['program'])),
             format=region.get('format', 'physical'),
             inventory=str(self._member(region['inventory'])) if region.get('inventory') else str(atlas/'docs'/'selected-variant-inventory.json'),
@@ -218,7 +227,7 @@ class SimTransport:
         request = dict(kind=region['kind'], window=region['window'], launches=region['launches'], outputs=region['outputs'],
             deployment=str(self._member(region['deployment'])),
             images=[{key: str(self._member(row[key])) for key in ('program', 'plan')} for row in region['images']],
-            atlas_root=str(safe_path(os.environ['ATLAS_ROOT'])), model_root=str(_model_root()), runtime=str(runtime),
+            atlas_root=str(_atlas_root()), model_root=str(_model_root()), runtime=str(runtime),
             cache=str(self.work / 'libraries'), timeout=timeout,
             pages=[dict(address=page * PAGE, data=bytes(data).hex()) for page, data in sorted(self.pages.items())])
         if region['kind'] == 'elf':

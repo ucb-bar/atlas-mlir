@@ -370,7 +370,8 @@ def objects(context):
     sources = [generated / interface['source'], generated / 'harness.c', generated / 'window.S']
     if all(call['placement'] == 'host' for call in deployment['calls']):
         # No device region embeds the Atlas host runtime that the harness binds; link it once.
-        runtime = Path(__file__).resolve().parents[2] / 'runtime'
+        from .toolchain import data_root
+        runtime = data_root() / 'runtime'
         for name in ('atlas_host.c', 'atlas_host.h', 'atlas_host_layout.h'):
             (generated / name).write_bytes(safe_path(runtime / name).read_bytes())
         sources.append(generated / 'atlas_host.c')

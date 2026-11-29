@@ -123,11 +123,11 @@ int {name}_recover({name}_context *ctx) {{
     if deployment is not None and all(row["placement"] == "host" for row in regions):
         # No device region contributes the host ABI that the fixed consumer binding names.
         # The headers come in dependency order, so their project includes are already satisfied.
-        from pathlib import Path
+        from atlas_mlir.toolchain import data_root
 
         from .c_runtime import runtime_headers
 
-        headers = runtime_headers(Path(__file__).resolve().parents[2] / "runtime").values()
+        headers = runtime_headers(data_root() / "runtime").values()
         public = "".join(line for text in headers for line in text.splitlines(keepends=True)
                          if not line.lstrip().startswith('#include "')) + public
     return ApplicationCBinding(
