@@ -126,11 +126,37 @@ def dump(root, out, checker_path, checker_args):
     return checker.main()
 
 
+def _time_launch(task):
+    from atlas_mlir_native.program_cost import estimate_program, launch_cycle_bound
+    launch, execution, curve, service = task
+    meta = json.loads((launch / 'launch.json').read_text())
+    raw, payload, at = (launch / 'input.pages').read_bytes(), bytearray([meta['fill']]) * meta['prefix_bytes'], 0
+    for offset, length in meta['runs']:
+        payload[offset:offset + length] = raw[at:at + length]
+        at += length
+    if at != len(raw) or sha256(payload).hexdigest() != meta['input_sha256']:
+        raise SystemExit('rebuilt input differs from the replayed DRAM prefix')
+    estimate = estimate_program(launch / 'program.bin', Path(meta['inventory']), memory_model=curve,
+                                trace_path=os.devnull, pages=((meta['base'], bytes(payload)),),
+                                max_cycles=launch_cycle_bound(execution['instructions'], curve, service),
+                                max_instructions=execution['instructions'], link_service=service)
+    if estimate.inventory_sha256 != meta['inventory_sha256']:
+        raise SystemExit('variant inventory changed since the replay')
+    return estimate
+
+
+def _time_launch_batch(tasks, model_root):
+    from atlas_mlir.exactness.model_runtime import authenticate_model
+    rows = [(index, _time_launch(task)) for index, task in tasks]
+    # Authentication must cover the sources imported in each timing worker.
+    authenticate_model(Path(model_root).resolve())
+    return rows
+
+
 def time(atlas_root, model_root, dump_dir, out, curve_path=None, link_hz=None, efficiency=None, width_bits=None, *,
          onchip=None):
     sys.path[:0] = [str(Path(atlas_root) / 'python'), str(model_root)]
     from atlas_mlir.exactness.model_runtime import authenticate_model
-    from atlas_mlir_native.program_cost import estimate_program, launch_cycle_bound
 
     dump_dir, out = Path(dump_dir), Path(out)
     record = json.loads((dump_dir / 'application-launches.json').read_text())
@@ -142,27 +168,28 @@ def time(atlas_root, model_root, dump_dir, out, curve_path=None, link_hz=None, e
     service = None if link_hz is None else dict(placement='dma-ddr-serial-tandem', clock_hz=int(link_hz),
                                                 width_bits=int(width_bits), protocol_efficiency=efficiency)
     out.mkdir(parents=True, exist_ok=False)
-    rows = []
-    for launch, execution in zip(launches, record['execution_launches']):
-        meta = json.loads((launch / 'launch.json').read_text())
-        raw, payload, at = (launch / 'input.pages').read_bytes(), bytearray([meta['fill']]) * meta['prefix_bytes'], 0
-        for offset, length in meta['runs']:
-            payload[offset:offset + length] = raw[at:at + length]
-            at += length
-        if at != len(raw) or sha256(payload).hexdigest() != meta['input_sha256']:
-            raise SystemExit('rebuilt input differs from the replayed DRAM prefix')
-        estimate = estimate_program(launch / 'program.bin', Path(meta['inventory']), memory_model=curve,
-                                    trace_path=os.devnull, pages=((meta['base'], bytes(payload)),),
-                                    max_cycles=launch_cycle_bound(execution['instructions'], curve, service),
-                                    max_instructions=execution['instructions'], link_service=service)
-        if estimate.inventory_sha256 != meta['inventory_sha256']:
-            raise SystemExit('variant inventory changed since the replay')
-        rows.append(estimate)
+    tasks = [(launch, execution, curve, service) for launch, execution in
+             zip(launches, record['execution_launches'])]
+    if len(tasks) >= 8:
+        # Launches have independent reset state. Bound fan-out because the link
+        # scenarios are already separate concurrent processes. Reassemble in
+        # publication order, including repeated launches and their accounting.
+        from concurrent.futures import ProcessPoolExecutor
+        from multiprocessing import get_context
+        with ProcessPoolExecutor(max_workers=2, mp_context=get_context('spawn')) as pool:
+            indexed = list(enumerate(tasks))
+            middle = (len(tasks) + 1) // 2
+            batches = [indexed[:middle], indexed[middle:]]
+            futures = [pool.submit(_time_launch_batch, batch, model_root) for batch in batches]
+            rows = [row for _, row in sorted(pair for future in futures for pair in future.result())]
+    else:
+        rows = list(map(_time_launch, tasks))
     clocks = {row.device_clock_hz for row in rows}
     if len(clocks) != 1:
         raise SystemExit('launches have inconsistent device clocks')
-    # Every npu_model source this process imported must equal the pinned revision's blob.
-    authenticate_model(Path(model_root).resolve())
+    # Serial launches authenticate here; parallel batches authenticate in each worker.
+    if len(tasks) < 8:
+        authenticate_model(Path(model_root).resolve())
     timed = dict(schema='atlas.application_device_cost.v1',
                  scope='device execution only; host and publication timing required separately',
                  launches=[row.to_record() for row in rows], device_cycles=sum(row.device_cycles for row in rows),
