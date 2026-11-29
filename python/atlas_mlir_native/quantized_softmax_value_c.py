@@ -232,6 +232,15 @@ static size_t {name}_mask_index(size_t index) {{
     uint32_t bits;__builtin_memcpy(&bits,(const uint8_t *)inputs[2]+4u*i,4u);
     if (bits!=0u && bits!=0xff800000u && bits!=0xff7fffffu) return {upper}_INPUT_DOMAIN;
   }}
+  /* Temporary refusal until generic finite-additive-mask recognition selects source-correct empty rows. */
+  for (size_t row=0;row<{batch*rows}u;++row) {{
+    unsigned kept=0;
+    for (size_t key=0;key<{keys}u;++key) {{
+      uint32_t bits;__builtin_memcpy(&bits,(const uint8_t *)inputs[2]+4u*{name}_mask_index(row*{keys}u+key),4u);
+      kept|=bits==0u;
+    }}
+    if (!kept) return {upper}_INPUT_DOMAIN;
+  }}
   uint8_t *scores=ctx->workspace,*values=ctx->workspace+{score_bytes}u,*result=ctx->workspace+{result_at}u,*tile=region->workspace;
   if ({name}_encode_scores(inputs[0],scores) || {name}_encode_values(inputs[1],values)) return {upper}_INPUT_DOMAIN;
   atlas_host_result status=atlas_host_ensure_loaded(region->host,{name}_words,{len(binary)//4}u);
