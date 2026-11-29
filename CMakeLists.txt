@@ -25,6 +25,7 @@ separate_arguments(ATLAS_LLVM_DEFINITIONS NATIVE_COMMAND "${LLVM_DEFINITIONS}")
 add_definitions(${ATLAS_LLVM_DEFINITIONS})
 file(READ "${PROJECT_SOURCE_DIR}/runtime/selected-host-map.json" ATLAS_HOST_MAP)
 string(JSON ATLAS_IMEM_BYTES GET "${ATLAS_HOST_MAP}" imem_capacity_bytes)
+string(JSON ATLAS_DMA_COMMAND_SLOTS GET "${ATLAS_HOST_MAP}" dma_command_slots)
 configure_file(include/Atlas/AtlasTargetConfig.h.in
   include/Atlas/AtlasTargetConfig.h @ONLY)
 add_subdirectory(include)

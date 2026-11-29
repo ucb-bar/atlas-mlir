@@ -1,6 +1,7 @@
 #ifndef ATLAS_TARGET_H
 #define ATLAS_TARGET_H
 
+#include "Atlas/AtlasTargetConfig.h"
 #include <cstdint>
 
 namespace mlir::atlas {
@@ -37,6 +38,15 @@ inline bool atlasDMAMemorySpan(uint64_t address, uint64_t bytes) {
 
 // DMA channels (DmaParams.scala); a transfer holds one while in flight.
 constexpr unsigned kAtlasDMAChannels = 8;
+
+// Launch n writes ring slot n mod kAtlasDMACommandSlots without checking that
+// the slot is free (DMA.scala). Formal verification also found that a store
+// still live in a slot when the dispatch pointer wraps back to it is read from
+// VMEM twice; from the RTL, the next store can then send stale data or hang.
+// The rule that passed is that launch n may issue only after launch
+// n - kAtlasDMALaunchWindow is known complete through a covering DMA.WAIT, so
+// at most this many launches are ever in flight (docs/dma-ring-check.md).
+constexpr unsigned kAtlasDMALaunchWindow = kAtlasDMACommandSlots - 1;
 
 // Tensor registers m0..m63 of 1 KiB. One VLOAD or VSTORE moves one register,
 // 1 KiB-aligned (LSU.scala). An FP8 tile fills one register and a BF16 tile an

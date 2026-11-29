@@ -364,8 +364,9 @@ struct Cost {
   bool drains = false;
 };
 
-// Explicit transfers in flight at once: one per DMA channel and staging window.
-constexpr unsigned kMaxQueuedDMA = kAtlasDMAChannels;
+// Explicit transfers in flight at once: launch n waits for launch
+// n - kAtlasDMALaunchWindow (AtlasTarget.h), which is fewer than the channels.
+constexpr unsigned kMaxQueuedDMA = kAtlasDMALaunchWindow;
 
 // A machine operation's timing by npu_model's rules: cycles until its work
 // is done, and until the same operation on other registers and slots can
@@ -738,7 +739,7 @@ public:
     for (unsigned pred : g.preds[node])
       cycle = std::max(cycle, finished[pred]);
     if (cost.queuedDMA) {
-      // With every channel busy, a launch issues once the earliest ends.
+      // With the launch window full, a launch issues once the earliest ends.
       SmallVector<int, kMaxQueuedDMA> busy;
       for (int end : transfers)
         if (end > cycle)
