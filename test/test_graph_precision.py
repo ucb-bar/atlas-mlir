@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import subprocess
@@ -28,6 +29,7 @@ class GraphPrecisionTest(unittest.TestCase):
 
         cls.lower = staticmethod(lower_diagnostic_graph)
         cls.source = (ROOT / "test/examples/captured_attention_mlp32_two_outputs_linalg.mlir").read_text()
+        cls.source = cls.supported_source(cls.source)
         cls.policy = json.loads((ROOT / "test/examples/attention_mlp_graph_precision.json").read_text())
 
     @classmethod
@@ -35,16 +37,43 @@ class GraphPrecisionTest(unittest.TestCase):
         sys.path.remove(str(ROOT / "python"))
         sys.path.remove(str(Path(MERLIN) / "src"))
 
+    @staticmethod
+    def supported_source(source):
+        # Keep the contractions and pointwise multiply/add. Source softmax and
+        # ReLU no longer have a qualified diagnostic precision route.
+        start = source.index("    %38 = arith.constant")
+        end = source.index("    %69 = tensor.empty()", start)
+        source = source[:start] + source[end:]
+        start = source.index("    %79 = tensor.empty()")
+        end = source.index("    %85 = tensor.empty()", start)
+        # A power-of-two multiplier keeps the public uniform panels inside
+        # the exact interlayer pack domain after removing normalization.
+        return ((source[:start] + source[end:]).replace("%64", "%33")
+                .replace("%78", "%80").replace("0.176776692", "0.125"))
+
+    def test_unqualified_source_softmax_and_relu_are_rejected(self):
+        from merlin.compiler.semantic.linalg.linalg_bridge import LinalgBridgeError
+
+        source = (ROOT / "test/examples/captured_attention_mlp32_two_outputs_linalg.mlir").read_text()
+        with self.assertRaisesRegex(LinalgBridgeError, "unsupported operation source_f32_softmax_unqualified"):
+            self.lower(source, entry="forward", policy=self.policy)
+        # Expose the independent ReLU refusal without the earlier softmax.
+        start = source.index("    %38 = arith.constant")
+        end = source.index("    %69 = tensor.empty()", start)
+        source = (source[:start] + source[end:]).replace("%64", "%33")
+        with self.assertRaisesRegex(LinalgBridgeError, "ReLU has no exact BF16 precision route"):
+            self.lower(source, entry="forward", policy=self.policy)
+
     def assert_shared_source_constants(self, parsed):
-        # The fixture initializes ten tensors, but equal typed splats share
+        # The supported graph initializes eight tensors; equal typed splats share
         # their semantic value. Computations and every source binding remain.
         self.assertEqual(sum(op in {"linalg.fill", "tensor.splat"}
-                             for op in parsed.source_operations), 10)
+                             for op in parsed.source_operations), 8)
         self.assertEqual(sum(node.effect == "input" for node in parsed.request.nodes), 6)
         self.assertEqual(sum(node.op == "source_f32_matmul_unqualified"
                              for node in parsed.request.nodes), 7)
         constants = [parsed.request.node(item.node_id) for item in parsed.request.constants]
-        self.assertEqual(len(constants), 4)
+        self.assertEqual(len(constants), 2)
         identities = {(node.type, item.encoding, item.data_hex)
                       for node, item in zip(constants, parsed.request.constants, strict=True)}
         self.assertEqual(len(identities), len(constants))
@@ -59,12 +88,12 @@ class GraphPrecisionTest(unittest.TestCase):
             lowering_policy="diagnostic",
         )
         self.assert_shared_source_constants(parsed)
-        self.assertEqual(len(result.request.nodes), 29)
+        self.assertEqual(len(result.request.nodes), 22)
         self.assertEqual({name for name, _ in result.source_to_target},
                          {node.id for node in parsed.request.nodes})
         self.assertEqual(result.request.outputs, parsed.request.outputs)
         self.assertTrue(_mxu_bf16_dag_request(result.request))
-        self.assertEqual(result.request.constants[0].data_hex, "353e" * 1024)
+        self.assertEqual(result.request.constants[0].data_hex, "003e" * 1024)
         self.assertEqual(len(result.boundary_conversions), 8)
         self.assertIn("original_model_quality_unmeasured", result.record()["qualification"])
 
@@ -72,14 +101,14 @@ class GraphPrecisionTest(unittest.TestCase):
         from atlas_mlir_native.binding import BF16_ADD_ATTRS, _mxu_bf16_dag_request
         from merlin.compiler.semantic.linalg.linalg_bridge import translate_linalg_text
 
-        source = (ROOT / "test/examples/attention_mlp_residual_add_linalg.mlir").read_text()
+        source = self.supported_source((ROOT / "test/examples/attention_mlp_residual_add_linalg.mlir").read_text())
         result = self.lower(source, entry="forward", policy=self.policy)
         parsed = translate_linalg_text(
             source, entry="forward", target_identity=result.request.target_identity,
             lowering_policy="diagnostic",
         )
         self.assert_shared_source_constants(parsed)
-        self.assertEqual(len(result.request.nodes), 30)
+        self.assertEqual(len(result.request.nodes), 23)
         self.assertEqual(result.request.outputs, parsed.request.outputs)
         self.assertEqual(len(result.request.outputs), 3)
         self.assertEqual(result.request.nodes[-1].op, "add_bf16")
@@ -184,10 +213,12 @@ class GraphPrecisionTest(unittest.TestCase):
                 crate=packaged_egg_bridge_path(), cargo_target_dir=root / "cargo",
                 source_revision="parsed-graph-precision-test",
             )
+            supported_source = root / "supported.mlir"
+            supported_source.write_text(self.source)
             common = [
                 "--engine", "merlin_native", "--support", "atlas",
                 "--snapshot", str(snapshot.root),
-                "--linalg", str(ROOT / "test/examples/captured_attention_mlp32_two_outputs_linalg.mlir"),
+                "--linalg", str(supported_source),
                 "--linalg-entry", "forward",
                 "--diagnostic-graph-policy", str(ROOT / "test/examples/attention_mlp_graph_precision.json"),
                 "--mode", "diagnostic",
@@ -195,7 +226,7 @@ class GraphPrecisionTest(unittest.TestCase):
             compiled = root / "compiled"
             compile_run = subprocess.run(
                 [str(cli), "native-compile", *common,
-                 "--abi", str(ROOT / "test/examples/attention_mlp_graph_abi.json"),
+                 "--abi", "auto",
                  "--search-limits", str(ROOT / "test/examples/attention_mlp_graph_search_limits.json"),
                  "--target-source", str(ROOT), "--out", str(compiled)],
                 env=environment, capture_output=True, text=True, timeout=120, check=False,
@@ -231,7 +262,7 @@ class GraphPrecisionTest(unittest.TestCase):
             scaled_compiled = root / "compiled-scale126"
             scaled_run = subprocess.run(
                 [str(cli), "native-compile", *scaled_common,
-                 "--abi", str(ROOT / "test/examples/attention_mlp_graph_abi.json"),
+                 "--abi", "auto",
                  "--search-limits", str(ROOT / "test/examples/attention_mlp_graph_search_limits.json"),
                  "--target-source", str(ROOT), "--out", str(scaled_compiled)],
                 env=environment, capture_output=True, text=True, timeout=120, check=False,
@@ -254,12 +285,20 @@ class GraphPrecisionTest(unittest.TestCase):
                 json.loads((root / "scaled-verify.json").read_text())["status"],
                 "verified_artifacts",
             )
+            def supported_suite(name, source):
+                suite = json.loads((ROOT / "test/examples" / name).read_text())
+                suite["source_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+                path = root / name
+                path.write_text(json.dumps(suite))
+                return path
+
+            scaled_suite = supported_suite("attention_mlp_graph_scale126_rtl_suite.json", supported_source)
             fixture_env = environment.copy()
             fixture_env["PYTHONPATH"] += os.pathsep + str(ROOT / "test")
             fixture = subprocess.run(
                 [sys.executable, str(ROOT / "test/rtl/make_graph_target_fixture.py"),
-                 "--compiled", str(scaled_compiled),
-                 "--suite", str(ROOT / "test/examples/attention_mlp_graph_scale126_rtl_suite.json"),
+                 "--compiled", str(scaled_compiled), "--source", str(supported_source),
+                 "--suite", str(scaled_suite),
                  "--policy", str(scaled_policy_path),
                  "--case", "exact_scale126_half", "--out", str(root / "scale126-half")],
                 env=fixture_env, capture_output=True, text=True, timeout=30, check=False,
@@ -268,8 +307,8 @@ class GraphPrecisionTest(unittest.TestCase):
             self.assertEqual(json.loads(fixture.stdout)["expected_bf16_cells"], 2048)
             wrong_policy = subprocess.run(
                 [sys.executable, str(ROOT / "test/rtl/make_graph_target_fixture.py"),
-                 "--compiled", str(scaled_compiled),
-                 "--suite", str(ROOT / "test/examples/attention_mlp_graph_scale126_rtl_suite.json"),
+                 "--compiled", str(scaled_compiled), "--source", str(supported_source),
+                 "--suite", str(scaled_suite),
                  "--policy", str(ROOT / "test/examples/attention_mlp_graph_rounded_pack.json"),
                  "--case", "exact_scale126_half", "--out", str(root / "wrong-policy")],
                 env=fixture_env, capture_output=True, text=True, timeout=30, check=False,
@@ -277,13 +316,14 @@ class GraphPrecisionTest(unittest.TestCase):
             self.assertNotEqual(wrong_policy.returncode, 0)
             self.assertIn("frozen policy differs", wrong_policy.stderr)
 
-            residual_source = ROOT / "test/examples/attention_mlp_residual_add_linalg.mlir"
+            residual_source = root / "residual.mlir"
+            residual_source.write_text(self.supported_source(
+                (ROOT / "test/examples/attention_mlp_residual_add_linalg.mlir").read_text()))
             residual_common = common.copy()
             residual_common[residual_common.index("--linalg") + 1] = str(residual_source)
             residual = root / "compiled-residual"
             residual_run = subprocess.run(
-                [str(cli), "native-compile", *residual_common,
-                 "--abi", str(ROOT / "test/examples/attention_mlp_residual_add_abi.json"),
+                [str(cli), "native-compile", *residual_common, "--abi", "auto",
                  "--search-limits", str(ROOT / "test/examples/attention_mlp_graph_search_limits.json"),
                  "--target-source", str(ROOT), "--out", str(residual)],
                 env=environment, capture_output=True, text=True, timeout=120, check=False,
@@ -296,6 +336,7 @@ class GraphPrecisionTest(unittest.TestCase):
                 env=environment, capture_output=True, text=True, timeout=30, check=False,
             )
             self.assertEqual(residual_verify.returncode, 0, residual_verify.stderr + residual_verify.stdout)
+            residual_suite = supported_suite("attention_mlp_residual_add_rtl_suite.json", residual_source)
             self.assertEqual(
                 json.loads((root / "residual-verify.json").read_text())["status"],
                 "verified_artifacts",
@@ -303,7 +344,7 @@ class GraphPrecisionTest(unittest.TestCase):
             residual_fixture = subprocess.run(
                 [sys.executable, str(ROOT / "test/rtl/make_graph_target_fixture.py"),
                  "--compiled", str(residual), "--source", str(residual_source),
-                 "--suite", str(ROOT / "test/examples/attention_mlp_residual_add_rtl_suite.json"),
+                 "--suite", str(residual_suite),
                  "--policy", str(ROOT / "test/examples/attention_mlp_graph_precision.json"),
                  "--case", "residual_add_half", "--out", str(root / "residual-half")],
                 env=fixture_env, capture_output=True, text=True, timeout=30, check=False,
