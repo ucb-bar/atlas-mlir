@@ -9,6 +9,17 @@ python check_model.py --bundle OUT/bundle --out OUT/exact --receipt OUT/check.js
 
 The gate supplies every argument: the interpreter is `ATLAS_MODEL_CHECKER_PYTHON`, `--atlas-root` is `toolchain.data_root()`, and `--qualification` is `ATLAS_CHECKER_QUALIFICATION`, the directory holding `qualification.json` (native dot) and `memory-qualification.json` (sparse memory). It hashes all of them, and this directory's files, before and after the run.
 
+## Qualification
+
+`qualify.py` records `qualification.json`. Run it by path in `ATLAS_MODEL_CHECKER_PYTHON` with the C compiler the checker uses (`cc` on `PATH` unless `--compiler` names it), into a directory that does not exist yet:
+
+```
+python qualify.py --model-root NPU_MODEL --model-pin b97b2f5a97e432141c4ef8504bec396651d77a8f \
+  --out QUALIFICATION_DIR --cache CACHE_DIR [--compiler CC]
+```
+
+It refuses a model checkout whose HEAD is not the pin or whose `numerics.py` and `rtl_math.py` differ from the pin's blobs. It builds `qualified_native_dot.c` from this directory and compares it bit for bit with npu_model's original Python `product` and `inner_product_matmul`: all 65,536 product table entries, all 65,536 BF16 seed codes for 4 vectors, 24 directed cases, 12 random 32 by 32 matrices, 4 other shapes, and 8 chained steps. It then checks that the qualified proxy matches, delegates other arithmetic, and refuses a missing record, a stale record, and K 16 (the proxy accepts only K 32). Only then does it write `qualification.json`; the first difference stops it, and every case after the product table leaves the differing operands in `failure.npz`. The output folder also keeps the `bootstrap-qualification.json` and `deliberately-stale.json` records the proxy checks use. `memory-qualification.json` comes from Merlin's sparse memory qualification, not from this command.
+
 ## Independence
 
 The gate runs this file by path, never as `atlas_mlir.exactness`, so `atlas_mlir/__init__.py` and the compiler are not imported. The directory has no `__init__.py`; its modules import one another by name, and `sources.py` first loads each of them, and Atlas's decoder, from the files the gate hashed: `tools` becomes a package of `--atlas-root`'s `tools/` alone, so neither the import path's order nor a same-named module or package elsewhere can supply other code, and a name already loaded from another file is refused. The staged step workers (`chiprunner/composed_sim.py` and `ddr_sim.py`) bind the same way. Outside this directory the modules load only these declared interfaces:

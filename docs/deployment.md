@@ -13,7 +13,7 @@ reaches no output, one retry flips the sign of input zero's first nonzero elemen
 The EXACT checker ships in [`python/atlas_mlir/exactness`](../python/atlas_mlir/exactness/README.md). It runs in
 `ATLAS_MODEL_CHECKER_PYTHON`, the interpreter its qualification was recorded on, and `ATLAS_CHECKER_QUALIFICATION`
 names the directory with that qualification (`qualification.json` and `memory-qualification.json`).
-This repository does not yet ship the command that records them, so a clean clone needs them from an existing qualification.
+The checker's `qualify.py` records `qualification.json` ([Qualification](../python/atlas_mlir/exactness/README.md#qualification)); this repository does not yet ship the command that records `memory-qualification.json`, so a clean clone needs that file from an existing qualification.
 With `--jtag`, the gated exports are small Linear plus ReLU models at K32 and K64; larger models use the board DDR deployment or staged plans below.
 These builds are diagnostic.
 Device storage must fit 786,432 bytes, with a separate 65,536-byte host window.

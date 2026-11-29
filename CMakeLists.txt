@@ -158,7 +158,8 @@ set(atlas_python_paths
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/tools
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/python/atlas_mlir/exactness
-  "${atlas_model_python_path}")
+  "${atlas_model_python_path}"
+  "ATLAS_NPU_MODEL_ROOT=set:${ATLAS_NPU_MODEL_ROOT}")
 foreach(test_file IN LISTS atlas_python_tests)
   get_filename_component(module ${test_file} NAME_WE)
   file(STRINGS ${test_file} unittest_suite REGEX "unittest\\.TestCase")
