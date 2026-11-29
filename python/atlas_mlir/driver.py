@@ -159,7 +159,7 @@ def build(source: Path | None = None, *, out: Path, export: Path | None = None,
           application_parameters="external",
           application_name="application", application_memory_bytes=None,
           application_residency=False, application_deployment=None, memory_budget=None,
-          measured_host_bytes=None,
+          measured_host_bytes=None, application_cost_candidate=None,
           force=False, timeout=1800) -> BuildResult:
     """Compile an already-quantized atlas-torchao export, from a live loader or its capture, then replay verification.
 
@@ -260,6 +260,10 @@ def build(source: Path | None = None, *, out: Path, export: Path | None = None,
         common = ["--engine", "merlin_native", "--support", "atlas", "--snapshot", snapshot,
                   "--target-source", target, "--compile-inputs", staged, "--application",
                   "--application-parameters", application_parameters, "--mode", "diagnostic", *geometry]
+        if application_cost_candidate is not None:
+            from atlas_mlir_native.options import candidate_codegen_options
+            candidate_codegen_options(application_cost_candidate)
+            common += ["--application-cost-candidate", application_cost_candidate]
         if application_state is not None:
             common += ["--application-state", application_state]
         common += ["--already-quantized"]

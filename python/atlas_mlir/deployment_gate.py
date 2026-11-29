@@ -242,7 +242,7 @@ def bind(context):
     context.update(bundle=bundle, deployment=bundle, bound_hashes=hashes)
 
 
-def _case(bundle, output, label, record, deployment):
+def _case(bundle, output, label, record, deployment, qualification_sha256):
     if (record.get('case') != label or record.get('bind_status') != 0 or record.get('run_status') != 0
             or record.get('launch_count', 0) <= 0 or record.get('total_instructions', 0) <= 0
             or record.get('public_buffers_hashed_at_published_addresses') is not True
@@ -255,6 +255,9 @@ def _case(bundle, output, label, record, deployment):
     runtime = _member(output / label, record['runtime_path'])
     if digest(runtime) != record['runtime_sha256']:
         raise Refusal('model runtime evidence changed')
+    arithmetic = _json(runtime).get('execution_qualification', {}).get('arithmetic', {})
+    if arithmetic.get('qualification_sha256') != qualification_sha256:
+        raise Refusal('execution arithmetic qualification differs from the reviewed record')
     if _json(output / label / 'result.json') != record:
         raise Refusal('case receipt differs from checker receipt')
     rows = {row['index']: row for row in deployment['hash_ranges']}
@@ -337,6 +340,88 @@ def checker_inputs():
     return CHECKER / 'check_model.py', atlas, qualification, {str(path): digest(path) for path in files}
 
 
+# Native dot qualification records reviewed for deploy's EXACT gate, by the SHA-256 of qualification.json. A record
+# fixes its compiler's and native library's SHA-256 and its cases, so a compiler qualifies only through a reviewed
+# record, never through a record that vouches for itself. Recording a new qualification needs a reviewed entry here.
+REVIEWED_NATIVE_QUALIFICATIONS = frozenset({
+    '8c50cc76cceaeba3c9e7e8f9f67ffa1af3977cae5cffbdef60f9835ddf37391e',  # conda-forge GCC 13.2.0 (7bfa20b6, 7aeb034a)
+})
+# The versioned suite a record must cover (merlin.qualified_native_dot.v1, the qualification script's cases): the
+# counts each case group reports, and the SHA-256 of the case identities, [case, shape, elements] in order, as compact
+# JSON. A record is checked against these, never against the counts it reports itself.
+NATIVE_QUALIFICATION_SUITE = dict(
+    groups=dict(product_table=dict(entries=65536), all_seed_codes=dict(codes=65536, vectors=4),
+                directed=dict(cases=24), random_matrices=dict(cases=12), continuation=dict(cases=8),
+                non_model_shapes=dict(cases=4)),
+    cases_sha256='dd0b8fc7c619b8949178242689ff464f25aa6d16c416ca5932c043f31ff51b00')
+
+
+def _complete(record):
+    """Whether a native qualification record passes as a whole and covers the whole versioned suite: exactly the
+    suite's case groups, each with the suite's counts, and exactly the suite's cases, in order, each with no
+    mismatch."""
+    def hexdigest(value):
+        return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+    suite = NATIVE_QUALIFICATION_SUITE
+    groups, cases = record.get('case_groups'), record.get('cases')
+    build = record.get('backend_identity', {}).get('build', {})
+    if (record.get('schema') != 'merlin.qualified_native_dot.v1' or record.get('status') != 'PASS'
+            or record.get('mismatches') != 0 or record.get('original_python_comparison') is not True
+            or not isinstance(groups, dict) or set(groups) != set(suite['groups']) or not isinstance(cases, list)
+            or not all(isinstance(case, dict) and case.get('mismatches') == 0 for case in cases)
+            or not hexdigest(build.get('compiler_sha256')) or not hexdigest(build.get('library_sha256'))):
+        return False
+    for name, counts in suite['groups'].items():
+        group = groups.get(name)
+        if (not isinstance(group, dict) or group.get('status') != 'PASS' or group.get('mismatches') != 0
+                or any(group.get(field) != value for field, value in counts.items())):
+            return False
+    identities = [[case.get('case'), case.get('shape'), case.get('elements')] for case in cases]
+    return hashlib.sha256(json.dumps(identities, separators=(',', ':')).encode()).hexdigest() == suite['cases_sha256']
+
+
+def checker_compiler(qualification):
+    """The C compiler the native qualification names (its compiler_path), resolved, its SHA-256, and the SHA-256 of
+    the qualification.json snapshot it came from, which callers bind.
+
+    The checker builds the native dot and the generated application with it, and staged step workers build their
+    step applications with it, never with the cc on PATH. Refuses a record whose SHA-256 is not reviewed
+    (REVIEWED_NATIVE_QUALIFICATIONS), one that does not pass and cover the versioned suite (NATIVE_QUALIFICATION_SUITE),
+    one that names no compiler, and a missing compiler or one whose SHA-256 is not the compiler_sha256 the record
+    pins.
+    """
+    raw = safe_path(qualification / 'qualification.json').read_bytes()
+    record_sha256 = hashlib.sha256(raw).hexdigest()
+    if record_sha256 not in REVIEWED_NATIVE_QUALIFICATIONS:
+        raise Refusal(f'the native qualification {record_sha256} is not a reviewed record, so its compiler is not '
+                      'qualified')
+    record = json.loads(raw)
+    if not _complete(record):
+        raise Refusal('the native qualification is not a passing, complete record, so its compiler is not qualified')
+    value = record.get('compiler_path')
+    if not value:
+        raise Refusal('the native qualification names no compiler_path; record it with the compiler it ran on')
+    try:
+        compiler = safe_path(Path(value).resolve(strict=True))
+    except FileNotFoundError:
+        raise Refusal(f'the native qualification compiler is missing: {value}') from None
+    actual = digest(compiler)
+    recorded = record.get('backend_identity', {}).get('build', {}).get('compiler_sha256')
+    if actual != recorded:
+        raise Refusal(f'the native qualification compiler {compiler} (sha256 {actual}) is not the one it was '
+                      f'recorded with (sha256 {recorded})')
+    return compiler, actual, record_sha256
+
+
+def step_compiler(bundle):
+    """checker_compiler for a composed plan with step applications, which simulation builds natively; None for a
+    plan of ELF and device steps, whose replay builds no C."""
+    from .chiprunner import composed
+    if not any(region['kind'] == 'application' for region in composed.load_plan(bundle)[0]['composed']['regions']):
+        return None
+    return checker_compiler(checker_inputs()[2])
+
+
 def exact(context):
     """Run both cases and retain the checker PASS plus all bound identities."""
     checker, atlas, qualification, inputs = checker_inputs()
@@ -349,6 +434,9 @@ def exact(context):
     interpreter_command = os.environ.get('ATLAS_MODEL_CHECKER_PYTHON', sys.executable)
     interpreter = safe_path(Path(interpreter_command).resolve(strict=True))
     hashes[str(interpreter)] = digest(interpreter)
+    compiler, hashes[str(compiler)], record_sha256 = checker_compiler(qualification)
+    if record_sha256 != hashes[str(qualification / 'qualification.json')]:
+        raise Refusal('the native qualification changed while the gate read it')
     environment = os.environ.copy()
     extra_imports = environment.get('ATLAS_MODEL_CHECKER_PYTHONPATH')
     if extra_imports:
@@ -362,7 +450,8 @@ def exact(context):
         # Preserve the virtual environment selected by the executable path.
         command = [str(interpreter_command), str(checker), '--bundle', str(context['bundle']),
                    '--out', str(output), '--receipt', str(receipt), '--atlas-root', str(atlas),
-                   '--qualification', str(qualification), *(['--flip-offset', str(sign)] if retry else [])]
+                   '--qualification', str(qualification), '--compiler', str(compiler),
+                   *(['--flip-offset', str(sign)] if retry else [])]
         with (context['out'] / 'exact.log').open('w') as log:
             completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=environment)
         check_hashes(hashes)
@@ -379,7 +468,7 @@ def exact(context):
     deployment = _json(context['bundle'] / 'manifest.json')['deployment']
     checked_files = []
     for label in ('positive', 'negative'):
-        checked_files += _case(context['bundle'], output, label, record[label], deployment)
+        checked_files += _case(context['bundle'], output, label, record[label], deployment, record_sha256)
     pin = 'b97b2f5a97e432141c4ef8504bec396651d77a8f'
     identity = record.get('model_checkout', {})
     if (record.get('model_revision') != pin or record.get('backend') != 'qualified_native'
@@ -752,7 +841,7 @@ def _unconsumed_inputs(nodes, source_ids, request, loaded):
                 or any(use in names or use.startswith(node_id + ':') for use in captured_uses)):
             raise Refusal(differ)
 
-def _qualify(bundle, logs, *, backend='sim', transport_factory=None):
+def _qualify(bundle, logs, *, backend='sim', transport_factory=None, compiler=None):
     """The runner's step_inputs.qualify verdicts, with the positive and negative simulated at once.
 
     Each call is its own session with its own journal directory over the read-only bundle,
@@ -763,18 +852,19 @@ def _qualify(bundle, logs, *, backend='sim', transport_factory=None):
     from .chiprunner import composed
 
     logs = safe_path(logs)
+    options = {} if compiler is None else dict(compiler=compiler)  # only plans with step applications pass one
 
     def negative():
         try:
             composed.execute(bundle, logs / 'negative', backend=backend, mutation=True,
-                             transport_factory=transport_factory)
+                             transport_factory=transport_factory, **options)
         except composed.BoundaryError:
             return 'expected numerical failure'
         raise ValueError('input mutation did not change an authenticated output')
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(negative)
         positive = composed.execute(bundle, logs / 'positive', backend=backend,
-                                    transport_factory=transport_factory)
+                                    transport_factory=transport_factory, **options)
         return {'positive': positive, 'negative': pending.result()}
 
 
@@ -786,13 +876,17 @@ def exact_staged(context):
     out, bundle = context['out'], context['bundle']
     hashes = dict(context['bound_hashes'])
     hashes.update({str(path): digest(path) for path in owned_tools().values()})
+    compiler = step_compiler(bundle)
+    if compiler:
+        qualification = checker_inputs()[2] / 'qualification.json'
+        hashes.update({str(compiler[0]): compiler[1], str(qualification): compiler[2]})
     check_hashes(hashes)
     receipt = out / 'composed-check.json'
     if receipt.exists():
         raise Refusal('composed EXACT receipt must be fresh')
     logs = out / 'exact'
     try:
-        _qualify(bundle, logs)
+        _qualify(bundle, logs, compiler=compiler)
     except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         raise Refusal('composed EXACT refused: ' + str(error) + '; see ' + str(logs)) from error
     check_hashes(hashes)
@@ -817,6 +911,8 @@ def exact_staged(context):
                       journal_sha256=digest(logs / 'positive' / 'journal.json')),
         negative=dict(result='MISMATCH', value=plan['negative']['value'], region=rejected['id'],
                       errors=rejected['errors'], journal_sha256=digest(logs / 'negative' / 'journal.json')),
+        **(dict(step_compiler=dict(path=str(compiler[0]), sha256=compiler[1],
+                                   qualification_sha256=compiler[2])) if compiler else {}),
         scope='simulation: each step application natively with every launch in the pinned functional model '
               '(numerics="rtl"); no linked ELF, RTL, or silicon execution'))
     hashes[str(receipt)] = digest(receipt)

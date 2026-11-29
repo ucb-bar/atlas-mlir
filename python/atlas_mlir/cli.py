@@ -33,7 +33,7 @@ def _build(args):
         application_name=args.application_name, application_memory_bytes=args.application_memory_bytes,
         application_residency=args.application_residency,
         application_deployment=args.application_deployment, memory_budget=args.memory_budget,
-        measured_host_bytes=args.measured_host_bytes,
+        measured_host_bytes=args.measured_host_bytes, application_cost_candidate=args.application_cost_candidate,
         force=args.force, **_capture_kwargs(args))
     print(f"Compiled and verified diagnostic application: {result.application}\nReport: {result.report}")
     return 0
@@ -83,6 +83,7 @@ def main(argv=None):
     bp.add_argument("--application-memory-bytes", type=int, required=True, help="explicit host tensor arena budget")
 
     bp.add_argument("--application-deployment", choices=("onchip", "board"), help=argparse.SUPPRESS)
+    bp.add_argument("--application-cost-candidate", help=argparse.SUPPRESS)
     bp.add_argument("--memory-budget", type=Path, help=argparse.SUPPRESS)
     bp.add_argument("--measured-host-bytes", type=int, help=argparse.SUPPRESS)
     bp.add_argument("--application-residency", action="store_true")

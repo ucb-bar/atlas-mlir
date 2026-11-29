@@ -486,7 +486,8 @@ class Run:
             if self.in_session:
                 return self
             if self.simulate:
-                step_inputs.qualify(self.bundle, self.logs / 'qualification')
+                from .deployment_gate import step_compiler
+                step_inputs.qualify(self.bundle, self.logs / 'qualification', compiler=step_compiler(self.bundle))
             elif not self.dry_run:
                 _composed_rung(self.bundle, self.logs, negative=self.negative, serial=self.serial)
             return self
@@ -532,7 +533,9 @@ class Run:
     def _open(self):
         from .chiprunner import composed, run_kit, step_inputs
         if self.composed:
-            live = {} if self.simulate else dict(backend='jtag', bench=_bench(self.bundle, self.serial))
+            from .deployment_gate import step_compiler
+            live = (dict(compiler=step_compiler(self.bundle)) if self.simulate
+                    else dict(backend='jtag', bench=_bench(self.bundle, self.serial)))
             (self.logs / 'session').mkdir()  # the transport's work directory, as run_kit.live makes the single-kit one
             with self.view():
                 self.session = composed.Session(self.bundle, self.logs / 'session', **live)

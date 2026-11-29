@@ -66,7 +66,7 @@ def window_inputs(deployment, window):
     return result
 
 
-def qualify(bundle, logs, *, backend='sim', transport_factory=None):
+def qualify(bundle, logs, *, backend='sim', transport_factory=None, compiler=None):
     """Composed positive run and input-changing negative, each on a fresh session.
 
     A predicted numerical failure requires a completed changed output. An
@@ -77,11 +77,12 @@ def qualify(bundle, logs, *, backend='sim', transport_factory=None):
     else:
         import composed
     logs = safe_path(logs)
+    options = {} if compiler is None else dict(compiler=compiler)  # only plans with step applications pass one
     positive = composed.execute(bundle, logs/'positive', backend=backend,
-                                transport_factory=transport_factory)
+                                transport_factory=transport_factory, **options)
     try:
         composed.execute(bundle, logs/'negative', backend=backend,
-                         mutation=True, transport_factory=transport_factory)
+                         mutation=True, transport_factory=transport_factory, **options)
     except composed.BoundaryError:
         return {'positive': positive, 'negative': 'expected numerical failure'}
     raise ValueError('input mutation did not change an authenticated output')

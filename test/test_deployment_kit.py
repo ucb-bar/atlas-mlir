@@ -120,6 +120,40 @@ class KitTests(unittest.TestCase):
             package(self.context)
         return self.out / 'kit'
 
+    def resident_input_geometry(self, *, address=None, size=2):
+        from atlas_mlir.chiprunner import kit_manifest
+        from atlas_mlir_native.onchip_profile import transfer_geometry
+
+        kit = self.out / 'kit'
+        if not kit.exists():
+            kit = self.stage()
+        manifest = json.loads((kit / 'manifest.json').read_text())
+        # The optional cold negative patch is unrelated to the resident transaction.
+        manifest['runner'].pop('negative_patch', None)
+        row = manifest['deployment']['inputs'][0]
+        row.update(address=row['address'] if address is None else address, bytes=size,
+                   type=dict(dtype='u8', shape=[size]))
+        (kit / 'application/deployment.json').write_text(json.dumps(manifest['deployment']))
+        (kit / 'manifest.json').write_text(json.dumps(manifest))
+        inventory = kit / 'SHA256SUMS'
+        names = [line.split('  ', 1)[1] for line in inventory.read_text().splitlines()]
+        inventory.write_text(''.join(digest(kit / name) + '  ' + name + '\n' for name in names))
+        kit_manifest.load(kit)
+        return transfer_geometry(kit)
+
+    def test_resident_input_relocation_refuses_transfer_nonregression(self):
+        from atlas_mlir_native.onchip_profile import transfer_nonregression
+        baseline = self.resident_input_geometry()
+        candidate = self.resident_input_geometry(address=0x200c0008)
+        self.assertFalse(transfer_nonregression(baseline, candidate))
+
+    def test_resident_input_growth_refuses_and_is_priced(self):
+        from atlas_mlir_native.onchip_profile import jtag_bytes, transfer_nonregression
+        baseline = self.resident_input_geometry()
+        candidate = self.resident_input_geometry(size=4)
+        self.assertFalse(transfer_nonregression(baseline, candidate))
+        self.assertEqual(jtag_bytes(candidate)[0] - jtag_bytes(baseline)[0], 2)
+
     def test_generalized_layout_and_both_dry_commands(self):
         manifest_before = (self.bundle / 'manifest.json').read_bytes()
         kit = self.stage()

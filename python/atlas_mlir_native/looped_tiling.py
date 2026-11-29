@@ -435,6 +435,41 @@ def _virtual(
                 before, value = step + "_result_s", step + "_result"
         return before, value
 
+    def rolled_steps(prefix, count, before, ap, wp, value, cached_start=None):
+        # The "rolled" cost candidate: still at most four tile pairs in flight, but each consumed pair's staging
+        # windows take the transfers of the pair four steps later, so operand DMA overlaps the ordered BF16
+        # contractions before it. Addresses, K order, and seeding equal the grouped schedule's.
+        prior_left, prior_right = ap, wp
+
+        def launch(index, before):
+            nonlocal prior_left, prior_right
+            step = f"{prefix}_{index}"
+            left, right = ap, wp
+            if index:
+                c(step + "_w_offset", wb)
+                lines.append(f"    %{step}_wp = arith.addi %{prior_right}, %{step}_w_offset : i32")
+                right = step + "_wp"
+                if cached_start is None:
+                    c(step + "_a_offset", ab)
+                    lines.append(f"    %{step}_ap = arith.addi %{prior_left}, %{step}_a_offset : i32")
+                    left = step + "_ap"
+            prior_left, prior_right = left, right
+            return tile_operands(step, before, left, right,
+                                 None if cached_start is None else cached_start + index)
+
+        for index in range(min(4, count)):
+            before = launch(index, before)
+        for index in range(count):
+            step = f"{prefix}_{index}"
+            tile_product(step, before, None, None, value, loaded=True)
+            before, value = step + "_result_s", step + "_result"
+            if index + 4 < count:
+                before = launch(index + 4, before)
+        return before, value
+
+    from .options import current_codegen_options
+    k_steps = rolled_steps if current_codegen_options().ordered_k_launch == "rolled" else ordered_steps
+
     # Consume the resident prefix first, then stream the remaining K tiles
     # through the existing ordered loop. The BF16 value crosses that boundary
     # exactly as it does between ordinary counted groups.
@@ -442,7 +477,7 @@ def _virtual(
     if cache_a:
         c("cached_w_step", wb)
         lines.append(f"    %cached_wfirst = arith.addi %{w_row}, %cached_w_step : i32")
-        current, value = ordered_steps("cached_step", cached_tiles - 1, "first_result_s", None,
+        current, value = k_steps("cached_step", cached_tiles - 1, "first_result_s", None,
                                        "cached_wfirst", "first_result", cached_start=1)
         entry_state, entry_value, k_start = current, value, cached_tiles
     if kc == k_start:
@@ -470,7 +505,7 @@ def _virtual(
             f"  ^ku_body(%kub: {state}):",
         ]
 
-        current, value = ordered_steps("ku_step", factor, "kub", "ku_ap", "ku_wp", "ku_value")
+        current, value = k_steps("ku_step", factor, "kub", "ku_ap", "ku_wp", "ku_value")
         c("ku_stride", 1)
         c("ku_a_stride", factor * ab)
         c("ku_w_stride", factor * wb)
@@ -491,7 +526,7 @@ def _virtual(
                     f"    %kt_wp = arith.addi %{w_row}, %kt_w_offset : i32",
                 )
             )
-        current, value = ordered_steps("kt_step", remainder, "kut", "kt_ap", "kt_wp", "kt_value")
+        current, value = k_steps("kt_step", remainder, "kut", "kt_ap", "kt_wp", "kt_value")
         lines.append(f"    cf.br ^store(%{current}, %{value} : {state}, {bf16})")
     elif kc > 1:
         c("zero_k", 0)

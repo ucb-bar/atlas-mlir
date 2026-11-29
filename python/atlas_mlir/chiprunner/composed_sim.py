@@ -32,6 +32,7 @@ else:
 MODEL_COMMIT = 'b97b2f5a97e432141c4ef8504bec396651d77a8f'
 VMEM_BASE = 0x20000000
 VMEM_BYTES = 1536 * 1024
+CSR_CYCLES = 0x40000  # The functional runtime has no clock, so a measurement harness reads this counter as 0.
 HOST_BASE, HOST_BYTES = HOST_WINDOW[0], HOST_WINDOW[1] - HOST_WINDOW[0]
 
 
@@ -111,10 +112,23 @@ def runtime_identity():
     return identity
 
 
+def step_compiler_identity(plan, compiler):
+    """The journal's binding of the C compiler step applications build with: its SHA-256 and that of the reviewed
+    qualification record it came from, when the plan has step applications (refusing when none was passed), and
+    nothing when it has none, so ELF and device replay need no C compiler. compiler is the (path, sha256,
+    qualification sha256) triple the caller resolved with deployment_gate.checker_compiler."""
+    if not any(region['kind'] == 'application' for region in plan['regions']):
+        return {}
+    if compiler is None:
+        raise ValueError('step applications need the qualified C compiler, which the caller passes in')
+    return {'step_compiler_sha256': compiler[1], 'step_qualification_sha256': compiler[2]}
+
+
 class SimTransport:
     """Byte transport with a single outstanding, bounded simulator launch."""
 
-    def __init__(self, root, work, manifest):
+    def __init__(self, root, work, manifest, compiler=None):
+        self.compiler = compiler  # (path, sha256, qualification sha256) from the caller; step applications only
         self.root = safe_path(root)
         self.work = safe_path(work)
         self.work.mkdir(parents=True, exist_ok=True)
@@ -234,7 +248,9 @@ class SimTransport:
             request.update(elf=str(self._member(region['elf'])), entry=region['entry'], spike=_tool('SPIKE', 'spike'),
                            record_tag=self.manifest['runner']['record_tag'])
         else:
-            request.update(sources=[str(self._member(name)) for name in region['sources']])
+            step_compiler_identity(self.manifest['composed'], self.compiler)  # refuses a missing compiler
+            request.update(sources=[str(self._member(name)) for name in region['sources']],
+                           compiler=str(self.compiler[0]), compiler_sha256=self.compiler[1])
         request_path = work / 'request.json'
         request_path.write_text(json.dumps(request))
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
@@ -599,6 +615,15 @@ def _application_sources(request, shim):
     return sources
 
 
+def _application_library(request, sources):
+    """Build a step application with the compiler its request names, refusing a binary other than the one the
+    parent authenticated (request['compiler_sha256'])."""
+    if _hash(os.path.realpath(request['compiler'])) != request['compiler_sha256']:
+        raise ValueError('step compiler differs from the authenticated qualification compiler')
+    flags = ['-O2', '-std=c11', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror', '-I', str(sources[0].parent)]
+    return _build(request['compiler'], flags, sources, safe_path(request['cache']), '.so')
+
+
 def _run_application(request, work, base, size):
     import ctypes as ct
     libc = ct.CDLL(None, use_errno=True)
@@ -614,9 +639,7 @@ def _run_application(request, work, base, size):
             ct.memmove(start, data[start - row['address']:end - row['address']], end - start)
     shim = work / 'shim.c'
     shim.write_text(_SHIM)
-    sources = _application_sources(request, shim)
-    library, key = _build('gcc', ['-O2', '-std=c11', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
-                                  '-I', str(sources[0].parent)], sources, safe_path(request['cache']), '.so')
+    library, key = _application_library(request, _application_sources(request, shim))
     library = ct.CDLL(str(library))
     runtime = _step_runtime(request, work, base, size)
     library.model_bind.argtypes = [type(callback) for callback in runtime.callbacks]
@@ -690,7 +713,7 @@ def _run_elf(request, work, base, size):
                 operation, address, word = pending[:1], *struct.unpack_from('<QI', pending, 1)
                 pending = pending[13:]
                 if operation == b'R':
-                    os.write(responses, struct.pack('<I', runtime.read(None, address) & 0xffffffff))
+                    os.write(responses, struct.pack('<I', 0 if address == CSR_CYCLES else runtime.read(None, address) & 0xffffffff))
                 elif operation == b'W':
                     runtime.write(None, address, word)
                 else:

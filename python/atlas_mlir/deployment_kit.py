@@ -285,7 +285,7 @@ def package(context):
     jtag = context.get('transport') == 'jtag'
     tools = {name: _member(source.parent, source.name) for name, source in owned_tools().items()
              if jtag or name == 'soc.json'}
-    kit = safe_path(context['out'] / 'kit')
+    kit = safe_path(context.get('kit_root', context['out']) / 'kit')
     if kit.exists():
         raise Refusal('kit output must be fresh')
     kit.mkdir()
@@ -396,7 +396,7 @@ def package_staged(context):
         raise Refusal('packaging requires the bound EXACT gate')
     gate.verify()
     bundle, settings = safe_path(context['bundle']), context['settings']
-    kit = safe_path(context['out'] / 'kit')
+    kit = safe_path(context.get('kit_root', context['out']) / 'kit')
     if kit.exists():
         raise Refusal('kit output must be fresh')
     manifest = json.loads(_member(bundle, 'manifest.json').read_text())

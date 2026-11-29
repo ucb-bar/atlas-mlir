@@ -123,7 +123,7 @@ def check(capture, logs=None, *, bundle, negative=False, openocd_path=OPENOCD_PA
         if uart is not None:
             tag = loaded['settings']['record_tag']
             normalized = uart.replace('\r\n', '\n')
-            records = normalized.splitlines()
+            records = kits.without_measurements(normalized.splitlines(), tag)
             statuses = [x for x in records if x.startswith(tag + ' STATUS')]
             completes = [x for x in records if x.startswith(tag + ' COMPLETE')]
             hash_lines = [x for x in records if x.startswith(tag + ' HASH')]

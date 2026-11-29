@@ -11,6 +11,9 @@ from merlin.compiler.semantic.codegen import (
 NATIVE_PIPELINES = ("mandatory", "optimized")
 STAGING_STORAGE = ("dram", "vmem", "vmem-inputs")
 LOOPED_OPERAND_REUSE = ("ordered", "resident-a")
+# Operand launches of ordered K steps: four tile pairs per group (the baseline), or each pair launched when the pair four
+# steps earlier is consumed. Only the deploy's complete-plan selection (atlas_mlir.plan_selection) selects "rolled".
+ORDERED_K_LAUNCH = ("grouped", "rolled")
 QUANTIZED_OPERAND_REUSE = (
     "ordered", "row-cache", "prefix-cache", "wide-cache", "paired-cache", "panel-cache",
 )
@@ -35,6 +38,7 @@ class CodegenOptions(GenericCodegenOptions):
     capture_postspill: bool = False
     kernel_library: bool = False
     device_kv_quantizer: bool = False
+    ordered_k_launch: str = "grouped"
 
     def __post_init__(self):
         super().__post_init__()
@@ -45,6 +49,7 @@ class CodegenOptions(GenericCodegenOptions):
             ("staging_storage", STAGING_STORAGE),
             ("looped_operand_reuse", LOOPED_OPERAND_REUSE),
             ("quantized_operand_reuse", QUANTIZED_OPERAND_REUSE),
+            ("ordered_k_launch", ORDERED_K_LAUNCH),
         ):
             if getattr(self, name) not in choices:
                 raise ValueError(f"{name} must be one of {', '.join(choices)}")
@@ -72,6 +77,8 @@ class CodegenOptions(GenericCodegenOptions):
         ):
             if getattr(self, name) == getattr(type(self), name):
                 del record[name]
+        if self.ordered_k_launch == "grouped":
+            del record["ordered_k_launch"]
         if not self.device_kv_quantizer:
             del record["device_kv_quantizer"]
         return record
@@ -97,6 +104,8 @@ def options_from_args(args):
 
 def configure_codegen_parser(parser):
     """Register Atlas-only switches after Merlin's target-neutral arguments."""
+
+    parser.add_argument("--application-cost-candidate", help="reproduce one complete-plan costing candidate")
     parser.add_argument("--application-deployment", choices=("onchip",), default=None,
                         help="publish fixed deployment bindings for the Atlas on-chip memory map")
     for name, choices in (
@@ -115,11 +124,36 @@ def configure_codegen_parser(parser):
 
 
 def expand_codegen_arguments(args):
+    if not hasattr(args, "_explicit_codegen_fields"):
+        args._explicit_codegen_fields = frozenset(field.name for field in fields(CodegenOptions)
+            if getattr(args, field.name, None) is not None)
+    recipe = getattr(args, "recipe", None)
+    if recipe is not None:
+        raise ValueError(f"unknown Atlas recipe: {recipe}; Atlas declares no recipe, and deploy uses the mandatory pipeline")
+    selected = {}
+    identity = getattr(args, "application_cost_candidate", None)
+    if identity is not None:
+        if not getattr(args, "application", False):
+            raise ValueError("a cost candidate requires application compilation or application replay")
+        selected = candidate_codegen_options(identity)
+        for name, value in selected.items():
+            if name in args._explicit_codegen_fields and getattr(args, name) != value:
+                raise ValueError(f"candidate conflicts with explicit {name}")
     defaults = CodegenOptions()
     for field in fields(CodegenOptions):
         value = getattr(args, field.name, None)
         if value is None:
-            setattr(args, field.name, getattr(defaults, field.name))
+            # A cost candidate's options apply where no switch set the field (a conflicting switch refused above).
+            setattr(args, field.name, selected.get(field.name, getattr(defaults, field.name)))
 
 
 CodegenOptions.prepare_args = staticmethod(expand_codegen_arguments)
+
+
+def candidate_codegen_options(identity):
+    """The grouped baseline and its sole complete-plan alternative."""
+    if identity == "original.single.original":
+        return {}
+    if identity == "original.single.original+rolled-k-launch":
+        return {"ordered_k_launch": "rolled"}
+    raise ValueError(f"unknown application cost candidate {identity!r}")

@@ -6,12 +6,14 @@ Python only; the installed command always uses the fail-closed adapters below.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import copy
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from .chiprunner.kit_manifest import system_path
 
@@ -89,6 +91,30 @@ class Stages:
     def __init__(self, *, jtag=False):
         self.jtag = jtag
 
+    def select(self, context):
+        # The ordered K launch schedule, by complete-plan cost on the declared target (plan_selection).
+        from .plan_selection import select
+        return select(self, context)
+
+    def measuring(self, identity):
+        # The same stages for one schedule's measurement build.
+        stages = copy.copy(self)
+        stages.select = lambda context: dict(selected=identity, reason='measurement build')
+        return stages
+
+    def jtag_geometry(self, directory):
+        # The authenticated kit's external JTAG transactions: one linked ELF, or every staged step.
+        from atlas_mlir_native.onchip_profile import geometry
+        return geometry(directory / 'kit')
+
+    def cost(self, directory):
+        from .plan_selection import measure
+        return measure(directory)
+
+    def price(self, directory, measured):
+        from .plan_selection import price
+        return price(directory, measured)
+
     def admit(self, export, out):
         from .export_intake import prepare
         from .toolchain import ToolFailure, ToolchainError
@@ -144,6 +170,11 @@ class Stages:
 
 
 def deploy(export, *, out=None, jtag=False, stages=None):
+    directory, _, _ = _deploy(export, out=out, jtag=jtag, stages=stages)
+    return directory
+
+
+def _deploy(export, *, out, jtag, stages, kit_root=None):
     settings = board_settings('onchip' if jtag else 'ddr')
     export = safe_path(export)
     if not export.is_dir():
@@ -162,9 +193,13 @@ def deploy(export, *, out=None, jtag=False, stages=None):
         result = action()
         status['completed'].append(name)
         return result
-    try:
-        # Admission authenticates the capture; build generates its policy.
-        arguments = step('admit', lambda: stages.admit(export, out))
+
+    def record_selection(selection):
+        status['selection'] = {key: selection[key] for key in ('selected', 'reason')}
+        if kit_root is None:
+            (out / 'plan-selection.json').write_text(json.dumps(selection, indent=2, sort_keys=True) + '\n')
+
+    def build(arguments):
         # Admission builds the selected host-math archive; the link selects it by declared hash.
         archive = out / 'host-math' / 'rv64' / 'libmerlin-host-math.a'
         context['host_archives'] = [archive] if archive.is_file() else []
@@ -194,12 +229,107 @@ def deploy(export, *, out=None, jtag=False, stages=None):
         if context.get('blocked'):
             # Blocked steps keep their step applications: the kit simulates, and live runs refuse.
             status.update(status='PACKAGED_BLOCKED', blocked=context['blocked'])
+
+    try:
+        # Admission authenticates the capture; build generates its policy.
+        arguments = step('admit', lambda: stages.admit(export, out))
+        from .plan_selection import BASELINE
+        selection = step('select', lambda: stages.select(context))
+        if kit_root is not None:
+            context['kit_root'] = kit_root
+        if jtag and selection['selected'] != BASELINE and 'jtag_geometry' in selection:
+            _jtag_release(stages, context, selection, status, lambda: build(arguments))
+            record_selection(selection)
+        else:
+            record_selection(selection)
+            if selection['selected'] != BASELINE:
+                arguments = [*arguments, '--application-cost-candidate', selection['selected']]
+            build(arguments)
     except Exception as error:
         status['error'] = str(error)
         raise
     finally:
-        (out / 'deploy-status.json').write_text(json.dumps(status, indent=2) + '\n')
-    return out
+        if kit_root is None:
+            (out / 'deploy-status.json').write_text(json.dumps(status, indent=2) + '\n')
+    return out, status, context.get('gate')
+
+
+def _jtag_release(stages, context, selection, status, build_grouped):
+    from .plan_selection import BASELINE, _host_phases, _images, _staged, _staged_images, adoption_gate
+    from atlas_mlir_native.onchip_profile import nonregression
+
+    out = context['out']
+    winner = selection['selected']
+    geometry = selection['release_jtag_geometry'] = {}
+    staged = selection.get('staged', False)
+
+    def inspect(identity, kit_root, deployed):
+        # A release keeps the measured form: one ELF, or (staged) one ELF per step with no blocked step.
+        fits = _staged(kit_root) if staged else (kit_root / 'kit/chip.elf').is_file()
+        if deployed['status'] != 'PACKAGED' or not fits:
+            form = 'staged steps' if staged else 'single ELF'
+            raise Refusal(f'{identity} release does not keep the measured {form}')
+        images = _staged_images(kit_root / 'kit') if staged else _images(out)
+        if images != selection['device_images'][identity]:
+            raise Refusal(f'{identity} release device images differ from measurement')
+        geometry[identity] = stages.jtag_geometry(kit_root)
+
+    # Build both releases at OUT so that their diagnostic artifacts keep valid paths. Only the selected kit
+    # moves from private staging into OUT/kit. The grouped build is available for fallback without rebuilding.
+    with TemporaryDirectory(prefix='.jtag-release-', dir=out.parent) as temp, _host_phases(False):
+        work = Path(temp)
+        grouped, candidate, backup = work / 'grouped', work / 'candidate', work / 'backup'
+        grouped.mkdir()
+        candidate.mkdir()
+        context['kit_root'] = grouped
+        build_grouped()
+        gates = {grouped: context['gate']}
+        kit_root = grouped
+        try:
+            inspect(BASELINE, grouped, status)
+        except Exception as error:
+            selection.update(selected=BASELINE, reason=f'JTAG release refused: {error}')
+        else:
+            out.rename(backup)
+            try:
+                _, deployed, gates[candidate] = _deploy(context['export'], out=out, jtag=True,
+                                                        stages=stages.measuring(winner), kit_root=candidate)
+                inspect(winner, candidate, deployed)
+                if not nonregression(geometry[BASELINE], geometry[winner]):
+                    raise Refusal('release JTAG transfer geometry does not establish non-regression')
+            except BaseException as error:
+                if out.exists():
+                    out.rename(work / 'discarded')
+                backup.rename(out)
+                if not isinstance(error, Exception):
+                    raise
+                selection.update(selected=BASELINE, reason=f'JTAG release refused: {error}')
+            else:
+                (backup / 'plan-selection').rename(out / 'plan-selection')
+                grouped_status = dict(status)
+                status.update(deployed)
+                kit_root = candidate
+        # The adoption gate is the last operation on the shipped kit, after its final move. A refused release swaps
+        # the grouped deployment back in, and the same gate runs on it; if that refuses too, nothing is packaged.
+        (kit_root / 'kit').rename(out / 'kit')
+        try:
+            try:
+                adoption_gate(out, out / 'kit', staged, gates[kit_root])
+            except Exception as error:
+                if kit_root is not candidate:
+                    raise
+                (out / 'kit').rename(candidate / 'kit')
+                (out / 'plan-selection').rename(backup / 'plan-selection')
+                out.rename(work / 'discarded')
+                backup.rename(out)
+                status.clear()
+                status.update(grouped_status)
+                selection.update(selected=BASELINE, reason=f'JTAG release refused: {error}')
+                (grouped / 'kit').rename(out / 'kit')
+                adoption_gate(out, out / 'kit', staged, gates[grouped])
+        except BaseException:
+            status['status'] = 'INCOMPLETE'
+            raise
 
 
 def run(out, **options):

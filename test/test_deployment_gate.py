@@ -46,6 +46,7 @@ class GateAdapterTest(unittest.TestCase):
                         bytes=4, type={'shape': [2], 'dtype': 'bf16'})
         self.deployment = dict(outputs=[self.row], hash_ranges=[self.row])
         self.context = dict(out=self.out, reference=self.reference)
+        self.qualification_sha256 = '1' * 64
 
     def test_reference_preserves_every_raw_word(self):
         _, rows = _reference(self.context, self.deployment)
@@ -103,7 +104,8 @@ class GateAdapterTest(unittest.TestCase):
     def _case_record(self):
         root = self.out / 'exact/positive'
         root.mkdir(parents=True)
-        write(root / 'execution/runtime.json', {'launches': [{}]})
+        write(root / 'execution/runtime.json', dict(launches=[{}], execution_qualification=dict(
+            arithmetic=dict(qualification_sha256=self.qualification_sha256))))
         (root / 'output_000.bin').write_bytes(self.values.tobytes())
         record = dict(case='positive', bind_status=0, run_status=0, launch_count=1,
             total_instructions=1, public_buffers_hashed_at_published_addresses=True,
@@ -119,11 +121,11 @@ class GateAdapterTest(unittest.TestCase):
 
     def test_case_requires_actual_output_bytes(self):
         record = self._case_record()
-        files = _case(self.out, self.out / 'exact', 'positive', record, self.deployment)
+        files = _case(self.out, self.out / 'exact', 'positive', record, self.deployment, self.qualification_sha256)
         self.assertEqual(len(files), 3)
         (self.out / 'exact/positive/output_000.bin').write_bytes(b'bad!')
         with self.assertRaisesRegex(Refusal, 'output evidence'):
-            _case(self.out, self.out / 'exact', 'positive', record, self.deployment)
+            _case(self.out, self.out / 'exact', 'positive', record, self.deployment, self.qualification_sha256)
 
     def test_case_refuses_success_label_over_changed_bytes(self):
         record = self._case_record()
@@ -134,7 +136,7 @@ class GateAdapterTest(unittest.TestCase):
         record['outputs'][0].update(sha256=sha(root / 'output_000.bin'), mismatched_bytes=1, exact=False)
         write(root / 'result.json', record)
         with self.assertRaisesRegex(Refusal, 'case result'):
-            _case(self.out, self.out / 'exact', 'positive', record, self.deployment)
+            _case(self.out, self.out / 'exact', 'positive', record, self.deployment, self.qualification_sha256)
 
     def test_case_checks_concrete_negative_mismatch(self):
         record = self._case_record()
@@ -148,23 +150,51 @@ class GateAdapterTest(unittest.TestCase):
             output_index=0, byte_offset=0, address=4096, actual_byte=raw[0], expected_byte=1))
         record['outputs'][0].update(sha256=sha(target / 'output_000.bin'), mismatched_bytes=1, exact=False)
         write(target / 'result.json', record)
-        _case(self.out, self.out / 'exact', 'negative', record, self.deployment)
+        _case(self.out, self.out / 'exact', 'negative', record, self.deployment, self.qualification_sha256)
         record['first_mismatch']['address'] += 1
         write(target / 'result.json', record)
         with self.assertRaisesRegex(Refusal, 'mismatch location'):
-            _case(self.out, self.out / 'exact', 'negative', record, self.deployment)
+            _case(self.out, self.out / 'exact', 'negative', record, self.deployment, self.qualification_sha256)
+
+    def test_case_refuses_mismatched_or_missing_execution_qualification(self):
+        record = self._case_record()
+        for label in ('positive', 'negative'):
+            root = self.out / 'exact' / label
+            if label == 'negative':
+                (self.out / 'exact/positive').rename(root)
+                raw = bytearray(self.values.tobytes())
+                raw[0] ^= 1
+                (root / 'output_000.bin').write_bytes(raw)
+                record.update(case=label, result='MISMATCH', first_mismatch=dict(
+                    output_index=0, byte_offset=0, address=4096, actual_byte=raw[0], expected_byte=1))
+                record['outputs'][0].update(sha256=sha(root / 'output_000.bin'), mismatched_bytes=1, exact=False)
+                write(root / 'result.json', record)
+            write(root / 'execution/runtime.json', dict(launches=[{}], execution_qualification=dict(
+                arithmetic=dict(qualification_sha256=self.qualification_sha256))))
+            record['runtime_sha256'] = sha(root / 'execution/runtime.json')
+            write(root / 'result.json', record)
+            _case(self.out, self.out / 'exact', label, record, self.deployment, self.qualification_sha256)
+            for arithmetic in ({'qualification_sha256': '2' * 64}, {}):
+                with self.subTest(label=label, arithmetic=arithmetic):
+                    runtime = root / 'execution/runtime.json'
+                    write(runtime, dict(launches=[{}], execution_qualification=dict(arithmetic=arithmetic)))
+                    record['runtime_sha256'] = sha(runtime)
+                    write(root / 'result.json', record)
+                    with self.assertRaisesRegex(Refusal, 'execution arithmetic qualification differs'):
+                        _case(self.out, self.out / 'exact', label, record, self.deployment,
+                              self.qualification_sha256)
 
     def test_case_requires_executed_dma(self):
         record = self._case_record()
         record['dma']['commands']['store'] = 0
         with self.assertRaisesRegex(Refusal, 'DMA'):
-            _case(self.out, self.out / 'exact', 'positive', record, self.deployment)
+            _case(self.out, self.out / 'exact', 'positive', record, self.deployment, self.qualification_sha256)
 
     def test_case_refuses_runtime_hash_drift(self):
         record = self._case_record()
         write(self.out / 'exact/positive/execution/runtime.json', {'launches': []})
         with self.assertRaisesRegex(Refusal, 'runtime evidence'):
-            _case(self.out, self.out / 'exact', 'positive', record, self.deployment)
+            _case(self.out, self.out / 'exact', 'positive', record, self.deployment, self.qualification_sha256)
 
 
 class ReadOnlyStateBindingTest(unittest.TestCase):

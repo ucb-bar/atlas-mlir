@@ -84,6 +84,96 @@ int main(void) {
 }
 '''
 
+# Measurement only, off unless ATLAS_DEVICE_COUNTERS=1. CYCLES counts every Atlas clock, halted or not, and wraps at 32
+# bits, so each start is a modular difference from just before the start write to the first poll that sees its halt: an
+# upper bound on Atlas run time that includes bus and poll latency. RETIRED moving shows the start write has landed, so
+# an older halt is never counted. HOST is the same bracket in host rdcycle, which also shows the clock ratio.
+_DEVICE_COUNTERS = r'''static struct { uint64_t starts,cycles,retired,host,longest,host0; uint32_t cycles0,retired0; int open; } device;
+static uint32_t counted_read32(void *context,uintptr_t address) {
+  uintptr_t csr=MERLIN_DEPLOYMENT_CSR_BASE;
+  if(!device.open||address!=csr+ATLAS_CSR_STATUS) return atlas_host_direct_read32(context,address);
+  uint32_t retired=atlas_host_direct_read32(context,csr+ATLAS_CSR_RETIRED);
+  uint32_t status=atlas_host_direct_read32(context,address);
+  if(retired!=device.retired0&&(status&1)&&(status>>1&3)) {
+    uint32_t span=atlas_host_direct_read32(context,csr+ATLAS_CSR_CYCLES)-device.cycles0;
+    device.host+=cycles(0)-device.host0;
+    device.retired+=(uint32_t)(atlas_host_direct_read32(context,csr+ATLAS_CSR_RETIRED)-device.retired0);
+    device.cycles+=span; if(span>device.longest) device.longest=span;
+    device.open=0;
+  }
+  return status;
+}
+static void counted_write32(void *context,uintptr_t address,uint32_t word) {
+  uintptr_t csr=MERLIN_DEPLOYMENT_CSR_BASE;
+  if(address==csr+ATLAS_CSR_EXEC_CONTROL&&(word&1)) {
+    device.retired0=atlas_host_direct_read32(context,csr+ATLAS_CSR_RETIRED);
+    device.starts++; device.open=1; device.host0=cycles(0);
+    device.cycles0=atlas_host_direct_read32(context,csr+ATLAS_CSR_CYCLES);
+  }
+  atlas_host_direct_write32(context,address,word);
+}
+static void emit_device_counters(void) {
+  emit(RECORD_TAG " DEVICE STARTS "); number(device.starts); emit(" CYCLES "); number(device.cycles);
+  emit(" RETIRED "); number(device.retired); emit(" HOST "); number(device.host);
+  emit(" MAX "); number(device.longest); emit("\n");
+}
+'''
+
+
+# Measurement only, off unless ATLAS_HOST_PHASES=1. One host rdcycle bracket per phase boundary the harness owns: the
+# window clear before the run, and every tile write and read (bytes too) inside it. LOAD, START, and WAIT are the Atlas
+# runtime's own clock totals over the same rdcycle. These spans are disjoint, so the rest of the run's CYCLES is host
+# work inside the step: computation, staging copies, layout, checks, and resident-image comparisons. BIND brackets the
+# Atlas host initialization and deployment binding between the clear and the run, which STATUS also excludes.
+_HOST_PHASES = r'''static struct { uint64_t clear,bind,in,in_bytes,out,out_bytes; } phase;
+static int timed_memory_write(void *context,uintptr_t address,const uint8_t *source,size_t bytes) {
+  uint64_t begin=cycles(0); int result=atlas_host_direct_memory_write(context,address,source,bytes);
+  phase.in+=cycles(0)-begin; phase.in_bytes+=bytes; return result;
+}
+static int timed_memory_read(void *context,uintptr_t address,uint8_t *destination,size_t bytes) {
+  uint64_t begin=cycles(0); int result=atlas_host_direct_memory_read(context,address,destination,bytes);
+  phase.out+=cycles(0)-begin; phase.out_bytes+=bytes; return result;
+}
+static void emit_host_phases(void) {
+  emit(RECORD_TAG " PHASES CLEAR "); number(phase.clear); emit(" BIND "); number(phase.bind);
+  emit(" LOAD "); number(host.timings.load_ticks);
+  emit(" LOADS "); number(host.image_loads); emit(" WORDS "); number(host.imem_words_written);
+  emit(" REUSES "); number(host.image_reuses); emit(" START "); number(host.timings.start_ticks);
+  emit(" WAIT "); number(host.timings.wait_ticks); emit(" IN "); number(phase.in); emit(" INBYTES "); number(phase.in_bytes);
+  emit(" OUT "); number(phase.out); emit(" OUTBYTES "); number(phase.out_bytes); emit("\n");
+}
+'''
+_MEASUREMENTS = {
+    'counters': (
+        ('int main(void) {', _DEVICE_COUNTERS + 'int main(void) {'),
+        ('atlas_host_mmio mmio={atlas_host_direct_read32,atlas_host_direct_write32,0};',
+         'atlas_host_mmio mmio={counted_read32,counted_write32,0};'),
+        ('if(result) return 1; fence();', 'if(result) return 1; emit_device_counters(); fence();')),
+    'phases': (
+        ('int main(void) {', _HOST_PHASES + 'int main(void) {'),
+        ('int result=clear_window(zero);',
+         'uint64_t clear=cycles(0); int result=clear_window(zero); phase.clear=cycles(0)-clear;'),
+        ('atlas_tile_memory_io io={atlas_host_direct_memory_write,atlas_host_direct_memory_read,0};',
+         'atlas_tile_memory_io io={timed_memory_write,timed_memory_read,0};'),
+        ('  if(!result) result=atlas_host_init(&host,map,mmio,memory);',
+         '  uint64_t bind=cycles(0);\n  if(!result) result=atlas_host_init(&host,map,mmio,memory);'),
+        ('  if(!result) result=merlin_deployment_bind(&host,io,MERLIN_DEPLOYMENT_MAX_POLLS);',
+         '  if(!result) result=merlin_deployment_bind(&host,io,MERLIN_DEPLOYMENT_MAX_POLLS);\n  phase.bind=cycles(0)-bind;'),
+        (' fence();\n  for(size_t i=0;', ' emit_host_phases(); fence();\n  for(size_t i=0;')),
+}
+
+
+def harness_source(zero, counters=False, phases=False):
+    """The step harness for these window zero spans; `counters` adds the per-start Atlas CSR measurement and `phases`
+    the per-phase host cycles. Their records follow STATUS in that order."""
+    text = _HARNESS.replace('ATLAS_WINDOW_ZERO', ''.join('{%#x,%d},' % span for span in zero))
+    for name in (name for name, wanted in (('counters', counters), ('phases', phases)) if wanted):
+        for anchor, replacement in _MEASUREMENTS[name]:
+            if text.count(anchor) != 1:
+                raise Refusal('harness measurement anchor changed: ' + anchor)
+            text = text.replace(anchor, replacement)
+    return text
+
 
 def _run(command, log, *, env=None):
     with safe_path(log).open('w') as stream:
@@ -366,7 +456,8 @@ def objects(context):
         if not (generated / required).is_file():
             raise Refusal('platform binding omitted ' + required)
     zero = window_zero_spans(deployment, (generated / 'window.bin').read_bytes())
-    (generated / 'harness.c').write_text(_HARNESS.replace('ATLAS_WINDOW_ZERO', ''.join('{%#x,%d},' % span for span in zero)))
+    (generated / 'harness.c').write_text(harness_source(
+        zero, os.environ.get('ATLAS_DEVICE_COUNTERS') == '1', os.environ.get('ATLAS_HOST_PHASES') == '1'))
     sources = [generated / interface['source'], generated / 'harness.c', generated / 'window.S']
     if all(call['placement'] == 'host' for call in deployment['calls']):
         # No device region embeds the Atlas host runtime that the harness binds; link it once.

@@ -10,7 +10,49 @@ DECLARATION = Path(__file__).with_name("penguin_sophialake.json")
 IDENTITY = DECLARATION.stem
 DECLARATION_SHA256 = sha256(DECLARATION.read_bytes()).hexdigest()
 _DOCUMENT = json.loads(DECLARATION.read_text())
-SOC = soc_description(_DOCUMENT)
+# Atlas-owned facts on Merlin's clock and resource rows. Merlin's generic schema has no field for them, so this module
+# validates them and hands Merlin each row without them.
+CLOCK_FACTS = ("source", "scenarios_hz")
+RESOURCE_FACTS = ("bits_per_link_cycle", "fixed_latency_cycles")
+SCENARIO_KEYS = ("lower", "nominal", "upper", "optional")
+
+
+def row_facts(document):
+    """The validated Atlas-owned facts of every clock domain and resource, and the declaration without them.
+
+    A clock domain with source "carrier" runs on the chip clock each carrier row supplies, so its frequency_hz is null.
+    A clock domain whose frequency a bitstream or run selects may declare scenarios_hz, the lower, nominal, upper, and
+    optional clocks to compare plans at, in ascending order. A resource may declare its serialized width per link cycle
+    (bits_per_link_cycle) and its fixed-latency DMA timing scenario (fixed_latency_cycles).
+    """
+    clocks = {row["id"]: {name: row[name] for name in CLOCK_FACTS if name in row} for row in document["clocks"]}
+    resources = {row["id"]: {name: row[name] for name in RESOURCE_FACTS if name in row}
+                 for row in document["resources"]}
+    for row in document["clocks"]:
+        facts = clocks[row["id"]]
+        if facts and row["frequency_hz"] is not None:
+            raise ValueError(f"clock {row['id']} declares a frequency and a carrier source or scenarios")
+        if "source" in facts and (facts["source"] != "carrier" or "scenarios_hz" in facts):
+            raise ValueError(f"clock {row['id']} source must be carrier, without scenarios")
+        if "scenarios_hz" in facts:
+            scenarios = facts["scenarios_hz"]
+            if (not isinstance(scenarios, dict) or tuple(scenarios) != SCENARIO_KEYS
+                    or any(type(value) is not int or value <= 0 for value in scenarios.values())
+                    or list(scenarios.values()) != sorted(scenarios.values())):
+                raise ValueError(f"clock {row['id']} scenarios_hz must be ascending positive whole Hz for "
+                                 + ", ".join(SCENARIO_KEYS))
+    for identity, facts in resources.items():
+        if any(type(value) is not int or value <= 0 for value in facts.values()):
+            raise ValueError(f"resource {identity} declares a link width or DMA latency that is not a positive integer")
+    stripped = dict(document,
+                    clocks=[{k: v for k, v in row.items() if k not in CLOCK_FACTS} for row in document["clocks"]],
+                    resources=[{k: v for k, v in row.items() if k not in RESOURCE_FACTS}
+                               for row in document["resources"]])
+    return clocks, resources, stripped
+
+
+CLOCKS, RESOURCES, _MERLIN_DOCUMENT = row_facts(_DOCUMENT)
+SOC = soc_description(_MERLIN_DOCUMENT)
 # Upper bound on captured read-only state read for identity: no deployment of this SoC can hold more than its
 # declared off-chip memory. Bench-staged kits keep the state on the bench host; a resident deploy checks its own placement.
 CAPTURED_STATE_READ_BYTES = SOC.memory_region("ddr").capacity_bytes
@@ -80,3 +122,19 @@ def carrier_clock(placement, rows=None):
         raise ValueError(f"{placement} carriers supply different chip clocks: "
                          + ", ".join(f"{row['id']} {row['clock_hz']} Hz" for row in rows))
     return rows[0]["clock_hz"], tuple(row["id"] for row in rows)
+
+
+def clock_hz(domain, carrier):
+    """A declared clock domain's frequency on one carrier: its own frequency_hz, or, when its source is the carrier, the
+    chip clock that carrier row supplies; None while unknown. Refuses an undeclared domain or carrier."""
+    rows = {row.id: row for row in SOC.clocks}
+    if domain not in rows:
+        raise ValueError(f"SoC declares no clock domain {domain!r}")
+    if rows[domain].frequency_hz is not None:
+        return rows[domain].frequency_hz
+    if CLOCKS[domain].get("source") != "carrier":
+        return None
+    supplied = {row["id"]: row["clock_hz"] for row in CARRIERS}
+    if carrier not in supplied:
+        raise ValueError(f"SoC declares no carrier {carrier!r}")
+    return supplied[carrier]

@@ -242,8 +242,9 @@ class Session:
     re-verifies the inventory against the digest pinned at open.
     """
 
-    def __init__(self, root, work, backend='sim', transport_factory=None, **options):
+    def __init__(self, root, work, backend='sim', transport_factory=None, compiler=None, **options):
         self.root=safe_path(root)
+        self.compiler=compiler  # simulated step applications' compiler (composed_sim.step_compiler_identity)
         self.manifest, self.inventory, self.bound = load_plan(self.root)
         self.pin=sha((self.root/'SHA256SUMS').read_bytes())
         self.backend, self.work, self.options = backend, safe_path(work), options
@@ -261,7 +262,8 @@ class Session:
                     from .composed_sim import SimTransport
                 else:
                     from composed_sim import SimTransport
-                factory=SimTransport
+                compiler=self.compiler
+                factory=SimTransport if compiler is None else lambda r,w,m:SimTransport(r,w,m,compiler=compiler)
             else:
                 if __package__:
                     from .composed_tcl import TclTransport
@@ -322,10 +324,10 @@ class Session:
         identity['values'] = value_files
         if self.backend=='sim':
             if __package__:
-                from .composed_sim import runtime_identity
+                from .composed_sim import runtime_identity, step_compiler_identity
             else:
-                from composed_sim import runtime_identity
-            identity['runtime']=runtime_identity()
+                from composed_sim import runtime_identity, step_compiler_identity
+            identity['runtime']={**runtime_identity(), **step_compiler_identity(plan, self.compiler)}
         # Bind both execution layers, not just the producer's artifacts.
         for filename in ('composed_sim.py','tcl_rpc.py','composed_tcl.py'):
             path=Path(__file__).with_name(filename)
@@ -487,9 +489,10 @@ def recheck(root, logs):
     return result
 
 
-def execute(root, logs, backend='sim', resume=False, transport_factory=None, inputs=None, mutation=False, **options):
+def execute(root, logs, backend='sim', resume=False, transport_factory=None, inputs=None, mutation=False, compiler=None,
+            **options):
     """One call on a fresh session; the journal supports resume."""
-    session=Session(root, logs, backend, transport_factory, **options)
+    session=Session(root, logs, backend, transport_factory, compiler, **options)
     try:
         return session.call(logs, inputs=inputs, mutation=mutation, resume=resume)
     finally:
