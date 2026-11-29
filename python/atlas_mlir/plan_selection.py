@@ -14,8 +14,8 @@ original.single.original+rolled-k-launch). The alternative replaces the baseline
 - both hold at the lower and the upper declared host CPI observation. Cost is affine in CPI, so the choice then
   holds at every CPI between them; the DDR carriers have no CPI calibration of their own;
 - the comparison is proven over the whole declared serial-link (tandem) range. The tandem device time is a
-  backpressured point model timed at each sampled clock, which proves nothing between samples, so today no DDR
-  alternative meets this and every DDR deployment keeps the baseline; the record keeps the sampled comparisons.
+  backpressured integer-edge model. One representative of every payload-service cell fixes its device schedule;
+  the shared comparator bounds the serialized host term over that cell. Missing cells keep the baseline.
 
 On chip, Spike counts the single linked JTAG ELF, and npu_model times it at the Atlas clock the target gives the
 on-chip carrier with the atlas.dma resource's fixed-latency scenario. The same comparison must select the alternative
@@ -102,8 +102,13 @@ def decide(prices, roster=(BASELINE, *ALTERNATIVES), *, onchip=False):
     record = dict(selected=winner if winner not in (None, BASELINE) else BASELINE, reason='complete-plan comparison',
                   rule=ONCHIP_RULE if onchip else RULE, comparisons=summary, evidence=comparisons)
     if not onchip and record['selected'] != BASELINE:
-        # Every sample selects the alternative, but no price proves the tandem interval between samples.
-        record.update(selected=BASELINE, sampled_selection=winner, reason=TANDEM_UNPROVEN)
+        from .plan_range import prove
+        range_winner, proof = prove(prices, roster)
+        record.update(sampled_selection=winner, range_comparisons=proof)
+        if range_winner != winner:
+            record.update(selected=BASELINE, reason=TANDEM_UNPROVEN)
+        else:
+            record['reason'] = 'complete-plan dominance on every integer payload-service cell'
     return record
 
 
@@ -276,7 +281,20 @@ def measure(directory):
         return scenario, json.loads((cost / scenario / 'application-device-cost.json').read_text())
 
     with ThreadPoolExecutor(len(SCENARIOS)) as pool:
-        device = dict(pool.map(time, SCENARIOS))
+        device = dict(pool.map(time, points))
+        from fractions import Fraction
+        import math
+        from .plan_range import cells, service
+        sample = device['device']
+        numerator = sample['dma_beat_bytes'] * sample['device_clock_hz']
+        covered = {math.ceil(Fraction(numerator * 8, int(args[0]) * link['bits_per_link_cycle'])
+                             / Fraction(args[1])) for args in points.values() if args}
+        extra = []
+        for name, low, high, rate in cells(sample['device_clock_hz'], sample['dma_beat_bytes']):
+            if int(name.split('-')[1]) not in covered:
+                points[name] = (*service(rate), width)
+                extra.append(name)
+        device.update(pool.map(time, extra))
     unchanged()
     return dict(host=host, device=device, qualification_sha256=record_sha256)
 
@@ -323,6 +341,13 @@ def price(directory, measured):
                 prices.setdefault(f'{carrier}/{cpi}', {})[scenario] = price_deployment(
                     directory, device=measured['device'][scenario], host=measured['host'], carrier=carrier,
                     dma_placement=placement, allow_target_extrapolation=True, cpi=cpi)
+    from .plan_range import complete_prices
+    for carrier in carriers:
+        for cpi in CPI:
+            def cell_price(scenario):
+                return price_deployment(directory, device=measured['device'][scenario], host=measured['host'],
+                    carrier=carrier, dma_placement='dma-ddr-serial-tandem', allow_target_extrapolation=True, cpi=cpi)
+            prices[f'{carrier}/{cpi}'].update(complete_prices(measured, cell_price))
     return prices
 
 
@@ -438,9 +463,21 @@ def adoption_gate(out, kit, staged, gate=None):
         raise Refusal(f'kit of {out.name} refused at the adoption gate: {error}') from error
 
 
+def _cell_records(directory):
+    from .plan_range import cells
+    record = directory / 'cost/device/application-device-cost.json'
+    if not record.is_file():
+        return ()
+    device = json.loads(record.read_text())
+    if 'dma_beat_bytes' not in device:
+        return ()
+    return tuple(member for name, *_ in cells(device['device_clock_hz'], device['dma_beat_bytes'])
+                 for member in (f'cost/{name}/application-device-cost.json', f'cost/{name}.log'))
+
+
 def _prune(directory):
     # DDR receipt adoption only: keep the producer records and their named payloads, without a flag.
-    _remove_unkept(directory, lambda: {*KEPT, *_ddr_payloads(directory)})
+    _remove_unkept(directory, lambda: {*KEPT, *_cell_records(directory), *_ddr_payloads(directory)})
 
 
 def _prune_onchip(directory):

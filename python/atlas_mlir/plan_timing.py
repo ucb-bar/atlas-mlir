@@ -198,6 +198,9 @@ def time(atlas_root, model_root, dump_dir, out, curve_path=None, link_hz=None, e
                  dma_load_bytes=sum(row.dma_load_bytes for row in rows),
                  dma_store_bytes=sum(row.dma_store_bytes for row in rows),
                  candidate_identity=record['candidate_identity'])
+    if onchip is None:
+        from npu_model.configs.hardware.default import DefaultHardwareConfig
+        timed['dma_beat_bytes'] = DefaultHardwareConfig().dma_beat_bytes
     if onchip is not None:
         timed['placement'] = 'onchip'
     (out / 'application-device-cost.json').write_text(json.dumps(timed, indent=2) + '\n')
