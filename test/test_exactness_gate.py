@@ -224,7 +224,8 @@ class ExactnessGateTest(unittest.TestCase):
         model.mkdir(exist_ok=True)
         (model / 'curve.bin').write_bytes(b'curve')
         curve = dict(curve='curve.bin', sha256=hashlib.sha256(b'curve').hexdigest())
-        link = dict(link=dict(clock_hz=dict(nominal=1), protocol_efficiency=dict(nominal=1), bits_per_link_cycle=32))
+        link = dict(link=dict(clock_hz=dict(nominal=1),
+                              protocol_efficiency=dict(lower=1, nominal=1, upper=1), bits_per_link_cycle=32))
         directory = self.root / 'measured'
         directory.mkdir()
         (directory / 'check.json').write_text(json.dumps(dict(byte_flip=dict(input_byte_offset=0))))
@@ -244,7 +245,9 @@ class ExactnessGateTest(unittest.TestCase):
                     source.write_bytes(reviewed)
             else:
                 Path(command[8]).mkdir()
-                (Path(command[8]) / 'application-device-cost.json').write_text('{}')
+                # DDR timing authenticates and records this geometry for service-cell coverage.
+                device = dict(dma_beat_bytes=8, device_clock_hz=1_000_000_000)
+                (Path(command[8]) / 'application-device-cost.json').write_text(json.dumps(device))
                 if timing:
                     timing()
         host = SimpleNamespace(to_record=dict)
