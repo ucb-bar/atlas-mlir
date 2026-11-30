@@ -24,6 +24,15 @@ provides `atlascc`, and a small C runtime for the host side.
 `pyproject.toml` pins the Merlin and model2MLIR commits this package works with.
 The [design page](docs/design.md) explains how a model reaches Atlas.
 
+## Merlin OOT compiler
+
+The migration branch exposes a second entry through `merlin-oot.json`. The
+current Merlin environment verifies a placed tile program and calls this
+repository's native compiler. The returned directory contains the functional
+tile SSA, virtual resources, timed instructions, LLVM dialect, executable
+device stream and its DRAM ABI. Build, replay and contract details are in the
+[Merlin OOT guide](docs/merlin-oot.md).
+
 ## Build
 
 Use MLIR and LLVM from one installation (tested with LLVM/MLIR 23.0.0git,

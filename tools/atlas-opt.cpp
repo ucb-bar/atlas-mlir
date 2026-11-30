@@ -1,6 +1,7 @@
 #include "Atlas/AtlasDelayInsertion.h"
 #include "Atlas/AtlasDMAWaitInsertion.h"
 #include "Atlas/AtlasDialect.h"
+#include "AtlasTile/AtlasTile.h"
 #include "Atlas/AtlasImmutableWeightReuse.h"
 #include "Atlas/AtlasPipeline.h"
 #include "Atlas/AtlasGuardedPack.h"
@@ -23,9 +24,11 @@
 
 int main(int argc, char **argv) {
   mlir::DialectRegistry registry;
-  registry.insert<mlir::atlas::AtlasDialect, mlir::arith::ArithDialect,
+  registry.insert<mlir::atlas_tile::AtlasTileDialect, mlir::atlas::AtlasDialect, mlir::arith::ArithDialect,
                   mlir::cf::ControlFlowDialect, mlir::func::FuncDialect,
                   mlir::LLVM::LLVMDialect>();
+  mlir::atlas_tile::registerMerlinInputToTilePass();
+  mlir::atlas_tile::registerTileToVirtualPass();
   mlir::atlas::registerConvertAtlasToLLVMPass();
   mlir::atlas::registerConvertAtlasToLLVMCallsPass();
   mlir::atlas::registerFinalizeAtlasLLVMCallsPass();

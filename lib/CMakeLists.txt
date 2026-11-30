@@ -1,4 +1,7 @@
 add_mlir_dialect_library(MLIRAtlas
+  ../dialect/tile/AtlasTile.cpp
+  ../conversion/input_to_tile/MerlinInputToTile.cpp
+  ../conversion/tile_to_isa/AtlasTileToVirtual.cpp
   AtlasProofWork.cpp
   AtlasWorkBudget.cpp
   AtlasDialect.cpp
@@ -43,7 +46,7 @@ add_mlir_dialect_library(MLIRAtlas
   AtlasProgramComposition.cpp
   AtlasGeneratedSchedule.cpp
   AtlasVerificationContext.cpp
-  DEPENDS MLIRAtlasOpsIncGen
+  DEPENDS MLIRAtlasOpsIncGen MLIRAtlasTileOpsIncGen
   LINK_LIBS PUBLIC MLIRIR MLIRAnalysis MLIRSideEffectInterfaces MLIRArithDialect
                    MLIRControlFlowDialect MLIRFuncDialect MLIRLLVMDialect
                    MLIRPass)

@@ -1,0 +1,143 @@
+"""Compile a checked Merlin tile SSA program into a native Atlas device image."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from merlin.compiler.frontend.ir import op_name, parse
+from merlin.compiler.interface.tiles import verify_tile
+from merlin.contracts import isa, load_design
+from merlin.contracts.forbidden import forbidden
+from merlin.contracts.machine import isa_digest
+from merlin.oot.repository import hooks, manifest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def checked_input(source: Path, context: dict):
+    if context.get("schema") != hooks.CONTEXT_SCHEMA or context.get("input") != "merlin_iface":
+        raise ValueError("expected a merlin.oot.context for merlin_iface")
+    selected = context.get("designs", {}).get("atlas")
+    if not selected:
+        raise ValueError("missing Atlas design in the compile context")
+    design = load_design(Path(selected))
+    text = source.read_bytes().decode("utf-8")
+    module = parse(text)
+    module.verify()
+    tiles = [op for op in module.walk() if op_name(op) == "merlin_iface.tile"]
+    if not tiles:
+        raise ValueError("input has no placed tile contractions")
+    for tile in tiles:
+        verify_tile(tile, design)
+    policy = hooks.load(ROOT, manifest.load(ROOT))
+    if policy.problems:
+        raise ValueError(str(policy.problems))
+    if context.get("knobs", {}) != policy.knob_values():
+        raise ValueError("unsupported OOT knob selection")
+    recipe = context.get("quantization")
+    if recipe:
+        body = recipe.get("recipe", recipe)
+        pins = ("design_sha256", "contract_sha256", "mapping")
+        if any(body.get(pin) != tile.attributes[pin].data for tile in tiles for pin in pins):
+            raise ValueError("quantization recipe and tile program select different contracts")
+    errors = hooks.admit_recipe(policy.schemes, recipe)
+    if errors:
+        raise ValueError("; ".join(errors))
+    products = Counter()
+    for tile in tiles:
+        mapping = design.software["mappings"][tile.attributes["mapping"].data]
+        roles = {stage["role"]: stage["instruction"] for stage in mapping["stages"]}
+        for role in ("first_product", "next_product"):
+            products.setdefault(roles[role], 0)
+        products[roles["next_product" if len(tile.operands) == 3 else "first_product"]] += 1
+    return text, design, policy, products
+
+
+def checked_image(design, words, products):
+    modes = design.isa["instructions"]
+    disallowed = forbidden(design)
+    counts = Counter()
+    image = bytearray()
+    for encoded in words:
+        word = int(encoded, 16)
+        name, operands = isa.decode(modes, word)
+        if name in disallowed:
+            raise ValueError(disallowed[name].why())
+        if isa.encode(modes, name, operands) != word:
+            raise ValueError(f"native word {word:08x} differs from the declared encoding of {name}")
+        counts[name] += 1
+        image.extend(struct.pack("<I", word))
+    for name, required in products.items():
+        if counts[name] != required:
+            raise ValueError(f"placed graph requires {required} occurrences of {name}, emitted {counts[name]}")
+    return image, dict(sorted(counts.items()))
+
+
+def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
+    context = json.loads(context_path.read_text())
+    text, design, policy, products = checked_input(source, context)
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ValueError(f"output directory must be empty: {out}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    opt, emit = (binaries.resolve() / tool for tool in ("atlas-opt", "atlas-emit"))
+    with tempfile.TemporaryDirectory(prefix=f".{out.name}.", dir=out.parent) as tmp:
+        work = Path(tmp) / "output"
+        work.mkdir()
+        if out.exists():
+            work.chmod(out.stat().st_mode & 0o7777)
+        # Parse exactly the bytes whose digest accompanies the device image.
+        (work / "input.mlir").write_text(text)
+        passes = []
+
+        def lower(src, dest, names, flags=()):
+            subprocess.run([opt, *flags, *(f"--{name}" for name in names),
+                            src, "-o", dest], cwd=work, check=True)
+            passes.extend(name.partition("=")[0] for name in names)
+
+        lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
+              ["--allow-unregistered-dialect"])
+        lower("tile.mlir", "virtual.mlir", ["lower-atlas-tile-to-virtual=abi-report=abi.json"])
+        lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes])
+        lower("optimized.mlir", "machine.mlir", ["atlas-compile-unscheduled"])
+        lower("machine.mlir", "llvm.mlir", ["convert-atlas-to-llvm"])
+        words = subprocess.check_output([emit, "machine.mlir"], cwd=work, text=True).splitlines()
+        image, counts = checked_image(design, words, products)
+        if not image:
+            raise ValueError("native emitter returned no instructions")
+        (work / "program.bin").write_bytes(image)
+        record = {
+            "schema": "merlin.oot.compile", "input_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "design_sha256": design.sha256, "passes": passes, "knobs": policy.knob_values(),
+            "stages": [{"level": "tile", "ir": "tile.mlir"}, {"level": "isa", "ir": "machine.mlir"},
+                       {"level": "llvm", "ir": "llvm.mlir"}],
+            "device_image": {"path": "program.bin", "abi": "abi.json", "word_count": len(words),
+                             "sha256": hashlib.sha256(image).hexdigest(),
+                             "isa_sha256": isa_digest(design), "instruction_counts": counts},
+        }
+        (work / "compile.json").write_text(json.dumps(record, indent=2) + "\n")
+        work.replace(out)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path)
+    parser.add_argument("--context", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--native-bin", type=Path, default=os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
+    args = parser.parse_args()
+    try:
+        compile_image(args.input, args.context, args.out, args.native_bin)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Atlas compile error: {error}")
+
+
+if __name__ == "__main__":
+    main()

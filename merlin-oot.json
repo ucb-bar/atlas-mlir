@@ -1,0 +1,23 @@
+{
+  "schema": "merlin.oot",
+  "target": "atlas",
+  "kind": "compiler",
+  "flavor": "cpp",
+  "input": "merlin_iface",
+  "accepts": ["dispatch_tile"],
+  "tile_mappings": ["mxu1_matmul"],
+  "dialects": [
+    {"level": "tile", "name": "atlas_tile", "path": "dialect/tile", "summary": "Functional MXU1 FP8 contractions with explicit BF16 partials."},
+    {"level": "isa", "name": "atlas", "path": "dialect/isa", "summary": "Atlas virtual resources and timed machine instructions."}
+  ],
+  "conversions": [
+    {"from": "input", "to": "tile", "path": "conversion/input_to_tile", "pass": "convert-merlin-input-to-atlas-tile"},
+    {"from": "tile", "to": "isa", "path": "conversion/tile_to_isa", "pass": "atlas-compile-unscheduled"},
+    {"from": "isa", "to": "llvm", "path": "conversion/isa_to_llvm", "pass": "convert-atlas-to-llvm"}
+  ],
+  "global_opt": {"pipeline": "global-opt/pipeline.json"},
+  "compiler": {
+    "build": ["{python}", "tools/build_oot.py"],
+    "compile": ["{python}", "tools/compile.py", "{input}", "--context", "{context}", "--out", "{out}"]
+  }
+}

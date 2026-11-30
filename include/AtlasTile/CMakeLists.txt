@@ -1,0 +1,1 @@
+add_mlir_dialect(AtlasTileOps atlas_tile)
