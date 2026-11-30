@@ -21,7 +21,8 @@ SOURCE_DIGEST = "91b18cda38c22f1218dffbc06baf82a9e3b7a18e2439c6cd737ba85e2fa4072
 
 
 def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def check(section, bundle, exporter_root, dtype, stride, padding):
@@ -32,15 +33,23 @@ def check(section, bundle, exporter_root, dtype, stride, padding):
     sys.path.insert(0, str(src))
     from mxu.accum_backends import get_accumulator
     from reference.ref_attention import quantize_conv2d
-    from reference.ref_numerics import e4m3_unpack
+    from reference.ref_numerics import e4m3_unpack, po2_scale_exp
     from reference.ref_profile import quantize_reference
 
+    section_files = json.loads((section / "section.json").read_text())["files_sha256"]
+    session = json.loads((section / "model/check.json").read_text())
+    inputs = {"source.json": section_files["source.json"], "model/check.json": section_files["model/check.json"],
+              "model/readback.bf16le": session["output_sha256"], "capture/tensors.npz": session["tensors_sha256"]}
+    if any(sha(section / name) != digest for name, digest in inputs.items()):
+        raise ValueError("section source, numerical payload or simulator readback differs from its receipt")
     source = json.loads((section / "source.json").read_text())
     if not source["complete_reduction"] or source["bundle_sha256"] != sha(bundle / "bundle.json"):
         raise ValueError("expected the complete-K section and its originating model2MLIR bundle")
     program = next(p for p in json.loads((bundle / "bundle.json").read_text())["programs"]
                    if p["name"] == source["program"])
     data = bundle / "programs" / program["name"]
+    if any(sha(data / name) != program["files"][name]["sha256"] for name in ("weights.safetensors", "inputs.npz")):
+        raise ValueError("source activation or parameter file differs from the bound parent bundle")
     fqn = source["provenance"]["prov.fqn"]
     op = source["provenance"]["prov.aten"]
     conv = op == "aten.convolution.default"
@@ -56,7 +65,8 @@ def check(section, bundle, exporter_root, dtype, stride, padding):
         logical_lhs = torch.from_numpy(tensors["lhs"])
         k = logical_lhs.shape[1]
         codes = [torch.from_numpy(tensors[key][:, :k]) for key in ("lhs_fp8", "rhs_fp8")]
-        exponent = int(tensors["lhs_exponent"]) + int(tensors["rhs_exponent"])
+        lhs_exponent, rhs_exponent = (int(tensors[n]) for n in ("lhs_exponent", "rhs_exponent"))
+        exponent = lhs_exponent + rhs_exponent
     dependencies = [group for group in source["parent_operand_arguments"] if any(a["kind"] == "input" for a in group)]
     if len(dependencies) != 1:
         raise ValueError("cannot identify the source activation")
@@ -110,6 +120,8 @@ def check(section, bundle, exporter_root, dtype, stride, padding):
     select = quantize_conv2d if conv else quantize_reference
     if select(module, skip=(), fm_factory=lambda: selected_product)["quantized"] != 1:
         raise ValueError("the pinned source implementation declined this module")
+    if int(po2_scale_exp(observed)) != lhs_exponent or int(module.site.weight_scale_exp) != rhs_exponent:
+        raise ValueError("the upstream source module selected different full-operand scales")
     with torch.no_grad():
         y = module.site(x)
     if conv:
