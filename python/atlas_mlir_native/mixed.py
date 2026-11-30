@@ -10,7 +10,8 @@ from pathlib import Path
 
 
 SCHEMA = "atlas.mixed.program.v1"
-SCHEMES = Path(__file__).resolve().parents[2] / "global-opt/quantization/schemes.json"
+OOT_ROOT = Path(__file__).resolve().parents[2]
+SCHEMES = OOT_ROOT / "global-opt/quantization/schemes.json"
 
 
 def digest(path):
@@ -68,8 +69,8 @@ def _describe(adapter):
 
 def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, policy_sha=None):
     """Write a reusable mixed program. Floating source matmuls require explicit precision authorization."""
-    from atlas_mlir_native.mxu1_capture import recipe as engine_recipe
-    from merlin.oot.repository.hooks import admit_recipe
+    from .tile_abi import MAPPING
+    from merlin.oot.repository.quantization import QuantizationProvider
 
     source, output = Path(source), Path(output)
     if output.exists() and any(output.iterdir()):
@@ -78,13 +79,10 @@ def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, polic
     linalg = source.is_file()
     native = not linalg and (source / "fx_manifest.json").is_file()
     if recipe is not None or native:
-        expected = engine_recipe(design)
+        expected = QuantizationProvider(OOT_ROOT, design).recipe(MAPPING)
         if recipe is not None and recipe != expected:
             raise ValueError("precision authorization does not match the target's live contract")
         recipe = expected
-        reasons = admit_recipe(json.loads(SCHEMES.read_text()), recipe)
-        if reasons:
-            raise ValueError(f"target rejected quantization recipe: {reasons}")
     kind = "linalg" if linalg else "native" if native else "torch"
     manifest = {"schema": SCHEMA, "format": kind, "design_sha256": design.sha256, "recipe": recipe,
                 "scheme_sha256": digest(SCHEMES) if recipe is not None else None,

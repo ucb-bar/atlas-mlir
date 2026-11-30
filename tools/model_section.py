@@ -20,7 +20,8 @@ from m2m.inspect import census
 from merlin.contracts import load_design
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.repository.hooks import lower
-from merlin.testgen.workload_panel import workload_panel
+from merlin.oot.repository.quantization import QuantizationProvider
+from merlin.testgen.workload.panel import workload_panel
 
 
 def package(capsule, directory, source_path, parent, *, full_reduction=False):
@@ -70,8 +71,6 @@ def package(capsule, directory, source_path, parent, *, full_reduction=False):
 
 
 def section(oot, spec, bundle, phase, mapping, model_python, model_root, out, full_reduction=False):
-    from runpy import run_path
-
     design = load_design(spec)
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"section output must be empty: {out}")
@@ -80,9 +79,7 @@ def section(oot, spec, bundle, phase, mapping, model_python, model_root, out, fu
     source_path = out / "source.json"
     source_path.write_text(json.dumps(source, indent=2) + "\n")
     capsule, captured, lowered, compiled = (out / name for name in ("capture", "bundle", "lowered", "compiled"))
-    policy = run_path(str(oot / "global-opt/quantization/capture.py"))
-    entry = "capture_full_reduction" if full_reduction else "capture_section"
-    policy[entry](oot, design, mapping, lhs, rhs, capsule)
+    QuantizationProvider(oot, design).capture(mapping, lhs, rhs, capsule, full_reduction=full_reduction)
     package(capsule, captured, source_path, bundle, full_reduction=full_reduction)
     record = lower(oot, captured, [design], lowered, check_level="none")
     tm, tn, tk = source["mapping_tile_mnk"]

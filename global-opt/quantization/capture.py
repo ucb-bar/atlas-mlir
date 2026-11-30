@@ -3,6 +3,13 @@
 from atlas_mlir_native import mxu1_capture
 
 
+def recipe_for(design, mapping):
+    """Return the native compiler's numerical policy for a design mapping."""
+    if mapping != mxu1_capture.MAPPING:
+        raise ValueError(f"the native Atlas OOT compiler does not implement {mapping}")
+    return mxu1_capture.recipe(design)
+
+
 def capture_section(oot, design, mapping, lhs, rhs, directory):
     """Encode logical float32 panels A[M,K] and B[K,N] and capture a typed device tile."""
     if mapping != mxu1_capture.MAPPING:
