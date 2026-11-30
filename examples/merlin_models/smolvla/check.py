@@ -212,7 +212,11 @@ def verify(args):
         clean, _ = load_run(base / "bf16")
         other = load_file(str(base / "bf16/actions.safetensors"))["dataset_actions"]
         delta = delivered["dataset_actions"].double() - other.double()
+        differing = int(torch.count_nonzero(delta).item())
         report["clean_bf16"] = {"output_sha256": clean["dataset_actions_sha256"],
+                                "coordinates": delta.numel(), "different_coordinates": differing,
+                                "bit_exact_with_clean_bf16": bool(torch.equal(
+                                    delivered["dataset_actions"].view(torch.int32), other.view(torch.int32))),
                                 "physical_action_rmse": float(delta.square().mean().sqrt()),
                                 "physical_action_max_abs": float(delta.abs().max())}
     write(args.out, report)
