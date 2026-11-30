@@ -10,6 +10,13 @@ def capture_section(oot, design, mapping, lhs, rhs, directory):
     return mxu1_capture.capture(oot, design, lhs, rhs, directory)
 
 
+def capture_full_reduction(oot, design, mapping, lhs, rhs, directory):
+    """Observe entire logical source operands and execute a 32x32 output tile across all of K."""
+    if mapping != mxu1_capture.MAPPING:
+        raise ValueError(f"the native Atlas OOT compiler does not implement {mapping}")
+    return mxu1_capture.capture(oot, design, lhs, rhs, directory, full_reduction=True)
+
+
 if __name__ == "__main__":
     import argparse
     import json

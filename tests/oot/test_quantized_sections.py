@@ -82,3 +82,35 @@ def test_only_bound_native_recipe_is_admitted():
     assert not admit_recipe(schemes, body)
     for field, changed in (("mapping", "mxu0_matmul"), ("scale_rule", "nc"), ("contract_sha256", "0" * 64)):
         assert admit_recipe(schemes, {**body, field: changed})
+
+
+@pytest.mark.skipif(not (os.environ.get("ATLAS_TORCHAO_ROOT") and os.environ.get("MERLIN_OOT_DESIGN")),
+                    reason="pinned Atlas exporter and selected design are required")
+def test_complete_reduction_observes_parents_before_positive_zero_tail(tmp_path):
+    from pathlib import Path
+
+    from atlas_mlir_native.mxu1_capture import capture, instruction_inputs
+    from merlin.contracts import load_design
+
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    oot = Path(__file__).resolve().parents[2]
+    a = np.ones((33, 33), np.float32)
+    w = np.ones((33, 35), np.float32)
+    a[-1, 0] = 8.
+    w[0, -1] = 32.
+    dest = tmp_path / "capture"
+    r = capture(oot, design, a, w, dest, full_reduction=True)
+    assert r["instruction_count"] == 2 and r["logical_k"] == 33
+    assert r["scale_exponents"] == [-5, -3]
+    assert [o["logical_shape"] for o in r["scale_observations"]] == [[33, 33], [33, 35]]
+    with np.load(dest / "tensors.npz") as data:
+        assert data["lhs"].shape == (32, 33) and data["rhs"].shape == (33, 32)
+        physical = [torch.from_numpy(data[key]).view(torch.float8_e4m3fn) for key in ("lhs_fp8", "rhs_fp8")]
+        for x in physical:
+            assert tuple(x.shape) == (32, 64)
+            assert not x.view(torch.uint8)[:, 33:].any()
+        inputs = instruction_inputs(*physical)
+        raw = torch.export.load(dest / "program.pt2").module()(*inputs)
+        np.testing.assert_array_equal(raw.view(torch.uint16).numpy(), data["result_bf16"], strict=True)
+        restored = torch.from_numpy(data["restored_bf16"]).view(torch.bfloat16)
+        assert torch.all(restored == 33.)

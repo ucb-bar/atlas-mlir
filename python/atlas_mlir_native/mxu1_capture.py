@@ -49,8 +49,9 @@ def recipe(design):
 class QuantizePair(torch.nn.Module):
     """Capture an admitted per-tensor exponent pair for replay on the logical float32 panels."""
 
-    def __init__(self, lhs_exp, rhs_exp):
+    def __init__(self, lhs_exp, rhs_exp, padding=0):
         super().__init__()
+        self.padding = padding
         self.lhs_scale = math.ldexp(1., -lhs_exp)
         self.rhs_scale = math.ldexp(1., -rhs_exp)
 
@@ -63,11 +64,17 @@ class QuantizePair(torch.nn.Module):
         # A carry from the top half-ulp at exponent -7 can produce a normal.
         # The hardware rounds the hidden significand before testing the exponent.
         # BF16 subnormals and either sign of source zero always pack to +0.
-        keep = (x.abs() >= 2.**-126) & (y.abs() >= 1.9375 * 2.**-7)
+        fp8 = torch.finfo(torch.float8_e4m3fn)
+        round_to_normal = fp8.smallest_normal * (1. - fp8.eps / 4.)
+        keep = (x.abs() >= torch.finfo(torch.bfloat16).smallest_normal) & (y.abs() >= round_to_normal)
         return to_fp8_saturated(torch.where(keep, y, torch.zeros_like(y)), torch.float8_e4m3fn)
 
     def forward(self, lhs, rhs):
-        return self.encode(lhs, self.lhs_scale), self.encode(rhs.transpose(0, 1), self.rhs_scale)
+        w = rhs.transpose(0, 1)
+        if self.padding:
+            lhs = torch.ops.aten.constant_pad_nd.default(lhs, [0, self.padding], 0.)
+            w = torch.ops.aten.constant_pad_nd.default(w, [0, self.padding], 0.)
+        return self.encode(lhs, self.lhs_scale), self.encode(w, self.rhs_scale)
 
 
 def reference_tile(lhs, rhs, seed=None):
@@ -100,28 +107,40 @@ def register_tile(design):
 
 def _inputs(lhs, rhs):
     values = tuple(np.asarray(x) for x in (lhs, rhs))
-    if any(x.dtype != np.float32 or x.shape != (32, 32) or not np.isfinite(x).all() for x in values):
-        raise ValueError("model47 section requires two finite logical float32 32x32 panels")
+    if any(x.ndim != 2 or x.dtype != np.float32 or not np.isfinite(x).all() for x in values):
+        raise ValueError("model47 expects finite rank-two logical float32 operands")
+    lhs, rhs = values
+    if lhs.shape[1] != rhs.shape[0] or lhs.shape[1] < 1 or lhs.shape[0] < 32 or rhs.shape[1] < 32:
+        raise ValueError("incompatible input shapes for a full 32x32 output panel")
     args = tuple(torch.from_numpy(np.ascontiguousarray(x)) for x in values)
     if any(not torch.isfinite(x.bfloat16()).all() for x in args):
         raise ValueError("finite input overflowed the BF16 source conversion")
     return args
 
 
-def quantize_section(lhs, rhs, directory):
-    """Run the selected exporter and independently compare TorchAO, model2MLIR and RTL pack."""
+def quantize_section(lhs, rhs, directory, *, full_reduction=False, scale_policy=None):
+    """Observe both complete operands, then compare three paths on the chosen output window."""
     from m2m import convert
     from merlin.verification.reference import evaluate, parse
 
-    args = _inputs(lhs, rhs)
+    parents = _inputs(lhs, rhs)
+    if not full_reduction and any(tuple(x.shape) != (32, 32) for x in parents):
+        raise ValueError("single-instruction capture requires two 32x32 panels")
     ref = _exporter_module(EXPORTER_FILE, EXPORTER_SHA256)
-    physical = (args[0], args[1].T.contiguous())
-    encoded = [ref.quantize(x) for x in physical]
-    exponents = [int(exp.item()) for _, exp in encoded]
-    exponent_sum = sum(exponents)
-    if not all(-127 <= exp <= 127 for exp in exponents) or not -133 <= exponent_sum <= 127:
+    # Transposition does not change scalar amax. Observe before slicing rows or K.
+    exponents = [int(ref.po2_scale_exp(x).item()) for x in parents]
+    if scale_policy is None:
+        lo, hi = -127, 127
+        sum_lo, sum_hi = -133, 127
+    else:
+        lo, hi = scale_policy["exponent"]
+        sum_lo, sum_hi = scale_policy["sum"]
+    if not all(lo <= exp <= hi for exp in exponents) or not sum_lo <= sum(exponents) <= sum_hi:
         raise ValueError("operand or paired exponent outside model47 contract")
-    model = QuantizePair(*exponents)
+    args = parents[0][:32].contiguous(), parents[1][:, :32].contiguous()
+    padding = -args[0].shape[1] % 32
+    physical = [torch.nn.functional.pad(x, (0, padding)) for x in (args[0], args[1].T)]
+    model = QuantizePair(*exponents, padding)
     program = torch.export.export(model, args)
     converted = convert(program, args)
     converted.module.verify()
@@ -129,7 +148,8 @@ def quantize_section(lhs, rhs, directory):
         raise ValueError("unlowered operation in the quantizer")
     actual = program.module()(*args)
     ir_results = evaluate(parse(converted.mlir_text), [t.numpy() for t in args])
-    for ((expected, _), operand, exp, bytes_, ir) in zip(encoded, physical, exponents, actual, ir_results, strict=True):
+    for operand, exp, bytes_, ir in zip(physical, exponents, actual, ir_results, strict=True):
+        expected = ref.e4m3_vpack(operand, exp)
         source = operand.bfloat16().contiguous().view(torch.uint16).numpy()
         rtl = np.array([pack_bf16_lane(int(x), exp + 127) for x in source.flat], dtype=np.uint8).reshape(source.shape)
         for checked in (rtl, bytes_.contiguous().view(torch.uint8).numpy(), ir.view(np.uint8)):
@@ -137,6 +157,16 @@ def quantize_section(lhs, rhs, directory):
     torch.export.save(program, directory / "quantizer.pt2")
     (directory / "quantizer.mlir").write_text(converted.mlir_text)
     return actual, exponents
+
+
+def instruction_inputs(activation, weight):
+    """Pack physical [32, padded K] FP8 arrays as alternating instruction operands."""
+    if (activation.shape != weight.shape or activation.ndim != 2 or activation.shape[0] != 32
+            or activation.shape[1] == 0 or activation.shape[1] % 32
+            or any(x.dtype != torch.float8_e4m3fn for x in (activation, weight))):
+        raise ValueError("expected a pair of zero-padded physical FP8 operand windows")
+    return tuple(x[:, offset:offset + 32].contiguous() for offset in range(0, activation.shape[1], 32)
+                 for x in (activation, weight))
 
 
 def _restore(raw, exponent_sum):
@@ -152,7 +182,7 @@ def _restore(raw, exponent_sum):
     return np.where(nz, (raw_words & 0x807f) | (exp.astype(np.uint16) << 7), 0).astype(np.uint16)
 
 
-def capture(oot, design, lhs, rhs, directory):
+def capture(oot, design, lhs, rhs, directory, *, full_reduction=False):
     """Create a complete post-quantization source and independent expected words."""
     from merlin.oot.repository.hooks import admit_recipe
 
@@ -168,39 +198,46 @@ def capture(oot, design, lhs, rhs, directory):
     with tempfile.TemporaryDirectory(dir=directory.parent) as staging:
         destination = Path(staging) / "capsule"
         destination.mkdir()
-        report = _capture(design, body, lhs, rhs, destination)
+        report = _capture(design, body, lhs, rhs, destination, full_reduction)
         destination.rename(directory)
     return report
 
 
-def _capture(design, body, lhs, rhs, directory):
+def _capture(design, body, lhs, rhs, directory, full_reduction):
     from m2m import convert
     from m2m.contract_tile import tile
 
-    args, exponents = quantize_section(lhs, rhs, directory)
+    encoded, exponents = quantize_section(lhs, rhs, directory, full_reduction=full_reduction,
+                                         scale_policy=design.reduction_policy(MAPPING)["scale"])
+    args = instruction_inputs(*encoded)
     identity = register_tile(design)
 
     class Product(torch.nn.Module):
-        def forward(self, a, w):
-            return tile(a, w, *identity)
+        def forward(self, a, w, *following):
+            partial = tile(a, w, *identity)
+            for i in range(0, len(following), 2):
+                partial = tile(following[i], following[i + 1], *identity, partial)
+            return partial
 
     program = torch.export.export(Product(), args)
     converted = convert(program, args)
     converted.module.verify()
+    if converted.opaque_calls:
+        raise ValueError("unlowered operation in the contracted product")
     raw = program.module()(*args)
     # The current b97b2f5 RTL normalizes short sums. The exporter's default
     # "numba" IPT semantics include that correction; the historical "model47"
     # variant of accum_torch predates it and omits short-sum normalization.
     ipt = _exporter_module(IPT_FILE, IPT_SHA256)
-    a, w = (op.contiguous().view(torch.uint8) for op in args)
+    a, w = (op.contiguous().view(torch.uint8) for op in encoded)
     upstream = ipt.ipt_linear_bits(a, w, vec_len=32, variant="numba", compile=False)
     np.testing.assert_array_equal(upstream.to(torch.uint16).numpy(), raw.view(torch.uint16).numpy(), strict=True)
     restored = _restore(raw, sum(exponents))
     torch.export.save(program, directory / "program.pt2")
     (directory / "program.mlir").write_text(converted.mlir_text)
     (directory / "recipe.json").write_text(json.dumps(body, indent=2) + "\n")
-    np.savez(directory / "tensors.npz", lhs=lhs, rhs=rhs,
-             lhs_fp8=args[0].contiguous().view(torch.uint8).numpy(), rhs_fp8=args[1].contiguous().view(torch.uint8).numpy(),
+    np.savez(directory / "tensors.npz", lhs=lhs[:32], rhs=rhs[:, :32],
+             lhs_fp8=a.numpy(), rhs_fp8=w.numpy(),
              lhs_exponent=np.int32(exponents[0]), rhs_exponent=np.int32(exponents[1]),
              result_bf16=raw.contiguous().view(torch.uint16).numpy(), restored_bf16=restored)
     report = {"mapping": MAPPING, "contract_sha256": body["contract_sha256"],
@@ -211,5 +248,14 @@ def _capture(design, body, lhs, rhs, directory):
               "quantizer": "TorchAO export and interpreted model2MLIR agree with exporter and RTL pack",
               "model47_source": "exported and converted", "restoration": "host, after raw instruction",
               "full_model_accuracy": "unmeasured"}
+    if full_reduction:
+        report.update(scale_granularity="one per full parent operand", instruction_count=len(args) // 2,
+                      logical_k=lhs.shape[1], padded_k=a.shape[1],
+                      scale_observations=[
+                          {"role": role, "logical_shape": list(x.shape), "dtype": str(x.dtype),
+                           "logical_f32le_sha256": hashlib.sha256(np.ascontiguousarray(x, dtype="<f4")).hexdigest(),
+                           "amax_bf16": float(torch.from_numpy(np.ascontiguousarray(x)).bfloat16().abs().max().item()),
+                           "exponent": exp}
+                          for role, x, exp in zip(("activation", "weight"), (lhs, rhs), exponents, strict=True)])
     (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
