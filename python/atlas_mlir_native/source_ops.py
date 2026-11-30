@@ -69,6 +69,32 @@ class QLinearOp(IRDLOperation):
 
 
 @irdl_op_definition
+class QConv2DOp(IRDLOperation):
+    """Unfolded-code contraction with the exporter's NCHW result boundary."""
+    name = "atlas.qconv2d"
+    lhs_codes = operand_def(TensorType)
+    lhs_exp = operand_def(TensorType)
+    rhs_codes = operand_def(TensorType)
+    rhs_exp = operand_def(TensorType)
+    bias = opt_operand_def(TensorType)
+    result = result_def(TensorType)
+    traits = traits_def(Pure())
+
+    def verify_(self):
+        import json
+        _verify_contraction(self)
+        spatial = [json.loads(self.attributes["m2m.literal." + key].data)
+                   for key in ("batch", "out_h", "out_w")]
+        if any(type(value) is not int or value <= 0 for value in spatial):
+            raise VerifyException("unfolded convolution requires positive static spatial extents")
+        batch, h, w = spatial
+        x, weight = (v.type.get_shape() for v in (self.lhs_codes, self.rhs_codes))
+        if (len(x) != 2 or len(weight) != 2 or x[0] != batch*h*w
+                or self.result.type.get_shape() != (batch, weight[0], h, w)):
+            raise VerifyException("unfolded convolution inputs and NCHW output differ")
+
+
+@irdl_op_definition
 class QKMatmulOp(IRDLOperation):
     name = "atlas.qk_matmul"
     lhs_codes = operand_def(TensorType)
@@ -92,4 +118,4 @@ class PVMatmulOp(IRDLOperation):
     verify_ = _verify_contraction
 
 
-Atlas = Dialect("atlas", [QuantizeActOp, QLinearOp, QKMatmulOp, PVMatmulOp], [])
+Atlas = Dialect("atlas", [QuantizeActOp, QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp], [])
