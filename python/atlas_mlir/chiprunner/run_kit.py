@@ -14,9 +14,9 @@ import termios
 import time
 import math
 if __package__:
-    from .kit_manifest import load, console_errors, safe_path
+    from .kit_manifest import load, console_errors, safe_path, without_measurements
 else:
-    from kit_manifest import load, console_errors, safe_path
+    from kit_manifest import load, console_errors, safe_path, without_measurements
 if __package__:
     from .tcl_rpc import TclRPC, TransportError, tcl_path
 else:
@@ -111,7 +111,7 @@ def step_hashes(rows, records, tag):
     records = records.replace('\r\n', '\n')
     hashes = {}
     expected = {(r['id'], r['role']) for r in rows}
-    lines = records.splitlines()
+    lines = without_measurements(records.splitlines(), tag)
     if (not records.endswith('\n') or len(lines) != len(rows)+2
             or not re.fullmatch(re.escape(tag) + r' STATUS 0 CYCLES [0-9]+', lines[0])
             or lines[-1] != tag + ' COMPLETE'):

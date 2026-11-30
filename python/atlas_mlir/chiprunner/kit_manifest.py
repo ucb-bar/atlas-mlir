@@ -169,7 +169,7 @@ def load(bundle, elf='chip.elf'):
             raise ValueError('negative patch preimage differs from bound window')
         if not any(row['address'] <= address < row['address'] + row['bytes'] for row in dep.get('inputs', [])):
             raise ValueError('negative patch is outside declared inputs')
-    result = dict(manifest=m,dep=dep,elf=image,window=window,config=bound(paths['config']),elf_bytes=sum(x['file_bytes'] for x in meta['loads']),references=refs,negative=negs,settings=settings,paths=paths,negative_patch=patch if elf==paths['negative'] else None)
+    result = dict(members=listed,manifest=m,dep=dep,elf=image,window=window,config=bound(paths['config']),elf_bytes=sum(x['file_bytes'] for x in meta['loads']),references=refs,negative=negs,settings=settings,paths=paths,negative_patch=patch if elf==paths['negative'] else None)
     if __package__:
         from .preflight import physical
     else:
@@ -178,11 +178,26 @@ def load(bundle, elf='chip.elf'):
     return result
 
 
+MEASUREMENT_RECORDS = (
+    r' DEVICE STARTS [0-9]+ CYCLES [0-9]+ RETIRED [0-9]+ HOST [0-9]+ MAX [0-9]+',
+    r' PHASES CLEAR [0-9]+(?: BIND [0-9]+)? LOAD [0-9]+ LOADS [0-9]+ WORDS [0-9]+ REUSES [0-9]+ START [0-9]+ WAIT [0-9]+'
+    r' IN [0-9]+ INBYTES [0-9]+ OUT [0-9]+ OUTBYTES [0-9]+')
+
+
+def without_measurements(lines, tag):
+    """UART lines without the optional measurement records, each valid only directly after STATUS and in this order."""
+    at = 1
+    for record in MEASUREMENT_RECORDS:
+        if len(lines) > at and re.fullmatch(re.escape(tag) + record, lines[at]):
+            at += 1
+    return lines[:1] + lines[at:]
+
+
 def console_errors(manifest, data, tag):
     """Strict complete UART records with every named digest, in emitted order."""
     text = data.decode('utf-8').replace('\r\n','\n')
     text = re.sub(r'WARNING: address 0x[0-9a-f]+ is not aligned to the request size of 64\n','',text)
-    lines = text.splitlines()
+    lines = without_measurements(text.splitlines(), tag)
     wanted = ['%s HASH %s %s %s' % (tag,x['name'],x['role'],x['sha256']) for x in manifest['expected_hashes']]
     errors=[]
     if len(lines)!=len(wanted)+2 or not lines or not re.fullmatch(re.escape(tag)+r' STATUS 0 CYCLES [0-9]+',lines[0]) or lines[-1]!=tag+' COMPLETE' or not text.endswith('\n'):

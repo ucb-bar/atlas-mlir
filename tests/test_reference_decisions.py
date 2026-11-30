@@ -387,7 +387,11 @@ def test_region_nodes_must_index_the_authenticated_request(selected, indices):
         decisions.SelectedDecisions(app, _install_request(app, rows, nodes), capture, receipt_sha)
 
 
-def _install_softmax(app, *, request=True, mask=0xff7f0000, domain='bf16-row-relative-span80-pad32-v1'):
+PREFLIGHT = {'all_scores': 'signed-zero-or-normal-exp-at-least8-abs-at-most128', 'maximum_columns': 1024,
+             'kept_row_maximum': [-32, 48], 'exact_kept_row_span_at_most': 96, 'before_device_io': True}
+
+
+def _install_softmax(app, *, request=True, mask=0xff7f0000, domain='bf16-row-relative-span80-pad32-v1', export_domain=None):
     rows = [{'id': 'region_7', 'implementation': 'source_masked_softmax', 'placement': 'accelerator',
              'outputs': [{'buffer': 'op11r0'}]}]
     plan_sha = _write(app / 'selected-plan.json', {'schema': 'global_plan_v1', 'selected': rows})
@@ -398,7 +402,8 @@ def _install_softmax(app, *, request=True, mask=0xff7f0000, domain='bf16-row-rel
         {'id': 'op11r0', 'op': 'masked_softmax', 'attrs': {'axis': 1},
          'type': {'numerical_policy': 'bf16-tiled-masked-row-softmax-zero-neginf-v1'}}]})
     export = {'package_name': 'region_006', 'source_interface': {
-        'additive_mask': {'zero_keeps': True, 'finite_exclusion_bits': mask}} if mask is not None else {}}
+        'additive_mask': {'zero_keeps': True, 'finite_exclusion_bits': mask}} if mask is not None else {},
+              **({'score_domain': export_domain, 'input_preflight': PREFLIGHT} if export_domain else {})}
     artifacts = {'selected-plan.json': plan_sha, **({'segments/region_006/source-request.json': request_sha} if request else {})}
     return _write(app / 'manifest.json', {'stage_artifacts': artifacts,
                                           'regions': [{'id': 'region_7', 'description': {'native_export': export}}]})
@@ -419,6 +424,13 @@ def test_softmax_declaration_comes_from_the_selected_region(selected):
     # The declared domain and mask encoding are read, not assumed.
     policy = decisions.SelectedDecisions(app, _install_softmax(app, mask=None, domain='other-domain'), capture, receipt_sha)
     assert policy.node_rules(node, {})['softmax'] == {**declared, 'score_domain': 'other-domain', 'exclusion_bits': None}
+    # A row-relative region's export declares its domain and input preflight; both are read.
+    span96 = 'bf16-row-relative-span96-pad32-v1'
+    policy = decisions.SelectedDecisions(app, _install_softmax(app, domain=span96, export_domain=span96), capture, receipt_sha)
+    assert policy.node_rules(node, {})['softmax'] == {**declared, 'score_domain': span96, 'input_preflight': PREFLIGHT}
+    policy = decisions.SelectedDecisions(app, _install_softmax(app, export_domain=span96), capture, receipt_sha)
+    with pytest.raises(ValueError, match='export score domain differs from its request: region_7'):
+        policy.node_rules(node, {})
     policy = decisions.SelectedDecisions(app, _install_softmax(app, request=False), capture, receipt_sha)
     with pytest.raises(ValueError, match='declares no authenticated row-softmax request: region_7'):
         policy.node_rules(node, {})

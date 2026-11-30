@@ -19,6 +19,7 @@ import numpy as np
 from atlas_mlir import deploy, deployment_gate as gate, deployment_kit as kit
 from atlas_mlir.chiprunner import composed, composed_sim
 from atlas_mlir.deploy import Refusal, digest
+from test_exactness_gate import PROBES, SUITE, other_executable, qualification_record
 
 BASE = 0x200c0000
 X, W = bytes([3, 0x41, 5, 7]), bytes([10, 20, 30, 40])
@@ -77,6 +78,21 @@ class StagedDeployTests(unittest.TestCase):
         (app / 'handoff/parameters.bin').write_bytes(bytes(4) + W)
         names = [*files, 'handoff/parameters.bin', *('steps/region_000/handoff/' + n for n in ('step.c', 'step.h', 'deployment_adapter.h'))]
         (app / 'manifest.json').write_text(json.dumps(dict(stage_artifacts={n: digest(app / n) for n in names})))
+        # The step application builds with the compiler a passing qualification names; the gate binds both.
+        self.qualification = Path(self.tmp.name) / 'qualification'
+        self.qualification.mkdir()
+        self.cc = Path(shutil.which('cc')).resolve()
+        record = qualification_record(self.cc)
+        (self.qualification / 'qualification.json').write_text(record)
+        self.reviewed = {hashlib.sha256(record.encode()).hexdigest()}
+        for patcher in (patch.object(gate, 'REVIEWED_NATIVE_QUALIFICATIONS', self.reviewed, create=True),
+                        patch.object(gate, 'NATIVE_QUALIFICATION_SUITE', SUITE, create=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        (self.qualification / 'memory-qualification.json').write_text('{}')
+        environment = patch.dict('os.environ', ATLAS_CHECKER_QUALIFICATION=str(self.qualification))
+        environment.start()
+        self.addCleanup(environment.stop)
         (out / 'reference').mkdir()
         np.savez(out / 'reference/expected.npz', output_0=np.frombuffer(Y, dtype=np.uint8))
         (out / 'reference/reference.json').write_text('{}')
@@ -316,9 +332,22 @@ class StagedDeployTests(unittest.TestCase):
         receipt = json.loads(result.receipt.read_text())
         self.assertEqual((receipt['positive']['result'], receipt['negative']['result']), ('EXACT', 'MISMATCH'))
         self.assertTrue(receipt['negative']['errors'][0].startswith('boundary mismatch: step_000_region_000/y'))
+        self.assertEqual(receipt['step_compiler'], dict(path=str(self.cc), sha256=digest(self.cc),
+                         qualification_sha256=digest(self.qualification / 'qualification.json')))
         result.receipt.write_text(json.dumps(dict(receipt, status='FAIL')))
         with self.assertRaisesRegex(Refusal, 'hash drift'):
             result.verify()
+
+    def test_a_failing_qualification_refuses_before_any_step_runs(self):
+        gate.bind_staged(self.context)
+        failing = qualification_record(self.cc, status='FAIL', mismatches=1)
+        (self.qualification / 'qualification.json').write_text(failing)
+        self.reviewed.add(hashlib.sha256(failing.encode()).hexdigest())  # reviewed, so completeness is what refuses
+
+        class Unused(AddTransport):
+            def launch(self, region): raise AssertionError('a step ran without a qualified compiler')
+        with self.assertRaisesRegex(Refusal, 'not a passing, complete'):
+            self.exact(Unused)
 
     def test_wrong_output_refuses_the_gate(self):
         gate.bind_staged(self.context)
@@ -366,6 +395,27 @@ class StagedDeployTests(unittest.TestCase):
         (self.out / 'bundle/reference/y.bin').write_bytes(bytes(4))
         with self.assertRaisesRegex(Refusal, 'hash drift'):
             kit.package_staged(self.context)
+
+
+def _probe_test(edit, reviewed, message):
+    """One review probe on its own fresh staged fixture: the staged gate refuses it before any step runs."""
+    def test(self):
+        gate.bind_staged(self.context)
+        text = json.dumps(edit(json.loads(qualification_record(self.cc)), other_executable(self.tmp.name, self.cc)))
+        (self.qualification / 'qualification.json').write_text(text)
+        if reviewed:
+            self.reviewed.add(hashlib.sha256(text.encode()).hexdigest())
+
+        class Unused(AddTransport):
+            def launch(self, region): raise AssertionError('a step ran without a reviewed, complete qualification')
+        with self.assertRaisesRegex(Refusal, message):
+            self.exact(Unused)
+    return test
+
+
+for _name, _probe in PROBES.items():
+    setattr(StagedDeployTests, 'test_review_probe_' + _name.replace(' ', '_') + '_refuses_before_any_step',
+            _probe_test(*_probe))
 
 
 if __name__ == '__main__':

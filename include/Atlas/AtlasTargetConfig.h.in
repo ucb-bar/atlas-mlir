@@ -3,5 +3,7 @@
 namespace mlir::atlas {
 // Selected source configuration, also consumed by the host runtime tools.
 constexpr unsigned kAtlasIMEMCapacityBytes = @ATLAS_IMEM_BYTES@;
+// Slots in the DMA command ring (DMA.scala commandQueue).
+constexpr unsigned kAtlasDMACommandSlots = @ATLAS_DMA_COMMAND_SLOTS@;
 }
 #endif

@@ -14,10 +14,11 @@ from merlin.compiler.quantization.policy_generation import generate_capture_poli
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 
 from .soc import CAPTURED_STATE_READ_BYTES
+from .reduction import REDUCTION_POLICY
 
 SCHEMA = "atlas.generated_application_precision.v1"
-# One explicit source-exact target configuration for all admitted exports: Atlas device families and the
-# host target families of Merlin.
+# One selected target configuration for all admitted exports: Atlas device families and
+# Merlin host families. Mean explicitly selects device sum precision and host f32 divide.
 EXPORT_FAMILIES = (
     "atlas.ordered-quantized-contraction", "atlas.ordered-quantized-contraction-f32", "atlas.activation-quantize",
     "atlas.layout", "host.bias-add", "host.ordered-select",
@@ -25,7 +26,7 @@ EXPORT_FAMILIES = (
     "host.layer-norm", "host.sign-flip", "host.bf16-contraction", "atlas.exact-bf16-add",
     "atlas.device-bf16-mul",
     "host.f32-add", "host.f32-sub", "host.f32-mul", "host.f32-div",
-    "host.f32-silu", "host.f32-rsqrt", "host.f32-sum", "host.f32-softmax",
+    "host.f32-silu", "host.f32-rsqrt", "atlas.mean-sum", "host.f32-softmax",
     "atlas.exact-bf16-to-f32", "atlas.exact-f32-to-bf16", "atlas.host-static-quantize-f32",
 )
 
@@ -59,7 +60,8 @@ def _inputs(export_dir, capture_dir):
     quantization = json.loads(bound.quantization_manifest_json)
     captured = _capture_bindings(capture, receipt, quantization)
     checked, grants = decode_export_contract(json.loads(bound.export_policy_json), captured=captured)
-    return bound, checked, grants
+    # Mean uses the compiler's selected device sum contract, followed by host f32 divide.
+    return bound, checked, tuple(sorted({*grants, REDUCTION_POLICY}))
 
 
 def derive_generated_export_policy(export_dir, capture_dir):

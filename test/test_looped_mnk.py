@@ -308,6 +308,49 @@ class LoopedMNKTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 _virtual(plan, (0x90000000, 0x90010000), 0x90020000, k_unroll=bad)
 
+    def test_rolled_k_launch_is_only_a_cost_candidate(self):
+        from dataclasses import replace
+        from atlas_mlir_native.options import candidate_codegen_options
+        from atlas_mlir_native.binding import NATIVE_CHECKS, NATIVE_PIPELINES, _run
+        from atlas_mlir_native.looped_tiling import _virtual, prepare_plan
+        from atlas_mlir_native.options import CodegenOptions, codegen_options, current_codegen_options
+
+        candidate = "original.single.original+rolled-k-launch"
+        self.assertEqual(candidate_codegen_options(candidate), {"ordered_k_launch": "rolled"})
+        # The candidate reaches the compile's options through argument expansion, and the plain compile stays grouped.
+        from types import SimpleNamespace
+        from atlas_mlir_native.options import expand_codegen_arguments
+        for identity, launch in ((candidate, "rolled"), (None, "grouped")):
+            args = SimpleNamespace(application=True, application_cost_candidate=identity)
+            expand_codegen_arguments(args)
+            self.assertEqual(args.ordered_k_launch, launch)
+        self.assertNotIn("ordered_k_launch", CodegenOptions().identity_record())
+        self.assertEqual(CodegenOptions(ordered_k_launch="rolled").identity_record()["ordered_k_launch"], "rolled")
+        with self.assertRaises(ValueError):
+            CodegenOptions(ordered_k_launch="interleaved")
+        plan = prepare_plan(source_request(2, 3, 545))
+        tools = Path(os.environ["ATLAS_OOT_BIN_DIR"])
+
+        def emitted(launch):
+            with codegen_options(replace(current_codegen_options(), ordered_k_launch=launch)):
+                virtual = _virtual(plan, (0x90000000, 0x90010000), 0x90020000, k_unroll=8)
+            machine = _run([str(tools / "atlas-opt"), *NATIVE_PIPELINES["mandatory"], "-"], input_text=virtual)
+            _run([str(tools / "atlas-opt"), *NATIVE_CHECKS, "--verify-atlas-timing", "-"], input_text=machine)
+            lines = virtual.splitlines()
+            return virtual, lambda name: next(i for i, line in enumerate(lines) if line.lstrip().startswith(f"%{name},"))
+
+        grouped, at = emitted("grouped")
+        # The baseline (and deploy's default): four pairs launched, consumed, then the next four.
+        self.assertEqual(grouped, _virtual(plan, (0x90000000, 0x90010000), 0x90020000, k_unroll=8))
+        self.assertLess(at("ku_step_3_result_s"), at("ku_step_4_a_s"))
+        rolled, at = emitted("rolled")
+        for step in range(4):
+            with self.subTest(step=step):
+                # Four pairs in flight; the next launch follows this step's readout.
+                self.assertLess(at(f"ku_step_{step + 3}_w_s"), at(f"ku_step_{step}_result_s"))
+                self.assertLess(at(f"ku_step_{step}_result_s"), at(f"ku_step_{step + 4}_a_s"))
+                self.assertLess(at(f"ku_step_{step + 4}_w_s"), at(f"ku_step_{step + 1}_result_s"))
+
     def source_bound_contraction(self):
         import hashlib
 

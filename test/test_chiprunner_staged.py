@@ -232,5 +232,38 @@ class ApplicationSourceTests(unittest.TestCase):
         self.assertEqual(self.sources(['host', 'accelerator']), ['step.c', 'shim.c'])
 
 
+class StepCompilerTests(unittest.TestCase):
+    """Step applications build with the compiler the caller authenticated; ELF and device replay need none."""
+    def setUp(self):
+        import shutil
+        self.cc = Path(shutil.which('cc')).resolve()
+        self.digest = hashlib.sha256(self.cc.read_bytes()).hexdigest()
+
+    def test_the_journal_binds_the_compiler_only_for_step_applications(self):
+        from atlas_mlir.chiprunner.composed_sim import step_compiler_identity
+        application = dict(regions=[dict(kind='elf'), dict(kind='application')])
+        self.assertEqual(step_compiler_identity(application, (self.cc, self.digest, 'q' * 64)),
+                         {'step_compiler_sha256': self.digest, 'step_qualification_sha256': 'q' * 64})
+        with self.assertRaisesRegex(ValueError, 'qualified C compiler'):
+            step_compiler_identity(application, None)
+        self.assertEqual(step_compiler_identity(dict(regions=[dict(kind='elf'), dict(kind='device')]), None), {})
+
+    def test_a_step_application_builds_only_with_the_authenticated_compiler(self):
+        import ctypes
+        from atlas_mlir.chiprunner.composed_sim import _application_library
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'step.c').write_text('int model_run(void) { return 7; }\n')
+            wrapper = root / 'other-cc'
+            wrapper.write_text(f'#!/bin/sh\nexec "{self.cc}" "$@"\n')
+            wrapper.chmod(0o755)
+            request = dict(compiler=str(self.cc), compiler_sha256=self.digest, cache=str(root / 'cache'))
+            library, _ = _application_library(request, [root / 'step.c'])
+            self.assertEqual(ctypes.CDLL(str(library)).model_run(), 7)
+            for rejected in (dict(request, compiler=str(wrapper)), dict(request, compiler_sha256='0' * 64)):
+                with self.subTest(compiler=rejected['compiler']), self.assertRaisesRegex(ValueError, 'authenticated'):
+                    _application_library(rejected, [root / 'step.c'])
+
+
 if __name__ == '__main__':
     unittest.main()

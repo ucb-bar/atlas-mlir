@@ -1,6 +1,7 @@
 """Exercise raw arithmetic storage, qualification binding, and proxy refusal."""
 import json
 from pathlib import Path
+import shutil
 
 import numpy as np
 import pytest
@@ -20,6 +21,13 @@ class OriginalMath:
     @staticmethod
     def other_operation(value):
         return ("original", value)
+
+
+def passing_record(identity):
+    return {"schema": "merlin.qualified_native_dot.v1", "status": "PASS", "mismatches": 0,
+            "original_python_comparison": True, "backend_identity": identity,
+            "case_groups": {key: {"status": "PASS", "mismatches": 0} for key in
+                            ("product_table", "all_seed_codes", "directed", "random_matrices", "continuation", "non_model_shapes")}}
 
 
 @pytest.fixture
@@ -65,10 +73,7 @@ def test_qualification_binds_sources_library_table_and_proxy(candidate, tmp_path
     original = OriginalMath()
     sources = {"math": Path(__file__)}
     identity = native.backend_identity(candidate, original, unit_product, sources)
-    record = {"schema": "merlin.qualified_native_dot.v1", "status": "PASS", "mismatches": 0,
-              "original_python_comparison": True, "backend_identity": identity,
-              "case_groups": {key: {"status": "PASS", "mismatches": 0} for key in
-                              ("product_table", "all_seed_codes", "directed", "random_matrices", "continuation", "non_model_shapes")}}
+    record = passing_record(identity)
     receipt = tmp_path / "qualification.json"
     receipt.write_text(json.dumps(record))
     proxy = native.load_qualified_math(original, unit_product, sources, receipt, tmp_path)
@@ -87,3 +92,17 @@ def test_qualification_binds_sources_library_table_and_proxy(candidate, tmp_path
     receipt.write_text(json.dumps(record))
     with pytest.raises(ValueError, match="does not match"):
         native.load_qualified_math(original, unit_product, sources, receipt, tmp_path)
+
+
+def test_qualification_refuses_a_compiler_it_was_not_recorded_with(candidate, tmp_path):
+    original, sources = OriginalMath(), {"math": Path(__file__)}
+    receipt = tmp_path / "qualification.json"
+    receipt.write_text(json.dumps(passing_record(native.backend_identity(candidate, original, unit_product, sources))))
+    recorded = Path(shutil.which("cc")).resolve()
+    native.load_qualified_math(original, unit_product, sources, receipt, tmp_path, str(recorded))
+    # The recorded compiler behind another executable builds the same library, but it is not the qualified compiler.
+    other = tmp_path / "other-cc"
+    other.write_text(f'#!/bin/sh\nexec "{recorded}" "$@"\n')
+    other.chmod(0o755)
+    with pytest.raises(ValueError, match="does not match"):
+        native.load_qualified_math(original, unit_product, sources, receipt, tmp_path, str(other))

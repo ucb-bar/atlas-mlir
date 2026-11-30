@@ -70,7 +70,25 @@ def describe_numerical_families() -> tuple[NumericalFamily, ...]:
         "zero": "positive zero only", "subnormal_codes": "refused at contraction input",
         "negative_zero": "refused at contraction input",
     }
+    from .reduction import REDUCTION_POLICY
+
     rows = (
+        _family(
+            "mean-sum", REDUCTION_POLICY, source_policies=("raw-bit-pattern",),
+            precision_change=REDUCTION_POLICY,
+            constraints=_constraints(
+                (("operand_count",), 2), (("result", "dtype"), "f32"),
+                (("operands", "0", "dtype"), "f32"),
+                (("attributes", "source_operation"), "aten.mean.dim"),
+                (("attributes", "numeric_semantics"), "source-f32-add-unqualified-v1"),
+                (("attributes", "reduction_order"), "unresolved"),
+            ),
+            arithmetic={"sequence": ["RNE f32 operands to BF16", "adjacent FP32 tree per 32 elements",
+                                     "BF16 RNE tile readout", "seeded left-to-right BF16 chopped carry",
+                                     "exact BF16 to f32 widening"],
+                        "divide": "separate host f32 division by the source element count"},
+            runtime={"checks": "existing closed reduction shapes, seed, code domain and publication checks"},
+        ),
         _family(
             "ordered-quantized-contraction", _ALREADY_QUANTIZED,
             precision_change=MXU1_PRECISION_AUTHORIZATION,

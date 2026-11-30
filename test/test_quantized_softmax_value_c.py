@@ -119,7 +119,7 @@ int call(atlas_host_read32 rd,atlas_host_write32 wr,atlas_tile_write put,atlas_t
             self.run_case(rows)
 
     def test_late_invalid_values_and_fault_leave_output_unchanged(self):
-        for fault in ('score','value','mask','negative_zero_mask','device','read'):
+        for fault in ('score','value','mask','negative_zero_mask','finite_empty_row','mixed_empty_row','infinite_empty_row','device','read'):
             with self.subTest(fault=fault):
                 self.run_case(33,fault=fault)
 
@@ -194,11 +194,13 @@ int call(atlas_host_read32 rd,atlas_host_write32 wr,atlas_tile_write put,atlas_t
         palette=np.array([0.,-0.,2**-10,-2**-10,448*2**-10,1000.],dtype=np.float32)
         values=np.resize(palette,batch*keys*channels).copy()
         mask=np.zeros((rows,keys),dtype=np.float32);mask[:,1::3]=-np.inf;mask[:,2::3]=np.finfo(np.float32).min
-        if rows>1: mask[1,:]=-np.inf
         if fault=='score':scores[-1]=np.nan
         if fault=='value':values[-1]=np.inf
         if fault=='mask':mask[-1,-1]=1.
         if fault=='negative_zero_mask':mask[-1,-1]=-0.
+        if fault=='finite_empty_row':mask[-1,:]=np.finfo(np.float32).min
+        if fault=='mixed_empty_row':mask[-1,:]=np.finfo(np.float32).min;mask[-1,::2]=-np.inf
+        if fault=='infinite_empty_row':mask[-1,:]=-np.inf
         arrays=[scores,values,mask.reshape(-1)]
         before=[a.tobytes() for a in arrays]
         rd=ctypes.CFUNCTYPE(ctypes.c_uint32,ctypes.c_void_p,ctypes.c_size_t)
@@ -267,6 +269,9 @@ int call(atlas_host_read32 rd,atlas_host_write32 wr,atlas_tile_write put,atlas_t
             self.assertEqual(result,1 if alias else 4 if fault=='device' else 3 if fault=='read' else 2)
             self.assertEqual(output.raw[16:-16],bytes([0xa7])*size)
             self.assertEqual(len(calls),2 if fault in {'device','read'} else 0)
+            if fault in {'finite_empty_row','mixed_empty_row','infinite_empty_row'}:
+                self.assertEqual(words,{})
+                self.assertEqual(memory,bytearray([0xa5])*len(memory))
         else:
             self.assertEqual(result,0)
             expected=b''.join(struct.pack('<I',(0x3f80+i%64)<<16) for i in range(batch*rows*channels))

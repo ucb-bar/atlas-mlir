@@ -6,7 +6,7 @@ the generated counted runtime requests; this checker adds no execution plan.
 
 Deploy's EXACT gate runs this file by path in the qualified interpreter. It loads its siblings here and
 the declared Atlas decoder from their files (sources.py) and imports nothing of the compiler it checks:
-python check_model.py --bundle B --out O --receipt R --atlas-root ROOT --qualification DIR.
+python check_model.py --bundle B --out O --receipt R --atlas-root ROOT --qualification DIR --compiler CC.
 """
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import time
 
@@ -58,7 +57,7 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
-def build_library(bundle, output):
+def build_library(bundle, output, compiler):
     handoff = bundle / "application/handoff"
     source = output / "model-shim.c"
     source.write_text('''#include "deployment_adapter.h"
@@ -84,9 +83,7 @@ uint64_t model_counter(unsigned which) {
 }
 ''')
     library = output / "application.so"
-    compiler = shutil.which("gcc")
-    if compiler is None:
-        raise RuntimeError("GCC is required to execute the generated application")
+    compiler = str(compiler)
     command = [compiler, "-O2", "-std=c11", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
                "-I", str(handoff), str(handoff / "capsule_combined.c"), str(source), "-lm", "-o", str(library)]
     completed = subprocess.run(command, capture_output=True, text=True)
@@ -324,8 +321,8 @@ def bind_sources(atlas_root, modules):
     sources.bind(here, atlas_root, modules)
 
 
-def qualified_execution_options(native_qualification, memory_qualification, native_cache):
-    """Authenticate both optional execution implementations before device I/O."""
+def qualified_execution_options(native_qualification, memory_qualification, native_cache, compiler):
+    """Authenticate both optional execution implementations before device I/O; the native dot builds with `compiler`."""
     from npu_model.configs import numerics, rtl_math
     from npu_model.functional import state as original_state
     from qualified_native_dot import load_qualified_math
@@ -333,7 +330,8 @@ def qualified_execution_options(native_qualification, memory_qualification, nati
 
     native_qualification, memory_qualification = Path(native_qualification), Path(memory_qualification)
     proxy = load_qualified_math(numerics.NUMERICS["rtl"], rtl_math.product,
-        {"numerics": numerics.__file__, "rtl_math": rtl_math.__file__}, native_qualification, native_cache)
+        {"numerics": numerics.__file__, "rtl_math": rtl_math.__file__}, native_qualification, native_cache,
+        str(compiler))
     memory_receipt = json.loads(memory_qualification.read_text())
     memory_proof = verify_qualification(memory_receipt, reference_source=original_state.__file__,
         expected_reference_sha256="211081f8f356bccf397069de24f9fc328420b7589642c50f211565c0cfd78ca0")
@@ -354,6 +352,8 @@ def main():
                         help="Atlas support files: tools/ (instruction decoder) and docs/ (variant inventory)")
     parser.add_argument("--qualification", type=Path, required=True,
                         help="directory with qualification.json and memory-qualification.json")
+    parser.add_argument("--compiler", type=Path, required=True,
+                        help="the C compiler the native qualification was recorded with; it builds the application too")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--flip-offset", type=int, help="byte offset in input_0; default first nonzero byte")
     args = parser.parse_args()
@@ -385,7 +385,7 @@ def main():
             raise AssertionError("instruction image changed")
         images.append(raw)
         plans[digest(raw)] = json.loads((application / Path(row["path"]).parent / "execution_plan.json").read_text())
-    library_path, build = build_library(bundle, output)
+    library_path, build = build_library(bundle, output, args.compiler)
     write_json(output / "host-build.json", build)
     if args.prepare_only:
         print("PREPARED", library_path, flush=True)
@@ -393,7 +393,7 @@ def main():
     bind_sources(atlas_root, ("model_runtime", "qualified_native_dot"))
     model_identity = model_checkout_identity()
     options = qualified_execution_options(args.qualification / "qualification.json",
-        args.qualification / "memory-qualification.json", output / "native-cache")
+        args.qualification / "memory-qualification.json", output / "native-cache", args.compiler)
     # functional_runtime imports the rest of npu_model. Binding it last keeps the import order, and so the order of
     # the model source hashes each execution record lists, what it was before the checker moved.
     bind_sources(atlas_root, ("functional_runtime",))

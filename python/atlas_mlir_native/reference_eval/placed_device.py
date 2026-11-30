@@ -12,6 +12,7 @@ from __future__ import annotations
 from functools import lru_cache
 import operator
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -32,7 +33,11 @@ _SOFTMAX = {"aten.softmax.int", "aten._softmax.default"}
 _SOFTMAX_POLICIES = {"source_softmax": "bf16-tiled-row-softmax-ltr-fp32-rne-chop-rcp-lut-v1",
                      "source_masked_softmax": "bf16-tiled-masked-row-softmax-zero-neginf-v1"}
 ABSOLUTE32_DOMAIN = "bf16-signed-zero-or-normal-exp8-to132-abs-at-most32-v1"
-ROWSPAN80_DOMAIN = "bf16-row-relative-span80-pad32-v1"
+# Row-relative domains name their exact span; the selected region's export declares
+# the same span with its kept-row maximum bounds, column limit, and score codes
+# (atlas-mlir softmax_c.py input_preflight). Padding is BF16 -32 (0xc200).
+_ROW_RELATIVE = re.compile(r"bf16-row-relative-span([1-9][0-9]*)-pad32-v1")
+_ROW_RELATIVE_SCORES = "signed-zero-or-normal-exp-at-least8-abs-at-most128"
 _SENTINEL = {"f32": 0xff7f0000, "bf16": 0xff7f}
 _REDUCTIONS = {"aten.sum.dim_IntList", "aten.sum.default", "aten.mean.dim", "aten.mean.default"}
 
@@ -207,13 +212,22 @@ def _reduce(target, args, kwargs, rules):
     for extent in value.raw.shape[rank - len(axes):]:
         count *= extent
     bits = _operand(value).reshape((*shape, count))
-    rtl = _rtl(rules, ("rcp",) if "mean" in target else ())
+    rtl = _rtl(rules)
     policy = rules.get("reduction_policy", rules.get("reduction", REDUCTION_POLICY))
     result = _sum(rtl, bits, policy)
     if "mean" in target:
         if count == 0:
             raise ValueError("empty selected device mean is unqualified")
-        result = _pointwise(rtl, "div", [result, _operand(count)])
+        # Match the staged generated mean: widen the device sum exactly, then
+        # perform one binary32 division. There is no BF16 reciprocal or product.
+        from . import host
+        total = _pack(result, "f32")
+        divisor = Tensor(np.array(count, np.float32), "f32")
+        quotient = host.call("aten.div.Tensor", [total, divisor], {},
+                             {**rules, "execution": "host"})
+        if keepdim:
+            quotient = Tensor(quotient.raw.reshape((*shape, *((1,) * len(axes)))), "f32")
+        return host._pack(quotient.raw.view(np.float32), dtype)
     if keepdim:
         result = result.reshape((*shape, *((1,) * len(axes))))
     return _pack(result, dtype)
@@ -256,17 +270,39 @@ def _exact_float(target, args, kwargs, rules):
 
 
 def _declared_domain(rules, route):
-    """The selected region's declared score domain, after checking its policy and mask encoding."""
+    """The selected region's declared score domain and row-relative bounds, after checking its policy and mask encoding.
+
+    Returns the domain and None for the absolute domain, or the domain and its
+    declared (kept-row maximum low, high, exact span, maximum columns). A
+    row-relative domain's span is read from the region's export declaration
+    and must equal the span its name states; nothing is assumed per span.
+    """
     if "softmax_policy" in rules:
         raise ValueError("target rules may not declare softmax_policy; the selected application declares it")
     declared = rules.get("softmax") or {}
     if declared.get("policy") != _SOFTMAX_POLICIES[route]:
         raise ValueError(f"{route} requires its declared row-softmax policy, not {declared.get('policy')}")
-    if declared.get("score_domain") not in (ABSOLUTE32_DOMAIN, ROWSPAN80_DOMAIN):
-        raise ValueError(f"unsupported declared softmax score domain {declared.get('score_domain')}")
+    domain = declared.get("score_domain")
+    relative = _ROW_RELATIVE.fullmatch(domain) if isinstance(domain, str) else None
+    if domain != ABSOLUTE32_DOMAIN and relative is None:
+        raise ValueError(f"unsupported declared softmax score domain {domain}")
     if route == "source_masked_softmax" and declared.get("exclusion_bits") != _SENTINEL["f32"]:
         raise ValueError(f"masked softmax requires the declared finite exclusion bits 0xff7f0000, not {declared.get('exclusion_bits')}")
-    return declared["score_domain"]
+    if relative is None:
+        return domain, None
+    preflight = declared.get("input_preflight")
+    if not isinstance(preflight, dict):
+        raise ValueError(f"{domain} requires its region's declared input preflight")
+    maximum, span, columns = (preflight.get(key) for key in
+                              ("kept_row_maximum", "exact_kept_row_span_at_most", "maximum_columns"))
+    integers = [*(maximum if isinstance(maximum, list) else []), span, columns]
+    if (preflight.get("all_scores") != _ROW_RELATIVE_SCORES or preflight.get("before_device_io") is not True
+            or not isinstance(maximum, list) or len(maximum) != 2
+            or any(type(value) is not int for value in integers)
+            or not -32 <= maximum[0] <= maximum[1] <= 128 or not 0 < columns <= 65536
+            or span != int(relative.group(1))):
+        raise ValueError(f"{domain} input preflight declaration differs from its domain: {preflight}")
+    return domain, (maximum[0], maximum[1], span, columns)
 
 
 def _softmax(target, args, kwargs, rules, *, masked):
@@ -290,31 +326,35 @@ def _softmax(target, args, kwargs, rules, *, masked):
     count = bits.shape[-1]
     if not 0 < count <= 65536:
         raise ValueError("selected softmax requires 1..65536 keys")
-    domain = _declared_domain(rules, "source_masked_softmax" if masked else "source_softmax")
+    domain, relative = _declared_domain(rules, "source_masked_softmax" if masked else "source_softmax")
     keep = value.raw != _SENTINEL[dtype] if masked else np.ones(bits.shape, bool)
     if not np.all(np.any(keep, axis=-1)):
         raise ValueError("selected softmax requires a retained key in every row")
     magnitude, exponent = bits & 0x7fff, (bits >> 7) & 255
-    if domain == ABSOLUTE32_DOMAIN:
+    if relative is None:
         invalid = keep & ((magnitude > 0x4200) | ((magnitude != 0) & ((exponent < 8) | (exponent > 132))))
         if np.any(invalid):
             index = tuple(map(int, np.argwhere(invalid)[0]))
             raise ValueError(f"selected softmax retained score leaves the declared {domain} domain: index={index}, bits=0x{int(bits[index]):04x}")
     else:
-        if count > 1024 or np.any(keep & (((magnitude != 0) & (exponent < 8)) | (exponent == 255))):
-            raise ValueError("rowspan80 softmax requires 1..1024 keys and finite normal/signed-zero scores")
+        low, high, span, columns = relative
+        if count > columns or np.any(keep & ((magnitude > 0x4300) | ((magnitude != 0) & (exponent < 8)))):
+            raise ValueError(f"{domain} softmax requires 1..{columns} keys and signed-zero or normal scores of magnitude at most 128")
         numbers = (bits.astype(np.uint32) << 16).view(np.float32)
         maximum = np.max(np.where(keep, numbers, -np.inf), axis=-1)
-        high = np.take_along_axis(bits, np.argmax(np.where(keep, numbers, -np.inf), axis=-1)[..., None], axis=-1)
-        low = np.take_along_axis(bits, np.argmin(np.where(keep, numbers, np.inf), axis=-1)[..., None], axis=-1)
+        high_code = np.take_along_axis(bits, np.argmax(np.where(keep, numbers, -np.inf), axis=-1)[..., None], axis=-1)
+        low_code = np.take_along_axis(bits, np.argmin(np.where(keep, numbers, np.inf), axis=-1)[..., None], axis=-1)
         def units(code):
+            # Exact value times 2^133, so the span comparison never rounds.
             code = int(code)
             exp, frac = (code >> 7) & 255, code & 127
             number = frac if exp == 0 else (128 + frac) << (exp - 1)
             return -number if code & 0x8000 else number
-        if np.any((maximum < -32) | (maximum > 48)) or any(
-                units(a) - units(b) > (80 << 133) for a, b in zip(high.flat, low.flat, strict=True)):
-            raise ValueError("rowspan80 softmax row maximum/span leaves declared domain")
+        if np.any((maximum < low) | (maximum > high)) or any(
+                units(a) - units(b) > (span << 133) for a, b in zip(high_code.flat, low_code.flat, strict=True)):
+            raise ValueError(f"{domain} softmax row maximum/span leaves declared domain")
+        # Kept differences lie in [-span,0]; -32 padding differences in [-(high+32),0].
+        offset_bound = max(span, high + 32)
     rtl = _rtl(rules, ("exp", "rcp"))
     tiles, masks, maxima, widths = [], [], [], []
     for start in range(0, count, 32):
@@ -334,10 +374,10 @@ def _softmax(target, args, kwargs, rules, *, masked):
     exponentials, sums = [], []
     for tile, mask, width in zip(tiles, masks, widths, strict=True):
         shifted = rtl.sub(tile, maximum)
-        if domain == ROWSPAN80_DOMAIN:
+        if relative is not None:
             offsets = (_bits(shifted).astype(np.uint32) << 16).view(np.float32)
-            if np.any(~np.isfinite(offsets)) or np.any((offsets < -80) | (offsets > 0)):
-                raise ValueError("rowspan80 softmax instruction subtraction leaves [-80,0]")
+            if np.any(~np.isfinite(offsets)) or np.any((offsets < -offset_bound) | (offsets > 0)):
+                raise ValueError(f"{domain} softmax instruction subtraction leaves [-{offset_bound},0]")
         exponential = rtl.unary("exp", shifted)
         if masked or width < 32:
             exponential = rtl.mul(exponential, mask)

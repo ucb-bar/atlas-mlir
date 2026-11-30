@@ -14,7 +14,7 @@ dependencies = [
   "numpy",
   "safetensors",
   "xdsl==0.68.0",
-  "merlin[semantic-search] @ https://github.com/ucb-bar/merlin/archive/99066dad4d1a70d3df28721e37f6b897a848bbd9.zip",
+  "merlin[semantic-search] @ https://github.com/ucb-bar/merlin/archive/6ba087c4374f08e1ed7814cbce5bcc02e9b66af5.zip",
 ]
 
 [project.optional-dependencies]

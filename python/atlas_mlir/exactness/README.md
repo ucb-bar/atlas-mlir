@@ -4,10 +4,10 @@ Deploy's EXACT gate (`deployment_gate.exact`) runs `check_model.py` on the packa
 
 ```
 python check_model.py --bundle OUT/bundle --out OUT/exact --receipt OUT/check.json \
-  --atlas-root ATLAS_SUPPORT_FILES --qualification QUALIFICATION_DIR [--flip-offset N]
+  --atlas-root ATLAS_SUPPORT_FILES --qualification QUALIFICATION_DIR --compiler CC [--flip-offset N]
 ```
 
-The gate supplies every argument: the interpreter is `ATLAS_MODEL_CHECKER_PYTHON`, `--atlas-root` is `toolchain.data_root()`, and `--qualification` is `ATLAS_CHECKER_QUALIFICATION`, the directory holding `qualification.json` (native dot) and `memory-qualification.json` (sparse memory). It hashes all of them, and this directory's files, before and after the run.
+The gate supplies every argument: the interpreter is `ATLAS_MODEL_CHECKER_PYTHON`, `--atlas-root` is `toolchain.data_root()`, `--qualification` is `ATLAS_CHECKER_QUALIFICATION` (the directory holding `qualification.json` for the native dot and `memory-qualification.json` for the sparse memory), and `--compiler` is the compiler `qualification.json` names in `compiler_path`, the one the native dot qualification was recorded with (`deployment_gate.checker_compiler`). The checker builds the native dot and the generated application with it, and staged step workers build their step applications with it, never with the `cc` on PATH. The gate refuses a qualification that names no compiler, a missing compiler, and one whose SHA-256 is not the recorded `compiler_sha256`, and the qualification also binds the SHA-256 of the library it builds, so the same compiler producing different bytes on another host is refused too. This makes those native builds independent of the host's `cc`; it does not make a whole kit byte-identical across hosts. Receipts still record wall times and temporary folder names, and a DDR kit's reference records Merlin's host-math x86 build receipt, which names the host's `cc`. The gate hashes all of these inputs, and this directory's files, before and after the run.
 
 ## Qualification
 
@@ -27,7 +27,7 @@ The gate runs this file by path, never as `atlas_mlir.exactness`, so `atlas_mlir
 - npu_model at the pinned revision, which `model_checkout_identity` and `authenticate_model` check before, during, and after execution.
 - Merlin's `merlin.runtime.uniform_sparse_memory`, whose source hash the memory qualification binds.
 - Atlas's instruction decoder, `tools/check_program_decode.py` (with `tools/check_variant_inventory.py`) and `tools/model_instructions.py`, and `docs/selected-variant-inventory.json`. They decode words only: each decoded program is re-encoded by npu_model and must equal the image bytes.
-- numpy, torch, gcc, and git.
+- numpy, torch, `--compiler`, and git.
 
 `test/test_exactness_imports.py` checks the import statements here; `test/test_exactness_isolation.py` runs the checker's and a step worker's binding and execution in a fresh interpreter with an import audit hook, and fails on a compiler module loaded at any depth (dynamic imports included) or a declared module loaded from another file. Outside a kit, the step worker's runner also reads its memory windows from the SoC declaration (`atlas_mlir_native.soc`); the checker does not.
 

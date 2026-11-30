@@ -107,6 +107,17 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(board.cycles, 12000000000)
         self.assertEqual(ddr_sim.CPU_SECONDS_PER_CYCLE * board.cycles, 480)
 
+    def test_candidate_receipt_recheck_uses_the_board_inventory(self):
+        from atlas_mlir.plan_selection import recheck_receipt
+        source = Path(os.environ['ATLAS_DDR_DEPLOYMENT'])
+        shutil.copy(source / 'check.json', self.out / 'check.json')
+        recheck_receipt(self.out, self.bundle, False, transport='spi')
+        inventory = self.bundle / 'SHA256SUMS'
+        inventory.write_text(''.join(line + '\n' for line in inventory.read_text().splitlines()
+                                     if not line.endswith('  negative/chip.elf')))
+        with self.assertRaises(Refusal):
+            recheck_receipt(self.out, self.bundle, False, transport='spi')
+
     def test_a_kit_that_records_only_seconds_gets_its_budget_at_its_own_clock(self):
         # Kits packaged before the budget was stated in cycles record seconds at their compiled clock.
         record = json.loads((self.bundle / 'manifest.json').read_text())

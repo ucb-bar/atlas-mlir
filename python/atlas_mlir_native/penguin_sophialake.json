@@ -43,7 +43,15 @@
       "id": "atlas.dma",
       "clock_domain": "atlas",
       "capacity_bytes": null,
-      "evidence": "Atlas RTL ScalarCore DMA addressing: dmaBaseReg concatenated with a 32-bit operand; with the upper half zero the operand reaches 0x80000000 to 0xFFFFFFFF"
+      "fixed_latency_cycles": 16,
+      "evidence": "Atlas RTL ScalarCore DMA addressing: dmaBaseReg concatenated with a 32-bit operand; with the upper half zero the operand reaches 0x80000000 to 0xFFFFFFFF. fixed_latency_cycles is the on-chip timing scenario for cost comparison, an uncalibrated one-beat-per-cycle model, not a measurement"
+    },
+    {
+      "id": "sophialake.serial_tl",
+      "clock_domain": "serial_tl",
+      "capacity_bytes": null,
+      "bits_per_link_cycle": 32,
+      "evidence": "Target cost contract: 32 serialized bits per link cycle; link clock and protocol efficiency are explicit run/scenario inputs, not a carrier fact or measured sustained bandwidth."
     }
   ],
   "clocks": [
@@ -55,7 +63,20 @@
     {
       "id": "atlas",
       "frequency_hz": null,
-      "evidence": "accelerator frequency not established by selected sources"
+      "source": "carrier",
+      "evidence": "Atlas runs on the chip clock the carrier board supplies, the same clock as the host: each row of carriers declares it"
+    },
+    {
+      "id": "serial_tl",
+      "frequency_hz": null,
+      "scenarios_hz": {
+        "lower": 10000000,
+        "nominal": 25000000,
+        "upper": 50000000,
+        "optional": 100000000
+      },
+      "operating_points_hz": [100000000, 200000000],
+      "evidence": "The board bitstream or run selects the serial-TL link clock. The raw timing scenarios are modeling inputs. The service-cell proof uses the 100 MHz scenario and the 200 MHz link clock of the F2 TL200 bitstream."
     }
   ],
   "board_program": {
@@ -124,5 +145,88 @@
       "address_space": "dma",
       "evidence": "Atlas RTL ScalarCore DMA addressing with dmaBaseReg zero: a 32-bit operand from off-chip memory base 0x80000000"
     }
-  ]
+  ],
+  "cost_facts": {
+    "schema": "atlas.cost_resources.v1",
+    "target": "penguin_sophialake",
+    "host": {
+      "resource": "penguin.host",
+      "clock_source": "SoC carrier declaration; no clock is inferred from timing",
+      "calibration": {
+        "status": "measured-ratio-extrapolation",
+        "cycles_per_instruction": {
+          "lower": 1.0344249039082984,
+          "nominal": 3.267416049821042,
+          "upper": 6.422443678911816
+        },
+        "instruction_count": 280128706,
+        "silicon_cycles": 915297030,
+        "steps": 215,
+        "runs_per_kit": 1,
+        "scope": "Pure-host generated STATUS bracket, excluding CLEAR/startup/UART; weighted nominal and observed step extrema, not guaranteed bounds for unseen code. No per-PC profile or memory/pipeline model. Input-polarity mismatched sample group excluded.",
+        "evidence": [
+          {
+            "sha256": "b1cec46e42a6cdd3ad6291b150dc895dd73789611c45ad14acee45fb4c38e7dc",
+            "artifact": "matched-host-step-instruction-cycle-ledger"
+          },
+          {
+            "sha256": "42c5286b333d7bc3403239557ea54862a2dd635cb7c23259044430c60e9c85e8",
+            "artifact": "spike-launch-profile-reader"
+          },
+          {
+            "sha256": "89b0c14c050de81c57d3a57e6c576eba7f8b4d7a2034e7f5193c0b544a09f03b",
+            "artifact": "single-run-silicon-host-benchmark-report"
+          }
+        ],
+        "measured_carrier": "albatross",
+        "sample_groups": [
+          "positive-workload-a",
+          "positive-workload-b"
+        ]
+      },
+      "carrier_calibration_status": {
+        "albatross": "measured-source",
+        "firesim-tethered": null,
+        "puffin": null
+      },
+      "target_extrapolation_assumption": "Explicit opt-in only: applying penguin.host CPI at another carrier/frequency/memory placement assumes CPI invariance. DDR CPI is not measured; observed extrema are not guaranteed bounds."
+    },
+    "link": {
+      "resource": "sophialake.serial_tl",
+      "protocol_efficiency": {
+        "lower": 0.25,
+        "nominal": 0.5,
+        "upper": 1.0
+      },
+      "status": "scenario-assumptions",
+      "evidence": "The link width is declared on the sophialake.serial_tl resource and the clock scenarios on the serial_tl clock domain; protocol efficiencies are explicit unmeasured modeling assumptions. A bitstream/run owns the actual link clock.",
+      "scope": "Serialized payload transfers across the chip-to-board link, including emitted IMEM traffic; not a global peak bandwidth or device DMA timing model.",
+      "clock_domain": "serial_tl"
+    },
+    "onchip": {
+      "carrier": "albatross",
+      "from": "penguin.host",
+      "region": "atlas_data",
+      "status": "observed-phase-ratio-extrapolation",
+      "evidence": "Puffin on-chip round 18, run at the on-chip carrier's declared clock, 2026-11-26",
+      "scope": "Chip-side host-to-window and window-to-host copy phases. One silicon run per rung. Observed extrema are sensitivity inputs, with no guaranteed bound for unseen code. External OpenOCD rate is unknown.",
+      "observations": [
+        {"in": [6491915, 1903744], "out": [2469994, 721872], "sha256": "7a17e5ab2ee31b8126bcb4f639d5072098fe329d4f2aaf608a852531d3f4cb09"},
+        {"in": [6453336, 1903744], "out": [2452709, 721872], "sha256": "38b026d008bf1b0a58eb74baff628c05e5c83face92577c74701631ed6b6393c"},
+        {"in": [11975840, 3512384], "out": [5348689, 1563568], "sha256": "7bfb316e97395712bb41565d5e6b521267c32c4ee2dc2373f4ac0dc79722ff72"},
+        {"in": [11894239, 3512384], "out": [5313763, 1563568], "sha256": "3e481ea62c4395c12fa837e905fc4a29822e020e9e191e29cd399a14e1ab63bf"},
+        {"in": [16717015, 4901568], "out": [7738857, 2261584], "sha256": "1ee9e05be4286db14bcef02b1a2a013fbb62121c8065c30c1d8a0093047d1406"},
+        {"in": [16628259, 4901568], "out": [7699331, 2261584], "sha256": "7b9f66c4c907e775cf8d696254d60fc21c0aec39cda849999ca1ee0b23889354"}
+      ]
+    },
+    "device_memory": {
+      "model": "npu_model",
+      "revision": "b97b2f5a97e432141c4ef8504bec396651d77a8f",
+      "curve": "npu_model/configs/memory_curves/ee290sim_vcs_probe.json",
+      "sha256": "282d21803ca85445f4fa54eb9c502bf70ead13ad3c8adbb1e89fbe19a7325469",
+      "placement": "local-ddr",
+      "evidence": "the only DDR latency curve in the qualified npu_model revision; include/Atlas/AtlasTiming.h derives its transfer timing from the same curve",
+      "scope": "device DMA timing for complete-plan comparison; a modeling assumption, not a silicon measurement"
+    }
+  }
 }

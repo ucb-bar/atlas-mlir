@@ -204,7 +204,7 @@ class SelectedDecisions:
                        "selected_fields_read": ["schema", "digest", "selected.id", "selected.placement",
                                                 "selected.implementation", "selected.inputs.buffer", "selected.outputs.buffer", "selected.metadata.kind",
                                                 "selected.nodes", "source_request.nodes.id", "source_request.nodes.effect",
-                                                "softmax regions: manifest.regions.id, description.native_export.package_name and source_interface.additive_mask.finite_exclusion_bits; segment source-request nodes.op, nodes.attrs.input_domain, and nodes.type.numerical_policy"],
+                                                "softmax regions: manifest.regions.id, description.native_export.package_name, score_domain, input_preflight and source_interface.additive_mask.finite_exclusion_bits; segment source-request nodes.op, nodes.attrs.input_domain, and nodes.type.numerical_policy"],
                        "compile_time_constants": "a source node no selected region computes is evaluated on the host only when the source graph shows it reads no user input, parameter, or buffer, no storage an earlier op wrote, and no random or uninitialized source; this relies on every admitted host handler being deterministic",
                        "applied": {}}
 
@@ -279,9 +279,13 @@ class SelectedDecisions:
                     or not isinstance(nodes[0].get("attrs"), dict)):
                 raise ValueError("selected softmax request has no declared scores input and softmax: " + region_id)
             mask = export.get("source_interface", {}).get("additive_mask") or {}
+            domain = nodes[0]["attrs"].get("input_domain")
+            if "score_domain" in export and export["score_domain"] != domain:
+                raise ValueError("selected softmax export score domain differs from its request: " + region_id)
             self._softmax[region_id] = {"region": region_id, "policy": nodes[-1].get("type", {}).get("numerical_policy"),
-                                        "score_domain": nodes[0]["attrs"].get("input_domain"),
-                                        "exclusion_bits": mask.get("finite_exclusion_bits")}
+                                        "score_domain": domain,
+                                        "exclusion_bits": mask.get("finite_exclusion_bits"),
+                                        **({"input_preflight": export["input_preflight"]} if "input_preflight" in export else {})}
         return dict(self._softmax[region_id])
 
     def verify(self):

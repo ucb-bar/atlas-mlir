@@ -23,8 +23,15 @@ def f32(raw):
 # Compiler declarations, as atlas-mlir row_softmax.py names them.
 ABSOLUTE32 = "bf16-signed-zero-or-normal-exp8-to132-abs-at-most32-v1"
 ROWSPAN80 = "bf16-row-relative-span80-pad32-v1"
+ROWSPAN96 = "bf16-row-relative-span96-pad32-v1"
 POLICIES = {"source_softmax": "bf16-tiled-row-softmax-ltr-fp32-rne-chop-rcp-lut-v1",
             "source_masked_softmax": "bf16-tiled-masked-row-softmax-zero-neginf-v1"}
+
+
+def preflight(span, columns=1024):
+    """A row-relative region's export input_preflight, as atlas-mlir softmax_c.py declares it."""
+    return {"all_scores": "signed-zero-or-normal-exp-at-least8-abs-at-most128", "maximum_columns": columns,
+            "kept_row_maximum": [-32, 48], "exact_kept_row_span_at_most": span, "before_device_io": True}
 
 
 def softmax_rules(route, domain=ABSOLUTE32, **declaration):
@@ -32,7 +39,9 @@ def softmax_rules(route, domain=ABSOLUTE32, **declaration):
     masked = route == "source_masked_softmax"
     policy = POLICIES[route]
     softmax = {"region": "region_7", "policy": policy, "score_domain": domain,
-               "exclusion_bits": 0xff7f0000 if masked else None, **declaration}
+               "exclusion_bits": 0xff7f0000 if masked else None,
+               **({"input_preflight": preflight({ROWSPAN80: 80, ROWSPAN96: 96}[domain])}
+                  if domain in (ROWSPAN80, ROWSPAN96) else {}), **declaration}
     return rules(selected_routes=[route], softmax=softmax)
 
 
@@ -71,7 +80,7 @@ def test_reduction_uses_rne_32_tree_then_chopped_seeded_tile_carry():
     np.testing.assert_array_equal(result.raw, [0x3f900000])
 
 
-def test_mean_is_sum_then_device_reciprocal_multiply():
+def test_mean_preserves_power_of_two_results():
     value = f32(np.full((2, 32), 0x3f800000, np.uint32))
     result = placed.call("aten.mean.dim", [value, [-1], True], {}, rules())
     np.testing.assert_array_equal(result.raw, [[0x3f800000], [0x3f800000]])
@@ -272,10 +281,71 @@ def test_softmax_policy_domain_and_mask_come_from_the_selected_declaration():
             (rules(selected_routes=["source_softmax"]), "requires its declared row-softmax policy, not None"),
             (softmax_rules("source_masked_softmax", policy=POLICIES["source_softmax"]),
              "requires its declared row-softmax policy"),
-            (softmax_rules("source_softmax", "bf16-row-relative-span96-pad32-v1"), "unsupported declared softmax score domain"),
+            (softmax_rules("source_softmax", "bf16-row-relative-span96-pad64-v1"), "unsupported declared softmax score domain"),
             (softmax_rules("source_masked_softmax", exclusion_bits=None), "declared finite exclusion bits 0xff7f0000, not None")]:
         with pytest.raises(ValueError, match=reason):
             placed.call("aten.softmax.int", scores, {}, refused)
     with pytest.raises(ValueError, match="declared finite exclusion bits"):
         placed.call("aten.add.Tensor", [f32([[0, 0]]), f32([[0, 0xff7f0000]])], {},
                     softmax_rules("source_masked_softmax", exclusion_bits=0xff800000))
+
+
+def test_rowspan96_follows_the_declared_span_on_vision_attention_rows():
+    # Loren's SmolVLA vision layer-1 rows: span 88.5 (base model) and 89 to 93 (finetuned)
+    # refuse under span80; the region's declared span96 admits them, up to span exactly 96.
+    sentinel = 0xff7f0000
+    words = np.full((3, 34), sentinel, np.uint32)
+    words[0, :2] = [0x41080000, 0xc2a00000]                      # 8.5, -80: span 88.5
+    words[1, [0, 33]] = [0x3f000000, 0xc2b90000]                 # 0.5, -92.5 in the second tile: span 93
+    words[2, [0, 1, 32]] = [0xc2000000, 0xc3000000, 0xc2b40000]  # -32, -128, -90: span 96
+    with pytest.raises(ValueError, match="maximum/span"):
+        placed.call("aten.softmax.int", [f32(words[:1]), -1], {}, softmax_rules("source_masked_softmax", ROWSPAN80))
+    result = placed.call("aten.softmax.int", [f32(words), -1], {}, softmax_rules("source_masked_softmax", ROWSPAN96))
+    # Pinned npu_model RTL witnesses; the compiler's own span96 primitives give the same words.
+    # exp(-88.5) is the subnormal BF16 0x0028; exp(-92.5) and exp(-96) are +0.
+    expected = np.zeros_like(words)
+    expected[:, 0] = 0x3f800000
+    expected[0, 1] = 0x00280000
+    expected[2, 32] = 0x15a10000
+    np.testing.assert_array_equal(result.raw, expected)
+    route = softmax_rules("source_masked_softmax", ROWSPAN96)
+    for refused, reason in [([[0x3e800000, 0xc2c00000]], "maximum/span"),   # 0.25, -96: span 96.25
+                            ([[0x42410000, 0x42400000]], "maximum/span"),   # maximum 48.25
+                            ([[0xc2020000, 0xc2010000]], "maximum/span"),   # maximum -32.5
+                            ([[0, 0x00010000]], "signed-zero or normal")]:  # subnormal score
+        with pytest.raises(ValueError, match=reason):
+            placed.call("aten.softmax.int", [f32(refused), -1], {}, route)
+
+
+def test_row_relative_bounds_come_from_the_region_declaration():
+    scores = [f32([[0, 0xc2b10000]]), -1]  # span 88.5
+    narrow = softmax_rules("source_masked_softmax", ROWSPAN96, input_preflight=preflight(96, columns=32))
+    assert placed.call("aten.softmax.int", scores, {}, narrow).raw[0, 0] == 0x3f800000
+    with pytest.raises(ValueError, match="requires 1..32 keys"):
+        placed.call("aten.softmax.int", [f32(np.zeros((1, 33), np.uint32)), -1], {}, narrow)
+    for declaration, reason in [
+            ({"input_preflight": None}, "requires its region's declared input preflight"),
+            ({"input_preflight": preflight(80)}, "differs from its domain"),
+            ({"input_preflight": {**preflight(96), "kept_row_maximum": [-33, 48]}}, "differs from its domain"),
+            ({"input_preflight": {**preflight(96), "all_scores": "any"}}, "differs from its domain"),
+            ({"input_preflight": {**preflight(96), "before_device_io": False}}, "differs from its domain")]:
+        with pytest.raises(ValueError, match=reason):
+            placed.call("aten.softmax.int", scores, {}, softmax_rules("source_masked_softmax", ROWSPAN96, **declaration))
+@pytest.mark.parametrize("count", [3, 7, 33, 65])
+def test_mean_uses_staged_f32_division_bits(count):
+    values = np.zeros((2, count), np.float32)
+    values[:, 0] = [1, 7]
+    value = Tensor(values, "f32")
+    total = placed.call("aten.sum.dim_IntList", [value, [-1], True], {}, rules())
+    from atlas_mlir_native.reference_eval import host
+    expected = host.call("aten.div.Tensor", [total, Tensor(np.array(count, np.float32), "f32")], {}, {})
+    for keepdim in (True, False):
+        actual = placed.call("aten.mean.dim", [value, [-1], keepdim], {}, rules())
+        np.testing.assert_array_equal(actual.raw.reshape(2), expected.raw.reshape(2))
+    flat = placed.call("aten.mean.default", [Tensor(values[0], "f32")], {}, rules())
+    assert flat.raw == expected.raw[0, 0]
+    bf = Tensor((values.view(np.uint32) >> 16).astype(np.uint16), "bf16")
+    actual = placed.call("aten.mean.dim", [bf, [-1]], {}, rules())
+    np.testing.assert_array_equal(actual.raw, placed._narrow(expected.raw.reshape(2)))
+    if count == 3:
+        np.testing.assert_array_equal(expected.raw, [[0x3eaaaaab], [0x40155555]])

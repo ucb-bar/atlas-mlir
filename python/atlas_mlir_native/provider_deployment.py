@@ -9,6 +9,8 @@ from hashlib import sha256
 import json
 from math import prod
 from pathlib import Path
+import subprocess
+import sys
 
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 from .soc import HOST_STACK_BYTES, SOC, carrier_clock
@@ -24,6 +26,26 @@ WINDOW_BYTES = SOC.memory_region("atlas_data").capacity_bytes
 IMEM_BYTES = SOC.memory_region("atlas_imem").capacity_bytes
 HOST_CONTEXT_BYTES = 4096
 ALLOCATION_ALIGNMENT = 64
+
+
+def _check_dma_ring(programs, refuse):
+    """Refuse a deployment if any image may issue DMA launch n before launch n - 7 completes."""
+    programs = sorted(map(str, programs))
+    if not programs:
+        return
+    from atlas_mlir.toolchain import ToolchainError, tool
+
+    # The wheel's share/tools or the source tree's tools, by the same resolver as every other tools/ script.
+    try:
+        scanner = tool("check_dma_ring.py")
+    except ToolchainError as error:
+        refuse(f"DMA ring order check failed: {error}", "unqualified_target")
+    result = subprocess.run([sys.executable, "-B", str(scanner), *programs], capture_output=True, text=True,
+                            check=False)
+    if result.returncode:
+        lines = [line for line in (result.stdout + result.stderr).splitlines() if not line.startswith("PASS ")]
+        refuse("DMA ring order check failed: " + "; ".join(lines[:3] or [f"exit {result.returncode}"]),
+               "unqualified_target")
 
 
 def deployment_requirements(regions, native_root, *, soc=None):
@@ -353,6 +375,8 @@ def deployment_requirements(regions, native_root, *, soc=None):
         if type(count) is not int or count <= 0:
             refuse("provider region requires an explicit positive launch count")
         call["launches_per_invocation"] = count
+    # The DMA command ring's order rule, checked on every final image by words alone (tools/check_dma_ring.py).
+    _check_dma_ring({row["sha256"]: root / row["path"] for row in images}.values(), refuse)
     # A board host keeps its IMEM copy in DDR; the on-chip host scratch has no room for it.
     paths = {row["path"]: row["sha256"] for row in images}
     # Every launching call's program per launch; the checker binds each start to it.

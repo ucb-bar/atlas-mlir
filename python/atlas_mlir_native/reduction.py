@@ -111,6 +111,8 @@ def prepare_source(source, *, reduction_policy=REDUCTION_POLICY):
         (value,) if dimension == "axis" else tuple(int(a) for a in value.split(",")) if isinstance(value, str) else ()
     )
     expected = {dimension: value}
+    if attrs.get("source_operation") == "aten.mean.dim":
+        expected["source_operation"] = "aten.mean.dim"
     if result.op == "source_f32_reduce_add_unqualified":
         expected.update(
             reduction_order="unresolved",
