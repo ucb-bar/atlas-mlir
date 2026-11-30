@@ -1,0 +1,7 @@
+{
+  "schema": "merlin.oot.derived_quantization.v1",
+  "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+  "contracts": {
+    "8dfe96cee480744493cfde94b0eaf27d1a6f6a83258bd15d67d17baf4a6d3440": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32"
+  }
+}

@@ -1,0 +1,4 @@
+{
+  "schema": "merlin.oot.pipeline",
+  "passes": [{"name": "reuse-atlas-immutable-weights", "summary": "Reuse verified immutable FP8 weight loads when the longer live range can be allocated."}]
+}
