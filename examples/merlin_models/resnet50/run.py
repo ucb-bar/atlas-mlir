@@ -3,6 +3,7 @@ import argparse
 from contextlib import ExitStack
 import hashlib
 import json
+import os
 from pathlib import Path
 import time
 
@@ -160,7 +161,7 @@ def compare(reference, device, out):
 def run_program(bundle, exporter, out, spec, cache):
     from atlas_mlir_native.model_executor import ModelExecutor
     from m2m.bundle import validate_bundle
-    from program import execute, lower
+    from atlas_mlir_native.mixed import compile_mixed, load_mixed
     from atlas_mlir_native.mxu1_capture import recipe
     from merlin.oot.repository.hooks import admit_recipe
 
@@ -172,7 +173,6 @@ def run_program(bundle, exporter, out, spec, cache):
     out.mkdir(parents=True, exist_ok=False)
     source = directory / "model.mlir"
     graph = out / "program.mlir"
-    graph.write_text(lower(source.read_text()) + "\n")
     weights = load_file(directory / "weights.safetensors")
     with np.load(directory / "inputs.npz", allow_pickle=False) as xs:
         arguments = []
@@ -186,7 +186,6 @@ def run_program(bundle, exporter, out, spec, cache):
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
     executor = ModelExecutor(spec, cache)
-    device = DeviceContractions(executor)
     try:
         scheme_path = Path(__file__).resolve().parents[3] / "global-opt/quantization/schemes.json"
         policy = recipe(executor.design)
@@ -194,13 +193,20 @@ def run_program(bundle, exporter, out, spec, cache):
         if reasons or policy["quantizer"] != "atlas-torchao.ref_numerics.quantize":
             raise ValueError(f"quantizer or design not admitted by OOT scheme: {reasons}")
         (out / "recipe.json").write_text(json.dumps(policy, indent=2) + "\n")
+        mixed_dir = out / "mixed"
+        compile_mixed(source, mixed_dir, design=executor.design, recipe=policy,
+                      bundle_sha=sha(bundle / "bundle.json"), policy_sha=sha(out / "recipe.json"))
+        linked_program = load_mixed(source, mixed_dir)
+        os.link(mixed_dir / "program.mlir", graph)
         with torch.inference_mode():
-            logits, trace, counts = execute(graph.read_text(), arguments, device)
+            logits, evidence = linked_program.run(arguments, executor)
+        trace, counts = evidence["calls"], evidence["counts"]
+        physical_calls = evidence["physical_contractions"]
         execution = executor.receipt()
     finally:
         executor.close()
     (out / "execution.json").write_text(json.dumps(execution, indent=2) + "\n")
-    for physical, semantic in zip(execution["calls"], device.calls, strict=True):
+    for physical, semantic in zip(execution["calls"], physical_calls, strict=True):
         if (physical["mkn"] != [semantic[key] for key in ("m", "k", "n")]
                 or physical["operand_sha256"] != [semantic["lhs_fp8_sha256"], semantic["rhs_fp8_sha256"]]
                 or physical["output_sha256"] != semantic["raw_bf16_sha256"]):
@@ -217,7 +223,9 @@ def run_program(bundle, exporter, out, spec, cache):
                 "program_sha256": sha(graph), "recipe_sha256": sha(out / "recipe.json"), "scheme_sha256": sha(scheme_path),
                 "execution_sha256": sha(out / "execution.json"),
                 "np_logits_sha256": sha(out / "logits.npy"), "logits_sha256": hashlib.sha256(logits.tobytes()).hexdigest(),
-                "program_op_counts": counts, "calls": trace, "physical_contractions": device.calls}
+                "mixed_program_sha256": evidence["program_sha256"], "mixed_regions_executed": evidence["regions_executed"],
+                "mixed_region_counts": evidence["region_counts"], "program_op_counts": counts, "calls": trace,
+                "physical_contractions": physical_calls}
     (out / "program.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
@@ -228,6 +236,8 @@ def check_program(program_dir, reference_dir, device_dir, out):
                       ("logits.npy", "np_logits_sha256")):
         if sha(program_dir / path) != record[key]:
             raise ValueError(f"mixed graph artifact changed: {path}")
+    if "mixed_program_sha256" in record and sha(program_dir / "mixed/program.json") != record["mixed_program_sha256"]:
+        raise ValueError("compiled mixed instruction stream changed")
     expected, control = [json.loads((p / "forward.json").read_text()) for p in (reference_dir, device_dir)]
     if expected["engine"] != "reference" or control["engine"] != "device":
         raise ValueError("expected distinct reference and native forwards")

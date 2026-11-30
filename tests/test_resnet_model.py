@@ -10,7 +10,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from examples.merlin_models.resnet50.run import DeviceContractions, compare
-from examples.merlin_models.resnet50.program import normalization
+from atlas_mlir_native.mixed_linalg import normalization
 
 
 def test_exporter_hook_uses_physical_nt_operands_and_separate_scale():
