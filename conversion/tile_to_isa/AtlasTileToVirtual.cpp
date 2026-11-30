@@ -19,7 +19,7 @@ constexpr unsigned unit = 1;
 
 bool isTile(Type type, bool bf16) {
   auto t = dyn_cast<RankedTensorType>(type);
-  return t && t.getShape() == ArrayRef<int64_t>({32, 32}) && !t.getEncoding() &&
+  return t && t.getShape() == ArrayRef<int64_t>({kAtlasTileSide, kAtlasTileSide}) && !t.getEncoding() &&
          (bf16 ? t.getElementType().isBF16() : isa<Float8E4M3FNType>(t.getElementType()));
 }
 

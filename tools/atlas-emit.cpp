@@ -4,6 +4,9 @@
 #include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasSelectedTarget.h"
 #include "Atlas/AtlasStream.h"
+#include "Atlas/AtlasVirtualAllocation.h"
+#include "Atlas/AtlasTarget.h"
+#include "Atlas/AtlasTargetConfig.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
@@ -32,9 +35,23 @@ static void recordTimingAssumptions(ModuleOp module, llvm::json::Object &root) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && llvm::StringRef(argv[1]) == "--tile-abi") {
+    VirtualAllocationPlan plan;
+    const auto &placement = plan.fixed();
+    constexpr int wordBytes = kAtlasRegisterBytes / kAtlasRegisterWords;
+    llvm::json::Object limits{
+        {"tile_side", kAtlasTileSide}, {"register_bytes", kAtlasRegisterBytes},
+        {"register_count", kAtlasTensorRegisters}, {"slot_bytes", kAtlasBF16TileBytes},
+        {"word_bytes", wordBytes}, {"vmem_bytes", kAtlasVmemBytes},
+        {"imem_bytes", kAtlasIMEMCapacityBytes},
+        {"input_window_bytes", placement.inputWindowWords * wordBytes},
+        {"output_window_bytes", placement.outputWindowWords * wordBytes}};
+    llvm::outs() << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(limits)));
+    return 0;
+  }
   if (argc == 2 && (llvm::StringRef(argv[1]) == "--help" ||
                     llvm::StringRef(argv[1]) == "-h")) {
-    llvm::outs() << "usage: atlas-emit [--allow-untimed] [--map-json|--program-json] <flat-mlir-module>\n";
+    llvm::outs() << "usage: atlas-emit --tile-abi | [--allow-untimed] [--map-json|--program-json] <flat-mlir-module>\n";
     return 0;
   }
   bool mapJson = false, programJson = false, allowUntimed = false, invalid = false;
@@ -48,7 +65,7 @@ int main(int argc, char **argv) {
     else input = argv[i];
   }
   if (invalid || !input || (mapJson && programJson)) {
-    llvm::errs() << "usage: atlas-emit [--allow-untimed] [--map-json|--program-json] <flat-mlir-module>\n";
+    llvm::errs() << "usage: atlas-emit --tile-abi | [--allow-untimed] [--map-json|--program-json] <flat-mlir-module>\n";
     return 2;
   }
   DialectRegistry registry;

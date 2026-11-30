@@ -104,3 +104,67 @@ def test_passing_record_for_a_different_native_library_is_refused(executor, monk
     with pytest.raises(RuntimeError, match="does not match adapter, library, table, or original sources"):
         executor.contract(codes, codes)
     assert executor.receipt()["contractions"] == before
+
+
+def test_smaller_native_input_window_changes_compilation_and_live_continuations(tmp_path, monkeypatch):
+    """Reserve part of the input bank, retaining the stock silicon and instruction encoding."""
+    import subprocess
+    import sys
+
+    binaries = Path(
+        os.environ.get("ATLAS_OOT_BIN_DIR", Path(__file__).resolve().parents[1] / "build/bin")
+    ).resolve()
+    native = json.loads(subprocess.check_output([binaries / "atlas-emit", "--tile-abi"], text=True))
+    native["input_window_bytes"] = native["slot_bytes"] * 6
+    bins = tmp_path / "allocator"
+    bins.mkdir()
+    (bins / "atlas-opt").symlink_to(binaries / "atlas-opt")
+    # A fixture with a legally narrower native boundary reservation; ordinary emission is unchanged.
+    emitter = bins / "atlas-emit"
+    emitter.write_text(
+        f"#!{sys.executable}\nimport os, sys\nif sys.argv[1:] == ['--tile-abi']:\n"
+        f"    print({json.dumps(native)!r})\nelse:\n    os.execv({str(binaries / 'atlas-emit')!r}, sys.argv)\n"
+    )
+    emitter.chmod(0o755)
+    monkeypatch.setenv("ATLAS_OOT_BIN_DIR", str(bins))
+    runtime = ModelExecutor(os.environ["MERLIN_OOT_DESIGN"], tmp_path / "compiled")
+    a, w = torch.full((3, 193), 0x38, dtype=torch.uint8), torch.full((5, 193), 0xA8, dtype=torch.uint8)
+    try:
+        np.testing.assert_array_equal(
+            runtime.contract(a, w).view(torch.uint16).numpy(), expected(a, w), strict=True
+        )
+        (call,) = runtime.receipt()["calls"]
+        assert list(runtime.geometry.segments(193)) == [(3, False), (2, True), (2, True)]
+        assert [
+            len(json.loads((Path(p) / "abi.json").read_text())["inputs"]) for p in call["image_directories"]
+        ] == [6, 5, 5]
+        for path in call["image_directories"]:
+            assert json.loads((Path(path) / "abi.json").read_text())["geometry"]["input_slots"] == 6
+    finally:
+        runtime.close()
+
+
+def test_incompatible_register_storage_and_tile_facts_are_rejected(executor):
+    import copy
+    import subprocess
+    from atlas_mlir_native.tile_abi import TileABI
+
+    binaries = Path(os.environ.get("ATLAS_OOT_BIN_DIR", Path(__file__).resolve().parents[1] / "build/bin"))
+    native = json.loads(subprocess.check_output([binaries / "atlas-emit", "--tile-abi"], text=True))
+    for key in (
+        "tile_side",
+        "register_count",
+        "register_bytes",
+        "slot_bytes",
+        "vmem_bytes",
+        "word_bytes",
+        "imem_bytes",
+    ):
+        wrong = {**native, key: native[key] // 2}
+        with pytest.raises(ValueError):
+            TileABI.derive(executor.design, wrong)
+    design = copy.deepcopy(executor.design)
+    stage = next(c for c in design.isa["instructions"] if c["id"] == "VMATPOP_BF16_MXU1")
+    next(f for f in stage["register_operands"] if f["register_file"] == "mreg")["span"] = 1
+    with pytest.raises(ValueError, match="readout register encoding or span"):
+        TileABI.derive(design, native)

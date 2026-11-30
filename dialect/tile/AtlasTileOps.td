@@ -13,7 +13,7 @@ class AtlasTile_Op<string name, list<Trait> traits> :
     Op<AtlasTile_Dialect, name, traits>;
 class AtlasTileTensor<Type element> : RankedTensorOf<[element], [
     CPred<[{::llvm::cast<::mlir::RankedTensorType>($_self).getShape() ==
-            ::llvm::ArrayRef<int64_t>({32, 32}) &&
+            ::llvm::ArrayRef<int64_t>({::mlir::atlas::kAtlasTileSide, ::mlir::atlas::kAtlasTileSide}) &&
             !::llvm::cast<::mlir::RankedTensorType>($_self).getEncoding()}]>]>;
 
 def AtlasTile_MXU1MatmulOp : AtlasTile_Op<"mxu1_matmul", [Pure]> {

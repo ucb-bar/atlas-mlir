@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from dataclasses import asdict
 import hashlib
 import json
 import os
@@ -20,6 +21,10 @@ from merlin.contracts.machine import isa_digest
 from merlin.oot.repository import hooks, manifest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+sys.path.insert(0, str(ROOT / "python"))
+from atlas_mlir_native.tile_abi import TileABI
 
 
 def checked_input(source: Path, context: dict):
@@ -84,6 +89,7 @@ def checked_image(design, words, products):
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
     text, design, policy, products = checked_input(source, context)
+    geometry = TileABI.selected(design, binaries)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise ValueError(f"output directory must be empty: {out}")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -105,6 +111,12 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
               ["--allow-unregistered-dialect"])
         lower("tile.mlir", "virtual.mlir", ["lower-atlas-tile-to-virtual=abi-report=abi.json"])
+        abi_path = work / "abi.json"
+        abi = json.loads(abi_path.read_text())
+        if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:
+            raise ValueError("tile boundary exceeds the selected design and native allocator window")
+        abi["geometry"] = asdict(geometry)
+        abi_path.write_text(json.dumps(abi, indent=2) + "\n")
         lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes])
         lower("optimized.mlir", "machine.mlir", ["atlas-compile-unscheduled"])
         lower("machine.mlir", "llvm.mlir", ["convert-atlas-to-llvm"])
@@ -112,6 +124,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         image, counts = checked_image(design, words, products)
         if not image:
             raise ValueError("native emitter returned no instructions")
+        if len(image) > geometry.imem_bytes:
+            raise ValueError("emitted image exceeds selected instruction memory capacity")
         (work / "program.bin").write_bytes(image)
         record = {
             "schema": "merlin.oot.compile", "input_sha256": hashlib.sha256(text.encode()).hexdigest(),

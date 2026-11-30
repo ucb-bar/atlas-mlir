@@ -24,7 +24,8 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 ORIGINAL = Path(os.environ["NPU_MODEL_ROOT"]).resolve()
 EXACT = ROOT / "python/atlas_mlir/exactness"
-sys.path[:0] = [str(ORIGINAL), str(EXACT)]
+sys.path[:0] = [str(ORIGINAL), str(EXACT), str(ROOT / "python")]
+from atlas_mlir_native.tile_abi import TileABI
 from sources import bind
 
 bind(EXACT, ROOT, modules=("model_runtime", "functional_runtime"))
@@ -49,15 +50,20 @@ def _view(info, dims, x, dtype):
 class Memory:
     """Independent 1 KiB pages for this image's DMA and raw vector transfers."""
 
-    def __init__(self, writable=None):
+    def __init__(self, page_bytes):
+        self.page_bytes = page_bytes
         self.pages = {}
-        self.writable = writable
+        self.writable = None
 
-    @staticmethod
-    def addresses(key):
-        if key.step is not None or key.start % 1024 or key.stop % 1024 or key.stop <= key.start:
+    def addresses(self, key):
+        if (
+            key.step is not None
+            or key.start % self.page_bytes
+            or key.stop % self.page_bytes
+            or key.stop <= key.start
+        ):
             raise ValueError(f"image uses an unsupported memory transfer {key}")
-        return range(key.start, key.stop, 1024)
+        return range(key.start, key.stop, self.page_bytes)
 
     def __getitem__(self, key):
         parts = [self.pages[i] for i in self.addresses(key)]
@@ -65,12 +71,12 @@ class Memory:
 
     def __setitem__(self, key, value):
         addresses = self.addresses(key)
-        if value.numel() != len(addresses) * 1024 or value.element_size() != 1:
+        if value.numel() != len(addresses) * self.page_bytes or value.element_size() != 1:
             raise ValueError(f"transfer bytes disagree with the requested pages {key}")
         for i, address in enumerate(addresses):
             if self.writable is not None and address not in self.writable:
                 raise ValueError(f"device wrote outside its return buffers at {address:#x}")
-            self.pages[address] = value.flatten()[i * 1024 : (i + 1) * 1024].clone()
+            self.pages[address] = value.flatten()[i * self.page_bytes : (i + 1) * self.page_bytes].clone()
 
 
 def math_adapter(cache):
@@ -161,8 +167,11 @@ def image(path):
     if abi["schema"] != "atlas.oot.tile-abi.v1" or len(abi["outputs"]) != 1:
         raise ValueError("unexpected Atlas tile ABI")
     ports = abi["inputs"]
-    fp8 = ("fp8_e4m3fn", "row_major", 1024)
-    bf16 = ("bf16", "bf16_column_halves", 2048)
+    geometry = TileABI(**abi["geometry"])
+    if len(ports) > geometry.input_slots or len(raw) > geometry.imem_bytes:
+        raise ValueError("physical program exceeds its bound input or instruction window")
+    fp8 = ("fp8_e4m3fn", "row_major", geometry.register_bytes)
+    bf16 = ("bf16", "bf16_column_halves", geometry.result_bytes)
     expected = [fp8] * (len(ports) - len(ports) % 2) + ([bf16] if len(ports) % 2 else []) + [bf16]
     if len(ports) < 2 or [(p["dtype"], p["layout"], p["bytes"]) for p in ports + abi["outputs"]] != expected:
         raise ValueError("invalid FP8 inputs, BF16 continuation seed, or physical return layout")
@@ -191,16 +200,21 @@ def execute(request, math, metadata):
         raise ValueError("image service expected matching, nonempty FP8 operand matrices")
     m, k = a.shape
     n = w.shape[0]
-    tm, tn, tk = ((v + 31) // 32 for v in (m, n, k))
-
-    def panels(array, tiles):
-        padded = np.pad(array, ((0, tiles * 32 - array.shape[0]), (0, tk * 32 - k)))
-        return padded.reshape(tiles, 32, tk, 32).transpose(0, 2, 1, 3)
-
-    av, bv = panels(a, tm), panels(w, tn)
-    result = np.empty((tm, tn, 32, 32), np.uint16)
-    records = []
     compiled = [image(path) for path in request["images"]]
+    if not compiled or any(c[1]["geometry"] != compiled[0][1]["geometry"] for c in compiled):
+        raise ValueError("all constituent programs must share a verified tile ABI")
+    geom = TileABI(**compiled[0][1]["geometry"])
+    tm, tn, tk = (
+        (v + tile - 1) // tile for v, tile in zip((m, n, k), (geom.tile_m, geom.tile_n, geom.tile_k))
+    )
+
+    def panels(array, tiles, extent):
+        padded = np.pad(array, ((0, tiles * extent - array.shape[0]), (0, tk * geom.tile_k - k)))
+        return padded.reshape(tiles, extent, tk, geom.tile_k).transpose(0, 2, 1, 3)
+
+    av, bv = panels(a, tm, geom.tile_m), panels(w, tn, geom.tile_n)
+    result = np.empty((tm, tn, geom.tile_m, geom.tile_n), np.uint16)
+    records = []
     for ins, abi, digest, abi_digest in compiled:
         records.append(
             {
@@ -225,7 +239,9 @@ def execute(request, math, metadata):
             inputs = []
             for p in range(count):
                 for t, indices in ((av, row), (bv, col)):
-                    inputs.append(torch.from_numpy(t[indices, k0 + p].copy()).reshape(len(ids), 1024))
+                    inputs.append(
+                        torch.from_numpy(t[indices, k0 + p].copy()).reshape(len(ids), geom.register_bytes)
+                    )
             if seed is not None:
                 inputs.append(seed)
             if len(inputs) != len(ports):
@@ -234,13 +250,13 @@ def execute(request, math, metadata):
 
             def launch(*values):
                 state = PhysicalFunctionalState(FunctionalConfig(numerics="rtl"))
-                state.vmem = Memory()
-                state.dram = Memory()
+                state.vmem = Memory(geom.register_bytes)
+                state.dram = Memory(geom.register_bytes)
                 state.math = math
                 for port, value in zip(ports, values, strict=True):
                     base = port["address"]
                     state.dram[base : base + port["bytes"]] = value
-                state.dram.writable = {address, address + 1024}
+                state.dram.writable = set(range(address, address + geom.result_bytes, geom.register_bytes))
                 for pc, op in enumerate(ins):
                     state.execute_pc, state.npc, state.redirect_requested = pc, pc + 1, False
                     op.exec(state)
@@ -248,7 +264,7 @@ def execute(request, math, metadata):
                         raise ValueError("straight-line image changed its control flow")
                 if state.halt_reason != "ecall":
                     raise ValueError(f"unexpected halt {state.halt_reason}")
-                return state.dram[address : address + 2048]
+                return state.dram[address : address + geom.result_bytes]
 
             seed = torch.vmap(launch)(*inputs)
             k0 += count
@@ -259,12 +275,12 @@ def execute(request, math, metadata):
         logical = (
             seed.contiguous()
             .view(torch.uint16)
-            .reshape(len(ids), 2, 32, 16)
+            .reshape(len(ids), geom.result_registers, geom.tile_m, geom.tile_n // geom.result_registers)
             .transpose(1, 2)
-            .reshape(len(ids), 32, 32)
+            .reshape(len(ids), geom.tile_m, geom.tile_n)
         )
         result[row, col] = logical.numpy()
-    out = result.transpose(0, 2, 1, 3).reshape(tm * 32, tn * 32)[:m, :n].copy()
+    out = result.transpose(0, 2, 1, 3).reshape(tm * geom.tile_m, tn * geom.tile_n)[:m, :n].copy()
     np.save(root / "output.npy", out)
     return {
         "mkn": [m, k, n],

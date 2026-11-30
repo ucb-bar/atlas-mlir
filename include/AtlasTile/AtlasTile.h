@@ -1,5 +1,6 @@
 #ifndef ATLAS_TILE_H
 #define ATLAS_TILE_H
+#include "Atlas/AtlasTarget.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Dialect.h"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import fcntl
 from hashlib import file_digest, sha256
 from importlib.metadata import version
@@ -16,7 +17,7 @@ import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[2]
-MAX_PANELS = 64
+from atlas_mlir_native.tile_abi import MAPPING, TileABI
 
 
 def _digest(path):
@@ -41,6 +42,7 @@ def _compiler_inputs():
     sources = [
         Path(__file__),
         ROOT / "python/atlas_mlir_native/mxu1_capture.py",
+        ROOT / "python/atlas_mlir_native/tile_abi.py",
         ROOT / "tools/compile.py",
         ROOT / "merlin-oot.json",
         *sorted((ROOT / "global-opt").rglob("*.json")),
@@ -50,7 +52,7 @@ def _compiler_inputs():
     return inputs
 
 
-def _compile(design, panels, seeded, dest):
+def _compile(design, geometry, panels, seeded, dest):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -70,9 +72,10 @@ def _compile(design, panels, seeded, dest):
 
     # Runtime inputs are bound by the image ABI. The zero inputs here are used only
     # to capture the program's static signature and independently known zero golden.
-    raw = torch.zeros(32, 32, dtype=torch.float8_e4m3fn)
-    zero = torch.zeros(32, 32, dtype=torch.bfloat16)
-    args = tuple(raw.clone() for _ in range(2 * panels)) + ((zero,) if seeded else ())
+    lhs = torch.zeros(geometry.tile_m, geometry.tile_k, dtype=torch.float8_e4m3fn)
+    rhs = torch.zeros(geometry.tile_n, geometry.tile_k, dtype=torch.float8_e4m3fn)
+    zero = torch.zeros(geometry.tile_m, geometry.tile_n, dtype=torch.bfloat16)
+    args = tuple(x.clone() for _ in range(panels) for x in (lhs, rhs)) + ((zero,) if seeded else ())
     ep = torch.export.export(Block(), args)
     bundle = dest / "bundle"
     bundle.mkdir(parents=True)
@@ -135,6 +138,9 @@ class ModelExecutor:
         from merlin.contracts import load_design
 
         self.design = load_design(spec)
+        self.geometry = TileABI.selected(
+            self.design, Path(os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
+        )
         self.root = Path(cache_dir).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self._images = {}
@@ -158,7 +164,7 @@ class ModelExecutor:
                     dest.mkdir(exist_ok=True)
                     # A failed compilation is not reusable. Preserve its diagnostic files.
                     attempt = Path(tempfile.mkdtemp(prefix="build-", dir=dest))
-                    _compile(self.design, count, seeded, attempt)
+                    _compile(self.design, self.geometry, count, seeded, attempt)
                     ready = {
                         "build": attempt.name,
                         "compiler": self._compiler,
@@ -177,6 +183,8 @@ class ModelExecutor:
                     or _digest(compiled / "abi.json") != entry["abi"]
                 ):
                     raise ValueError("compiled NPU model image or ABI changed")
+                if json.loads((compiled / "abi.json").read_text())["geometry"] != asdict(self.geometry):
+                    raise ValueError("compiled ABI geometry differs from the selected mapping")
             self._images[key] = compiled
         return self._images[key]
 
@@ -199,20 +207,12 @@ class ModelExecutor:
         # Inspect actual code bytes. The selected contract admits positive zero
         # and finite normal E4M3 values, with NaN, subnormals and -0 refused.
         allowed = np.zeros(256, dtype=bool)
-        for lo, hi in self.design.reduction_policy("mxu1_matmul")["encoding"]["admitted_codes"]:
+        for lo, hi in self.design.reduction_policy(MAPPING)["encoding"]["admitted_codes"]:
             allowed[lo : hi + 1] = True
         arrays = [x.contiguous().numpy() for x in values]
         if any(not allowed[x].all() for x in arrays):
             raise ValueError("operand bytes are outside the selected FP8 contract")
-        panels = (k + 31) // 32
-        # The VMEM bank admits 128 input slots. An externally seeded program
-        # reserves one slot for its BF16 seed in addition to two per K32.
-        images = []
-        remaining = panels
-        while remaining:
-            count = min(MAX_PANELS - bool(images), remaining)
-            images.append(str(self._image(count, bool(images))))
-            remaining -= count
+        images = [str(self._image(count, seeded)) for count, seeded in self.geometry.segments(k)]
         if self._process is None:
             python = os.environ.get("ATLAS_MODEL_CHECKER_PYTHON") or os.environ["NPU_PYTHON"]
             self._process = subprocess.Popen(
@@ -257,6 +257,7 @@ class ModelExecutor:
         return {
             "engine": "npu_model physical instruction exec, batched independent functional states",
             "design_sha256": self.design.sha256,
+            "tile_abi": asdict(self.geometry),
             "contractions": len(self._runs),
             "calls": list(self._runs),
         }

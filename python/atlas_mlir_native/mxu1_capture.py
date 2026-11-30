@@ -13,8 +13,8 @@ import torch
 
 from .mxu1_lane import mxu1_cap448_lane
 from .pack_lane import pack_bf16_lane
+from .tile_abi import MAPPING
 
-MAPPING = "mxu1_matmul"
 POLICY = "mxu1-model47-e4m3-cap448-anchor-bf16-seeded-ordered-v1"
 EXPORTER_REVISION = "6400f1258dadc7c14ce623320062adda42cd826f"
 EXPORTER_FILE = "src/reference/ref_numerics.py"
