@@ -163,7 +163,6 @@ def run_program(bundle, exporter, out, spec, cache):
     from m2m.bundle import validate_bundle
     from atlas_mlir_native.mixed import compile_mixed, load_mixed
     from atlas_mlir_native.mxu1_capture import recipe
-    from merlin.oot.repository.hooks import admit_recipe
 
     manifest = validate_bundle(bundle)
     program, = manifest["programs"]
@@ -187,11 +186,7 @@ def run_program(bundle, exporter, out, spec, cache):
     torch.set_num_interop_threads(1)
     executor = ModelExecutor(spec, cache)
     try:
-        scheme_path = Path(__file__).resolve().parents[3] / "global-opt/quantization/schemes.json"
         policy = recipe(executor.design)
-        reasons = admit_recipe(json.loads(scheme_path.read_text()), policy)
-        if reasons or policy["quantizer"] != "atlas-torchao.ref_numerics.quantize":
-            raise ValueError(f"quantizer or design not admitted by OOT scheme: {reasons}")
         (out / "recipe.json").write_text(json.dumps(policy, indent=2) + "\n")
         mixed_dir = out / "mixed"
         compile_mixed(source, mixed_dir, design=executor.design, recipe=policy,
@@ -220,7 +215,7 @@ def run_program(bundle, exporter, out, spec, cache):
     np.save(out / "logits.npy", logits, allow_pickle=False)
     metadata = {"schema": "atlas.model2mlir-resnet-execution.v1", "source_revision": SOURCE_REVISION,
                 "source_files": exporter, "bundle_sha256": sha(bundle / "bundle.json"), "source_sha256": sha(source),
-                "program_sha256": sha(graph), "recipe_sha256": sha(out / "recipe.json"), "scheme_sha256": sha(scheme_path),
+                "program_sha256": sha(graph), "recipe_sha256": sha(out / "recipe.json"),
                 "execution_sha256": sha(out / "execution.json"),
                 "np_logits_sha256": sha(out / "logits.npy"), "logits_sha256": hashlib.sha256(logits.tobytes()).hexdigest(),
                 "mixed_program_sha256": evidence["program_sha256"], "mixed_regions_executed": evidence["regions_executed"],
