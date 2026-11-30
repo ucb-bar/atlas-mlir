@@ -108,6 +108,23 @@ class MeanStageTests(unittest.TestCase):
                                  {'numerical_stages': graph})
         np.testing.assert_array_equal(actual.raw, np.array([[1 / 3], [7 / 3]], np.float32).view(np.uint32))
 
+    def test_staged_and_direct_mean_agree_on_real_device_sum(self):
+        import os
+        from atlas_mlir_native.reference_eval import placed_device, device
+        rules = {'npu_model_revision': device.MODEL_REVISION, 'numerics': 'rtl',
+                 'npu_model_root': os.environ['ATLAS_NPU_MODEL_ROOT']}
+        for width in (3, 7, 33, 65):
+            text = _source().replace('2x4xf32', f'2x{width}xf32').replace('value = 4.0', f'value = {width}.0')
+            binding = decisions._source_provenance(text, bindings=True)['g:quantized:root:mean']
+            graph = stages.build(_rows(), binding, 'aten.mean.dim')
+            values = np.zeros((2, width), np.float32)
+            values[:, 0] = [1, 7]
+            value = Tensor(values, 'f32')
+            staged = stages.call('aten.mean.dim', [value, [-1], True], {},
+                                 {**rules, 'numerical_stages': graph})
+            direct = placed_device.call('aten.mean.dim', [value, [-1], True], {}, rules)
+            np.testing.assert_array_equal(staged.raw, direct.raw)
+
     def test_stage_graph_refuses_invalid_edges_routes_and_kinds(self):
         for mutation in ('order', 'duplicate_output', 'duplicate_id', 'sum_kind', 'view_placement',
                          'division_input', 'negative_seed', 'nonidentity_maps', 'view_source', 'orphan'):

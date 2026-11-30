@@ -212,13 +212,22 @@ def _reduce(target, args, kwargs, rules):
     for extent in value.raw.shape[rank - len(axes):]:
         count *= extent
     bits = _operand(value).reshape((*shape, count))
-    rtl = _rtl(rules, ("rcp",) if "mean" in target else ())
+    rtl = _rtl(rules)
     policy = rules.get("reduction_policy", rules.get("reduction", REDUCTION_POLICY))
     result = _sum(rtl, bits, policy)
     if "mean" in target:
         if count == 0:
             raise ValueError("empty selected device mean is unqualified")
-        result = _pointwise(rtl, "div", [result, _operand(count)])
+        # Match the staged generated mean: widen the device sum exactly, then
+        # perform one binary32 division. There is no BF16 reciprocal or product.
+        from . import host
+        total = _pack(result, "f32")
+        divisor = Tensor(np.array(count, np.float32), "f32")
+        quotient = host.call("aten.div.Tensor", [total, divisor], {},
+                             {**rules, "execution": "host"})
+        if keepdim:
+            quotient = Tensor(quotient.raw.reshape((*shape, *((1,) * len(axes)))), "f32")
+        return host._pack(quotient.raw.view(np.float32), dtype)
     if keepdim:
         result = result.reshape((*shape, *((1,) * len(axes))))
     return _pack(result, dtype)

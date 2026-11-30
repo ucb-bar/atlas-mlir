@@ -67,7 +67,7 @@ def test_declarations_extend_every_current_family_with_immutable_contracts():
     from merlin.compiler.lower.c import host_target
 
     for compiler, rows, schema, count in (
-            (describe_compiler(), describe_numerical_families(), "atlas", 11),
+            (describe_compiler(), describe_numerical_families(), "atlas", 12),
             (host_target.describe_compiler(), host_target.describe_numerical_families(), "merlin", 18)):
         assert {row.family for row in rows} == {family.id for family in compiler.families}
         assert len(rows) == count

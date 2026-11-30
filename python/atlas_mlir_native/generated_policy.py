@@ -17,6 +17,7 @@ from merlin.compiler.semantic.target_binding import NativeCompilationError
 # compiler_interface._ALTERNATE_ROUTES.
 from .compiler_interface import FAMILY_KINDS, describe_target_families, describe_targets
 from .pointwise import BF16_POINTWISE_POLICY
+from .reduction import REDUCTION_POLICY
 from .soc import CAPTURED_STATE_READ_BYTES
 
 
@@ -106,6 +107,7 @@ def adapter_for_claims(adapter_type, source, claims, *, source_sha256, policy_js
         "atlas.host-static-quantize-f32": {},
         "atlas.ordered-quantized-contraction": {"already_quantized": True},
         "atlas.ordered-quantized-contraction-f32": {"already_quantized": True},
+        "atlas.mean-sum": {"reductions": True, "reduction_policy": REDUCTION_POLICY},
         "atlas.device-layout": {},
         "host.layout": {"host_layouts": tuple(sorted({source.node(key).op
                          for key, family in claims if family == "host.layout"}))},

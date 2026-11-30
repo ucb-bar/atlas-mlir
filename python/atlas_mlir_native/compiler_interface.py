@@ -29,6 +29,8 @@ _ABI = "atlas.compiled-c-region.v1"
 _ARTIFACTS = (("c-source", "wrapper"), ("binary", "device-program"))
 # A kind names a route, never a model, node identity, or shape whitelist.
 _FAMILIES = (
+    ("mean-sum", "reduction", ("source_f32_reduce_add_unqualified",),
+     "source mean device BF16 tree sum, seeded tile carry, and exact f32 widening; division remains host f32"),
     ("activation-quantize", "activation_quantize_device",
      ("atlas.quantize_act.codes", "atlas.quantize_act.exponent"),
      "closed paired code/exponent source quantizer; unchanged authored reduction groups and exact selected encoder semantics"),

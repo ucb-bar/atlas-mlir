@@ -80,7 +80,7 @@ def test_reduction_uses_rne_32_tree_then_chopped_seeded_tile_carry():
     np.testing.assert_array_equal(result.raw, [0x3f900000])
 
 
-def test_mean_is_sum_then_device_reciprocal_multiply():
+def test_mean_preserves_power_of_two_results():
     value = f32(np.full((2, 32), 0x3f800000, np.uint32))
     result = placed.call("aten.mean.dim", [value, [-1], True], {}, rules())
     np.testing.assert_array_equal(result.raw, [[0x3f800000], [0x3f800000]])
@@ -331,3 +331,21 @@ def test_row_relative_bounds_come_from_the_region_declaration():
             ({"input_preflight": {**preflight(96), "before_device_io": False}}, "differs from its domain")]:
         with pytest.raises(ValueError, match=reason):
             placed.call("aten.softmax.int", scores, {}, softmax_rules("source_masked_softmax", ROWSPAN96, **declaration))
+@pytest.mark.parametrize("count", [3, 7, 33, 65])
+def test_mean_uses_staged_f32_division_bits(count):
+    values = np.zeros((2, count), np.float32)
+    values[:, 0] = [1, 7]
+    value = Tensor(values, "f32")
+    total = placed.call("aten.sum.dim_IntList", [value, [-1], True], {}, rules())
+    from atlas_mlir_native.reference_eval import host
+    expected = host.call("aten.div.Tensor", [total, Tensor(np.array(count, np.float32), "f32")], {}, {})
+    for keepdim in (True, False):
+        actual = placed.call("aten.mean.dim", [value, [-1], keepdim], {}, rules())
+        np.testing.assert_array_equal(actual.raw.reshape(2), expected.raw.reshape(2))
+    flat = placed.call("aten.mean.default", [Tensor(values[0], "f32")], {}, rules())
+    assert flat.raw == expected.raw[0, 0]
+    bf = Tensor((values.view(np.uint32) >> 16).astype(np.uint16), "bf16")
+    actual = placed.call("aten.mean.dim", [bf, [-1]], {}, rules())
+    np.testing.assert_array_equal(actual.raw, placed._narrow(expected.raw.reshape(2)))
+    if count == 3:
+        np.testing.assert_array_equal(expected.raw, [[0x3eaaaaab], [0x40155555]])
