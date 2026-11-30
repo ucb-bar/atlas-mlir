@@ -1,13 +1,11 @@
 """Execute native FP8 source graph contractions using the compiled OOT matrix executor."""
 
-from collections import Counter
 import hashlib
 import json
 import math
 from pathlib import Path
 
 import torch
-from torch.fx import Interpreter
 
 
 DEVICE_OPS = {'atlas.qlinear.default', 'atlas.qconv2d.default', 'atlas.qk_matmul.default', 'atlas.pv_matmul.default'}
@@ -77,14 +75,11 @@ def _tensor_type(value):
     return 'tensor<' + 'x'.join([*(str(d) for d in value.shape), element]) + '>'
 
 
-class AtlasPhase(Interpreter):
-    def __init__(self, graph_module, executor, plan):
-        super().__init__(graph_module)
+class NativeKernels:
+    """Numeric ABI adapters used by compiled device calls."""
+
+    def __init__(self, executor):
         self.executor = executor
-        self.plan = plan
-        self.visited = 0
-        self.device_calls = []
-        self.host_calls = Counter()
 
     def _dot(self, left, right):
         if left.dtype != torch.uint8 or right.dtype != torch.uint8:
@@ -118,56 +113,3 @@ class AtlasPhase(Interpreter):
         pairs = zip(left.reshape(-1, *left.shape[-2:]), right.reshape(-1, *right.shape[-2:]), strict=True)
         values = torch.stack([self._dot(a, b) for a, b in pairs]).reshape(*batch, left.shape[-2], right.shape[-2])
         return values.float() * torch.exp2((sl + sr + shift).float())
-
-    def assert_complete(self):
-        if self.visited != len(self.plan):
-            raise ValueError(f"only {self.visited} of {len(self.plan)} imported operations executed")
-
-    def run_node(self, node):
-        name = str(node.target)
-        if node.op != 'call_function':
-            return super().run_node(node)
-        if not name.startswith('atlas.'):
-            self.host_calls[name] += 1
-            return super().run_node(node)
-        args, kwargs = self.fetch_args_kwargs_from_env(node)
-        schema = node.target._schema
-        values = list(args)
-        for argument in schema.arguments[len(values):]:
-            if argument.name in kwargs:
-                values.append(kwargs[argument.name])
-            elif argument.has_default_value():
-                values.append(argument.default_value)
-            else:
-                raise ValueError(f"missing {argument.name} at {node.name}")
-        if self.visited >= len(self.plan):
-            raise ValueError(f"unexpected Atlas operation at {node.name}")
-        expected = self.plan[self.visited]
-        if (expected['node'], expected['operator']) != (node.name, name):
-            raise ValueError(f"imported program order disagrees with executed graph at {node.name}")
-        types = [_tensor_type(value) for value in values if isinstance(value, torch.Tensor)]
-        literals = {argument.name: value for argument, value in zip(schema.arguments, values, strict=True)
-                    if not isinstance(value, torch.Tensor)}
-        if types != expected['operands'] or literals != expected['literals']:
-            raise ValueError(f"native arguments disagree with MLIR at {node.name}: {types}, {literals}")
-        if name == 'atlas.qlinear.default':
-            result = self._linear(*values)
-        elif name == 'atlas.qconv2d.default':
-            result = self._convolution(*values)
-        elif name in {'atlas.qk_matmul.default', 'atlas.pv_matmul.default'}:
-            result = self._attention(*values)
-        elif name == 'atlas.quantize_act.default':
-            self.host_calls[name] += 1
-            result = super().run_node(node)
-        else:
-            raise ValueError(f"unhandled native Atlas operator {name}")
-        results = result if isinstance(result, tuple) else (result,)
-        if [_tensor_type(value) for value in results] != expected['results']:
-            raise ValueError(f"result types disagree with MLIR at {node.name}")
-        self.visited += 1
-        if name not in DEVICE_OPS:
-            return result
-        left, right = values[0], values[2]
-        self.device_calls.append({'node': node.name, 'operation': name, 'lhs': list(left.shape),
-                                  'rhs_physical': list(right.shape), 'result': list(result.shape)})
-        return result

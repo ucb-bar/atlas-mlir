@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from safetensors.torch import load_file, save_file
 
-from atlas_mlir_native.native_fx import AtlasPhase, load_phase, load_plan
+from atlas_mlir_native.mixed import compile_mixed, load_mixed
 from exporter import fx_export
 from m2m.bundle import validate_bundle
 
@@ -44,7 +44,10 @@ def run(args, executor):
     cache = None
     prompt = read_tokens(args.bundle, 'prefill')
     for phase, directory in [('prefill', args.prefill), ('decode', args.decode)]:
-        graph, fixture = load_phase(directory, bundle_sha, policy_sha)
+        compiled = args.out / "mixed" / phase
+        compile_mixed(directory, compiled, bundle_sha=bundle_sha, policy_sha=policy_sha, design=executor.design)
+        program = load_mixed(directory, compiled)
+        fixture = program.fixture
         inputs = list(fixture)
         if phase == 'prefill':
             if not torch.equal(fixture[0], prompt):
@@ -57,14 +60,12 @@ def run(args, executor):
         else:
             pos = prompt.shape[1]
             inputs = [read_tokens(args.bundle, phase), *fixture[1:5], *cache]
-        plan, plan_hash = load_plan(directory, source_nodes=True)
-        runner = AtlasPhase(graph.module(), executor, plan)
         print(f'Entering {phase} graph', flush=True)
         with torch.no_grad():
-            logits, *updates = runner.run(*inputs)
-            runner.assert_complete()
+            results, evidence = program.run(inputs, executor)
+            logits, *updates = results
             fx_export.causal_cache_write(cache, updates, pos)
-        counts = Counter(site['operation'] for site in runner.device_calls)
+        counts = Counter(site['operation'] for site in evidence['device'])
         if counts != expected_nodes:
             raise ValueError(f"executed site inventory disagrees with declared policy: {counts} vs {expected_nodes}")
         output = {'logits': logits.contiguous(), 'cache': torch.stack(cache).contiguous()}
@@ -80,9 +81,11 @@ def run(args, executor):
             comparisons[name] = {'words': value.numel(), 'bf16_words_differ': mismatches}
         report['phases'][phase] = {
             'inputs': inputs[0].tolist(), 'position': pos, 'layers': len(updates) // 2,
-            'source_graph_sha256': sha(directory / 'model.pt2'), 'model2mlir_sha256': plan_hash,
-            'verified_mlir_operations': runner.visited, 'site_counts': dict(counts),
-            'device_calls': runner.device_calls, 'host_ops': dict(runner.host_calls),
+            'source_graph_sha256': sha(directory / 'model.pt2'), 'model2mlir_sha256': program.source_mlir_sha256,
+            'mixed_program_sha256': program.program_sha256, 'region_counts': evidence['region_counts'],
+            'regions_executed': evidence['regions_executed'],
+            'verified_mlir_operations': evidence['verified_mlir_operations'], 'site_counts': dict(counts),
+            'device_calls': evidence['device'], 'host_ops': dict(evidence['host']),
             'logits_shape': list(logits.shape), 'cache_shape': list(output['cache'].shape),
             'outputs_sha256': sha(result_path), 'reference_sha256': sha(args.reference / f'{phase}.safetensors'),
             'checks': comparisons, 'top_id': int(logits[0].argmax().item())}
