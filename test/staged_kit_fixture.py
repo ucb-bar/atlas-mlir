@@ -1,4 +1,5 @@
-"""Authenticated JTAG kits for selection tests: bench-staged (linked step ELFs and a composed plan) or one linked ELF."""
+"""Authenticated kits for selection tests: JTAG bench-staged (linked step ELFs and a composed plan), JTAG one linked ELF,
+or board DDR one linked ELF."""
 import hashlib
 import json
 import struct
@@ -72,6 +73,55 @@ def write_single_kit(kit, code, tag='ATLAS'):
     members = {'chip.elf': elf, 'window.bin': bytes(IMAGE_BYTES), 'bench/atlas-soc.cfg': b'# fixture\n',
                'application/deployment.json': json.dumps(deployment).encode(),
                'reference/output_000.bin': reference, 'manifest.json': json.dumps(manifest).encode()}
+    for name, data in members.items():
+        (kit / name).parent.mkdir(parents=True, exist_ok=True)
+        (kit / name).write_bytes(data)
+    (kit / 'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(data).hexdigest()}  {name}\n'
+                                            for name, data in sorted(members.items())))
+
+
+def write_board_kit(kit, code, tag='ATLAS'):
+    """Write a board DDR kit laid out as deployment_kit.package lays out an SPI one, which the board runner loads
+    (chiprunner/ddr.plan): chip.elf and its negative at the DDR base, the loader manifest and memory plan, and of the
+    bench tools only bench/soc.json (no OpenOCD configuration), every member listed in SHA256SUMS."""
+    from atlas_mlir.deployment_loader import describe
+    from atlas_mlir_native.soc import DECLARATION, SOC
+
+    ddr = SOC.memory_region('ddr')
+    window, weights = ddr.base + 8192, b'W' * 64
+    raw = bytearray(256 + len(weights))
+    raw[:6] = b'\x7fELF\x02\x01'
+    struct.pack_into('<HHIQQ', raw, 16, 2, 243, 1, ddr.base, 64)
+    struct.pack_into('<HH', raw, 54, 56, 2)
+    loads = [dict(address=ddr.base, file_bytes=len(code), memory_bytes=len(code), flags=5),
+             dict(address=window, file_bytes=len(weights), memory_bytes=len(weights), flags=4)]
+    raw[192:192 + len(code)], raw[256:] = code, weights
+    for i, (load, offset) in enumerate(zip(loads, (192, 256))):
+        struct.pack_into('<II6Q', raw, 64 + 56 * i, 1, load['flags'], offset, load['address'], load['address'],
+                         load['file_bytes'], load['memory_bytes'], 1)
+    elf = bytes(raw)
+    row = dict(id='y', role='public_output', address=window + 4096, bytes=16, index=0)
+    deployment = dict(host_allocation=dict(address=ddr.base, bytes=8192, usable_bytes=8192),
+                      window=dict(address=window, bytes=ddr.capacity_bytes - 8192), allocations=[],
+                      parameters=dict(address=window, bytes=len(weights), sha256=hashlib.sha256(weights).hexdigest()),
+                      outputs=[row], hash_ranges=[row])
+    record = dict(entry=ddr.base, sha256=hashlib.sha256(elf).hexdigest(), loads=loads,
+                  host_reservations=dict(__stack_end=ddr.base + 8192), allocated_sections=[], instruction_images={})
+    (kit / 'chip.elf').write_bytes(elf)
+    plan, loader = describe(kit / 'chip.elf', deployment, record)
+    reference = bytes(range(1, row['bytes'] + 1))
+    manifest = dict(deployment=deployment, bench=dict(entry_address=ddr.base),
+                    bench_facts=dict(receiver_baud=115200, core_clock_hz=100000000, source='fixture'),
+                    platform_assumptions=dict(timeout_cycles=1000, timeout_seconds=1e-5),
+                    expected_hashes=[dict(name='y', role='public_output', bytes=row['bytes'],
+                                          sha256=hashlib.sha256(reference).hexdigest())],
+                    sizes=dict(chip=dict(sha256=record['sha256'], loads=loads)),
+                    runner=dict(schema='atlas.kit.v1', record_tag=tag))
+    members = {'chip.elf': elf, 'negative/chip.elf': elf[:-1] + bytes([elf[-1] ^ 1]), 'window.bin': bytes(64),
+               'reference/output_000.bin': reference,
+               'application/deployment.json': json.dumps(deployment).encode(), 'bench/soc.json': DECLARATION.read_bytes(),
+               'manifest.json': json.dumps(manifest).encode(), 'memory-plan.json': json.dumps(plan).encode(),
+               'loader-manifest.json': json.dumps(loader).encode()}
     for name, data in members.items():
         (kit / name).parent.mkdir(parents=True, exist_ok=True)
         (kit / name).write_bytes(data)

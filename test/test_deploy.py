@@ -17,7 +17,7 @@ from atlas_mlir import plan_selection as ps
 from atlas_mlir.plan_selection import BASELINE, ROLLED
 from atlas_mlir_native.onchip_profile import EVIDENCE
 from atlas_mlir.chiprunner import composed, kit_manifest
-from staged_kit_fixture import OUTPUT, step_elf, write_bench_rungs, write_single_kit, write_staged_kit
+from staged_kit_fixture import OUTPUT, step_elf, write_bench_rungs, write_board_kit, write_single_kit, write_staged_kit
 
 
 class RetentionTests(unittest.TestCase):
@@ -441,10 +441,12 @@ class Measured(Stub):
         self.kit(context, kit, rolled)
 
     def kit(self, context, kit, rolled):
-        # The packaged single-ELF layout the runner loads: the gate receipt's copy and digest (result.json), listed.
-        write_single_kit(kit, self.elf(rolled))
+        # The packaged single-ELF layout its runner loads: the gate receipt's copy and digest (result.json), listed.
         if context['transport'] == 'jtag':
+            write_single_kit(kit, self.elf(rolled))
             write_bench_rungs(kit)
+        else:
+            write_board_kit(kit, self.elf(rolled))
         receipt = context['gate'].receipt
         (kit / 'qualification').mkdir()
         (kit / 'qualification/check.json').write_bytes(receipt.read_bytes())
@@ -569,6 +571,28 @@ class PlanSelectionTests(unittest.TestCase):
                 candidate = out / 'plan-selection' / ROLLED
                 self.assertEqual((candidate / 'check.json').read_text(), '{"positive": {"outp')
                 self.assertTrue((candidate / 'deploy-status.json').is_file())
+    def test_plain_deploy_rechecks_a_dominant_winner_with_the_board_runner_inventory(self):
+        # A board DDR kit ships bench/soc.json and no OpenOCD configuration; its receipt recheck loads it as the board
+        # runner does (chiprunner/ddr.plan), so a dominant winner is adopted, and a drifted kit still refuses.
+        decide = ps.decide
+
+        def dominant(prices, roster, *, onchip=False):
+            return dict(decide(prices, roster, onchip=onchip), selected=ROLLED, reason='stub dominance')
+
+        class Drifted(Measured):
+            def kit(self, context, kit, rolled):
+                super().kit(context, kit, rolled)
+                if rolled:
+                    (kit / 'negative/chip.elf').write_bytes(b'drift')
+
+        for name, stages, selected in (('board', Measured(5), ROLLED), ('drifted', Drifted(5), BASELINE)):
+            with self.subTest(name), patch.object(ps, 'decide', dominant):
+                out, selection = self.deploy(name, stages)
+                self.assertEqual(selection['selected'], selected, selection['reason'])
+                self.assertNotIn('bench/atlas-soc.cfg', (out / 'kit/SHA256SUMS').read_text())
+                if selected == BASELINE:
+                    self.assertIn('refused on recheck: kit integrity mismatch: negative/chip.elf', selection['reason'])
+
     def test_onchip_deploy_adopts_a_proven_winner_with_matching_jtag_transfers(self):
         stages = Measured(5)
         with patch.dict(os.environ, ATLAS_HOST_PHASES='1'):

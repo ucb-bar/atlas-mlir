@@ -415,23 +415,32 @@ ONCHIP_KEPT = ('deploy-status.json', 'check.json', 'cost/spike/host-counts.json'
                'kit/qualification/check.json', 'kit/qualification/composed-check.json')
 
 
-def recheck_receipt(out, kit, staged):
+def recheck_receipt(out, kit, staged, *, transport='jtag'):
     """Recheck a packaged kit's authenticated EXACT receipt, after every read of the kit and before adoption.
 
-    The kit must load in the production runner (composed.load_plan, or kit_manifest.load for one ELF), whose strict
+    The kit must load in its production runner (composed.load_plan, ddr.plan for SPI, or kit_manifest.load), whose strict
     SHA256SUMS validation refuses a malformed, duplicate, or drifted entry and a missing bound member. The producer
     receipt (OUT/check.json, or a staged plan's OUT/composed-check.json), its kit copy, the digest the kit recorded at
     packaging (result.json, or the staged manifest's gate), and their SHA256SUMS lines must agree, and the receipt
     must still bind a positive EXACT and an executed negative MISMATCH.
     """
-    from .chiprunner import composed, kit_manifest
+    from .chiprunner import composed, ddr, kit_manifest
     from .deploy import Gate, Refusal, digest
     from .deployment_gate import ComposedGate
 
     name, holder = ('composed-check.json', 'manifest.json') if staged else ('check.json', 'result.json')
     receipt, copy = out / name, kit / 'qualification' / name
     try:
-        listed = composed.load_plan(kit)[1] if staged else kit_manifest.load(kit)['members']
+        if transport == 'spi' and not staged:
+            # Board kits use the production DDR loader, without JTAG configuration or bench tools.
+            names = ddr.verify_kit(kit)
+            ddr.plan(kit)
+            ddr.plan(kit, 'negative/chip.elf')
+            listed = {name: digest(kit / name) for name in names}
+        elif transport == 'jtag':
+            listed = composed.load_plan(kit)[1] if staged else kit_manifest.load(kit)['members']
+        else:
+            raise Refusal('unsupported receipt transport')
         record = json.loads((kit / holder).read_text())
         if staged:
             if record['staged']['gate']['receipt'] != 'qualification/' + name:
@@ -577,10 +586,13 @@ def select(stages, context):
     if record['selected'] != BASELINE:
         # Costing and pricing read the packaged kits, so every measured kit is checked after them: an on-chip kit by
         # the adoption gate, a DDR kit by its receipt recheck.
-        check = adoption_gate if onchip else recheck_receipt
         try:
             for row in record['measured']:
-                check(work / row['identity'], work / row['identity'] / 'kit', record.get('staged', False))
+                directory = work / row['identity']
+                if onchip:
+                    adoption_gate(directory, directory / 'kit', record.get('staged', False))
+                else:
+                    recheck_receipt(directory, directory / 'kit', False, transport=context['transport'])
         except Exception as error:
             record.update(baseline(str(error)))
     # Pruning follows the decision, so a candidate's incomplete records never stop the baseline from deploying.
