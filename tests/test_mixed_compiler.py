@@ -66,11 +66,11 @@ def test_no_pattern_or_opaque_fallback_for_external_call(calculation, tmp_path):
     _, design, _ = calculation
     source = tmp_path / "opaque.mlir"
     source.write_text('''builtin.module {
+      func.func private @unknown(tensor<1xf32>) -> tensor<1xf32>
       func.func @main(%a: tensor<1xf32>) -> tensor<1xf32> {
         %r = func.call @unknown(%a) : (tensor<1xf32>) -> tensor<1xf32>
         func.return %r : tensor<1xf32>
       }
-      func.func private @unknown(tensor<1xf32>) -> tensor<1xf32>
     }''')
     out = tmp_path / "rejected"
     with pytest.raises(ValueError, match="external call"):

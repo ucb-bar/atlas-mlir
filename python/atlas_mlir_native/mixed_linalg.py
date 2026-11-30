@@ -60,7 +60,10 @@ def normalization(ops):
 def lower(source, *, quantized):
     mod = parse_module(source)
     mod.verify()
-    block = mod.body.block.first_op.body.block
+    definitions = [op for op in mod.body.block.ops if isinstance(op, FuncOp) and op.body.blocks]
+    if len(definitions) != 1 or len(definitions[0].body.blocks) != 1:
+        raise ValueError("a mixed phase requires one defined single-block entry point")
+    block = definitions[0].body.block
     source_ops = list(block.ops)
     calls = []
     declarations = {}
