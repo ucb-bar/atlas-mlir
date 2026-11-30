@@ -12,26 +12,21 @@ import math
 
 def cells(device_hz, beat_bytes):
     from atlas_mlir_native.plan_cost import cost_resources
-    from .plan_selection import POINTS_MHZ
-
     link = cost_resources()['link']
     width = link['bits_per_link_cycle']
-    rates = [Fraction(link['clock_hz'][k] * width, 8) * Fraction(str(link['protocol_efficiency'][k]))
-             for k in ('lower', 'nominal', 'upper')]
-    # The selector's required 10 to 200 MHz proof envelope is a policy
-    # obligation, not a claim that a carrier has a calibrated 200 MHz link.
-    rates += [Fraction(mhz * 1_000_000 * width, 8) for mhz in (*POINTS_MHZ, 10, 200)]
-    lower, upper = min(rates), max(rates)
     if type(beat_bytes) is not int or beat_bytes <= 0:
         raise ValueError('missing DMA beat geometry')
     numerator = beat_bytes * device_hz
-    first, last = math.ceil(numerator / upper), math.ceil(numerator / lower)
-    if last - first > 100_000:
-        raise ValueError('service cell enumeration budget exceeded')
+    # Only the two authorized clocks and the declared efficiency corners.
+    # Equal integer service schedules share one measured representative.
+    ticks_required = {math.ceil(Fraction(numerator * 8, mhz * 1_000_000 * width)
+                                / Fraction(str(efficiency)))
+                      for mhz in (100, 200)
+                      for efficiency in (link['protocol_efficiency'][k] for k in ('lower', 'nominal', 'upper'))}
     result = []
-    for ticks in range(last, first - 1, -1):
-        low = max(lower, Fraction(numerator, ticks))
-        high = min(upper, Fraction(numerator, ticks - 1)) if ticks > 1 else upper
+    for ticks in sorted(ticks_required, reverse=True):
+        low = Fraction(numerator, ticks)
+        high = Fraction(numerator, ticks - 1) if ticks > 1 else low
         rate = math.ceil(low)
         if rate > high or math.ceil(Fraction(numerator, rate)) != ticks:
             raise ValueError('service cell has no whole-byte representative')

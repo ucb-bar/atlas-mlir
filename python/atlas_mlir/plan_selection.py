@@ -13,9 +13,10 @@ original.single.original+rolled-k-launch). The alternative replaces the baseline
   declared link range, and selects it at every sampled point;
 - both hold at the lower and the upper declared host CPI observation. Cost is affine in CPI, so the choice then
   holds at every CPI between them; the DDR carriers have no CPI calibration of their own;
-- the comparison is proven over the whole declared serial-link (tandem) range. The tandem device time is a
-  backpressured integer-edge model. One representative of every payload-service cell fixes its device schedule;
-  the shared comparator bounds the serialized host term over that cell. Missing cells keep the baseline.
+- modeled complete-plan dominance at 100 and 200 MHz serial-link clocks and declared efficiency corners;
+  no claim at other clocks or for physical performance. The tandem device time is a backpressured integer-edge
+  model. One representative of each required payload-service cell fixes its device schedule; the shared comparator
+  bounds the serialized host term over that cell, including its interior. Missing cells keep the baseline.
 
 On chip, Spike counts the single linked JTAG ELF, and npu_model times it at the Atlas clock the target gives the
 on-chip carrier with the atlas.dma resource's fixed-latency scenario. The same comparison must select the alternative
@@ -62,12 +63,12 @@ def link_scenarios():
 
 POINTS_MHZ, SCENARIOS = link_scenarios()
 CPI = ('lower', 'upper')
-RULE = ('an alternative replaces the baseline only if, for every declared DDR carrier at the lower and the upper declared '
-        'host CPI, the declared-range comparison is dominant for it, every sampled serial-link point selects it, and its '
-        f'dominance is proven over the whole {POINTS_MHZ[0]} to {POINTS_MHZ[-1]} MHz serial-link range; otherwise the '
-        'baseline')
-TANDEM_UNPROVEN = ('the serial-link tandem range is timed only at sampled clocks (a backpressured point model), so '
-                   'dominance between them is not proven')
+GUARANTEE = ('modeled complete-plan dominance at 100 and 200 MHz serial-link clocks and declared efficiency '
+             'corners; no claim at other clocks or for physical performance')
+RULE = ('an alternative replaces the baseline only if, for every declared DDR carrier at the lower and the upper '
+        'declared host CPI, the declared-range comparison is dominant for it, every sampled serial-link point '
+        'selects it, and the required service cells prove ' + GUARANTEE + '; otherwise the baseline')
+TANDEM_UNPROVEN = ('required service cells do not prove ' + GUARANTEE)
 
 
 ONCHIP_RULE = ('An alternative replaces the baseline only if paired geometry shows no growth in JTAG transfers in the '
@@ -108,7 +109,7 @@ def decide(prices, roster=(BASELINE, *ALTERNATIVES), *, onchip=False):
         if range_winner != winner:
             record.update(selected=BASELINE, reason=TANDEM_UNPROVEN)
         else:
-            record['reason'] = 'complete-plan dominance on every integer payload-service cell'
+            record['reason'] = GUARANTEE
     return record
 
 

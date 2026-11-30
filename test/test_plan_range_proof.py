@@ -22,15 +22,15 @@ def grid():
 def test_complete_cells_allow_selection_and_missing_cell_refuses():
     rows = grid()
     assert ps.decide({'lower': rows})['selected'] == ps.ROLLED
-    del rows['cell-81']
+    del rows['cell-80']
     assert ps.decide({'lower': rows})['selected'] == ps.BASELINE
 
 
 def test_sampled_dominance_with_interior_loss_or_tie_refuses():
     rows = grid()
-    # q=81 lies between raw 25 and 50 MHz samples (q=160 and 80).
+    # A loss or tie anywhere inside a required point cell refuses.
     for cycles in (101, 100):
-        rows['cell-81'][ps.ROLLED] = replace(rows['cell-81'][ps.ROLLED], base=cost(cycles).base)
+        rows['cell-80'][ps.ROLLED] = replace(rows['cell-80'][ps.ROLLED], base=cost(cycles).base)
         result = ps.decide({'lower': rows})
         assert result['selected'] == ps.BASELINE
         assert result['sampled_selection'] == ps.ROLLED
@@ -40,20 +40,20 @@ def test_cells_cover_exact_thresholds_and_representatives():
     from atlas_mlir.plan_range import cells
     import math
     rows = cells(500_000_000, 32)
-    assert len(rows) == int(rows[0][0].split('-')[1]) - int(rows[-1][0].split('-')[1]) + 1
+    assert [name for name, *_ in rows] == ['cell-160', 'cell-80', 'cell-40', 'cell-20']
     for name, low, high, rate in rows:
         q = int(name.split('-')[1])
         assert math.ceil(Fraction(32 * 500_000_000, rate)) == q
         assert low <= rate <= high
-    assert rows[-1][1] == rows[-1][2]  # upper endpoint singleton
+    assert all(low < high for _, low, high, _ in rows)  # retain each cell's interior
 
 
 def test_endpoint_limits_include_host_traffic_and_refuse_bad_bounds():
     rows = grid()
-    rows['cell-81'][ps.ROLLED] = replace(rows['cell-81'][ps.ROLLED], link_bytes=1000000)
+    rows['cell-80'][ps.ROLLED] = replace(rows['cell-80'][ps.ROLLED], link_bytes=1000000)
     assert ps.decide({'lower': rows})['selected'] == ps.BASELINE
     rows = grid()
-    rows['cell-81'][ps.ROLLED] = cost(90)
+    rows['cell-80'][ps.ROLLED] = cost(90)
     assert ps.decide({'lower': rows})['selected'] == ps.BASELINE
 
 
@@ -75,8 +75,8 @@ def test_cell_prices_reuse_points_and_missing_measurement_is_unknown():
     result = dict(complete_prices(dict(device=rows), price))
     assert len(result) == len(expected) and result['cell-80'] is not None
     assert 'link-50' in called
-    del rows['cell-81']
-    assert dict(complete_prices(dict(device=rows), price))['cell-81'] is None
+    del rows['cell-40']
+    assert dict(complete_prices(dict(device=rows), price))['cell-40'] is None
     rows['link-50']['dma_beat_bytes'] = 64
     with pytest.raises(ValueError, match='geometry'):
         dict(complete_prices(dict(device=rows), price))
@@ -117,3 +117,42 @@ def test_retained_evidence_names_every_extra_cell(tmp_path):
     for name, *_ in cells(500_000_000, 32):
         assert f'cost/{name}/application-device-cost.json' in kept
         assert f'cost/{name}.log' in kept
+
+
+@pytest.mark.parametrize('cell', ['cell-40', 'cell-20'])
+def test_loss_at_either_declared_clock_refuses(cell):
+    rows = grid()
+    rows[cell][ps.ROLLED] = replace(rows[cell][ps.ROLLED], base=cost(101).base)
+    assert ps.decide({'lower': rows})['selected'] == ps.BASELINE
+
+
+def test_low_clock_sample_winner_losing_at_100_refuses():
+    rows = grid()
+    rows['link-100'][ps.ROLLED] = cost(101)
+    assert ps.decide({'lower': rows})['selected'] == ps.BASELINE
+
+
+def test_only_declared_point_cells_are_required():
+    rows = grid()
+    rows = {name: row for name, row in rows.items()
+            if not name.startswith('cell-') or name in ('cell-160', 'cell-80', 'cell-40', 'cell-20')}
+    result = ps.decide({'lower': rows})
+    assert result['selected'] == ps.ROLLED
+    assert result['reason'] == ('modeled complete-plan dominance at 100 and 200 MHz serial-link clocks '
+                                'and declared efficiency corners; no claim at other clocks or for physical performance')
+
+
+@pytest.mark.parametrize('cell', ['cell-160', 'cell-80', 'cell-40', 'cell-20'])
+def test_point_win_with_loss_inside_its_service_cell_refuses(cell):
+    from merlin.compiler.planning.complete_plan_cost import compare_complete_plan_costs
+    rows = grid()
+    baseline, candidate = rows[cell][ps.BASELINE], rows[cell][ps.ROLLED]
+    low, _, high = baseline.service_bytes_per_second
+    # Candidate saves host bytes but loses device cycles: it wins at the
+    # declared point (low) and loses toward the faster end of that same cell.
+    cycles = 100 + int(500_000_000 * 1_000_000 * (Fraction(1, low) + Fraction(1, high)) / 2)
+    rows[cell] = {ps.BASELINE: replace(baseline, link_bytes=1_000_000),
+                  ps.ROLLED: replace(candidate, base=cost(cycles).base)}
+    point = tuple((i, replace(c, service_bytes_per_second=(low, low, low))) for i, c in rows[cell].items())
+    assert compare_complete_plan_costs(point)['selected_identity'] == ps.ROLLED
+    assert ps.decide({'lower': rows})['selected'] == ps.BASELINE
