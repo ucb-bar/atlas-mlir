@@ -1,5 +1,6 @@
 """Recheck complete model outputs and physical images before indexing an Atlas experiment."""
 import argparse
+from collections import Counter
 from functools import lru_cache
 import hashlib
 import json
@@ -18,6 +19,11 @@ def digest(path):
 
 def read(path):
     return json.loads(path.read_text())
+
+
+@lru_cache()
+def image_abi(path):
+    return read(path)
 
 
 def verify(condition, message):
@@ -44,6 +50,26 @@ def read_plan(source, expected_sha):
     return len(manifest["native_calls"])
 
 
+def mixed_phase(root, plan_path, source, mlir, design_sha, runs):
+    """Check the program and every invocation before pointing readers to the executable partition."""
+    plan = read(plan_path)
+    plan_sha = digest(plan_path)
+    verify(plan["schema"] == "atlas.mixed.program.v1" and plan["design_sha256"] == design_sha,
+           f"mixed program targets a different contract: {plan_path}")
+    verify(plan["source_sha256"] == digest(source) and plan["mlir_sha256"] == digest(mlir),
+           f"mixed program source changed: {source}")
+    instructions = [(op["key"], op["target"]) for op in plan["instructions"]]
+    scheduled = [(key, region["target"]) for region in plan["regions"] for key in region["operations"]]
+    verify(instructions == scheduled and len({key for key, _ in scheduled}) == len(scheduled),
+           f"mixed partition omits, duplicates or reorders source operations: {plan_path}")
+    counts = dict(Counter(r["target"] for r in plan["regions"]))
+    verify(runs and set(counts) <= {"host", "device"}, f"missing execution or unknown placement: {plan_path}")
+    for recorded_sha, executed, by_target in runs:
+        verify((recorded_sha, executed, by_target) == (plan_sha, len(plan["regions"]), counts),
+               f"execution and the compiled partition disagree: {plan_path}")
+    return {"path": str(plan_path.relative_to(root)), "sha256": plan_sha, "regions": counts, "runs": len(runs)}
+
+
 def machine(receipt, evidence):
     calls = receipt["calls"]
     verify(len(calls) == receipt["contractions"] > 0, "missing physical calls")
@@ -51,6 +77,7 @@ def machine(receipt, evidence):
     images = set()
     revisions = set()
     qualifications = set()
+    geometry = receipt["tile_abi"]
     qualification = digest(evidence / "qualification.json")
     oot = Path(__file__).resolve().parents[2]
     driver = digest(oot / "tools/run_model_images.py")
@@ -65,10 +92,25 @@ def machine(receipt, evidence):
                and call["batched_adapter_sha256"] == batched_dot and call["dot_build"]["c_source_sha256"] == qualified_dot,
                "physical runner or arithmetic qualification differs from the saved execution")
         tile_ops += call["k32_instructions"]
-        for directory, program in zip(call["image_directories"], call["programs"], strict=True):
+        m, k, n = call["mkn"]
+        tm, tk, tn = ((length + geometry[key] - 1) // geometry[key] for length, key in
+                      ((m, "tile_m"), (k, "tile_k"), (n, "tile_n")))
+        panels = 0
+        for segment, (directory, program) in enumerate(zip(call["image_directories"], call["programs"], strict=True)):
             path = Path(directory) / "program.bin"
             image_hash = digest(path)
-            verify(digest(path.with_name("abi.json")) == program["abi_sha256"], f"physical ABI changed in {directory}")
+            abi_path = path.with_name("abi.json")
+            verify(digest(abi_path) == program["abi_sha256"], f"physical ABI changed in {directory}")
+            abi = image_abi(abi_path)
+            ports = abi["inputs"]
+            seed = int(segment > 0)
+            count = (len(ports) - seed) // 2
+            verify(abi["geometry"] == geometry and count > 0 and 2 * count + seed == len(ports) <= geometry["input_slots"]
+                   and len(abi["outputs"]) == 1 <= geometry["output_slots"]
+                   and [p["dtype"] for p in ports] == ["fp8_e4m3fn"] * (2 * count) + ["bf16"] * seed
+                   and abi["outputs"][0]["dtype"] == "bf16" and program["launches"] == tm * tn,
+                   f"matmul extents, continuation ports or tile ABI disagree in {directory}")
+            panels += count
             verify(image_hash == program["program_sha256"] and program["words"] * 4 == path.stat().st_size,
                    f"physical image hash or size mismatch in {directory}")
             verify(program["instructions_executed"] == program["words"] * program["launches"] > 0,
@@ -76,25 +118,31 @@ def machine(receipt, evidence):
             images.add(image_hash)
             instructions += program["instructions_executed"]
             launches += program["launches"]
+        verify(panels == tk and call["k32_instructions"] == tm * tn * tk, "incomplete physical tile coverage")
     verify(len(revisions) == len(qualifications) == 1, "mixed simulator revisions or numeric qualifications")
     return {"contractions": len(calls), "k32_instructions": tile_ops, "image_launches": launches,
             "physical_instructions": instructions, "image_sha256": sorted(images),
-            "npu_model": revisions.pop(), "qualification_sha256": qualifications.pop()}
+            "npu_model": revisions.pop(), "qualification_sha256": qualifications.pop(), "tile_abi": geometry}
 
 
 def tiny_llama(root):
     run = read(root / "execution/run.json")
     verify(run["status"] == "passed", "TinyLlama execution failed")
-    outputs = {}
+    outputs, plans = {}, {}
     for name in ("prefill", "decode"):
         phase = run["phases"][name]
         outputs[name] = equal_tensors(root / f"execution/{name}.safetensors", root / f"reference/{name}.safetensors")
         count = read_plan(root / name, phase["model2mlir_sha256"])
+        plans[name] = mixed_phase(root.parent, root / "execution/mixed" / name / "program.json",
+                                  root / name / "model.pt2", root / name / "model2mlir/model.mlir",
+                                  run["executor"]["design_sha256"],
+                                  [(phase["mixed_program_sha256"], phase["regions_executed"], phase["region_counts"])])
         verify(count == phase["verified_mlir_operations"] and phase["layers"] == 22,
                f"incomplete TinyLlama {name}")
         verify(phase["checks"]["logits"]["words"] == 32000 and phase["checks"]["cache"]["bf16_words_differ"] == 0,
                f"incomplete TinyLlama output comparison at {name}")
-    return {"receipt": "tiny_llama/execution/run.json", "outputs": outputs, "machine": machine(run["executor"], root.parent)}
+    return {"receipt": "tiny_llama/execution/run.json", "outputs": outputs, "programs": plans,
+            "machine": machine(run["executor"], root.parent)}
 
 
 def resnet(root):
@@ -109,10 +157,16 @@ def resnet(root):
            "ResNet logits differ")
     verify(actual.size == check["logits_exact"] == 1000 and check["physical_contractions_exact"] == 54,
            "incomplete ResNet classifier")
-    verify(read(directory / "program.json")["bundle_sha256"] == digest(root / "model2mlir/bundle.json"),
+    metadata = read(directory / "program.json")
+    execution = read(directory / "execution.json")
+    verify(metadata["bundle_sha256"] == digest(root / "model2mlir/bundle.json"),
            "ResNet input bundle differs from compiled source")
+    program, = read(root / "model2mlir/bundle.json")["programs"]
+    run = (metadata["mixed_program_sha256"], metadata["mixed_regions_executed"], metadata["mixed_region_counts"])
+    artifact = mixed_phase(root.parent, directory / "mixed/program.json", root / "model2mlir" / program["dir"] / "model.mlir",
+                           directory / "mixed/program.mlir", execution["design_sha256"], [run])
     return {"receipt": "resnet50_v1_5/mlir_program/check.json", "outputs": {"logits": list(actual.shape)},
-            "machine": machine(read(directory / "execution.json"), root.parent)}
+            "programs": {"forward": artifact}, "machine": machine(execution, root.parent)}
 
 
 def smolvla(root):
@@ -125,6 +179,14 @@ def smolvla(root):
         verify(all(row["verified_mlir_operations"] == count for row in rows), f"incomplete SmolVLA {phase}")
     verify(digest(root / "graphs/action_decode/model.mlir") == run["source_phase_mlir_sha256"]["action_decode"],
            "SmolVLA action decoder changed")
+    plans = {}
+    for name, invocations in (("prefix", [run["prefix"]]), ("denoise", run["steps"]),
+                              ("action_decode", [run["action_decode"]])):
+        source = root / "graphs" / name
+        mlir = source / ("model.mlir" if name == "action_decode" else "model2mlir/model.mlir")
+        plans[name] = mixed_phase(root.parent, directory / "mixed" / name / "program.json", source / "model.pt2",
+                                  mlir, run["execution"]["design_sha256"],
+                                  [(r["program_sha256"], r["regions_executed"], r["region_counts"]) for r in invocations])
     comparison = read(root / "comparison.json")
     compiled = comparison["compiled_phases"]
     verify(compiled["result_sha256"] == digest(directory / "result.json") and
@@ -139,7 +201,7 @@ def smolvla(root):
                    f"SmolVLA independent result differs at {actual['site']}")
             rows += 1
     verify(rows == comparison["reference_hw"]["full_tensor_outputs_checked"] > 0 and outputs["dataset_actions"] == [1, 50, 14], "missing SmolVLA actions or comparisons")
-    return {"receipt": "smolvla/compiled_phases/result.json", "outputs": outputs, "independent_results": rows,
+    return {"receipt": "smolvla/compiled_phases/result.json", "outputs": outputs, "independent_results": rows, "programs": plans,
             "machine": machine(run["execution"], root.parent)}
 
 
