@@ -1,5 +1,6 @@
 """Execute the complete native FP8 source graphs with live prefix KV, flow state and action decode."""
 import argparse
+from functools import partial
 import json
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from safetensors.torch import load_file, save_file
 from atlas_mlir_native.mixed import compile_mixed, load_mixed
 from atlas_mlir_native.model_executor import ModelExecutor
 from m2m.bundle import validate_bundle
+from merlin.runtime import link_calls
 from run_smolvla import digest, exporter, tensor_digest, write
 
 
@@ -41,27 +43,37 @@ def replay(args, executor):
     for field, value in zip(pfixture, [img.bfloat16(), tokens, state.bfloat16()]):
         torch.testing.assert_close(field, value, atol=0, rtol=0)
     torch.testing.assert_close(sfixture[0], x, atol=0, rtol=0)
-    prefix_kv, evidence = pref.run(pfixture, executor)
-    if len(prefix_kv) + 4 != len(sfixture):
-        raise ValueError("exported prefix-cache/denoiser ABI is inconsistent")
     report = {"source_bundle_sha256": bundle_hash, "export_manifest_sha256": policy_hash,
-              "source_phase_mlir_sha256": {"prefix": pref.source_mlir_sha256, "denoise": step.source_mlir_sha256}, "prefix": evidence,
-              "live_kv_sha256": [tensor_digest(kv) for kv in prefix_kv], "steps": []}
+              "source_phase_mlir_sha256": {"prefix": pref.source_mlir_sha256, "denoise": step.source_mlir_sha256},
+              "steps": []}
+
+    def encode(values, device):
+        prefix_kv, report["prefix"] = pref.run(values, device)
+        if len(prefix_kv) + 4 != len(sfixture):
+            raise ValueError("exported prefix-cache/denoiser ABI is inconsistent")
+        report["live_kv_sha256"] = [tensor_digest(kv) for kv in prefix_kv]
+        return (prefix_kv,)
+
     if digest(refdir / "steps.json") != eager["steps_sha256"]:
         raise ValueError("per-step source evidence differs from its receipt")
     writes = json.loads((refdir / "steps.json").read_text())
     count = setup["expected_denoise_steps"]
     dt = -1.0 / count
-    for i in range(count):
-        time = torch.tensor([1.0 + i * dt], dtype=torch.float32)
-        # Mask and positions depend only on the original observation. Every K/V
-        # and every x_t comes from this run, including the Euler feedback.
-        velocity, records = step.run([x, time, *sfixture[2:4], *prefix_kv], executor)
-        if (tensor_digest(x), tensor_digest(velocity)) != (writes[i]["input_sha256"], writes[i]["velocity_sha256"]):
-            raise ValueError(f"compiled step {i} differs from the original quantized model at x_t or v_t")
-        report["steps"].append({"step": i, "t": time.tolist(), "x_t_sha256": tensor_digest(x),
-                                "velocity_sha256": tensor_digest(velocity), **records})
-        x = x + dt * velocity
+    def denoise(values, device, *, index):
+        current, prefix_kv = values
+        time = torch.tensor([1.0 + index * dt], dtype=torch.float32)
+        velocity, records = step.run([current, time, *sfixture[2:4], *prefix_kv], device)
+        current_digest, velocity_digest = tensor_digest(current), tensor_digest(velocity)
+        if (current_digest, velocity_digest) != (writes[index]["input_sha256"], writes[index]["velocity_sha256"]):
+            raise ValueError(f"compiled step {index} differs from the original quantized model at x_t or v_t")
+        report["steps"].append({"step": index, "t": time.tolist(), "x_t_sha256": current_digest,
+                                "velocity_sha256": velocity_digest, **records})
+        return (velocity,)
+
+    def euler(values, _device):
+        current, velocity = values
+        return (current + dt * velocity,)
+
     decode = args.graphs / "action_decode"
     authorization = json.loads((decode / "receipt.json").read_text())
     if (digest(decode / "model.pt2") != authorization["pt2_sha256"]
@@ -69,7 +81,24 @@ def replay(args, executor):
             or authorization["source_stats_sha256"] != digest(args.stats)):
         raise ValueError("action decoder source graph or input statistics differ from its receipt")
     decoder = phase("action_decode")
-    (actions, physical), report["action_decode"] = decoder.run([x], executor)
+    def decode_actions(values, device):
+        outputs, report["action_decode"] = decoder.run(values, device)
+        return outputs
+
+    # The observation and noise are external. Each velocity and next flow value is
+    # produced in this session, and every denoiser reads the same live prefix cache.
+    observation_slots = [f"prefix.{name}" for name in pref.manifest["inputs"]]
+    calls = [("prefix", observation_slots, ["prefix_kv"], encode)]
+    for index in range(count):
+        current, velocity = f"x{index}", f"velocity{index}"
+        calls.append((f"denoise{index}", [current, "prefix_kv"], [velocity], partial(denoise, index=index)))
+        calls.append((f"euler{index}", [current, velocity], [f"x{index + 1}"], euler))
+    last = f"x{count}"
+    calls.append(("action_decode", [last], ["actions", "physical"], decode_actions))
+    frame = dict(zip(observation_slots, pfixture, strict=True), x0=x)
+    session = link_calls(calls, inputs=frame, returns=[last, "actions", "physical"])
+    session.run(frame, executor)
+    x, actions, physical = frame[last], frame["actions"], frame["physical"]
     report["source_phase_mlir_sha256"]["action_decode"] = authorization["mlir_sha256"]
     output = {"flow": x.contiguous(), "policy_actions": actions.clone(), "dataset_actions": physical.contiguous()}
     for key, computed in output.items():

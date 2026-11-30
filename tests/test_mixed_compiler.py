@@ -76,3 +76,27 @@ def test_no_pattern_or_opaque_fallback_for_external_call(calculation, tmp_path):
     with pytest.raises(ValueError, match="external call"):
         compile_mixed(source, out, design=design)
     assert not out.exists()
+
+
+def test_runtime_forwards_and_reuses_live_results(calculation, tmp_path):
+    """Caller-owned state and an untouched return both survive a compiled phase."""
+    _, design, _ = calculation
+
+    class Update(torch.nn.Module):
+        def forward(self, state, increment):
+            return state + increment, increment
+
+    a = torch.tensor([1., -5.])
+    b = torch.tensor([3., 2.])
+    source = tmp_path / "update.mlir"
+    source.write_text(convert(Update(), (a, b)).mlir_text)
+    out = tmp_path / "compiled-update"
+    compile_mixed(source, out, design=design)
+    phase = load_mixed(source, out)
+    executor = SimpleNamespace(design=design)
+    first, _ = phase.run([a.numpy(), b.numpy()], executor)
+    second, trace = phase.run(first, executor)
+
+    np.testing.assert_array_equal(second[0], (a + b + b).numpy())
+    np.testing.assert_array_equal(second[1], b.numpy())
+    assert trace["regions_executed"] == 1

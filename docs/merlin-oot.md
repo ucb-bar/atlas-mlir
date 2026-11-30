@@ -7,10 +7,31 @@ for one 32×32×32 tile. The optional third operand is the prior BF16 partial
 for an ordered K32 continuation. The host owns input encoding, signed exponent
 restoration, bias and other surrounding work.
 
-Use a Python environment containing the migration version of Merlin and its
-xDSL dependency. The manifest's build command uses CMake and the native OOT
-tools. The separate `atlascc` package retains its pinned Python dependencies
-for reproducing the earlier native compiler.
+## Python environments
+
+The mixed graph runtime uses the `refactor/incremental-migration` checkouts of Merlin
+and model2MLIR. The frontend environment used in the runtime replay had Python 3.12,
+PyTorch 2.10.0, TorchAO 0.16.0, and xDSL 0.72.0. From a clean Python 3.12
+environment, point `MERLIN`, `MODEL2MLIR`, and `ATLAS_OOT` to those source trees:
+
+```sh
+python -m pip install -e "$MERLIN[float-reference]" -e "$MODEL2MLIR[quant]"
+export PYTHONPATH="$ATLAS_OOT/python${PYTHONPATH:+:$PYTHONPATH}"
+python -c 'from merlin.runtime import link_calls, link_regions; from atlas_mlir_native.mixed import compile_mixed'
+```
+
+The OOT modules run from the source checkout so they can resolve the design hooks,
+native tools, and compile driver named by the manifest. The [complete workload
+examples](../examples/merlin_models/README.md) list their model, exporter, and
+numerical checker dependencies. The NPU model runs in its own subprocess environment.
+
+The `atlascc` distribution declared in the root `pyproject.toml` selects the older
+native compiler API and xDSL 0.68.0. Use the root installation instructions in
+a separate environment when reproducing that compiler. Both environments can
+use the same checked-out sources. The manifest's build command uses CMake and
+the native OOT tools.
+
+## Build the native tools
 
 ```sh
 export MLIR_DIR=/path/to/llvm-install/lib/cmake/mlir

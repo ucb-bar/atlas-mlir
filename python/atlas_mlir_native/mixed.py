@@ -1,12 +1,12 @@
 """Compile a source phase into an ordered, executable host/device SSA program."""
 
-from collections import Counter
 import hashlib
-from itertools import groupby
 import json
 import os
 import tempfile
 from pathlib import Path
+
+from merlin.runtime import assemble_regions, link_regions
 
 
 SCHEMA = "atlas.mixed.program.v1"
@@ -25,26 +25,8 @@ def instruction(key, target, operation, reads, writes, *, intrinsic=False):
 
 
 def partition(commands, returns):
-    """Keep maximal consecutive host operations together and expose all region-crossing SSA edges."""
-    last = {}
-    for i, command in enumerate(commands):
-        last.update((s, i) for s in command["reads"])
-    last.update((s, len(commands)) for s in returns)
-    regions = []
-    for _, group in groupby(enumerate(commands), key=lambda pair: (
-        pair[1]["target"], pair[0] if pair[1]["intrinsic"] or pair[1]["target"] == "device" else None
-    )):
-        items = list(group)
-        rows = [row for _, row in items]
-        defined, reads = set(), {}
-        for row in rows:
-            reads.update((slot, None) for slot in row["reads"] if slot not in defined)
-            defined.update(row["writes"])
-        end = items[-1][0]
-        written = [slot for row in rows for slot in row["writes"] if last.get(slot, -1) > end]
-        regions.append({"target": rows[0]["target"], "operations": [row["key"] for row in rows],
-                        "inputs": list(reads), "outputs": written})
-    return regions
+    """Compatibility entry point for the region partition used by Atlas mixed programs."""
+    return assemble_regions(commands, returns)
 
 
 def _source(source, output, *, build, manifest):
@@ -63,8 +45,9 @@ def _source(source, output, *, build, manifest):
 
 def _describe(adapter):
     commands = adapter.commands
+    regions = assemble_regions(commands, adapter.returns, inputs=(*adapter.inputs, *adapter.bindings))
     return {"inputs": adapter.inputs, "bindings": adapter.bindings, "instructions": commands,
-            "regions": partition(commands, adapter.returns), "returns": adapter.returns}
+            "regions": regions, "returns": adapter.returns}
 
 
 def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, policy_sha=None):
@@ -106,31 +89,23 @@ class MixedProgram:
         self.source_mlir_sha256 = adapter.mlir_sha256
         self.manifest = manifest
         self.program_sha256 = program_sha
-        self.steps = [adapter.bind(region) for region in manifest["regions"]]
+        self.graph = link_regions(manifest["regions"], manifest["returns"], adapter.bind,
+                                  inputs=(*manifest["inputs"], *manifest["bindings"]))
 
     def run(self, inputs, executor):
         if self.manifest["design_sha256"] != executor.design.sha256:
             raise ValueError("device and compiled model have different design identities")
         adapter = self.adapter
-        if any(region["target"] == "device" for region in self.manifest["regions"]):
+        if self.graph.region_counts.get("device"):
             from .mxu1_capture import recipe
             if self.manifest["recipe"] != recipe(executor.design):
                 raise ValueError("compiled device calls lack the selected precision authorization")
         frame = adapter.frame(inputs)
-        regions = self.manifest["regions"]
-        returns = set(self.manifest["returns"])
-        last = {slot: i for i, region in enumerate(regions) for slot in (*region["inputs"], *region["outputs"])}
         runtime = adapter.runtime(executor)
-        for index, (region, invoke) in enumerate(zip(regions, self.steps, strict=True)):
-            args = [frame[slot] for slot in region["inputs"]]
-            outputs = invoke(args, runtime)
-            frame.update(zip(region["outputs"], outputs, strict=True))
-            for slot in (*region["inputs"], *region["outputs"]):
-                if last[slot] == index and slot not in returns:
-                    frame.pop(slot, None)
+        self.graph.run(frame, runtime)
         evidence = runtime.evidence()
-        evidence.update({"program_sha256": self.program_sha256, "regions_executed": len(regions),
-                         "region_counts": dict(Counter(r["target"] for r in regions))})
+        evidence.update({"program_sha256": self.program_sha256, "regions_executed": len(self.manifest["regions"]),
+                         "region_counts": dict(self.graph.region_counts)})
         return adapter.finish(frame), evidence
 
 
