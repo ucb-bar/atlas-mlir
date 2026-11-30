@@ -39,9 +39,9 @@ def cost_resources():
     """Return independent target-owned declarations, preserving unknown values.
 
     Facts live on the rows that own them, and cost_facts may not repeat them: the link's width on its resource and
-    its clock scenarios on its clock domain, the clock of the on-chip copy calibration on its carrier row, and the
+    its clock scenarios and operating points on its clock domain, the clock of the on-chip copy calibration on its carrier row, and the
     on-chip DMA timing scenario on the atlas.dma resource. The returned record carries what it read from those rows
-    (link bits_per_link_cycle and clock_hz, on-chip clock_hz, and dma) so that every price uses the owners' values.
+    (link bits_per_link_cycle, clock_hz and operating_points_hz, on-chip clock_hz, and dma).
     """
     from .soc import carriers, row_facts
 
@@ -56,13 +56,15 @@ def cost_resources():
         if result[key]["resource"] not in resources:
             raise ValueError("cost fact names an undeclared resource")
     link = result["link"]
-    if {"bits_per_link_cycle", "clock_hz"} & set(link) or "dma" in result:
+    if {"bits_per_link_cycle", "clock_hz", "operating_points_hz"} & set(link) or "dma" in result:
         raise ValueError("cost facts repeat a link width, link clock, or DMA latency that a resource or clock owns")
     if (link["clock_domain"] not in clocks
             or resources[link["resource"]]["clock_domain"] != link["clock_domain"]):
         raise ValueError("link cost clock differs from declared resource clock")
+    link_clock = clock_facts[link["clock_domain"]]
     link = result["link"] = dict(link, bits_per_link_cycle=resource_facts[link["resource"]].get("bits_per_link_cycle"),
-                                 clock_hz=clock_facts[link["clock_domain"]].get("scenarios_hz"))
+                                 clock_hz=link_clock.get("scenarios_hz"),
+                                 operating_points_hz=link_clock.get("operating_points_hz"))
     if type(link["bits_per_link_cycle"]) is not int or link["bits_per_link_cycle"] <= 0:
         raise ValueError("link requires a positive integer bits_per_link_cycle on its resource")
     if link["clock_hz"] is None:

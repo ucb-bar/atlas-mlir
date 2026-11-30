@@ -75,7 +75,8 @@
         "upper": 50000000,
         "optional": 100000000
       },
-      "evidence": "Actual serial-TL link clock is selected by the board bitstream/run; the 10/25/50 MHz scenarios and the optional 100 MHz scenario are the requested resource contract, not measurements."
+      "operating_points_hz": [100000000, 200000000],
+      "evidence": "The board bitstream or run selects the serial-TL link clock. The raw timing scenarios are modeling inputs. The service-cell proof uses the 100 MHz scenario and the 200 MHz link clock of the F2 TL200 bitstream."
     }
   ],
   "board_program": {

@@ -1,5 +1,6 @@
 from dataclasses import replace
 from fractions import Fraction
+import json
 import pytest
 from atlas_mlir import plan_selection as ps
 from merlin.compiler.planning.complete_plan_cost import CompletePlanCost, CompletePlanCostRange
@@ -46,6 +47,44 @@ def test_cells_cover_exact_thresholds_and_representatives():
         assert math.ceil(Fraction(32 * 500_000_000, rate)) == q
         assert low <= rate <= high
     assert all(low < high for _, low, high, _ in rows)  # retain each cell's interior
+
+
+@pytest.fixture
+def target_clocks(tmp_path, monkeypatch):
+    from atlas_mlir_native import plan_cost
+
+    declaration = tmp_path / plan_cost._DECLARATION.name
+    document = json.loads(plan_cost._DECLARATION.read_text())
+    serial_tl = next(clock for clock in document['clocks'] if clock['id'] == 'serial_tl')
+    monkeypatch.setattr(plan_cost, '_DECLARATION', declaration)
+    return document, serial_tl, declaration
+
+
+def test_cells_follow_the_target_operating_points(target_clocks):
+    from atlas_mlir.plan_range import cells
+
+    document, serial_tl, declaration = target_clocks
+    serial_tl['operating_points_hz'] = [50_000_000, 200_000_000]
+    declaration.write_text(json.dumps(document))
+    assert [name for name, *_ in cells(500_000_000, 32)] == [
+        'cell-320', 'cell-160', 'cell-80', 'cell-40', 'cell-20',
+    ]
+    result = ps.decide({'lower': grid()})
+    assert result['selected'] == ps.ROLLED
+    assert '50 and 200 MHz' in result['reason']
+
+
+def test_cells_refuse_missing_operating_points(target_clocks):
+    from atlas_mlir.plan_range import cells
+
+    document, serial_tl, declaration = target_clocks
+    declaration.write_text(json.dumps(document))
+    rows = grid()
+    serial_tl.pop('operating_points_hz', None)
+    declaration.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match='operating_points_hz'):
+        cells(500_000_000, 32)
+    assert ps.decide({'lower': rows})['selected'] == ps.BASELINE
 
 
 def test_endpoint_limits_include_host_traffic_and_refuse_bad_bounds():
@@ -108,7 +147,6 @@ def test_fractional_service_same_cell_preserves_feedback_and_blocked_pop():
 
 
 def test_retained_evidence_names_every_extra_cell(tmp_path):
-    import json
     from atlas_mlir.plan_range import cells
     record = tmp_path / 'cost/device/application-device-cost.json'
     record.parent.mkdir(parents=True)

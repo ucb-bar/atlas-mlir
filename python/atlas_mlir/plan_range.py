@@ -14,14 +14,16 @@ def cells(device_hz, beat_bytes):
     from atlas_mlir_native.plan_cost import cost_resources
     link = cost_resources()['link']
     width = link['bits_per_link_cycle']
+    points = link['operating_points_hz']
+    if points is None:
+        raise ValueError('link clock domain declares no operating_points_hz')
     if type(beat_bytes) is not int or beat_bytes <= 0:
         raise ValueError('missing DMA beat geometry')
     numerator = beat_bytes * device_hz
-    # Only the two authorized clocks and the declared efficiency corners.
     # Equal integer service schedules share one measured representative.
-    ticks_required = {math.ceil(Fraction(numerator * 8, mhz * 1_000_000 * width)
+    ticks_required = {math.ceil(Fraction(numerator * 8, hz * width)
                                 / Fraction(str(efficiency)))
-                      for mhz in (100, 200)
+                      for hz in points
                       for efficiency in (link['protocol_efficiency'][k] for k in ('lower', 'nominal', 'upper'))}
     result = []
     for ticks in sorted(ticks_required, reverse=True):

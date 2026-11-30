@@ -13,7 +13,7 @@ original.single.original+rolled-k-launch). The alternative replaces the baseline
   declared link range, and selects it at every sampled point;
 - both hold at the lower and the upper declared host CPI observation. Cost is affine in CPI, so the choice then
   holds at every CPI between them; the DDR carriers have no CPI calibration of their own;
-- modeled complete-plan dominance at 100 and 200 MHz serial-link clocks and declared efficiency corners;
+- modeled complete-plan dominance at the declared serial-link operating points and efficiency corners;
   no claim at other clocks or for physical performance. The tandem device time is a backpressured integer-edge
   model. One representative of each required payload-service cell fixes its device schedule; the shared comparator
   bounds the serialized host term over that cell, including its interior. Missing cells keep the baseline.
@@ -63,19 +63,23 @@ def link_scenarios():
 
 POINTS_MHZ, SCENARIOS = link_scenarios()
 CPI = ('lower', 'upper')
-GUARANTEE = ('modeled complete-plan dominance at 100 and 200 MHz serial-link clocks and declared efficiency '
-             'corners; no claim at other clocks or for physical performance')
-RULE = ('an alternative replaces the baseline only if, for every declared DDR carrier at the lower and the upper '
-        'declared host CPI, the declared-range comparison is dominant for it, every sampled serial-link point '
-        'selects it, and the required service cells prove ' + GUARANTEE + '; otherwise the baseline')
-TANDEM_UNPROVEN = ('required service cells do not prove ' + GUARANTEE)
-
-
 ONCHIP_RULE = ('An alternative replaces the baseline only if paired geometry shows no growth in JTAG transfers in the '
                'kit or in any staged step, in the measurement builds and in both releases, and the on-chip price (a '
                'staged kit: the sum of every step) wins at every host CPI and input/output copy-rate corner, strictly '
                'at both ends of each range. No JTAG upload rate is declared, so the inferred time advantage assumes '
                'monotone external JTAG service.')
+
+
+def _tandem_guarantee(points):
+    if points is None:
+        clocks = 'the declared serial-link operating points'
+    else:
+        unit, scale = ('Hz', 1) if any(hz % 1_000_000 for hz in points) else ('MHz', 1_000_000)
+        labels = [str(hz // scale) for hz in points]
+        values = ', '.join(labels[:-1]) + ' and ' + labels[-1] if len(labels) > 1 else labels[0]
+        clocks = f'{values} {unit} serial-link clocks'
+    return (f'modeled complete-plan dominance at {clocks} and declared efficiency corners; '
+            'no claim at other clocks or for physical performance')
 
 
 def decide(prices, roster=(BASELINE, *ALTERNATIVES), *, onchip=False):
@@ -88,6 +92,15 @@ def decide(prices, roster=(BASELINE, *ALTERNATIVES), *, onchip=False):
     """
     from merlin.compiler.planning.complete_plan_cost import compare_complete_plan_costs
 
+    rule = ONCHIP_RULE
+    if not onchip:
+        from atlas_mlir_native.plan_cost import cost_resources
+
+        points = cost_resources()['link']['operating_points_hz']
+        guarantee = _tandem_guarantee(points)
+        rule = ('an alternative replaces the baseline only if, for every declared DDR carrier at the lower and the upper '
+                'declared host CPI, the declared-range comparison is dominant for it, every sampled serial-link point '
+                f'selects it, and the required service cells prove {guarantee}; otherwise the baseline')
     comparisons, winners = {}, set()
     scenarios = ('device',) if onchip else SCENARIOS
     for observation in sorted(prices):
@@ -101,15 +114,15 @@ def decide(prices, roster=(BASELINE, *ALTERNATIVES), *, onchip=False):
     summary = {key: dict(status=value['status'], selected=value['selected_identity'])
                for key, value in comparisons.items()}
     record = dict(selected=winner if winner not in (None, BASELINE) else BASELINE, reason='complete-plan comparison',
-                  rule=ONCHIP_RULE if onchip else RULE, comparisons=summary, evidence=comparisons)
+                  rule=rule, comparisons=summary, evidence=comparisons)
     if not onchip and record['selected'] != BASELINE:
         from .plan_range import prove
-        range_winner, proof = prove(prices, roster)
+        range_winner, proof = (None, {}) if points is None else prove(prices, roster)
         record.update(sampled_selection=winner, range_comparisons=proof)
         if range_winner != winner:
-            record.update(selected=BASELINE, reason=TANDEM_UNPROVEN)
+            record.update(selected=BASELINE, reason=f'required service cells do not prove {guarantee}')
         else:
-            record['reason'] = GUARANTEE
+            record['reason'] = guarantee
     return record
 
 

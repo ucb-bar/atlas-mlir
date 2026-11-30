@@ -520,7 +520,9 @@ class PlanSelectionTests(unittest.TestCase):
         stages = Measured(rolled_seconds=5)
         out, selection = self.deploy('rolled', stages)
         self.assertEqual((selection['selected'], selection['sampled_selection']), (BASELINE, ROLLED))
-        self.assertEqual(selection['reason'], ps.TANDEM_UNPROVEN)
+        self.assertEqual(selection['reason'], 'required service cells do not prove modeled complete-plan dominance '
+                         'at 100 and 200 MHz serial-link clocks and declared efficiency corners; '
+                         'no claim at other clocks or for physical performance')
         self.assertTrue(all(row == dict(status='dominant', selected=ROLLED) for row in selection['comparisons'].values()))
         self.assertEqual(json.loads((out / 'deploy-status.json').read_text())['selection']['selected'], BASELINE)
         # Two measurement builds per schedule (measure, then bind) with phases on, then the shipped build without.

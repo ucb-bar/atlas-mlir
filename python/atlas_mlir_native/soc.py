@@ -12,7 +12,7 @@ DECLARATION_SHA256 = sha256(DECLARATION.read_bytes()).hexdigest()
 _DOCUMENT = json.loads(DECLARATION.read_text())
 # Atlas-owned facts on Merlin's clock and resource rows. Merlin's generic schema has no field for them, so this module
 # validates them and hands Merlin each row without them.
-CLOCK_FACTS = ("source", "scenarios_hz")
+CLOCK_FACTS = ("source", "scenarios_hz", "operating_points_hz")
 RESOURCE_FACTS = ("bits_per_link_cycle", "fixed_latency_cycles")
 SCENARIO_KEYS = ("lower", "nominal", "upper", "optional")
 
@@ -22,8 +22,8 @@ def row_facts(document):
 
     A clock domain with source "carrier" runs on the chip clock each carrier row supplies, so its frequency_hz is null.
     A clock domain whose frequency a bitstream or run selects may declare scenarios_hz, the lower, nominal, upper, and
-    optional clocks to compare plans at, in ascending order. A resource may declare its serialized width per link cycle
-    (bits_per_link_cycle) and its fixed-latency DMA timing scenario (fixed_latency_cycles).
+    optional clocks to sample, and operating_points_hz for the service-cell proof. A resource may declare its
+    serialized width per link cycle (bits_per_link_cycle) and fixed-latency DMA timing scenario (fixed_latency_cycles).
     """
     clocks = {row["id"]: {name: row[name] for name in CLOCK_FACTS if name in row} for row in document["clocks"]}
     resources = {row["id"]: {name: row[name] for name in RESOURCE_FACTS if name in row}
@@ -31,9 +31,9 @@ def row_facts(document):
     for row in document["clocks"]:
         facts = clocks[row["id"]]
         if facts and row["frequency_hz"] is not None:
-            raise ValueError(f"clock {row['id']} declares a frequency and a carrier source or scenarios")
-        if "source" in facts and (facts["source"] != "carrier" or "scenarios_hz" in facts):
-            raise ValueError(f"clock {row['id']} source must be carrier, without scenarios")
+            raise ValueError(f"clock {row['id']} declares a fixed frequency alongside selectable clock facts")
+        if "source" in facts and (facts["source"] != "carrier" or len(facts) != 1):
+            raise ValueError(f"clock {row['id']} source must be carrier, without scenarios or operating points")
         if "scenarios_hz" in facts:
             scenarios = facts["scenarios_hz"]
             if (not isinstance(scenarios, dict) or tuple(scenarios) != SCENARIO_KEYS
@@ -41,6 +41,12 @@ def row_facts(document):
                     or list(scenarios.values()) != sorted(scenarios.values())):
                 raise ValueError(f"clock {row['id']} scenarios_hz must be ascending positive whole Hz for "
                                  + ", ".join(SCENARIO_KEYS))
+        if "operating_points_hz" in facts:
+            points = facts["operating_points_hz"]
+            if (not isinstance(points, list) or not points
+                    or any(type(hz) is not int or hz <= 0 for hz in points)
+                    or points != sorted(set(points))):
+                raise ValueError(f"clock {row['id']} operating_points_hz must be distinct ascending positive whole Hz")
     for identity, facts in resources.items():
         if any(type(value) is not int or value <= 0 for value in facts.values()):
             raise ValueError(f"resource {identity} declares a link width or DMA latency that is not a positive integer")

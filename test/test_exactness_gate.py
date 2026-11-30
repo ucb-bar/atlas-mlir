@@ -218,14 +218,15 @@ class ExactnessGateTest(unittest.TestCase):
         while the checker runs and restored before it returns; timing runs inside a timing run."""
         from types import SimpleNamespace
         from atlas_mlir import plan_selection
+        from atlas_mlir_native.plan_cost import cost_resources
         source = self.qualification / 'qualification.json'
         reviewed = source.read_bytes()
         model = self.root / 'model'
         model.mkdir(exist_ok=True)
         (model / 'curve.bin').write_bytes(b'curve')
         curve = dict(curve='curve.bin', sha256=hashlib.sha256(b'curve').hexdigest())
-        link = dict(link=dict(clock_hz=dict(nominal=1),
-                              protocol_efficiency=dict(lower=1, nominal=1, upper=1), bits_per_link_cycle=32))
+        link = dict(link=dict(cost_resources()['link'], clock_hz=dict(nominal=1),
+                              protocol_efficiency=dict(lower=1, nominal=1, upper=1)))
         directory = self.root / 'measured'
         directory.mkdir()
         (directory / 'check.json').write_text(json.dumps(dict(byte_flip=dict(input_byte_offset=0))))
