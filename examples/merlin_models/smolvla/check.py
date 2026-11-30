@@ -68,8 +68,8 @@ def physical_codes(call):
     return call["mkn"], call["operand_sha256"], call["output_sha256"]
 
 
-def bind_compiled(base, phases, physical, expected_actions):
-    compiled = read(base / "compiled_phases/result.json")
+def bind_compiled(base, phases, physical, expected_actions, receipt):
+    compiled = read(receipt)
     if compiled["status"] != "passed" or compiled["output"]["dataset_actions_sha256"] != expected_actions:
         raise ValueError("compiled phase trajectory disagrees with the original policy")
     for phase, digest_value in compiled["source_phase_mlir_sha256"].items():
@@ -109,7 +109,7 @@ def bind_compiled(base, phases, physical, expected_actions):
     return {"logical_products": len(compiled["prefix"]["device"]) + sum(len(t["device"]) for t in compiled["steps"]),
             "physical_products_with_matching_operands_and_readbacks": index,
             "source_prefix_regions_unused_by_kv_boundary": removed,
-            "result_sha256": digest(base / "compiled_phases/result.json")}
+            "result_sha256": digest(receipt)}
 
 
 def verify(args):
@@ -184,8 +184,9 @@ def verify(args):
                          "unused_owners": sorted(set(map(tuple, device["owners"])) - seen)},
               "physical_actions": {"shape": list(expected.shape), "stats_sha256": digest(args.stats),
                                    "sha256": tensor_digest(expected)}, "source_binding": "all product regions checked in order"}
-    if (base / "compiled_phases/result.json").is_file():
-        report["compiled_phases"] = bind_compiled(base, phases, physical, native["dataset_actions_sha256"])
+    receipt = args.compiled or base / "compiled_phases/result.json"
+    if args.compiled or receipt.is_file():
+        report["compiled_phases"] = bind_compiled(base, phases, physical, native["dataset_actions_sha256"], receipt)
     if args.reference:
         reference, oracle = load_run(args.reference)
         reference_setup = read(args.reference / "setup.json")
@@ -226,5 +227,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ("bundle", "runs", "stats", "input-provenance", "out"):
         parser.add_argument("--" + field, type=Path, required=True)
+    parser.add_argument("--compiled", type=Path, help="mixed program execution result.json to audit")
     parser.add_argument("--reference", type=Path)
     verify(parser.parse_args())

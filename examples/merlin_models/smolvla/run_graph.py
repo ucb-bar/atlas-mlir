@@ -7,25 +7,10 @@ import numpy as np
 import torch
 from safetensors.torch import load_file, save_file
 
-from atlas_mlir_native.native_fx import AtlasPhase, load_phase, load_plan
+from atlas_mlir_native.mixed import compile_mixed, load_mixed
 from atlas_mlir_native.model_executor import ModelExecutor
 from m2m.bundle import validate_bundle
-from m2m.export import prepare_program
 from run_smolvla import digest, exporter, tensor_digest, write
-
-
-def read_program(directory, bundle_hash, policy_hash):
-    model, fixture = load_phase(directory, bundle_hash, policy_hash)
-    plan, plan_digest = load_plan(directory)
-    return prepare_program(model, fixture).module(), plan, fixture, plan_digest
-
-
-def checked_run(module, planned, executor, args):
-    runner = AtlasPhase(module, executor, planned)
-    value = runner.run(*args)
-    runner.assert_complete()
-    return value, {"device": runner.device_calls, "host": dict(runner.host_calls),
-                   "verified_mlir_operations": runner.visited}
 
 
 @torch.inference_mode()
@@ -42,18 +27,25 @@ def replay(args, executor):
         raise ValueError("invalid eager device receipt")
     if setup["observation_sha256"] != digest(args.observation):
         raise ValueError("source observation differs from the eager replay")
-    pref, pplan, pfixture, pmlir = read_program(args.graphs / "prefix", bundle_hash, policy_hash)
-    step, splan, sfixture, smlir = read_program(args.graphs / "denoise", bundle_hash, policy_hash)
+    def phase(name, **checks):
+        source = args.graphs / name
+        destination = args.output / "mixed" / name
+        compile_mixed(source, destination, design=executor.design, **checks)
+        return load_mixed(source, destination)
+
+    checks = {"bundle_sha": bundle_hash, "policy_sha": policy_hash}
+    pref, step = phase("prefix", **checks), phase("denoise", **checks)
+    pfixture, sfixture = pref.fixture, step.fixture
     with np.load(args.observation) as raw:
         img, tokens, state, x = [torch.from_numpy(raw[key]) for key in ("image","language_tokens","state","noise")]
     for field, value in zip(pfixture, [img.bfloat16(), tokens, state.bfloat16()]):
         torch.testing.assert_close(field, value, atol=0, rtol=0)
     torch.testing.assert_close(sfixture[0], x, atol=0, rtol=0)
-    prefix_kv, evidence = checked_run(pref, pplan, executor, pfixture)
+    prefix_kv, evidence = pref.run(pfixture, executor)
     if len(prefix_kv) + 4 != len(sfixture):
         raise ValueError("exported prefix-cache/denoiser ABI is inconsistent")
     report = {"source_bundle_sha256": bundle_hash, "export_manifest_sha256": policy_hash,
-              "source_phase_mlir_sha256": {"prefix": pmlir, "denoise": smlir}, "prefix": evidence,
+              "source_phase_mlir_sha256": {"prefix": pref.source_mlir_sha256, "denoise": step.source_mlir_sha256}, "prefix": evidence,
               "live_kv_sha256": [tensor_digest(kv) for kv in prefix_kv], "steps": []}
     if digest(refdir / "steps.json") != eager["steps_sha256"]:
         raise ValueError("per-step source evidence differs from its receipt")
@@ -64,7 +56,7 @@ def replay(args, executor):
         time = torch.tensor([1.0 + i * dt], dtype=torch.float32)
         # Mask and positions depend only on the original observation. Every K/V
         # and every x_t comes from this run, including the Euler feedback.
-        velocity, records = checked_run(step, splan, executor, [x, time, *sfixture[2:4], *prefix_kv])
+        velocity, records = step.run([x, time, *sfixture[2:4], *prefix_kv], executor)
         if (tensor_digest(x), tensor_digest(velocity)) != (writes[i]["input_sha256"], writes[i]["velocity_sha256"]):
             raise ValueError(f"compiled step {i} differs from the original quantized model at x_t or v_t")
         report["steps"].append({"step": i, "t": time.tolist(), "x_t_sha256": tensor_digest(x),
@@ -76,7 +68,8 @@ def replay(args, executor):
             or digest(decode / "model.mlir") != authorization["mlir_sha256"]
             or authorization["source_stats_sha256"] != digest(args.stats)):
         raise ValueError("action decoder source graph or input statistics differ from its receipt")
-    actions, physical = torch.export.load(decode / "model.pt2").module()(x)
+    decoder = phase("action_decode")
+    (actions, physical), report["action_decode"] = decoder.run([x], executor)
     report["source_phase_mlir_sha256"]["action_decode"] = authorization["mlir_sha256"]
     output = {"flow": x.contiguous(), "policy_actions": actions.clone(), "dataset_actions": physical.contiguous()}
     for key, computed in output.items():
