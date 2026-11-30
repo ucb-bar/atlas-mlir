@@ -125,6 +125,11 @@ def smolvla(root):
         verify(all(row["verified_mlir_operations"] == count for row in rows), f"incomplete SmolVLA {phase}")
     verify(digest(root / "graphs/action_decode/model.mlir") == run["source_phase_mlir_sha256"]["action_decode"],
            "SmolVLA action decoder changed")
+    comparison = read(root / "comparison.json")
+    compiled = comparison["compiled_phases"]
+    verify(compiled["result_sha256"] == digest(directory / "result.json") and
+           compiled["physical_products_with_matching_operands_and_readbacks"] == run["execution"]["contractions"],
+           "SmolVLA compiled physical operands or readbacks lack independent checks")
     outputs = equal_tensors(directory / "actions.safetensors", root / "reference/actions.safetensors")
     with (root / "device/dispatch.jsonl").open() as device, (root / "reference/dispatch.jsonl").open() as oracle:
         rows = 0
@@ -133,7 +138,7 @@ def smolvla(root):
             verify(all(actual[key] == reference[key] for key in ("phase", "call", "role", "site", "result_sha256")),
                    f"SmolVLA independent result differs at {actual['site']}")
             rows += 1
-    verify(rows > 0 and outputs["dataset_actions"] == [1, 50, 14], "missing SmolVLA actions or comparisons")
+    verify(rows == comparison["reference_hw"]["full_tensor_outputs_checked"] > 0 and outputs["dataset_actions"] == [1, 50, 14], "missing SmolVLA actions or comparisons")
     return {"receipt": "smolvla/compiled_phases/result.json", "outputs": outputs, "independent_results": rows,
             "machine": machine(run["execution"], root.parent)}
 
