@@ -21,9 +21,9 @@ class GeneratedContextAliasTest(unittest.TestCase):
     def setUpClass(cls):
         from atlas_mlir_native.application import AtlasApplicationAdapter
 
-        from merlin.compile.semantic_application import compile_semantic_application
-        from merlin.semantic_compiler.search import SearchLimits
-        from merlin.tests.runtime.test_batched_c import source_graph
+        from merlin.compiler.build.regions import compile_semantic_application
+        from merlin.compiler.semantic.search.exploration import SearchLimits
+        from atlas_test_fixtures.batched_c import source_graph
 
         cls.temporary = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
         cls.root = Path(cls.temporary.name)
