@@ -38,11 +38,11 @@ python "$scripts/action_decode.py" --stats "$DATASET/meta/stats.json" --input-pr
   --eager "$RUN/device" --out "$RUN/graphs/action_decode"
 python "$scripts/run_graph.py" --exporter "$ATLAS_TORCHAO_ROOT" --graphs "$RUN/graphs" --bundle "$BUNDLE" \
   --eager-device "$RUN/device" --observation "$OBS" --stats "$DATASET/meta/stats.json" \
-  --spec "$spec" --cache "$COMPILED_IMAGES" --output "$RUN/mixed_phases"
-python "$scripts/check.py" --bundle "$BUNDLE" --runs "$RUN" --reference "$RUN/reference" --compiled "$RUN/mixed_phases/result.json" \
+  --spec "$spec" --cache "$COMPILED_IMAGES" --output "$RUN/compiled_phases"
+python "$scripts/check.py" --bundle "$BUNDLE" --runs "$RUN" --reference "$RUN/reference" --compiled "$RUN/compiled_phases/result.json" \
   --stats "$DATASET/meta/stats.json" --input-provenance "$PROVENANCE" --out "$RUN/comparison.json"
 ```
 
-Open `graphs/{prefix,denoise}/model2mlir/model.mlir` and `graphs/action_decode/model.mlir` for the phase programs. `mixed_phases/result.json` records the host op census, ordered device calls, live state hashes and physical instruction receipts. The per-phase `mixed_phases/mixed/<phase>/program.json` files list live SSA boundaries and host/device ownership. The referenced compiled image directories include native machine and LLVM MLIR, emitted words and the DMA interface. `comparison.json` records the source product regions, physical dispatch offsets and comparison with independent integer arithmetic. `actions.safetensors` contains `flow`, `policy_actions`, and `dataset_actions`.
+Open `graphs/{prefix,denoise}/model2mlir/model.mlir` and `graphs/action_decode/model.mlir` for the phase programs. `compiled_phases/result.json` records the host op census, ordered device calls, live state hashes and physical instruction receipts. The per-phase `compiled_phases/mixed/<phase>/program.json` files list live SSA boundaries and host/device ownership. The referenced compiled image directories include native machine and LLVM MLIR, emitted words and the DMA interface. `comparison.json` records the source product regions, physical dispatch offsets and comparison with independent integer arithmetic. `actions.safetensors` contains `flow`, `policy_actions`, and `dataset_actions`.
 
 The upstream numerical policy, module eligibility and FX boundaries come from the authenticated Atlas-TorchAO source tree. [Original policy loader](https://github.com/ucb-ee290c/atlas-torchao/blob/6400f1258dadc7c14ce623320062adda42cd826f/src/eval_policy.py) · [Exporter source boundaries](https://github.com/ucb-ee290c/atlas-torchao/blob/6400f1258dadc7c14ce623320062adda42cd826f/src/exporter/fx_export.py) · [Original integer MXU reference](https://github.com/ucb-ee290c/atlas-torchao/blob/6400f1258dadc7c14ce623320062adda42cd826f/src/mxu/accum_torch.py).
