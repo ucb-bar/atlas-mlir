@@ -1,7 +1,10 @@
 """Boundary checks use synthetic objects; they make no numerical claim."""
+import contextlib
+import io
 import json
 import os
 import shutil
+import struct
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from elf_fixture import _executable_code
 from atlas_mlir import deployment_link as d
 from atlas_mlir.deploy import Refusal, digest
 
@@ -144,6 +148,12 @@ class LinkBoundaryTests(unittest.TestCase):
         generated = {'handoff/' + name: b'' for name in ('chip.ld', 'window.S', 'window.bin', 'harness_sha256.h')}
         deployment = dict(calls=[dict(placement='device')], window=dict(address=0), inputs=[], outputs=[])
         prepared = dict(platform_deployment=deployment, generated=generated)
+        for member, prefix, mask in (
+                ('startup/crt0.S', '_start:\n  .cfi_startproc\n', '(MSTATUS_FS | MSTATUS_XS | MSTATUS_VS)'),
+                ('trap/trap.S', 'trap_vector:\n', 'MSTATUS_MPP')):
+            source = self.root / 'glossy/src' / member
+            source.parent.mkdir(parents=True)
+            source.write_text(prefix + f'  li t0, {mask}\n  csrs mstatus, t0\n')
         cases = (('spi', 'tohost', 'ON'), ('jtag', 'tohost', 'OFF'), ('spi', 'return', 'OFF'))
         for number, (transport, completion, expected) in enumerate(cases):
             out = self.root / str(number)
@@ -165,6 +175,12 @@ class LinkBoundaryTests(unittest.TestCase):
             configure = run.call_args.args[0]
             self.assertIn('-DPENGUIN26_EXIT_TOHOST=' + expected, configure)
             self.assertIn('-DPENGUIN26_UART_BAUDRATE=115200', configure)
+            generated_sources = out / 'objects/generated'
+            self.assertIn('csrwi mstatus, 0\n  csrwi mie, 0\n  lui t0, 6\n  csrs mstatus, t0\n'
+                          '  li t0, 0x600\n  csrc mstatus, t0',
+                          (generated_sources / 'crt0.S').read_text())
+            self.assertNotIn('MSTATUS_VS', (generated_sources / 'crt0.S').read_text())
+            self.assertNotIn('mstatus', (generated_sources / 'trap.S').read_text())
 
     def test_declared_board_program_completion_is_validated(self):
         from atlas_mlir_native import soc
@@ -577,9 +593,9 @@ class StartupTests(unittest.TestCase):
         """Startup check of objdump text, with executable code at 0x8000404 given as 16- or 32-bit hex words."""
         result = SimpleNamespace(returncode=0, stdout=text)
         code = b''.join(int(word, 16).to_bytes(len(word) // 2, 'little') for word in words.split())
-        with patch.object(d.shutil, 'which', return_value='objdump'), patch.object(d.subprocess, 'run', return_value=result), \
-                patch.object(d, '_executable_code', return_value=[(0x8000404, code)]):
-            return d._startup_check(Path('model.elf'))
+        d._core_errata_check(text, [(0x8000404, code)])
+        with patch.object(d.shutil, 'which', return_value='objdump'), patch.object(d.subprocess, 'run', return_value=result):
+            return d._startup_check(Path('model.elf'), code=[(0x8000000, d._SCALAR_ENTRY_BYTES)], entry=0x8000000)
 
     good = """08000000 <_start>:
   8000000: jal 8000100 <__wrap_main>
@@ -611,6 +627,10 @@ class StartupTests(unittest.TestCase):
         for words in ('0000100f', '0050100f'):  # fence.i, and the same opcode and funct3 with a nonzero immediate
             with self.subTest(words=words), self.assertRaisesRegex(Refusal, refusal):
                 self.check(self.good, words)
+
+    def test_direct_jump_into_unseeded_instruction_refuses(self):
+        with self.assertRaisesRegex(Refusal, r'fence.i at 0x800040a in trap_vector'):
+            self.check(self.good, '0060006f 100f0013 0000')
 
     def test_vfmv_f_s_refuses(self):
         refusal = r'vfmv.f.s at 0x8000404 in trap_vector.*PR 22'
@@ -674,16 +694,13 @@ class StartupTests(unittest.TestCase):
                 source.write_text(startup.format(body))
                 subprocess.run([compiler, f'-march={march}', '-mabi=lp64d', '-nostdlib', '-o', str(elf), str(source)],
                                check=True, capture_output=True)
+                disassembly = subprocess.run(['riscv64-unknown-elf-objdump', '-d', str(elf)],
+                                             check=True, capture_output=True, text=True).stdout
                 if issue is None:
-                    checked = d._startup_check(elf)
-                    self.assertTrue(checked['core_errata_clear'])
-                    # The same ELF in another folder is the same code, so its digest is unchanged.
-                    moved = Path(directory) / 'other' / elf.name
-                    moved.parent.mkdir()
-                    shutil.copyfile(elf, moved)
-                    self.assertEqual(d._startup_check(moved)['disassembly_sha256'], checked['disassembly_sha256'])
+                    d._core_errata_check(disassembly, _executable_code(elf))
                 else:
-                    self.assertRaisesRegex(Refusal, r'at 0x[0-9a-f]+ in main.*' + issue, d._startup_check, elf)
+                    self.assertRaisesRegex(Refusal, r'at 0x[0-9a-f]+ in main.*' + issue,
+                                           d._core_errata_check, disassembly, _executable_code(elf))
 
     def test_platform_archives_are_byte_reproducible(self):
         cmake, compiler = shutil.which('cmake'), shutil.which('riscv64-unknown-elf-gcc')
@@ -722,6 +739,31 @@ class StartupTests(unittest.TestCase):
                 d._configure_check(log)
 
 
+class DeviceErrataTests(unittest.TestCase):
+    def test_both_units_and_all_register_values_refuse(self):
+        for unit in (0, 1):
+            for shift in (7, 13, 19):
+                for register in range(64):
+                    word = ((6 + unit) << 25) | (register << shift) | 0x77
+                    with self.subTest(unit=unit, shift=shift, register=register):
+                        with self.assertRaisesRegex(Refusal, 'can emit NaN near the saturation limit'):
+                            d._device_errata_check(struct.pack('<I', word))
+
+    def test_other_selected_modes_still_pass(self):
+        inventory = json.loads((Path(__file__).parents[1] / 'docs/selected-variant-inventory.json').read_text())
+        for mode in inventory['variants']:
+            if mode['id'] in ('VMATPOP_FP8_MXU0', 'VMATPOP_FP8_MXU1'):
+                continue
+            for fill in ('0', '1'):
+                word = int(mode['rtl_bitpat'].replace('?', fill), 2)
+                with self.subTest(mode=mode['id'], fill=fill):
+                    d._device_errata_check(struct.pack('<I', word))
+
+    def test_partial_words_refuse(self):
+        for length in (1, 2, 3, 5, 6, 7):
+            with self.assertRaisesRegex(Refusal, 'partial instruction word'):
+                d._device_errata_check(bytes(length))
+
 class ResidentElfRecordTests(unittest.TestCase):
     """The link check of a resident deployment on a real linked RISC-V ELF: arena bytes, image set, and core errata."""
     HOST, WINDOW, RESIDENT = 0x80000000, 0x80010000, 0x80011000
@@ -738,20 +780,29 @@ class ResidentElfRecordTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.sha = lambda data: hashlib.sha256(data).hexdigest()
         self.image = (0x73).to_bytes(4, 'little')  # the counted image linked as a symbol
-        self.template = (0x40001057).to_bytes(4, 'little')  # a resident image's template, bound at run time
+        self.template = struct.pack('<II', 0x37, 0x40001057)
         self.arena = bytes(range(1, 33)) + bytes(32)
 
-    def link(self, bind_body='nop', arena=None, resident_flags=4):
+    def link(self, bind_body='nop', arena=None, resident_flags=4, sites=(0, 0, -1), address=None, entry_body=None,
+             executable_tail=False):
         """Link the host, one counted image in the window, and the arena; the resident bind runs bind_body."""
+        entry_body = d._SCALAR_ENTRY if entry_body is None else entry_body
         image = 'atlas_image_' + self.sha(self.image)
         arena = self.arena if arena is None else arena
         words = lambda data: ', '.join(f'0x{byte:02x}' for byte in data)
         (self.root / 'case.S').write_text(
             '.globl _start, __wrap_main, uart_init, main, trap_vector, region_000_resident_image_bind\n'
-            '.text\n_start:\nj __wrap_main\n__wrap_main:\ncall uart_init\ncall main\nj __wrap_main\n'
+            f'.text\n_start:\n{entry_body}\n'
+            'j __wrap_main\n__wrap_main:\ncall uart_init\ncall main\nj __wrap_main\n'
             'uart_init:\nret\nmain:\ncall region_000_resident_image_bind\nret\n'
             f'region_000_resident_image_bind:\n{bind_body}\nret\ntrap_vector:\nj trap_vector\n'
-            f'.section .rodata\nregion_000_resident_image_template:\n.byte {words(self.template)}\n'
+            + ('.insn 4, 0x00010013\n.section .exec_tail,"ax",@progbits\nc.nop\n' if executable_tail else '') +
+            f'.section .rodata\n.balign 4\nregion_000_resident_image_template:\n.byte {words(self.template)}\n'
+            f'.size region_000_resident_image_template,{len(self.template)}\n'
+            f'region_000_resident_image_sites:\n.word {sites[0]},{sites[1]},{sites[2]}\n'
+            '.size region_000_resident_image_sites,12\n'
+            f'region_000_resident_addresses:\n.word {self.RESIDENT if address is None else address}\n'
+            '.size region_000_resident_addresses,4\n'
             '.data\n.globl sys_clk_freq\n.type sys_clk_freq, @object\n.size sys_clk_freq, 8\n'
             f'sys_clk_freq:\n.quad {self.CLOCK}\n'
             f'.section .window,"aw",@progbits\n.space 64\n.globl {image}\n.type {image}, @object\n'
@@ -763,7 +814,8 @@ class ResidentElfRecordTests(unittest.TestCase):
             f'RESIDENT (r) : ORIGIN = {self.RESIDENT}, LENGTH = {len(self.arena)} }}\n'
             f'PHDRS {{ host PT_LOAD; window PT_LOAD; resident PT_LOAD FLAGS({resident_flags}); }}\nENTRY(_start)\n'
             'SECTIONS {\n'
-            '.text : { *(.text*) } >HOST :host\n.rodata : { *(.rodata*) } >HOST :host\n'
+            '.text : { *(.text*) } >HOST :host\n.exec_tail : { *(.exec_tail) } >HOST :host\n'
+            '.rodata : { *(.rodata*) } >HOST :host\n'
             '.data : { *(.data*) } >HOST :host\n__heap_start = ALIGN(16);\n__heap_end = __heap_start + 256;\n'
             '__stack_start = __heap_end;\n__stack_end = __stack_start + 1024;\n__sp = __stack_end;\n'
             '.window : { KEEP(*(.window)) } >WINDOW :window\n'
@@ -776,20 +828,25 @@ class ResidentElfRecordTests(unittest.TestCase):
     def deployment(self, resident_images=1):
         loads = [dict(name='parameter_a', address=self.RESIDENT, bytes=32, sha256=self.sha(self.arena[:32]))]
         images = [dict(sha256=self.sha(self.image), upload_convention='counted_ensure_loaded')]
-        images += [dict(sha256=self.sha(self.template), upload_convention='resident_template_bind')] * resident_images
+        bound = struct.pack('<I', self.RESIDENT | 0x37) + self.template[4:]
+        images += [dict(sha256=self.sha(bound), bytes=len(bound), upload_convention='resident_template_bind',
+                        resident_template=dict(symbol='region_000', sha256=self.sha(self.template), word_count=2,
+                            address_count=1, sites=[dict(port=0, upper=0, lower=None)],
+                            bindings=[dict(addresses=[self.RESIDENT], sha256=self.sha(bound))]))] * resident_images
         return dict(host_allocation=dict(address=self.HOST, usable_bytes=0x10000),
                     window=dict(address=self.WINDOW, bytes=0x1000), window_required_bytes=64,
                     provider=dict(images=images), parameters=None, inputs=[], outputs=[],
                     resident=dict(address=self.RESIDENT, bytes=len(self.arena), loads=loads))
 
-    def record(self, elf, deployment):
-        return d._elf_record(elf, deployment, dict(clock_hz=self.CLOCK, receiver_baud=115200))
+    def record(self, elf, deployment, **settings):
+        return d._elf_record(elf, deployment, dict(clock_hz=self.CLOCK, receiver_baud=115200, **settings))
 
     def test_a_resident_elf_links_its_arena_read_only_and_its_counted_images_as_symbols(self):
         record = self.record(self.link(), self.deployment())
         self.assertEqual(record['resident_loads'], 1)
         self.assertEqual(list(record['instruction_images']), [self.sha(self.image)])
         self.assertTrue(record['startup_qualification']['core_errata_clear'])
+        self.assertEqual(next(row['flags'] for row in record['loads'] if row['address'] == self.HOST), 7)
         self.assertEqual(next(row['flags'] for row in record['loads'] if row['address'] == self.RESIDENT), 4)
 
     def test_a_changed_resident_byte_or_a_writable_arena_is_refused(self):
@@ -806,15 +863,259 @@ class ResidentElfRecordTests(unittest.TestCase):
         with self.assertRaisesRegex(Refusal, 'linked instruction images differ from the deployment image set'):
             self.record(self.link(), deployment)
 
+    def test_counted_image_checks_both_mxus(self):
+        for word in (0x10000077, 0x12000077, 0x0c000077, 0x0e000077):
+            with self.subTest(word=hex(word)):
+                self.image = struct.pack('<I', word | (63 << 19) | (31 << 13) | (62 << 7))
+                elf, deployment = self.link(), self.deployment()
+                if word & 0xfc00007f == 0x0c000077:
+                    for opted_in in (False, True):
+                        with self.assertRaisesRegex(Refusal, 'can emit NaN near the saturation limit'):
+                            self.record(elf, deployment, allow_host_vector=opted_in)
+                else:
+                    self.assertEqual(set(self.record(elf, deployment)['instruction_images']), {self.sha(self.image)})
+
+    def test_resident_template_and_bound_images_check_both_mxus(self):
+        for word in (0x10000077, 0x12000077, 0x0c000077, 0x0e000077):
+            with self.subTest(word=hex(word)):
+                self.template = struct.pack('<II', 0x37, word)
+                if word & 0xfc00007f == 0x0c000077:
+                    elf = self.link()
+                    for opted_in in (False, True):
+                        with self.assertRaisesRegex(Refusal, 'can emit NaN near the saturation limit'):
+                            self.record(elf, self.deployment(), allow_host_vector=opted_in)
+                else:
+                    self.record(self.link(), self.deployment())
+
+    def test_counted_image_refuses_mxu_fp8_pop(self):
+        self.image = struct.pack('<I', 0x0c000077)
+        with self.assertRaisesRegex(Refusal, 'can emit NaN near the saturation limit'):
+            self.record(self.link(), self.deployment())
+
+    def test_resident_template_sites_addresses_and_bound_digest_are_authenticated(self):
+        deployment = self.deployment()
+        with self.assertRaisesRegex(Refusal, 'relocation sites differ'):
+            self.record(self.link(sites=(0, 1, -1)), deployment)
+        with self.assertRaisesRegex(Refusal, 'addresses differ'):
+            self.record(self.link(address=self.RESIDENT + 4), deployment)
+        deployment['provider']['images'][1]['resident_template']['sha256'] = 'wrong'
+        with self.assertRaisesRegex(Refusal, 'template digest differs'):
+            self.record(self.link(), deployment)
+        deployment = self.deployment()
+        image = deployment['provider']['images'][1]
+        image['sha256'] = image['resident_template']['bindings'][0]['sha256'] = 'wrong'
+        with self.assertRaisesRegex(Refusal, 'binding digest differs'):
+            self.record(self.link(), deployment)
+
     def test_resident_host_code_gets_the_core_errata_scan(self):
         """A resident image is device code in read-only data; the host code that binds it is scanned like all code."""
-        for body, issue in (('vfmv.f.s fa4,v8', 'vfmv.f.s at 0x[0-9a-f]+ in region_000_resident_image_bind.*PR 22'),
+        for body, issue in (('vfmv.f.s fa4,v8', 'OP-V vector instruction'),
                             ('fence.i', 'fence.i at 0x[0-9a-f]+ in region_000_resident_image_bind.*issue 19')):
             with self.subTest(body=body), self.assertRaisesRegex(Refusal, issue):
                 self.record(self.link(bind_body=body), self.deployment())
         # The template word matches vfmv.f.s, but it is never host code, so the scan does not decode it.
-        self.assertEqual(self.template, (0x40001057).to_bytes(4, 'little'))
         self.record(self.link(), self.deployment())
+
+    def test_vector_scan_follows_instruction_lengths(self):
+        # The upper half of jr and the lower half of li look like vluxei8.v.
+        self.record(self.link(bind_body='.insn 4, 0x00078067\n.insn 4, 0x00000513'), self.deployment())
+        elf = self.link(bind_body='.insn 2, 0x0001\nvadd.vv v0,v0,v0')
+        raw = elf.read_bytes()
+        _, symbols = d._elf_symbols(raw)
+        address = symbols['region_000_resident_image_bind'][0] + 2
+        with self.assertRaisesRegex(Refusal, f'OP-V vector instruction .* at 0x{address:x}'):
+            self.record(elf, self.deployment())
+
+    def test_status_policy_uses_only_the_csr_encoding(self):
+        for body, name in (('csrw mstatus,a0', 'csrrw mstatus'), ('csrs mstatus,a0', 'csrrs mstatus'),
+                           ('csrs sstatus,a0', 'csrrs sstatus'), ('csrs 0x200,a0', 'csrrs vsstatus'),
+                           ('csrw sstatus,zero', 'csrrw sstatus')):
+            with self.subTest(body=body), self.assertRaisesRegex(Refusal, name + ' register write'):
+                self.record(self.link(bind_body=body), self.deployment())
+        body = ('csrc mstatus,a0\ncsrci sstatus,31\ncsrsi mstatus,31\ncsrwi sstatus,31\n'
+                'csrr a0,mstatus')
+        self.record(self.link(bind_body=body), self.deployment())
+
+    def test_compiler_jump_table_can_skip_the_status_source_definition(self):
+        source, elf = self.root / 'dispatch.c', self.root / 'dispatch.elf'
+        source.write_text('''extern void side(int);
+void dispatch(unsigned index, unsigned long value) {
+  switch (index) {
+  case 0: value = 7;
+  case 1: __asm__ volatile (".globl csr_case\\ncsr_case: csrs sstatus,%0" : : "r"(value)); break;
+  case 2: side(19); break;
+  case 3: side(5); break;
+  case 4: side(31); break;
+  case 5: side(3); break;
+  case 6: side(17); break;
+  case 7: side(9); break;
+  }
+}
+''')
+        subprocess.run([self.compiler, '-march=rv64gc', '-mabi=lp64d', '-Os', '-nostdlib',
+                        '-Wl,-e,dispatch,--defsym,side=dispatch', '-o', elf, source],
+                       check=True, capture_output=True)
+        raw = elf.read_bytes()
+        _, symbols = d._elf_symbols(raw)
+        csr = symbols['csr_case'][0]
+        # Entries 0 and 1 target the compressed li and the CSR separately.
+        self.assertIn(struct.pack('<II', csr - 2, csr), raw)
+        with self.assertRaisesRegex(Refusal, f'csrrs sstatus register write .* at 0x{csr:x}'):
+            d._scalar_section_check([(0, d._SCALAR_ENTRY_BYTES), *_executable_code(elf)], entry=0)
+
+    def test_adjacent_lui_outside_startup_refuses(self):
+        with self.assertRaisesRegex(Refusal, r'csrr[sw] [ms]status register write'):
+            self.record(self.link(bind_body='lui t0,6\ncsrs mstatus,t0'), self.deployment())
+
+    def test_startup_status_write_requires_the_exact_entry_bytes(self):
+        entry = d._SCALAR_ENTRY
+        self.record(self.link(entry_body=entry), self.deployment())
+        for before, after in (('csrwi mstatus, 0', 'csrwi mstatus, 1'),
+                              ('csrwi mie, 0', 'csrci mie, 0'),
+                              ('lui t0, 6', 'lui t0, 2'),
+                              ('csrs mstatus, t0', 'addi t0,t0,0'),
+                              ('li t0, 0x600', 'li t0, 0x200'),
+                              ('csrc mstatus, t0', 'csrc mstatus, t1'),
+                              (entry, 'nop\n' + entry)):
+            with self.subTest(after=after), self.assertRaisesRegex(Refusal, 'required 24-byte startup'):
+                elf = self.link(entry_body=entry.replace(before, after))
+                self.record(elf, self.deployment())
+        with self.assertRaisesRegex(Refusal, 'csrrs mstatus register write'):
+            self.record(self.link(bind_body=entry), self.deployment())
+
+    def test_missing_startup_refuses_even_without_a_csr_finding(self):
+        with self.assertRaisesRegex(Refusal, 'required 24-byte startup'):
+            self.record(self.link(entry_body='nop'), self.deployment())
+
+    def test_mie_writes_that_could_set_bits_refuse(self):
+        for body, name in (('csrw mie,t0', 'csrrw'), ('csrw mie,zero', 'csrrw'),
+                           ('csrs mie,t0', 'csrrs'), ('csrwi mie,1', 'csrrwi'),
+                           ('csrsi mie,1', 'csrrsi')):
+            with self.subTest(body=body), self.assertRaisesRegex(Refusal, f'{name} mie write'):
+                self.record(self.link(bind_body=body), self.deployment())
+        self.record(self.link(bind_body='csrwi mie,0\ncsrsi mie,0\ncsrr t0,mie\n'
+                                       'csrc mie,t0\ncsrci mie,31'), self.deployment())
+
+    def test_spike_indirect_startup_entries_clear_vs(self):
+        spike = os.environ.get('SPIKE') or shutil.which('spike')
+        if not spike:
+            self.skipTest('requires Spike with RVV support')
+        source, elf = self.root / 'startup.S', self.root / 'startup.elf'
+        source.write_text('.globl _start\n_start:\n' + d._SCALAR_ENTRY + '''
+  csrr t1, mstatus
+  andi t1, t1, 0x600
+  bnez t1, fail
+  li t1, 20
+  beq s0, t1, pass
+  addi s0, s0, 4
+  lla t1, _start
+  add t1, t1, s0
+  li t0, 0x600
+  jr t1
+fail:
+  addi a0, s0, 2
+  slli a0, a0, 1
+  ori a0, a0, 1
+  j finish
+pass:
+  li a0, 1
+finish:
+  lla t1, tohost
+  sd a0, 0(t1)
+1: j 1b
+  .section .tohost,"aw",@progbits
+  .balign 8
+  .globl tohost, fromhost
+tohost: .dword 0
+fromhost: .dword 0
+''')
+        subprocess.run([self.compiler, '-march=rv64gcv', '-mabi=lp64d', '-nostdlib',
+                        '-Wl,-Ttext=0x80000000,--no-relax', '-o', elf, source],
+                       check=True, capture_output=True)
+        d._scalar_section_check(_executable_code(elf), entry=0x80000000)
+        result = subprocess.run([spike, '--isa=rv64gcv', '-m0x7ffff000:0x200000', elf],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_incomplete_section_tail_refuses_with_either_policy(self):
+        for opted_in in (False, True):
+            with self.subTest(opted_in=opted_in), self.assertRaisesRegex(Refusal, 'incomplete host instruction'):
+                d._scalar_section_check([(self.HOST, d._SCALAR_ENTRY_BYTES + b'\x03\x00')], entry=self.HOST, allow_host_vector=opted_in)
+
+    def test_executable_section_must_match_load_backing(self):
+        elf = self.link()
+        raw = bytearray(elf.read_bytes())
+        shoff, = struct.unpack_from('<Q', raw, 40)
+        sections, _ = d._elf_symbols(raw)
+        index = next(i for i, section in enumerate(sections) if section[2] & 4 and section[5])
+        section = sections[index]
+        struct.pack_into('<Q', raw, shoff + index * 64 + 24, len(raw))
+        raw.extend(raw[section[4]:section[4] + section[5]])
+        elf.write_bytes(raw)
+        with self.assertRaisesRegex(Refusal, 'executable section differs from its load'):
+            self.record(elf, self.deployment())
+
+    def test_executable_sections_must_be_disjoint(self):
+        elf = self.link(executable_tail=True)
+        raw = bytearray(elf.read_bytes())
+        shoff, = struct.unpack_from('<Q', raw, 40)
+        sections, _ = d._elf_symbols(raw)
+        (text, (index, tail)) = [(i, row) for i, row in enumerate(sections) if row[2] & 4 and row[5]]
+        self.assertEqual(text[1][3] + text[1][5], tail[3])
+        for opted_in in (False, True):
+            self.record(elf, self.deployment(), allow_host_vector=opted_in)
+        # Give the tail a second description of the last scalar halfword of .text.
+        address, offset, size = tail[3:6]
+        struct.pack_into('<QQQ', raw, shoff + index * 64 + 16, address - 2, offset - 2, size + 2)
+        elf.write_bytes(raw)
+        for opted_in in (False, True):
+            with self.subTest(opted_in=opted_in), self.assertRaisesRegex(
+                    Refusal, r'^ELF executable sections overlap at 0x[0-9a-f]+\Z'):
+                self.record(elf, self.deployment(), allow_host_vector=opted_in)
+
+    def test_executable_loads_must_have_disjoint_file_backing(self):
+        elf = self.link()
+        raw = bytearray(elf.read_bytes())
+        phoff, = struct.unpack_from('<Q', raw, 32)
+        phcount, = struct.unpack_from('<H', raw, 56)
+        headers = [phoff + i * 56 for i in range(phcount)]
+        host = next(i for i in headers if struct.unpack_from('<Q', raw, i + 16)[0] == self.HOST)
+        host_offset, = struct.unpack_from('<Q', raw, host + 8)
+        window = next(i for i in headers if struct.unpack_from('<Q', raw, i + 16)[0] == self.WINDOW)
+        struct.pack_into('<IQ', raw, window + 4, 7, host_offset)
+        elf.write_bytes(raw)
+        for opted_in in (False, True):
+            with self.subTest(opted_in=opted_in), self.assertRaisesRegex(
+                    Refusal, r'^ELF executable load file spans overlap\Z'):
+                self.record(elf, self.deployment(), allow_host_vector=opted_in)
+
+    def test_staged_warns_once_about_lowest_address_vector(self):
+        from atlas_mlir import deploy
+        from test_deploy import Stub
+
+        steps = {}
+        # After the status-only step, put the higher-address vector before the lower-address one.
+        for index, body in enumerate(('csrs mstatus,a0', 'nop\nnop\nvsub.vv v1,v2,v3', '.word 0x023100d7')):
+            record = self.record(self.link(bind_body=body), self.deployment(), allow_host_vector=True)
+            steps[str(index)] = dict(record=record)
+        check = steps['0']['record']['startup_qualification']
+        self.assertIn('csrrs mstatus register write', check['host_vector_diagnostic'][2])
+        export, out = self.root / 'export', self.root / 'out'
+        export.mkdir()
+        stages = Stub()
+        stages.link = lambda context: context.update(steps=steps)
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            deploy.deploy(export, out=out, jtag=True, allow_host_vector=True, stages=stages)
+        warning, = error.getvalue().splitlines()
+        self.assertRegex(warning, r'^warning: vadd\.vv \(0x023100d7\) at 0x[0-9a-f]+\. '
+                                  r'host vector unchecked against Saturn errata$')
+        status = json.loads((out / 'deploy-status.json').read_text())
+        self.assertEqual(status['host_vector_qualification'], 'host vector unchecked against Saturn errata')
+
+    def test_host_vector_opt_in_still_checks_shuttle(self):
+        for instruction, issue in (('fence.i', 'issue 19'), ('vfmv.f.s fa4,v8', 'PR 22')):
+            with self.subTest(instruction=instruction), self.assertRaisesRegex(Refusal, issue):
+                self.record(self.link(bind_body=instruction), self.deployment(), allow_host_vector=True)
 
 
 class ResidentPlatformFileTests(unittest.TestCase):

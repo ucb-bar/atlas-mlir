@@ -347,8 +347,16 @@ class StagedDeployTests(unittest.TestCase):
         path.parent.mkdir(parents=True)
         path.write_bytes(elf())
         (path.parent / 'link.json').write_text('{}')
-        manifest, members, _ = self.package({'region_000': dict(elf=path, record=dict(
-            sha256=digest(path), entry=0x08000000, clock_hz=100000000))})
+        steps = {'region_000': dict(elf=path, record=dict(
+            sha256=digest(path), entry=0x08000000, clock_hz=100000000))}
+        with patch('atlas_mlir.deployment_link._elf_record', side_effect=Refusal('sp26-fp-units PR 19')) as inspect:
+            with self.assertRaisesRegex(Refusal, 'sp26-fp-units PR 19'):
+                self.package(steps)
+        inspect.assert_called_once()
+        self.assertFalse((self.out / 'kit').exists())
+        with patch('atlas_mlir.deployment_link._elf_record', return_value={}):
+            kit.package_staged(self.context)
+        manifest, members, _ = composed.load_plan(self.out / 'kit')
         region = manifest['composed']['regions'][0]
         self.assertEqual((region['kind'], region['elf'], 'sources' in region), ('elf', 'steps/region_000/chip.elf', False))
         self.assertEqual(manifest['composed']['receiver_baud'], 115200)
@@ -356,9 +364,29 @@ class StagedDeployTests(unittest.TestCase):
         self.assertNotIn('application/steps/region_000/handoff/step.c', members)
 
     def test_a_blocked_step_keeps_its_application(self):
+        self.context['settings']['allow_host_vector'] = True
         manifest, members, _ = self.package({'region_000': dict(blocked='code reservation exceeded')})
         self.assertEqual(manifest['composed']['regions'][0]['kind'], 'application')
+        self.assertEqual(manifest['staged']['host_vector_qualification'],
+                         'host vector unchecked against Saturn errata')
         self.assertIn('application/steps/region_000/handoff/step.c', members)
+
+    def test_staged_application_images_refuse_even_without_linked_elf(self):
+        gate.bind_staged(self.context)
+        exact = self.exact()
+        bundle = self.context['bundle']
+        manifest_path = bundle / 'manifest.json'
+        manifest = json.loads(manifest_path.read_text())
+        program, plan = bundle / 'unsafe.bin', bundle / 'plan.json'
+        program.write_bytes(struct.pack('<I', 0x0e000077))
+        plan.write_text('{}')
+        manifest['composed']['regions'][0]['images'] = [dict(program=program.name, plan=plan.name)]
+        manifest_path.write_text(json.dumps(manifest))
+        exact.hashes.update({str(path): digest(path) for path in (program, plan, manifest_path)})
+        self.context.update(gate=exact, steps={'region_000': dict(blocked='host fit')})
+        with self.assertRaisesRegex(Refusal, 'can emit NaN near the saturation limit'):
+            kit.package_staged(self.context)
+        self.assertFalse((self.out / 'kit').exists())
 
     def test_changed_plan_member_refuses_packaging(self):
         gate.bind_staged(self.context)
