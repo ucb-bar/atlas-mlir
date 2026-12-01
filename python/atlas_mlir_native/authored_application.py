@@ -434,6 +434,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     types = {slot: Param(slot, str(value.type.element_type), value.type.get_shape())
              for slot, value in adapter.slots.items() if hasattr(value.type, "get_shape")}
     phases, entries, sources, members, tiles = [], [], [], {}, {}
+    host_temporaries = {}
     calls = [dict(placement="accelerator" if step.target == "device" else "host") for step in mixed.graph.steps]
     for index, (region, step) in enumerate(zip(manifest["regions"], mixed.graph.steps, strict=True)):
         ops = [adapter.nodes[key] for key in region["operations"]]
@@ -473,7 +474,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             entries.append((entry, None))
         else:
             directory = out.parent / f"host-{index}"
-            rv64, params = compile_region(directory, entry, reads, writes, ops, HostProfile.load(runtime.parent))
+            rv64, params, temporary_bytes = compile_region(
+                directory, entry, reads, writes, ops, HostProfile.load(runtime.parent))
             objcopy = llvm_tool("llvm-objcopy")
             rv64 = rename_phase(rv64, directory, entry, objcopy)
 
@@ -483,7 +485,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             record = json.loads((directory / "compile.json").read_text())
             compiler = shlex.split(os.environ.get("ATLAS_MODEL_CHECKER_CC", "cc"))
             triple = subprocess.check_output([*compiler, "-dumpmachine"], text=True).strip()
-            native = link_input(native_dir, record, parameter_count=len(params),
+            native = link_input(native_dir, record, parameter_count=len(params) + bool(temporary_bytes),
                                 target_triple=triple, object_flags=("-relocation-model=pic",))
             native = rename_phase(native, native_dir, entry, objcopy)
             phase = dict(entry=entry, rv64=f"{entry}.rv64.o", native=f"{entry}.native.o")
@@ -491,10 +493,13 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             members[f"handoff/{phase['rv64']}"] = rv64.read_bytes()
             members[f"handoff/{phase['native']}"] = native.read_bytes()
             entries.append((entry, params))
+            if temporary_bytes:
+                host_temporaries[entry] = temporary_bytes
     if not tiles:
         raise ValueError("the authored deployment needs an Atlas device contraction")
     _, images, ports = zip(*tiles.values(), strict=True)
-    driver = static_driver(mixed.graph, inputs=inputs, returns=adapter.returns, types=types, entries=entries)
+    driver = static_driver(mixed.graph, inputs=inputs, returns=adapter.returns, types=types, entries=entries,
+                           host_temporaries=host_temporaries)
     placement, plans, workspace, params, offsets = _layout(adapter, types, images, ports, clock=clock,
                                                          workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
                                                          target_memory=target_memory)

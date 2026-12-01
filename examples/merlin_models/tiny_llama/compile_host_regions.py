@@ -36,7 +36,7 @@ def main():
             reads = [adapter.slots[key] for key in region["inputs"]]
             writes = [adapter.slots[key] for key in region["outputs"]]
             operations = [adapter.nodes[key] for key in region["operations"]]
-            obj, _ = compile_region(args.out / str(index), f"atlas_phase_{index}", reads, writes, operations, profile)
+            obj, _, _ = compile_region(args.out / str(index), f"atlas_phase_{index}", reads, writes, operations, profile)
             row["object"] = str(obj.relative_to(args.out))
         except (ValueError, RuntimeError, AttributeError) as error:
             row["error"] = str(error)
