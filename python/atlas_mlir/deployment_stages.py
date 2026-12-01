@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -63,6 +64,21 @@ def reference(context):
     context['reference'] = out / 'reference'
 
 
+def evaluate_authored(source, rules, destination, log, *, inputs=None):
+    from .deployment_gate import checker_environment
+
+    interpreter = os.environ.get('ATLAS_MODEL_CHECKER_PYTHON', sys.executable)
+    command = [interpreter, '-m', 'atlas_mlir_native.reference_eval', str(source), '--evaluate-export',
+               '--target-rules', str(rules), '--out', str(destination)]
+    if inputs is not None:
+        command += ['--inputs', str(inputs)]
+    with log.open('w') as stream:
+        result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT,
+                                env=checker_environment(os.environ))
+    if result.returncode:
+        raise Refusal(f'independent source reference failed; see {log}')
+
+
 def new_inputs(out, inputs, destination):
     """`atlascc reference`: evaluate a packaged deployment's source on new inputs, exactly as deploy evaluated its own.
 
@@ -83,11 +99,27 @@ def new_inputs(out, inputs, destination):
     except (OSError, ValueError, KeyError) as error:
         raise Refusal(str(error)) from error
     capture = out / 'capture'
-    _, nodes, _ = capture_sources(capture, receipt_sha256=digest(capture / 'capture_receipt.json'))
-    source = [value.raw.tobytes() for value in capture_inputs(capture, nodes).values()]
+    binding = safe_path(capture / 'source.json')
+    authored = None
+    if binding.is_file():
+        from atlas_mlir_native.export_loader import load_export
+
+        record = json.loads(binding.read_text())
+        authored = load_export(safe_path(record['source_path']))
+        if authored.inventory != record['source_files']:
+            raise Refusal('authored source export differs from the captured inventory')
+        source = [value.read_bytes() for value in authored.fixtures[0].inputs]
+    else:
+        _, nodes, _ = capture_sources(capture, receipt_sha256=digest(capture / 'capture_receipt.json'))
+        source = [value.raw.tobytes() for value in capture_inputs(capture, nodes).values()]
     if not packaged or source != packaged:
         raise Refusal('deployment inputs are not the source user inputs in order')
     staged = step_inputs.load_inputs(deployment, inputs)
-    _evaluate(out, destination, destination.with_name(destination.name + '.log'), inputs)
+    log = destination.with_name(destination.name + '.log')
+    if authored is None:
+        _evaluate(out, destination, log, inputs)
+    else:
+        evaluate_authored(authored.root, out / 'target-rules.json', destination, log, inputs=inputs)
+        authored.verify_unchanged()
     _supplied_reference(out / 'kit', deployment, staged, destination)  # atlascc run must accept it for these inputs
     return destination

@@ -25,10 +25,9 @@ native tools, and compile driver named by the manifest. The [complete workload
 examples](../examples/merlin_models/README.md) list their model, exporter, and
 numerical checker dependencies. The NPU model runs in its own subprocess environment.
 
-The `atlascc` distribution declared in the root `pyproject.toml` selects the older
-native compiler API and xDSL 0.68.0. Use the root installation instructions in
-a separate environment when reproducing that compiler. Both environments can
-use the same checked-out sources. The manifest's build command uses CMake and
+Install `atlas-mlir[oot]` for the authored deployment stack. It pins Merlin,
+model2MLIR and xDSL 0.72.0. The legacy capture and build commands use
+`atlas-mlir[capture]` in a separate environment with xDSL 0.68.0. The manifest's build command uses CMake and
 the native OOT tools.
 
 ## Build the native tools

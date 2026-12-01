@@ -9,6 +9,8 @@ from dataclasses import asdict
 from merlin.compiler.build.memory_budget import (REQUIRED_KINDS, LinkedReservation, Reservation, budget_record,
                                                  derive_budget, measure_linked_budget)
 
+from merlin.target.soc import MemoryRegion
+
 from .soc import SOC
 
 # Page alignment of the window: the window base is the first 4 KiB boundary after the host.
@@ -17,6 +19,10 @@ HOST_BOUNDS = (LinkedReservation("host_code", "code", "__text_start", "__data_st
                LinkedReservation("host_runtime", "runtime", "__data_start", "__stack_start"),
                LinkedReservation("host_stack", "stack", "__stack_start", "__stack_end"))
 HOST_KINDS = frozenset(row.kind for row in HOST_BOUNDS)
+
+
+def _region(region_id):
+    return MemoryRegion(**asdict(SOC.memory_region(region_id)))
 
 
 def _absent(region, kinds, evidence):
@@ -29,7 +35,7 @@ def _placed(region):
 
 def unhosted_budget(region_id):
     """The whole region as one window: its host links elsewhere, or after the window data in a measuring compile."""
-    region = SOC.memory_region(region_id)
+    region = _region(region_id)
     return derive_budget(region, _absent(region, HOST_KINDS, "no host is linked into this region before the window")
                          + _placed(region), alignment_bytes=ALIGNMENT_BYTES)
 
@@ -40,7 +46,7 @@ def hosted_ddr_budget(elf, host_address, *, nm_tool, timeout_s):
     Merlin measures the host's code, runtime, and stack from the ELF's own symbols; each range then moves by the
     same offset, so the window starts at the first page after the host the bound compile links first.
     """
-    ddr = SOC.memory_region("ddr")
+    ddr = _region("ddr")
     measured = measure_linked_budget(ddr, elf, HOST_BOUNDS, reservations=_placed(ddr),
                                      alignment_bytes=ALIGNMENT_BYTES, nm_tool=nm_tool, timeout_s=timeout_s)
     linked = [row for row in measured.budget.reservations if row.kind in HOST_KINDS]
@@ -57,7 +63,7 @@ def hosted_ddr_budget(elf, host_address, *, nm_tool, timeout_s):
 
 def final_ddr_budget(elf, *, nm_tool, timeout_s):
     """Merlin's budget of a final board ELF, measured from its linked host."""
-    ddr = SOC.memory_region("ddr")
+    ddr = _region("ddr")
     return measure_linked_budget(ddr, elf, HOST_BOUNDS, reservations=_placed(ddr), alignment_bytes=ALIGNMENT_BYTES,
                                  nm_tool=nm_tool, timeout_s=timeout_s).budget
 
@@ -71,7 +77,7 @@ def window_record(budget):
 
 def declared_region(document):
     """The declared region a budget record subtracts from; refuses a region the SoC declaration does not hold."""
-    region = SOC.memory_region(document["region"]["id"])
+    region = _region(document["region"]["id"])
     if asdict(region) != document["region"]:
         raise ValueError("memory budget region differs from the SoC declaration")
     return region

@@ -167,8 +167,9 @@ python3 OUT/kit/bench/run_kit.py OUT/kit --dry-run
 python3 OUT/kit/bench/check_rung.py kit --bundle OUT/kit --dry-run
 ```
 
-`OUT` must be fresh. Deployment uses `atlascc build`, an independent nonzero
-reference, and bound EXACT plus an executed output-changing mutation before
+`OUT` must be fresh. Deployment with `MERLIN_OOT_DESIGN` uses the authored
+Merlin OOT compiler, an independent nonzero reference, and bound EXACT plus
+an executed output-changing mutation before
 linking and packaging. Both file-only checks must pass. Builds are diagnostic; the `--jtag` scope is
 small Linear plus ReLU exports at K32 and K64: host code, data, zero-fill, heap,
 and stack must fit 64 KiB, and device storage must fit 786,432 bytes. Without `--jtag`, deploy places the

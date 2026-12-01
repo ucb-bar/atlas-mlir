@@ -9,8 +9,8 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 import sys
 
 from .chiprunner.kit_manifest import system_path
@@ -146,7 +146,7 @@ class Stages:
         return (package_staged if staged(context) else package)(context)
 
 
-def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None):
+def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None) -> Path:
     settings = board_settings('onchip' if jtag else 'ddr')
     export = safe_path(export)
     if not export.is_dir():
@@ -156,8 +156,14 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
         raise Refusal(f'output must be fresh: {out}')
     if export.is_relative_to(out):
         raise Refusal('inputs must be outside output')
+    if stages is None:
+        if jtag and not os.environ.get('MERLIN_OOT_DESIGN'):
+            stages = Stages(jtag=True)
+        else:
+            from .deploy_authored import AuthoredStages
+
+            stages = AuthoredStages(jtag=jtag)
     out.mkdir(parents=True)
-    stages = stages or Stages(jtag=jtag)
     context = dict(export=export, out=out, settings=settings,
                    transport='jtag' if jtag else 'spi', board='sophialake')
     status = dict(status='INCOMPLETE', completed=[], settings=settings, transport=context['transport'])
@@ -169,19 +175,14 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
         status['completed'].append(name)
         return result
     try:
-        # Admission authenticates the capture; build generates its policy.
         arguments = step('admit', lambda: stages.admit(export, out))
-        # Admission builds the selected host-math archive; the link selects it by declared hash.
         archive = out / 'host-math' / 'rv64' / 'libmerlin-host-math.a'
         context['host_archives'] = [archive] if archive.is_file() else []
-        step('atlascc build', lambda: stages.build(arguments))
-        # Link the compiled host once. A board DDR host goes first at the DDR base, so the bound compile starts the
-        # device window right after it; an on-chip host larger than the declared host memory compiles again as
-        # bench-staged steps. An on-chip host that fits needs no second compile.
+        step('compile Atlas OOT application', lambda: stages.build(arguments))
         bound = step('measure', lambda: stages.measure(context, arguments))
         if bound is not None:
             arguments = bound
-            step('atlascc build', lambda: stages.build(arguments))
+            step('compile Atlas OOT application', lambda: stages.build(arguments))
         step('reference', lambda: stages.reference(context))
         step('objects', lambda: stages.objects(context))
         step('bind', lambda: stages.bind(context))
@@ -238,7 +239,7 @@ def _reference_command(args):
 
 
 def add_commands(commands):
-    dp = commands.add_parser('deploy', help='deploy an authenticated export through atlascc build')
+    dp = commands.add_parser('deploy', help='deploy an authenticated export through Merlin')
     dp.add_argument('export', metavar='EXPORT')
     dp.add_argument('--jtag', action='store_true', help='select small-module JTAG deployment')
     dp.add_argument('-o', dest='out', metavar='OUT', help='fresh deployment directory')

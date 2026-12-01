@@ -36,6 +36,13 @@ program = load_mixed(source_mlir, output)
 result, evidence = program.run(arguments, executor)
 ```
 
+For a model2MLIR bundle, pass its directory and select the phase with
+`compile_mixed(bundle_dir, output, design=executor.design, program="forward")`.
+Reload with `load_mixed(bundle_dir, output)` and pass only user inputs to
+`run`. The compiler checks the bundle and binds lifted tensors in MLIR
+argument order. This entry point accepts fp32 and as-authored bundles with
+no capture recipe.
+
 Use the same configured Python and functional model as the workload runs. The independent example compiles one matrix product and bias twice, first on the host and then with an authorized device product. It reloads both programs, executes the live matrices, compares the complete result and saves both placements and readbacks.
 
 ```sh

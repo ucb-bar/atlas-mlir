@@ -67,7 +67,9 @@ def _commit_fixture(root, loader, gitmodules, links):
     (root / "src" / "reference").mkdir(parents=True)
     (root / "src" / "reference" / "ref_loader.py").write_text(loader)
     (root / ".gitmodules").write_text(gitmodules)
-    git("add", ".")
+    git("add", "--", ".gitmodules", "src/reference/ref_loader.py",
+        ":(exclude,icase)*hammer*", ":(exclude,icase)*vlsi*",
+        ":(exclude,icase)*tstech16c*", ":(exclude,icase)*tstech16i*")
     for path, commit in links.items():
         git("update-index", "--add", "--cacheinfo", f"160000,{commit},{path}")
     git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "fixture")
@@ -83,14 +85,14 @@ MODULES = "".join(f'[submodule "third_party/{name}"]\n\tpath = third_party/{name
 def test_reference_submodules_come_from_the_pinned_loader(tmp_path, monkeypatch):
     links = {"third_party/first-ref": FIRST, "third_party/second-ref": SECOND, "third_party/unrelated": "3" * 40}
     revision = _commit_fixture(tmp_path, LOADER, MODULES, links)
-    monkeypatch.setitem(torchao.PINS, "atlas-torchao", revision)
+    monkeypatch.setattr(torchao, "_exporter_pin", lambda: revision)
     assert torchao.reference_submodules(tmp_path) == ("third_party/first-ref", "third_party/second-ref")
 
 
 def test_reference_submodules_reject_a_link_off_its_declared_commit(tmp_path, monkeypatch):
     links = {"third_party/first-ref": FIRST, "third_party/second-ref": "4" * 40}
     revision = _commit_fixture(tmp_path, LOADER, MODULES, links)
-    monkeypatch.setitem(torchao.PINS, "atlas-torchao", revision)
+    monkeypatch.setattr(torchao, "_exporter_pin", lambda: revision)
     try:
         torchao.reference_submodules(tmp_path)
     except torchao.ToolchainError as error:
@@ -103,7 +105,7 @@ def test_reference_submodules_reject_an_undeclared_submodule(tmp_path, monkeypat
     modules = MODULES.replace("third_party/second-ref", "third_party/other")
     links = {"third_party/first-ref": FIRST, "third_party/second-ref": SECOND}
     revision = _commit_fixture(tmp_path, LOADER, modules, links)
-    monkeypatch.setitem(torchao.PINS, "atlas-torchao", revision)
+    monkeypatch.setattr(torchao, "_exporter_pin", lambda: revision)
     try:
         torchao.reference_submodules(tmp_path)
     except torchao.ToolchainError as error:

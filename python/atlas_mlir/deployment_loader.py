@@ -14,7 +14,7 @@ CHUNK_BYTES = 1024 * 1024
 def describe(elf, deployment, record):
     """The memory plan and loader manifest of a board DDR ELF, rechecked against its bytes and the declared DDR."""
     from atlas_mlir_native import soc
-    from atlas_mlir_native.memory_budget import ALIGNMENT_BYTES
+    from atlas_mlir_native.deployment_platform import DDR_ALIGNMENT
 
     ddr = soc.SOC.memory_region('ddr')
     base, end = ddr.base, ddr.end
@@ -25,7 +25,7 @@ def describe(elf, deployment, record):
     arena = deployment.get('resident')
     window_end = arena['address'] if arena else end
     if (host['address'] != base or not 0 < reserved < ddr.capacity_bytes
-            or reserved % ALIGNMENT_BYTES or not 0 < host['usable_bytes'] <= reserved
+            or reserved % DDR_ALIGNMENT or not 0 < host['usable_bytes'] <= reserved
             or window != dict(address=base + reserved, bytes=window_end - base - reserved)
             or (arena and arena['address'] + arena['bytes'] > end)
             or record['entry'] != base):
@@ -110,10 +110,13 @@ def describe(elf, deployment, record):
         if digest.hexdigest() != record['sha256']:
             raise Refusal('loader ELF differs from the qualified link')
 
+    basis = ('fixed device ABI window following the linked host'
+             if deployment.get('placement') == 'oot_fixed_window'
+             else 'linker-measured host code, data, heap, and stack; rounded to 4 KiB')
     plan = dict(schema='atlas.deployment_memory.v1', soc=declaration,
                 ddr=dict(address=base, bytes=ddr.capacity_bytes),
                 host_reservation=dict(address=base, bytes=reserved,
-                                      basis='linker-measured host code, data, heap, and stack; rounded to 4 KiB'),
+                                      basis=basis),
                 host=host, host_symbols=record['host_reservations'], window=window,
                 allocations=deployment['allocations'], sections=record['allocated_sections'],
                 instruction_images=record['instruction_images'], loads=loads,

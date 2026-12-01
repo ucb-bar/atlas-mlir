@@ -195,6 +195,21 @@ class LinkBoundaryTests(unittest.TestCase):
 
 
 class SizingLinkTests(unittest.TestCase):
+    def test_relocated_host_reservation_does_not_depend_on_relaxation(self):
+        # RISC-V instruction relaxation can depend on the final host address.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            command = root / 'link.txt'
+            command.write_text('cc -o out.elf -Wl,-Map,out.map')
+            (root / 'sizing.elf').write_bytes(b'synthetic')
+            symbols = {name: (0, 0) for name in ('__bss_end', '__heap_start', '__stack_end')}
+            for relocating in (False, True):
+                with self.subTest(relocating=relocating), \
+                     patch.object(d.subprocess, 'run') as run, \
+                     patch.object(d, '_elf_symbols', return_value=(None, symbols)):
+                    d._sizing_link(root, command, root, None, relocating=relocating)
+                    self.assertEqual('-Wl,--no-relax' in run.call_args.args[0], relocating)
+
     def test_sizing_link_reports_placement_or_refuses(self):
         import shutil
         compiler = shutil.which('cc')

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 import os
@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 sys.path.insert(0, str(ROOT / "python"))
+from atlas_mlir_native.soc import SOC
 from atlas_mlir_native.tile_abi import TileABI
 
 
@@ -91,6 +92,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
     context = json.loads(context_path.read_text())
     text, design, policy, products = checked_input(source, context)
     geometry = TileABI.selected(design, binaries)
+    if context.get("atlas_placement") == "onchip":
+        geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise ValueError(f"output directory must be empty: {out}")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -111,7 +114,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
 
         lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
               ["--allow-unregistered-dialect"])
-        lower("tile.mlir", "virtual.mlir", ["lower-atlas-tile-to-virtual=abi-report=abi.json"])
+        lower("tile.mlir", "virtual.mlir",
+              [f"lower-atlas-tile-to-virtual=abi-report=abi.json window-base={geometry.input_base}"])
         abi_path = work / "abi.json"
         abi = json.loads(abi_path.read_text())
         if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:

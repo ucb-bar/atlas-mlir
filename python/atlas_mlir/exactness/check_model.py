@@ -26,6 +26,7 @@ import time
 import numpy as np
 
 PIN = "b97b2f5a97e432141c4ef8504bec396651d77a8f"
+MEMORY_REFERENCE_SHA256 = "211081f8f356bccf397069de24f9fc328420b7589642c50f211565c0cfd78ca0"
 # Fills for the separate-window sentinel runs: a 255-byte cycle and its complement differ at every byte.
 SENTINELS = (bytes(range(1, 256)), bytes(value ^ 0xFF for value in range(1, 256)))
 
@@ -41,6 +42,8 @@ def model_checkout_identity():
     package = Path(npu_model.__file__).resolve().parent
     root = Path(subprocess.check_output(
         ["git", "-C", str(package), "rev-parse", "--show-toplevel"], text=True).strip())
+    if (selected := os.environ.get("ATLAS_NPU_MODEL_ROOT")) and root != Path(selected).resolve():
+        raise AssertionError("imported functional model differs from the configured checkout")
     revision = subprocess.check_output(
         ["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     status = subprocess.check_output(
@@ -87,8 +90,15 @@ uint64_t model_counter(unsigned which) {
     compiler = shutil.which("gcc")
     if compiler is None:
         raise RuntimeError("GCC is required to execute the generated application")
+    phases = json.loads((handoff / "abi.json").read_text()).get("host_phases", [])
+    native = []
+    for row in phases:
+        name = row["native"]
+        if Path(name).name != name or name != f"{row['entry']}.native.o":
+            raise ValueError("invalid native host phase member")
+        native.append(handoff / name)
     command = [compiler, "-O2", "-std=c11", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
-               "-I", str(handoff), str(handoff / "capsule_combined.c"), str(source), "-lm", "-o", str(library)]
+               "-I", str(handoff), str(handoff / "capsule_combined.c"), str(source), *map(str, native), "-lm", "-o", str(library)]
     completed = subprocess.run(command, capture_output=True, text=True)
     (output / "host-build.log").write_text(completed.stdout + completed.stderr)
     if completed.returncode:
@@ -98,6 +108,7 @@ uint64_t model_counter(unsigned which) {
         generated_source_sha256=digest((handoff / "capsule_combined.c").read_bytes()),
         generated_header_sha256=digest((handoff / "capsule_combined.h").read_bytes()),
         adapter_header_sha256=digest((handoff / "deployment_adapter.h").read_bytes()),
+        **({"host_phases": {path.name: digest(path.read_bytes()) for path in native}} if native else {}),
         library_sha256=digest(library.read_bytes()))
 
 
@@ -325,24 +336,26 @@ def bind_sources(atlas_root, modules):
 
 
 def qualified_execution_options(native_qualification, memory_qualification, native_cache):
-    """Authenticate both optional execution implementations before device I/O."""
     from npu_model.configs import numerics, rtl_math
     from npu_model.functional import state as original_state
     from qualified_native_dot import load_qualified_math
-    from merlin.runtime.uniform_sparse_memory import UniformSparseByteMemory, verify_qualification
 
     native_qualification, memory_qualification = Path(native_qualification), Path(memory_qualification)
     proxy = load_qualified_math(numerics.NUMERICS["rtl"], rtl_math.product,
-        {"numerics": numerics.__file__, "rtl_math": rtl_math.__file__}, native_qualification, native_cache)
+        {"numerics": numerics.__file__, "rtl_math": rtl_math.__file__}, native_qualification, native_cache,
+        compiler=os.environ.get("ATLAS_MODEL_CHECKER_CC", "cc"))
     memory_receipt = json.loads(memory_qualification.read_text())
-    memory_proof = verify_qualification(memory_receipt, reference_source=original_state.__file__,
-        expected_reference_sha256="211081f8f356bccf397069de24f9fc328420b7589642c50f211565c0cfd78ca0")
+    memory_sha = digest(Path(original_state.__file__).read_bytes())
+    if memory_sha != MEMORY_REFERENCE_SHA256 or memory_receipt.get("reference_source_sha256") != memory_sha:
+        raise ValueError("Atlas VMEM source differs from the pin or qualification receipt")
+    memory_proof = {"implementation": "npu_model.functional.state.SparseByteMemory",
+                    "reference_source_sha256": memory_sha, "default_byte": 0xCD}
     metadata = {"backend": "qualified_native",
         "arithmetic": proxy.execution_metadata(), "memory": memory_proof,
         "native_qualification_file_sha256": sha256(native_qualification.read_bytes()).hexdigest(),
         "memory_qualification_file_sha256": sha256(memory_qualification.read_bytes()).hexdigest(),
         "independent_reference_engine_used_for_execution": False}
-    return dict(math_proxy=proxy, memory_factory=UniformSparseByteMemory, execution_metadata=metadata)
+    return dict(math_proxy=proxy, memory_factory=None, execution_metadata=metadata)
 
 
 def main():

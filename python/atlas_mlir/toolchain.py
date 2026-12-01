@@ -1,4 +1,7 @@
-"""Locate atlas-opt, atlas-emit, the packaged support files and the RISC-V host compiler."""
+"""Locate the Atlas tools and support files.
+
+Callers can catch ToolchainError for missing requirements and ToolFailure for failed steps.
+"""
 
 from __future__ import annotations
 

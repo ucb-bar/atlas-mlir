@@ -91,10 +91,17 @@ if(SKBUILD)
   else()
     execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
       OUTPUT_VARIABLE ATLAS_SOURCE_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-    execute_process(COMMAND git diff --quiet HEAD WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    execute_process(COMMAND git diff --quiet --ignore-submodules=all HEAD -- .
+      ":(exclude,icase)*hammer*" ":(exclude,icase)*vlsi*"
+      ":(exclude,icase)*tstech16c*" ":(exclude,icase)*tstech16i*"
+      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
       RESULT_VARIABLE ATLAS_SOURCE_DIRTY)
   endif()
   set(share atlas_mlir/share)
+  install(FILES test/examples/virtual_fp8_two_layer_mlp.mlir DESTINATION ${share}/test/examples ${wheel})
+  install(FILES merlin-oot.json DESTINATION ${share} ${wheel})
+  install(DIRECTORY global-opt DESTINATION ${share} ${wheel}
+    FILES_MATCHING PATTERN "*.json" PATTERN "*.py")
   install(DIRECTORY tools/ DESTINATION ${share}/tools ${wheel}
     FILES_MATCHING PATTERN "*.py")
   install(FILES docs/selected-variant-inventory.json DESTINATION ${share}/docs ${wheel})

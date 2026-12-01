@@ -59,14 +59,12 @@ def prepare_source(source):
     return x,codes,exponent,attrs['static_exp']
 
 
-def emit_c(source,name):
-    from merlin.compiler.lower.c.dispatch import c_source_pair
-    x,codes,exponent,fixed=prepare_source(source)
-    count=prod(x.type.shape); source_bytes=count*(2 if x.type.dtype=='bf16' else 4)
-    code_index=source.outputs.index(codes.id); exponent_index=source.outputs.index(exponent.id)
-    read=("uint16_t value; __builtin_memcpy(&value,x+2u*i,2u); uint32_t b=value;" if x.type.dtype=='bf16' else
+def emit_pack(name, *, count, fixed, dtype, code_index=0, exponent_index=1):
+    """Generate the shared static activation pack callback over ordered dense buffers."""
+    source_bytes = count * (2 if dtype == 'bf16' else 4)
+    read=("uint16_t value; __builtin_memcpy(&value,x+2u*i,2u); uint32_t b=value;" if dtype=='bf16' else
         "uint32_t value; __builtin_memcpy(&value,x+4u*i,4u); uint32_t b=((value&0x7f800000u)==0x7f800000u)?((value&0x007fffffu)?0x7fc0u:(value>>16)):((value+0x7fffu+((value>>16)&1u))>>16);")
-    implementation=f"""
+    return f"""
 #include <stddef.h>
 #include <stdint.h>
 static int {name}_range(const void *p,size_t n) {{ return p && n && (uintptr_t)p<=UINTPTR_MAX-n; }}
@@ -94,6 +92,15 @@ int {name}(void *context,const void *const *inputs,void *const *outputs) {{
   int32_t fixed={fixed}; __builtin_memcpy(exponent,&fixed,4u); return 0;
 }}
 """
+
+
+def emit_c(source,name):
+    from merlin.compiler.lower.c.dispatch import c_source_pair
+
+    x, codes, exponent, fixed = prepare_source(source)
+    implementation = emit_pack(name, count=prod(x.type.shape), fixed=fixed, dtype=x.type.dtype,
+                               code_index=source.outputs.index(codes.id),
+                               exponent_index=source.outputs.index(exponent.id))
     files={key:value.encode() for key,value in c_source_pair(name,public_headers={},private_headers={},
         declarations=f'int {name}(void *,const void *const *,void *const *);',sources={'static_quantize.c':implementation}).items()}
     return dict(kind='static_quantize',inputs=[x.id],outputs=list(source.outputs),static_exp=fixed,

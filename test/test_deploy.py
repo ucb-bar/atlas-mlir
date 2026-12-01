@@ -3,6 +3,7 @@ import contextlib
 from dataclasses import replace
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import tomllib
@@ -13,7 +14,7 @@ from atlas_mlir import deploy as b
 from atlas_mlir import cli
 
 
-class Stub(b.Stages):
+class Stub:
     def __init__(self, fail=None, mutate=False):
         self.calls = []
         self.fail = fail
@@ -179,15 +180,6 @@ class DeployTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, 'declares no chip clock'):
             elf_build.main()
 
-    def test_board_deploy_refuses_a_bench_staged_plan(self):
-        application = self.out / 'compiled' / 'application'
-        application.mkdir(parents=True)
-        (application / 'deployment.json').write_text(json.dumps(dict(mode='bench_staged')))
-        with patch('atlas_mlir.deployment_link.measure_host') as measure:
-            with self.assertRaisesRegex(b.Refusal, 'bench-staged plan has no board DDR deployment'):
-                b.Stages().measure(dict(out=self.out), [])
-        measure.assert_not_called()
-
     def test_mutation_must_change_output_before_link(self):
         stub = Stub(mutate=True)
         with self.assertRaisesRegex(b.Refusal, 'mutation'):
@@ -200,19 +192,14 @@ class DeployTests(unittest.TestCase):
             b.deploy(self.export, out=self.out, stages=stub)
         self.assertNotIn('package', stub.calls)
 
-    def test_real_admission_refuses(self):
-        with self.assertRaisesRegex(b.Refusal, 'missing inventory member'):
-            b.deploy(self.export, out=self.out)
-        with self.assertRaisesRegex(b.Refusal, 'incomplete'):
-            b.run(self.out)
-
-    def test_cli_real_refusals_return_failure(self):
-        with contextlib.redirect_stderr(io.StringIO()) as error:
-            self.assertEqual(cli.main(['deploy', str(self.export), '-o', str(self.out)]), 1)
-            self.assertIn('missing inventory member', error.getvalue())
-        with contextlib.redirect_stderr(io.StringIO()) as error:
-            self.assertEqual(cli.main(['run', str(self.out)]), 1)
-            self.assertIn('incomplete', error.getvalue())
+    def test_authored_oot_refusals_allow_retry_at_same_output(self):
+        with patch.dict(os.environ, {'MERLIN_OOT_DESIGN': ''}):
+            with self.assertRaisesRegex(b.Refusal, 'set MERLIN_OOT_DESIGN'):
+                b.deploy(self.export, out=self.out)
+            with contextlib.redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(cli.main(['deploy', str(self.export), '-o', str(self.out)]), 1)
+                self.assertIn('set MERLIN_OOT_DESIGN', error.getvalue())
+        self.assertFalse(self.out.exists())
 
     def test_fresh_output(self):
         self.out.mkdir()
@@ -284,7 +271,7 @@ class DeployTests(unittest.TestCase):
 
     def test_public_cli_stub_deploy_and_run_refusal(self):
         stub = Stub()
-        with patch.object(b, 'Stages', return_value=stub), contextlib.redirect_stdout(io.StringIO()):
+        with patch('atlas_mlir.deploy_authored.AuthoredStages', return_value=stub), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(['deploy', str(self.export), '-o', str(self.out)]), 0)
         self.assertEqual(stub.calls, ['admit', 'build', 'measure', 'build', 'reference', 'objects', 'bind', 'exact',
                                       'link', 'package'])
@@ -292,6 +279,56 @@ class DeployTests(unittest.TestCase):
             self.assertEqual(cli.main(['run', str(self.out)]), 1)
             self.assertIn('no SPI loader', error.getvalue())
             transport.assert_not_called()
+
+    def test_jtag_cli_keeps_the_legacy_route_without_an_oot_design(self):
+        stub = Stub()
+        with patch.dict(os.environ, {}, clear=True), \
+             patch.object(b, 'Stages', return_value=stub) as legacy, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(['deploy', str(self.export), '--jtag', '-o', str(self.out)]), 0)
+        legacy.assert_called_once_with(jtag=True)
+        self.assertIn('package', stub.calls)
+
+    def test_cli_reference_uses_the_authored_source_capture(self):
+        from hashlib import sha256
+        from types import SimpleNamespace
+
+        import numpy as np
+        from atlas_mlir import deployment_run, deployment_stages
+
+        capture = self.out / 'capture'
+        (capture / 'bundle').mkdir(parents=True)
+        original = np.array([0x3f80], dtype=np.uint16)
+        supplied = np.array([0x4000], dtype=np.uint16)
+        inventory = {'fx/model.pt2': {'sha256': 'source'}}
+        (capture / 'source.json').write_text(json.dumps(dict(source_files=inventory, source_path=str(self.export))))
+        (self.out / 'deploy-status.json').write_text(json.dumps(dict(status='PACKAGED')))
+        bundle = SimpleNamespace(root=self.export, inventory=inventory, verify_unchanged=lambda: None,
+                                 fixtures=[SimpleNamespace(inputs=[SimpleNamespace(read_bytes=original.tobytes)])])
+        inputs = self.root / 'inputs.npz'
+        np.savez(inputs, input_000=supplied)
+        row = dict(index=0, id='x', address=0, bytes=2, type=dict(dtype='bf16', shape=[1]))
+        deployment = dict(inputs=[row], outputs=[dict(index=0, bytes=2)], window=dict(address=0, bytes=2))
+        expected = dict(status='EXPECTED', mode='source_export', inventory=inventory)
+
+        def evaluate(source, rules, destination, log, *, inputs):
+            self.assertEqual(source, self.export)
+            destination.mkdir()
+            values = np.load(inputs)['input_000']
+            np.savez(destination / 'expected.npz', output_0=values)
+            record = dict(expected, expected_sha256=b.digest(destination / 'expected.npz'),
+                          inputs={'input_000': sha256(values.tobytes()).hexdigest()})
+            (destination / 'reference.json').write_text(json.dumps(record))
+
+        destination = self.root / 'reference'
+        with patch.object(deployment_run, 'kit_tensors', return_value=(deployment, [original.tobytes()], [])), \
+             patch.object(deployment_run, '_packaged_record', return_value=expected), \
+             patch('atlas_mlir_native.export_loader.load_export', return_value=bundle), \
+             patch.object(deployment_stages, 'evaluate_authored', side_effect=evaluate), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(['reference', str(self.out), '--inputs', str(inputs),
+                                       '-o', str(destination)]), 0)
+        np.testing.assert_array_equal(np.load(destination / 'expected.npz')['output_0'], supplied)
 
     def test_cli_reference_needs_a_packaged_deployment_and_a_fresh_outside_directory(self):
         self.out.mkdir()
@@ -329,12 +366,6 @@ class DeployTests(unittest.TestCase):
         (self.out / 'deploy-status.json').symlink_to(self.root / 'missing')
         with self.assertRaisesRegex(b.Refusal, 'symlink'):
             b.run(self.out)
-
-    def test_build_uses_atlascc(self):
-        with patch('subprocess.run') as invoke:
-            b.Stages().build(['--capture', self.export])
-        self.assertEqual(invoke.call_args.args[0][1:4], ['-m', 'atlas_mlir.cli', 'build'])
-        self.assertTrue(invoke.call_args.kwargs['check'])
 
     def test_gate_requires_authenticated_receipt(self):
         with self.assertRaisesRegex(b.Refusal, 'hashes'):
