@@ -141,6 +141,38 @@ class KitTests(unittest.TestCase):
         inspect.assert_called_once()
         self.assertFalse((self.out / 'kit').exists())
 
+    def test_simulator_negative_mutates_only_the_packaged_input(self):
+        simulator = self.root / 'simulation.elf'
+        original = bytearray(self.elf.read_bytes())
+        struct.pack_into('<Q', original, 72, 160)  # host segment backing includes byte 208
+        original[208] = 0x13
+        simulator.write_bytes(original)
+        settings = board_settings('ddr')
+        self.context.update(transport='spi', settings=settings)
+        record = self.context['elf_record']
+        record.update({name: settings[name] for name in ('clock_hz', 'receiver_baud')})
+        self.context['simulation_elf'] = simulator, dict(record, sha256=digest(simulator))
+        copyfile = deployment_kit.shutil.copyfile
+
+        def replace_build_output(source, destination):
+            copyfile(source, destination)
+            if source == simulator:
+                changed = bytearray(simulator.read_bytes())
+                changed[208] ^= 1  # a host load byte, outside the input window
+                simulator.write_bytes(changed)
+
+        def describe(path, deployment, link):
+            self.assertEqual(digest(path), link['sha256'])
+            return {}, {}
+
+        with patch('atlas_mlir_native.soc.DECLARATION_SHA256', self.tool_hashes['soc.json']), \
+             patch('atlas_mlir.deployment_loader.describe', side_effect=describe), \
+             patch.object(deployment_kit.shutil, 'copyfile', side_effect=replace_build_output):
+            staged = self.stage()
+        positive = bytearray((staged / 'simulation/chip.elf').read_bytes())
+        positive[224] ^= 128
+        self.assertEqual((staged / 'simulation/negative/chip.elf').read_bytes(), positive)
+
     def test_board_ddr_kit_keeps_only_the_soc_declaration_and_makes_no_dry_claims(self):
         self.context['transport'] = 'spi'
         self.context['settings'] = settings = board_settings('ddr')

@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 import struct
 
-from .deploy import HOST_VECTOR_UNCHECKED, Gate, Refusal, digest, safe_path
+from .deploy import F2_PMU_TARGET, HOST_VECTOR_UNCHECKED, Gate, Refusal, digest, safe_path
 from .deployment_link import RECORD_TAG
 
 # Board run budget in chip cycles (120 s at 100 MHz). A kit states it in seconds at its carrier's declared clock; a
@@ -99,35 +99,12 @@ no bench runner.
 '''
 
 
-def _negative(kit, elf, deployment, gate, settings, record):
-    """Apply the executed checker mutation to precisely the linked data backing."""
-    from .deployment_link import _elf_record, read_only_parameters
+def _negative_elf(elf, deployment, window, offset, input_end, expected_sha256):
+    from .deployment_link import read_only_parameters
 
-    receipt = json.loads(gate.receipt.read_text())
-    flip = receipt.get('byte_flip', {})
-    window = (kit / 'window.bin').read_bytes()
-    offset = flip.get('window_byte_offset', -1)
-    inputs = [row for row in deployment.get('inputs', []) if row['index'] == 0]
-    if len(inputs) != 1:
-        raise Refusal('negative requires bound input zero')
-    row = inputs[0]
-    begin = row['address'] - deployment['window']['address']
-    if (not isinstance(offset, int) or not begin <= offset < begin + row['bytes']
-            or not 0 <= offset < len(window) or flip.get('xor_mask') != 128
-            or flip.get('input_index') != 0 or flip.get('input_name') != row['id']
-            or flip.get('input_byte_offset') != offset - begin
-            or flip.get('address') != deployment['window']['address'] + offset):
-        raise Refusal('negative mutation differs from bound input zero')
-    changed = bytearray(window)
-    changed[offset] ^= 128
-    sha = lambda data: hashlib.sha256(data).hexdigest()
-    if (flip.get('before_byte') != window[offset] or flip.get('after_byte') != changed[offset]
-            or flip.get('window_before_sha256') != sha(window)
-            or flip.get('window_after_sha256') != sha(changed)
-            or flip.get('input_before_sha256') != sha(window[begin:begin + row['bytes']])
-            or flip.get('input_after_sha256') != sha(changed[begin:begin + row['bytes']])):
-        raise Refusal('negative mutation window authentication differs')
     raw = elf.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise Refusal('positive ELF copy differs from the qualified link')
     try:
         shoff = struct.unpack_from('<Q', raw, 40)[0]
         shsize, count, names_index = struct.unpack_from('<HHH', raw, 58)
@@ -151,7 +128,7 @@ def _negative(kit, elf, deployment, gate, settings, record):
                    and load[5] >= section[5]]
         # Read-only parameters, when declared, are the window's tail in their own load; input zero precedes them.
         if (section[1] != 1 or not section[2] & 2 or len(backing) != 1
-                or section[3] != deployment['window']['address'] or not begin + row['bytes'] <= section[5] <= len(window)
+                or section[3] != deployment['window']['address'] or not input_end <= section[5] <= len(window)
                 or (section[5] < len(window) and not read_only_parameters(deployment))
                 or raw[section[4]:section[4] + section[5]] != window[:section[5]]):
             raise Refusal('negative ELF window differs from bound bytes')
@@ -159,6 +136,39 @@ def _negative(kit, elf, deployment, gate, settings, record):
         raise Refusal('negative ELF section table is invalid') from error
     patched = bytearray(raw)
     patched[section[4] + offset] ^= 128
+    return patched
+
+
+def _negative(kit, deployment, gate, settings, record, sim_record=None):
+    """Apply the executed checker mutation to precisely the linked data backing."""
+    from .deployment_link import _elf_record
+
+    receipt = json.loads(gate.receipt.read_text())
+    flip = receipt.get('byte_flip', {})
+    window = (kit / 'window.bin').read_bytes()
+    offset = flip.get('window_byte_offset', -1)
+    inputs = [row for row in deployment.get('inputs', []) if row['index'] == 0]
+    if len(inputs) != 1:
+        raise Refusal('negative requires bound input zero')
+    row = inputs[0]
+    begin = row['address'] - deployment['window']['address']
+    input_end = begin + row['bytes']
+    if (not isinstance(offset, int) or not begin <= offset < input_end
+            or not 0 <= offset < len(window) or flip.get('xor_mask') != 128
+            or flip.get('input_index') != 0 or flip.get('input_name') != row['id']
+            or flip.get('input_byte_offset') != offset - begin
+            or flip.get('address') != deployment['window']['address'] + offset):
+        raise Refusal('negative mutation differs from bound input zero')
+    changed = bytearray(window)
+    changed[offset] ^= 128
+    sha = lambda data: hashlib.sha256(data).hexdigest()
+    if (flip.get('before_byte') != window[offset] or flip.get('after_byte') != changed[offset]
+            or flip.get('window_before_sha256') != sha(window)
+            or flip.get('window_after_sha256') != sha(changed)
+            or flip.get('input_before_sha256') != sha(window[begin:input_end])
+            or flip.get('input_after_sha256') != sha(changed[begin:input_end])):
+        raise Refusal('negative mutation window authentication differs')
+    patched = _negative_elf(kit / 'chip.elf', deployment, window, offset, input_end, record['sha256'])
     negative = kit / 'negative'
     (negative / 'negative-evidence').mkdir(parents=True)
     (negative / 'chip.elf').write_bytes(patched)
@@ -168,6 +178,14 @@ def _negative(kit, elf, deployment, gate, settings, record):
     members = {'negative/chip.elf', 'negative/manifest.json'}
     (negative / 'manifest.json').write_text(json.dumps(dict(sizes=dict(chip=dict(
         loads=metadata['loads'], sha256=metadata['sha256']))), indent=2) + '\n')
+    if sim_record:
+        destination = kit / 'simulation/negative/chip.elf'
+        destination.parent.mkdir()
+        destination.write_bytes(_negative_elf(kit / 'simulation/chip.elf', deployment, window, offset, input_end,
+                                              sim_record['sha256']))
+        if _elf_record(destination, deployment, settings)['loads'] != sim_record['loads']:
+            raise Refusal('negative simulator ELF placement differs from positive')
+        members.add('simulation/negative/chip.elf')
     outputs = receipt.get('negative', {}).get('outputs', [])
     expected_rows = deployment['outputs']
     if len(outputs) != len(expected_rows) or {x['index'] for x in outputs} != {x['index'] for x in expected_rows}:
@@ -291,9 +309,16 @@ def package(context, *, runner_tools: Mapping[str, Path] | None = None):
     shutil.copyfile(elf, kit / 'chip.elf')
     if digest(kit / 'chip.elf') != record['sha256']:
         raise Refusal('linked ELF copy drift')
-    negative_record, negative_members = _negative(kit, elf, deployment, gate, settings, record)
+    sim_record = None
+    if simulation := context.get('simulation_elf'):
+        sim_elf, sim_record = simulation
+        (kit / 'simulation').mkdir()
+        shutil.copyfile(sim_elf, kit / 'simulation/chip.elf')
+    negative_record, negative_members = _negative(kit, deployment, gate, settings, record, sim_record)
     manifest['bench'] = dict(entry_address=record['entry'])
     manifest['runner'] = dict(schema='atlas.kit.v1', record_tag=RECORD_TAG)
+    if context.get('f2_pmu'):
+        manifest['runner']['target'] = F2_PMU_TARGET
     manifest.setdefault('sizes', {})['chip'] = dict(loads=record['loads'], sha256=record['sha256'])
     manifest['bench_facts'] = dict(core_clock_hz=settings['clock_hz'], receiver_baud=settings['receiver_baud'],
                                  uart_divisor=settings['uart_divisor'], requested_uart_baud=settings['receiver_baud'],
@@ -332,6 +357,10 @@ def package(context, *, runner_tools: Mapping[str, Path] | None = None):
         for name, data in (('memory-plan.json', plan), ('loader-manifest.json', loader)):
             (kit / name).write_text(json.dumps(data, indent=2) + '\n')
             members.add(name)
+        if sim_record:
+            _, sim_loader = describe(kit / 'simulation/chip.elf', deployment, sim_record)
+            (kit / 'simulation/loader-manifest.json').write_text(json.dumps(sim_loader, indent=2) + '\n')
+            members |= {'simulation/chip.elf', 'simulation/loader-manifest.json'}
     (kit / 'SHA256SUMS').write_text(''.join(digest(_member(kit, name)) + '  ' + name + '\n' for name in sorted(members)))
     gate.verify()
     if digest(elf) != record['sha256']:

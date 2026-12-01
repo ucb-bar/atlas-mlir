@@ -22,6 +22,14 @@ _HARNESS = '#define RECORD_TAG "%s"\n#define WINDOW_NOT_CLEARED (%d)\n' % (RECOR
 #include "harness_sha256.h"
 #include <string.h>
 #include <sys/types.h>
+#ifdef ATLAS_F2_PMU
+#include "tile_pmu_platform.h"
+_Static_assert(TILE_PMU_BASE == 0x41000 && TILE_PMU_COUNTER_COUNT == 180 &&
+               TILE_PMU_COUNTER_BITS == 64, "F2 TL200 tile PMU ABI");
+#define PMU_EVENT(symbol, id, name, unit) [id]=name,
+const char *const atlas_pmu_events[TILE_PMU_COUNTER_COUNT]={TILE_PMU_EVENTS(PMU_EVENT)};
+#undef PMU_EVENT
+#endif
 static atlas_host host;
 /* Zero spans of the window image, cleared before Atlas is bound, so a loader need not send them. Interim: the generic
    form is a sparse ELF whose zero spans are NOBITS, which every loader then skips without reading this table. */
@@ -63,14 +71,33 @@ int main(void) {
   if(!result) result=atlas_host_init(&host,map,mmio,memory);
   if(!result) result=atlas_host_set_clock(&host,cycles,0);
   if(!result) result=merlin_deployment_bind(&host,io,MERLIN_DEPLOYMENT_MAX_POLLS);
+#ifdef ATLAS_F2_PMU
+  int pmu_started=!result;
+  if(pmu_started) {
+    tile_pmu_enable(TILE_PMU_BASE,0);
+    tile_pmu_command(TILE_PMU_BASE,PMU_COMMAND_CLEAR);
+    tile_pmu_enable(TILE_PMU_BASE,1);
+  }
+#endif
   uint64_t begin=cycles(0);
   if(!result) result=merlin_deployment_run();
   uint64_t elapsed=cycles(0)-begin;
+#ifdef ATLAS_F2_PMU
+  if(pmu_started) {
+    tile_pmu_enable(TILE_PMU_BASE,0);
+    if(!result) tile_pmu_command(TILE_PMU_BASE,PMU_COMMAND_SNAPSHOT);
+  }
+#endif
   emit(RECORD_TAG " STATUS ");
   if(result<0) { emit("-"); number((uint64_t)-(int64_t)result); }
   else number((uint64_t)result);
   emit(" CYCLES "); number(elapsed); emit("\n");
   if(result) return 1; fence();
+#ifdef ATLAS_F2_PMU
+  for(unsigned i=0;i<TILE_PMU_COUNTER_COUNT;i++) {
+    emit(RECORD_TAG " PMU "); emit(atlas_pmu_events[i]); emit(" "); number(tile_pmu_read_counter(TILE_PMU_BASE,i)); emit("\n");
+  }
+#endif
   for(size_t i=0;i<merlin_deployment_hash_count;i++) {
     merlin_sha256 hash; unsigned char value[32]; char hex[65];
     merlin_sha256_init(&hash);
@@ -418,7 +445,7 @@ def _object_paths(build):
     return sorted(objects), sorted(sources)
 
 
-def objects(context):
+def objects(context, *, directory='objects'):
     """Compile application, checker, startup and drivers without an ELF link."""
     from atlas_mlir_native.elf_build.sections import measure
     from atlas_mlir_native.c_runtime import IMAGE_SECTION
@@ -447,7 +474,7 @@ def objects(context):
         if contract.get('archive_sha256') not in candidates:
             raise Refusal('declared host math archive is not supplied: ' + str(contract.get('archive_sha256')))
         host_archives.append(candidates[contract['archive_sha256']])
-    root = safe_path(context['out'] / 'objects')
+    root = safe_path(context['out'] / directory)
     root.mkdir(exist_ok=False)
     generated = root / 'generated'
     generated.mkdir()
@@ -484,7 +511,16 @@ def objects(context):
         if not (generated / required).is_file():
             raise Refusal('platform binding omitted ' + required)
     zero = window_zero_spans(deployment, (generated / 'window.bin').read_bytes())
-    (generated / 'harness.c').write_text(_HARNESS.replace('ATLAS_WINDOW_ZERO', ''.join('{%#x,%d},' % span for span in zero)))
+    harness = _HARNESS.replace('ATLAS_WINDOW_ZERO', ''.join('{%#x,%d},' % span for span in zero))
+    if context.get('f2_pmu'):
+        headers = platform / 'platform/penguin26/include'
+        for name in ('tile_pmu_platform.h', 'tile_pmu.h', 'pmu_mmio.h'):
+            source = safe_path(headers / name)
+            if not source.is_file():
+                raise Refusal('the F2 package requires the patched TL200 tile-PMU headers')
+            (generated / name).write_bytes(source.read_bytes())
+        harness = '#define ATLAS_F2_PMU\n' + harness
+    (generated / 'harness.c').write_text(harness)
     sources = [generated / interface['source'], generated / 'harness.c', generated / 'window.S']
     if all(call['placement'] == 'host' for call in deployment['calls']):
         # No device region embeds the Atlas host runtime that the harness binds; link it once.
@@ -1188,11 +1224,17 @@ def read_only_parameters(deployment):
 
 def link(context):
     """Link the measured objects after checking the gate at the actual boundary."""
+    if 'simulation_objects' in context:
+        _link(context, context['simulation_objects'], 'simulation-link.json')
+        context['simulation_elf'] = context['elf'], context['elf_record']
+    return _link(context, context.get('objects'), 'link.json')
+
+
+def _link(context, objects, receipt):
     gate = context.get('gate')
     if gate is None:
         raise Refusal('bound EXACT gate is required before ELF linking')
     gate.verify()
-    objects = context.get('objects')
     if not objects:
         raise Refusal('measured platform objects are required before ELF linking')
     check_hashes(objects['hashes'])
@@ -1237,7 +1279,7 @@ def link(context):
             record['memory_budget'] = final_budget_check(elf, deployment)
     record['gate_receipt_sha256'] = digest(gate.receipt)
     record['object_receipt_sha256'] = digest(objects['receipt'])
-    (context['out'] / 'link.json').write_text(json.dumps(record, indent=2) + '\n')
+    (context['out'] / receipt).write_text(json.dumps(record, indent=2) + '\n')
     context['elf'], context['elf_record'] = elf, record
     gate.verify()
     return elf
