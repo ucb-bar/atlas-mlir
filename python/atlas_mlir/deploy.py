@@ -16,6 +16,9 @@ import sys
 from .chiprunner.kit_manifest import system_path
 
 
+HOST_VECTOR_UNCHECKED = 'host vector unchecked against Saturn errata'
+
+
 class Refusal(ValueError):
     pass
 
@@ -143,7 +146,7 @@ class Stages:
         return (package_staged if staged(context) else package)(context)
 
 
-def deploy(export, *, out=None, jtag=False, stages=None):
+def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None):
     settings = board_settings('onchip' if jtag else 'ddr')
     export = safe_path(export)
     if not export.is_dir():
@@ -158,6 +161,9 @@ def deploy(export, *, out=None, jtag=False, stages=None):
     context = dict(export=export, out=out, settings=settings,
                    transport='jtag' if jtag else 'spi', board='sophialake')
     status = dict(status='INCOMPLETE', completed=[], settings=settings, transport=context['transport'])
+    if allow_host_vector:
+        settings['allow_host_vector'] = True
+        status['host_vector_qualification'] = HOST_VECTOR_UNCHECKED
     def step(name, action):
         result = action()
         status['completed'].append(name)
@@ -187,6 +193,12 @@ def deploy(export, *, out=None, jtag=False, stages=None):
         # Recheck directly at the link boundary. The link adapter must check during linking too.
         gate.verify()
         step('link', lambda: stages.link(context))
+        if allow_host_vector:
+            linked = [context.get('elf_record', {}), *(row.get('record', {}) for row in context.get('steps', {}).values())]
+            findings = (record.get('startup_qualification', {}).get('host_vector_diagnostic') for record in linked)
+            first = min(filter(None, findings), key=lambda row: row[:2], default=None)
+            if first:
+                print(f'warning: {first[2]}. {HOST_VECTOR_UNCHECKED}', file=sys.stderr)
         gate.verify()
         step('package', lambda: stages.package(context))
         gate.verify()

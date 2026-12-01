@@ -153,7 +153,10 @@ def test_resident_board_stages_in_a_capacity_prefix_and_reads_resident_operands_
     options = dict(io_memory_base=base, io_memory_bytes=staging, io_memory_capacity_base=base,
                    io_memory_capacity_bytes=ddr.end - base)
     rows = regions()
-    rows[0]["description"]["resident_loop_runtime"] = {}  # a counted resident image binds its checked template at run time
+    rows[0]["description"].update(package_name="region_000", resident_loop_runtime=dict(
+        image=dict(template_sha256="template", word_count=2, address_ports=["rhs"],
+                   relocation_sites=[dict(port=0, upper=0, lower=1)]),
+        trip_bindings=[dict(addresses=[arena], binding=dict(binary_sha256="bound"))]))
     with codegen_options(CodegenOptions(application_residency=True, **options)):
         result = AtlasApplicationAdapter.deployment_requirements(rows, tmp_path)
     assert result["window"] == dict(address=base, bytes=staging) and result["resident_section"] == ".atlas_resident"

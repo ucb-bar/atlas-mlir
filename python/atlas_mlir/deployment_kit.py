@@ -9,7 +9,7 @@ import struct
 import subprocess
 import sys
 
-from .deploy import Gate, Refusal, digest, safe_path
+from .deploy import HOST_VECTOR_UNCHECKED, Gate, Refusal, digest, safe_path
 from .deployment_link import RECORD_TAG
 
 # Board run budget in chip cycles (120 s at 100 MHz). A kit states it in seconds at its carrier's declared clock; a
@@ -269,6 +269,7 @@ def dry_preflight(bundle, runner, checker=None):
 def package(context):
     """Publish a generalized on-chip kit after the bound EXACT gate and link."""
     import numpy as np
+    from .deployment_link import _elf_record
 
     gate = context.get('gate')
     if not isinstance(gate, Gate):
@@ -281,6 +282,7 @@ def package(context):
     if digest(elf) != record['sha256'] or any(record.get(key) != settings[key] for key in (
             'clock_hz', 'receiver_baud')):
         raise Refusal('linked ELF identity or clock settings drift')
+    _elf_record(elf, json.loads(_member(bundle, 'application/deployment.json').read_text()), settings)
     # The bench runner and its JTAG rungs serve on-chip kits only; a board DDR kit keeps only the SoC declaration.
     jtag = context.get('transport') == 'jtag'
     tools = {name: _member(source.parent, source.name) for name, source in owned_tools().items()
@@ -358,6 +360,8 @@ def package(context):
                   exact_receipt_sha256=digest(gate.receipt), dry_inventory=jtag,
                   dry_static_preflight=jtag, qualification='diagnostic', checker_dry_run=jtag,
                   transport_executed=False, scope='offline packaging; no silicon execution evidence')
+    if settings.get('allow_host_vector'):
+        result['host_vector_qualification'] = HOST_VECTOR_UNCHECKED
     (kit / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     members = copied | {'gate-manifest.json', 'chip.elf', 'qualification/check.json', 'result.json'}
     members |= {'bench/' + name for name in tools}
@@ -390,6 +394,7 @@ def package_staged(context):
     refuses live execution. Members are named explicitly; no directory is listed.
     """
     from .chiprunner import composed
+    from .deployment_link import _device_errata_check, _elf_record
 
     gate = context.get('gate')
     if not isinstance(gate, Gate):
@@ -411,6 +416,7 @@ def package_staged(context):
         record = step['record']
         if digest(step['elf']) != record['sha256'] or record.get('clock_hz') != settings['clock_hz']:
             raise Refusal('linked step ELF identity or clock settings drift: ' + package)
+        _elf_record(step['elf'], json.loads(_member(bundle, region['deployment']).read_text()), settings)
         added['steps/%s/chip.elf' % package] = step['elf']
         added['steps/%s/link.json' % package] = context['out'] / 'steps' / package / 'link.json'
         region.update(kind='elf', elf='steps/%s/chip.elf' % package, entry=record['entry'])
@@ -422,9 +428,12 @@ def package_staged(context):
     for row in manifest['composed']['values']:
         sources.update({row[key]: bundle / row[key] for key in ('file', 'reference') if key in row})
     sources[manifest['composed']['negative']['file']] = bundle / manifest['composed']['negative']['file']
+    programs = {image['program'] for region in manifest['composed']['regions'] for image in region['images']}
     for name, source in sources.items():
         if name in added or gate.hashes.get(str(source)) != digest(source):
             raise Refusal('kit member is not authenticated by the EXACT gate: ' + name)
+        if name in programs:
+            _device_errata_check(source.read_bytes())
     sources.update(added)
     sources['qualification/composed-check.json'] = gate.receipt
     sources.update({'bench/' + name: path for name, path in owned_tools().items()})
@@ -437,6 +446,8 @@ def package_staged(context):
     manifest['composed']['receiver_baud'] = settings['receiver_baud']
     manifest['staged'].update(blocked=blocked, gate=dict(receipt='qualification/composed-check.json',
                                                          receipt_sha256=digest(gate.receipt)))
+    if settings.get('allow_host_vector'):
+        manifest['staged']['host_vector_qualification'] = HOST_VECTOR_UNCHECKED
     (kit / 'manifest.json').write_text(json.dumps(manifest, indent=1) + '\n')
     names = sorted([*sources, 'manifest.json'])
     (kit / 'SHA256SUMS').write_text(''.join(digest(kit / name) + '  ' + name + '\n' for name in names))

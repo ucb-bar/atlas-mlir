@@ -11,7 +11,7 @@ import shutil
 import struct
 import subprocess
 
-from .deploy import Refusal, check_hashes, digest, safe_path
+from .deploy import HOST_VECTOR_UNCHECKED, Refusal, check_hashes, digest, safe_path
 
 
 RECORD_TAG = 'ATLAS'  # UART record prefix; kits declare it as runner.record_tag
@@ -113,18 +113,79 @@ _FP_NAMES = ([f'ft{i}' for i in range(8)] + ['fs0', 'fs1'] + [f'fa{i}' for i in 
              + [f'fs{i}' for i in range(2, 12)] + [f'ft{i}' for i in range(8, 12)])
 
 
-def _executable_code(path):
-    """(address, bytes) of every executable section of a 64-bit little-endian ELF file."""
-    raw = Path(path).read_bytes()
-    if raw[:4] != b'\x7fELF' or raw[4] != 2 or raw[5] != 1:
-        raise Refusal('host ELF is not a 64-bit little-endian ELF file')
-    shoff, = struct.unpack_from('<Q', raw, 40)
-    shsize, shcount = struct.unpack_from('<2H', raw, 58)
-    if shcount and (shsize != 64 or shoff + shsize * shcount > len(raw)):
-        raise Refusal('host ELF has an invalid section header table')
-    rows = [struct.unpack_from('<IIQQQQ', raw, shoff + i * shsize) for i in range(shcount)]
-    return [(address, raw[offset:offset + size]) for _, kind, flags, address, offset, size in rows
-            if flags & 4 and kind != 8]  # SHF_EXECINSTR with file contents (not SHT_NOBITS)
+_SCALAR_ENTRY = """
+  .option push
+  .option norvc
+  csrwi mstatus, 0
+  csrwi mie, 0
+  lui t0, 6
+  csrs mstatus, t0
+  li t0, 0x600
+  csrc mstatus, t0
+  .option pop"""
+
+_SCALAR_ENTRY_BYTES = bytes.fromhex('73500030 73504030 b7620000 73a00230 93020060 73b00230')
+
+
+def _section_halfwords(start, data):
+    end = start + (len(data) & ~1)
+    return zip(range(start, end, 2), (word for word, in struct.iter_unpack('<H', data[:end - start])))
+
+
+def _instruction_at(halves, address):
+    low = halves.get(address)
+    if low is None:
+        return None
+    if low & 3 != 3:
+        return 2, low
+    high = halves.get(address + 2)
+    return (4, low | high << 16) if high is not None else None
+
+
+def _scalar_findings(code, startup):
+    for start, data in code:
+        if (start | len(data)) & 1:
+            raise Refusal(f'unaligned or incomplete host instruction in section at 0x{start:x}')
+        halves = dict(_section_halfwords(start, data))
+        pc = start
+        while pc < start + len(data):
+            instruction = _instruction_at(halves, pc)
+            if instruction is None:
+                raise Refusal(f'incomplete host instruction at 0x{pc:x}')
+            length, word = instruction
+            if length == 4:
+                opcode, funct, source = word & 0x7f, word >> 12 & 7, word >> 15 & 31
+                # Vector memory uses distinct widths from scalar FP and reserves mew=1.
+                vector_memory = opcode in (0x07, 0x27) and funct in (0, 5, 6, 7) and not word & (1 << 28)
+                if opcode == 0x57 or vector_memory:
+                    name = {0x57: 'OP-V vector instruction', 0x07: 'vector load', 0x27: 'vector store'}[opcode]
+                    yield False, pc, word, name
+                if opcode == 0x73:
+                    csr = word >> 20
+                    register_write = funct == 1 or funct == 2 and source
+                    status = {0x100: 'sstatus', 0x200: 'vsstatus', 0x300: 'mstatus'}.get(csr)
+                    if (csr == 0x304 and (register_write or funct in (5, 6) and source)
+                            or status and register_write and pc != startup):
+                        name = {1: 'csrrw', 2: 'csrrs', 5: 'csrrwi', 6: 'csrrsi'}[funct]
+                        suffix = 'mie write' if csr == 0x304 else f'{status} register write'
+                        yield True, pc, word, f'{name} {suffix}'
+            pc += length
+
+
+def _scalar_section_check(code, *, entry, allow_host_vector=False):
+    code = sorted(code)
+    startup = next((entry + 12 for start, data in code
+                    if start == entry and data.startswith(_SCALAR_ENTRY_BYTES)), None)
+    if startup is None and not allow_host_vector:
+        raise Refusal('host ELF entry lacks the required 24-byte startup')
+    findings = _scalar_findings(code, startup)
+    if allow_host_vector:
+        return min(findings, default=None)
+    finding = next(findings, None)
+    if finding:
+        status, pc, word, name = finding
+        message = f'host {name}' if status else f'host code contains {name}'
+        raise Refusal(f'{message} (0x{word:08x}) at 0x{pc:x}')
 
 
 # (mask, match, name, reason) of 32-bit instructions refused wherever they appear.
@@ -134,26 +195,45 @@ _REFUSED = ((0x707f, 0x100f, 'fence.i', 'the chip core does not discard instruct
              'next reader forever (ucb-bar/shuttle PR 22); store the element with vse and load it with flw'))
 
 
-def _instruction_effects(halves, address):
-    """(length, refused, FP loads, FP writes) of the instruction at address, or None past the code.
-
-    Lengths follow the core: 32 bits when the low two bits are 11, else 16. Compressed FP loads are c.fld and
-    c.fldsp. refused is the matching _REFUSED row or None. fence.i is decoded by opcode and funct3 alone, as
-    the core does, and vfmv.f.s by opcode, funct3, and funct6, ignoring its vs1 and vm fields.
-    """
-    low = halves.get(address)
-    if low is None or low & 3 == 3 and address + 2 not in halves:
-        return None
-    if low & 3 != 3:
-        rd = {0x2000: (low >> 2 & 7) + 8, 0x2002: low >> 7 & 31}.get(low & 0xe003)
-        return 2, None, {rd} - {None}, {rd} - {None}
-    value = low | halves[address + 2] << 16
+def _instruction_effects(length, value):
+    """(refused, FP loads, FP writes) of a decoded instruction."""
+    if length == 2:
+        rd = {0x2000: (value >> 2 & 7) + 8, 0x2002: value >> 7 & 31}.get(value & 0xe003)
+        loads = {rd} - {None}
+        return None, loads, loads
     opcode, funct3, rd = value & 0x7f, value >> 12 & 7, value >> 7 & 31
     load = opcode == 0x07 and 1 <= funct3 <= 4
     writes = (load or opcode in (0x43, 0x47, 0x4b, 0x4f)  # FP loads and fused multiply-adds
               or opcode == 0x53 and value >> 27 not in (0x14, 0x18, 0x1c))  # OP-FP except compare, to-int, fmv.x
     refused = next((row for row in _REFUSED if value & row[0] == row[1]), None)
-    return 4, refused, {rd} if load else set(), {rd} if writes else set()
+    return refused, {rd} if load else set(), {rd} if writes else set()
+
+
+def _sext(value, bits):
+    return (value ^ (1 << (bits - 1))) - (1 << (bits - 1))
+
+
+def _direct_target(pc, length, word):
+    if length == 2:
+        kind = word & 0xe003
+        if kind == 0xa001:
+            off = ((word >> 12 & 1) << 11 | (word >> 11 & 1) << 4 | (word >> 9 & 3) << 8
+                   | (word >> 8 & 1) << 10 | (word >> 7 & 1) << 6 | (word >> 6 & 1) << 7
+                   | (word >> 3 & 7) << 1 | (word >> 2 & 1) << 5)
+            return pc + _sext(off, 12)
+        if kind in (0xc001, 0xe001):
+            off = ((word >> 12 & 1) << 8 | (word >> 10 & 3) << 3 | (word >> 5 & 3) << 6
+                   | (word >> 3 & 3) << 1 | (word >> 2 & 1) << 5)
+            return pc + _sext(off, 9)
+    else:
+        opcode = word & 0x7f
+        if opcode == 0x63:
+            off = word >> 31 << 12 | (word >> 7 & 1) << 11 | (word >> 25 & 0x3f) << 5 | (word >> 8 & 15) << 1
+            return pc + _sext(off, 13)
+        if opcode == 0x6f:
+            off = word >> 31 << 20 | (word >> 12 & 0xff) << 12 | (word >> 20 & 1) << 11 | (word >> 21 & 0x3ff) << 1
+            return pc + _sext(off, 21)
+    return None
 
 
 def _core_errata_check(disassembly, code):
@@ -167,9 +247,8 @@ def _core_errata_check(disassembly, code):
     Issue 20: a two-wide packet may pair an FP-register write with the next instruction, an FP load to the
     same register, without a stall, and the older value can survive. Any such adjacent pair is refused.
     Instructions are decoded from the executable section bytes, so data directives and instructions that
-    straddle them count. Decoding runs on from each section start, symbol, and objdump line address.
-    Not covered: a jump into the middle of an instruction already decoded from an earlier start, since
-    decoding does not restart at every halfword.
+    straddle them count. Decode from section starts, symbols, objdump line addresses,
+    and immediate branch and jump targets. Indirect targets require a separate proof.
     """
     labels, seeds = {}, set()
     for line in disassembly.splitlines():
@@ -180,30 +259,38 @@ def _core_errata_check(disassembly, code):
             seeds.add(int(match[3], 16))
     halves = {}
     for start, data in code:
-        count = len(data) // 2
-        halves.update(zip(range(start, start + 2 * count, 2), struct.unpack(f'<{count}H', data[:2 * count])))
+        halves.update(_section_halfwords(start, data))
 
     def where(address):
         function = labels.get(max((label for label in labels if label <= address), default=None), '?')
         return f'0x{address:x} in {function}'
 
     decoded = set()
-    for address in sorted((seeds | set(labels) | {start for start, _ in code}) & halves.keys()):
-        effects = _instruction_effects(halves, address)
-        while effects and address not in decoded:
+    pending = sorted((seeds | set(labels) | {start for start, _ in code}) & halves.keys(), reverse=True)
+    while pending:
+        address = pending.pop()
+        instruction = _instruction_at(halves, address)
+        while instruction and address not in decoded:
             decoded.add(address)
-            length, refused, _, writes = effects
-            following = _instruction_effects(halves, address + length)
+            length, word = instruction
+            refused, _, writes = _instruction_effects(length, word)
+            target = _direct_target(address, length, word)
+            if target in halves and target not in decoded:
+                pending.append(target)
             if refused:
                 raise Refusal(f'host code executes {refused[2]} at {where(address)}; {refused[3]}')
-            if following and writes & following[2]:
-                raise Refusal(f'host code writes {_FP_NAMES[min(writes & following[2])]} at {where(address)} '
-                              'and loads it in the next instruction; the chip core can keep the older value '
-                              '(ucb-bar/shuttle issue 20)')
-            address, effects = address + length, following
+            following = _instruction_at(halves, address + length)
+            if following and writes:
+                _, loads, _ = _instruction_effects(*following)
+                conflict = writes & loads
+                if conflict:
+                    raise Refusal(f'host code writes {_FP_NAMES[min(conflict)]} at {where(address)} '
+                                  'and loads it in the next instruction; the chip core can keep the older value '
+                                  '(ucb-bar/shuttle issue 20)')
+            address, instruction = address + length, following
 
 
-def _startup_check(path):
+def _startup_check(path, *, code, entry, allow_host_vector=False):
     """Require reachable platform UART setup, a trap vector safe for Shuttle, and no code its errata break."""
     objdump = shutil.which('riscv64-unknown-elf-objdump')
     if objdump is None:
@@ -213,7 +300,8 @@ def _startup_check(path):
     result = subprocess.run([objdump, '-d', elf.name], cwd=elf.parent, capture_output=True, text=True)
     if result.returncode:
         raise Refusal('ELF disassembly failed')
-    _core_errata_check(result.stdout, _executable_code(path))
+    finding = _scalar_section_check(code, entry=entry, allow_host_vector=allow_host_vector)
+    _core_errata_check(result.stdout, code)
     functions = {}
     current = None
     for line in result.stdout.splitlines():
@@ -251,9 +339,24 @@ def _startup_check(path):
         raise Refusal('ELF trap vector missing')
     if any(re.search(r'\bcsr\w*\b.*(?:0x401|\b1025\b)', line) for line in result.stdout.splitlines()):
         raise Refusal('ELF trap vector accesses unsupported CSR 0x401')
-    return dict(uart_init_reachable=True, wrapped_main_reachable=True,
-                trap_vector_no_lbr_csr=True, core_errata_clear=True,
-                disassembly_sha256=__import__('hashlib').sha256(result.stdout.encode()).hexdigest())
+    record = dict(uart_init_reachable=True, wrapped_main_reachable=True,
+                  trap_vector_no_lbr_csr=True, core_errata_clear=True,
+                  disassembly_sha256=hashlib.sha256(result.stdout.encode()).hexdigest())
+    if allow_host_vector:
+        record['host_vector_qualification'] = HOST_VECTOR_UNCHECKED
+    if finding:
+        status, pc, word, name = finding
+        if not status:
+            pattern = rf'^\s*{pc:x}:\s+{word:08x}\s+([a-z][\w.]*)'
+            match = re.search(pattern, result.stdout, re.MULTILINE)
+            if not match:  # -D decodes an instruction even when the mapping symbol marks it as data.
+                forced = subprocess.run([objdump, '-D', f'--start-address={pc}', f'--stop-address={pc + 4}', elf.name],
+                                        cwd=elf.parent, capture_output=True, text=True)
+                match = re.search(pattern, forced.stdout, re.MULTILINE)
+            if match:
+                name = match[1]
+        record['host_vector_diagnostic'] = [status, pc, f'{name} (0x{word:08x}) at 0x{pc:x}']
+    return record
 
 
 # Shorter zero runs stay loaded: a cost choice (a table row and a clear against the bytes saved), not a correctness rule.
@@ -375,8 +478,26 @@ def objects(context):
         for name in ('atlas_host.c', 'atlas_host.h', 'atlas_host_layout.h'):
             (generated / name).write_bytes(safe_path(runtime / name).read_bytes())
         sources.append(generated / 'atlas_host.c')
+    scalar_sources = []
+    # The host launches in M-mode, so trap entry already records MPP.
+    for member, pattern, replacement in (
+            ('startup/crt0.S', r'(?m)^(_start:\n[ \t]*\.cfi_startproc)[ \t]*$', r'\1' + _SCALAR_ENTRY),
+            ('trap/trap.S', r'(?m)^[ \t]*li t0, MSTATUS_MPP\n[ \t]*csrs mstatus, t0$', '')):
+        source = safe_path(platform / 'glossy/src' / member)
+        assembly, count = re.subn(pattern, replacement, source.read_text())
+        if member == 'startup/crt0.S' and count == 1:
+            assembly, count = re.subn(r'(?m)^[ \t]*li t0, \(MSTATUS_FS \| MSTATUS_XS \| MSTATUS_VS\)\n'
+                                      r'[ \t]*csrs mstatus, t0$', '', assembly)
+        if count != 1:
+            raise Refusal('scalar platform assembly lacks its expected status sequence: ' + member)
+        generated_source = generated / source.name
+        generated_source.write_text(assembly)
+        hashes[str(source)] = digest(source)
+        scalar_sources.append(
+            f'set_source_files_properties({_quoted(source)} TARGET_DIRECTORY glossy PROPERTIES HEADER_FILE_ONLY TRUE)\n'
+            f'target_sources(glossy PRIVATE {_quoted(generated_source)})\n')
     final = root / 'target-final.cmake'
-    final.write_text('''get_directory_property(deployment_link_options LINK_OPTIONS)
+    final.write_text(''.join(scalar_sources) + '''get_directory_property(deployment_link_options LINK_OPTIONS)
 list(REMOVE_ITEM deployment_link_options -T "${LINKER_SCRIPT}")
 set_directory_properties(PROPERTIES LINK_OPTIONS "${deployment_link_options}")
 add_library(atlas_deployment_objects OBJECT
@@ -535,7 +656,8 @@ def _elf_symbols(raw):
             name, _, _, index, value, size = struct.unpack_from('<IBBHQQ', raw, offset)
             name = strings[name:].split(b'\0')[0].decode()
             # Image symbols are checked one by one below, so each must be unique.
-            if name in symbols and name.startswith('atlas_image_'):
+            if name in symbols and (name.startswith('atlas_image_') or name.endswith(
+                    ('_resident_image_template', '_resident_image_sites', '_resident_addresses'))):
                 raise Refusal('duplicate instruction image symbol ' + name)
             symbols[name] = (value, size, index)
     return sections, symbols
@@ -806,6 +928,91 @@ def _sizing_link(build, link_command, root, env):
         raise Refusal('sizing link lacks host reservation symbols') from error
 
 
+def _device_errata_check(binary):
+    if len(binary) % 4:
+        raise Refusal('device image has a partial instruction word')
+    for index, (word,) in enumerate(struct.iter_unpack('<I', binary)):
+        # VMATPOP_FP8_MXU0/1, independent of register fields.
+        if word & 0xfc00007f == 0x0c000077:
+            raise Refusal(f'device word {index}: MXU FP8 pop refused. It can emit NaN near the saturation limit. '
+                          'Use BF16 accumulator output and a saturating conversion')
+
+
+def _resident_image_check(raw, sections, symbols, loads, offsets, images):
+    def asset(name, size):
+        address, length, section_index = symbols.get(name, (0, 0, 0))
+        if not 0 < section_index < len(sections):
+            raise Refusal('linked resident image asset missing: ' + name)
+        section = sections[section_index]
+        index = next((i for i, row in enumerate(loads) if row['address'] <= address
+                      and address + size <= row['address'] + row['file_bytes']), None)
+        if (index is None or length != size or address % 4 or section[1] != 1 or section[2] & 5
+                or not section[3] <= address < address + size <= section[3] + section[5]):
+            raise Refusal('invalid linked resident image asset: ' + name)
+        start = offsets[index] + address - loads[index]['address']
+        if start != section[4] + address - section[3]:
+            raise Refusal('linked resident image asset differs from its load: ' + name)
+        return raw[start:start + size]
+
+    templates = {}
+    for image in images:
+        binding = image.get('resident_template')
+        if not binding:
+            raise Refusal('resident image lacks its compiler-verified template and bindings')
+        symbol = binding['symbol']
+        if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', symbol):
+            raise Refusal('invalid resident image symbol')
+        if symbol in templates and binding != templates[symbol]:
+            raise Refusal('conflicting linked resident image bindings')
+        templates[symbol] = binding
+        if (image['bytes'] != 4 * binding['word_count']
+                or image['sha256'] not in {row['sha256'] for row in binding['bindings']}):
+            raise Refusal('resident image differs from compiler-verified bindings')
+    linked = {name.removesuffix('_resident_image_template') for name in symbols
+              if name.endswith('_resident_image_template')}
+    if linked != templates.keys():
+        raise Refusal('linked resident templates differ from the deployment image set')
+
+    for symbol, binding in templates.items():
+        count, ports = binding['word_count'], binding['address_count']
+        rows = binding['bindings']
+        template = asset(symbol + '_resident_image_template', count * 4)
+        if hashlib.sha256(template).hexdigest() != binding['sha256']:
+            raise Refusal('linked resident image template digest differs')
+        _device_errata_check(template)
+        sites = [(row['port'], row['upper'], 0xffffffff if row['lower'] is None else row['lower'])
+                 for row in binding['sites']]
+        linked_sites = asset(symbol + '_resident_image_sites', len(sites) * 12)
+        if list(struct.iter_unpack('<III', linked_sites)) != sites:
+            raise Refusal('linked resident image relocation sites differ')
+        addresses = asset(symbol + '_resident_addresses', len(rows) * ports * 4)
+        for row, values in zip(rows, struct.iter_unpack(f'<{ports}I', addresses), strict=True):
+            if list(values) != row['addresses']:
+                raise Refusal('linked resident image addresses differ')
+            words = list(struct.unpack(f'<{count}I', template))
+            touched = set()
+            for port, upper, lower in sites:
+                if (not 0 <= port < ports or not 0 <= upper < count or upper in touched
+                        or words[upper] & 0x7f != 0x37):
+                    raise Refusal('invalid resident image LUI relocation')
+                address = values[port]
+                high = ((address + 0x800) >> 12) & 0xfffff
+                words[upper] = (words[upper] & 0xfff) | (high << 12)
+                touched.add(upper)
+                if lower == 0xffffffff:
+                    if address & 0xfff:
+                        raise Refusal('resident address needs a missing ADDI relocation')
+                    continue
+                if (not 0 <= lower < count or lower in touched or words[lower] & 0x707f != 0x13
+                        or (words[lower] >> 15 & 31) != (words[upper] >> 7 & 31)):
+                    raise Refusal('invalid resident image ADDI relocation')
+                words[lower] = (words[lower] & 0xfffff) | ((address & 0xfff) << 20)
+                touched.add(lower)
+            bound = struct.pack(f'<{count}I', *words)
+            if hashlib.sha256(bound).hexdigest() != row['sha256']:
+                raise Refusal('linked resident image binding digest differs')
+
+
 def _elf_record(path, deployment, settings):
     """Validate real load spans and the linked clock/stack symbols."""
     from atlas_mlir_native.elf_build.sections import measure
@@ -813,6 +1020,8 @@ def _elf_record(path, deployment, settings):
     if measurement['elf_type'] != 2:
         raise Refusal('final platform output is not executable')
     raw = safe_path(path).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != measurement['sha256']:
+        raise Refusal('ELF bytes changed after measurement')
     entry, phoff, shoff = struct.unpack_from('<QQQ', raw, 24)
     phsize, phcount, shsize, shcount, _ = struct.unpack_from('<5H', raw, 54)
     if phsize != 56 or phoff + phsize * phcount > len(raw):
@@ -836,6 +1045,10 @@ def _elf_record(path, deployment, settings):
             raise Refusal('ELF load exceeds bound physical memory')
         if any(address < row['address'] + row['memory_bytes'] and row['address'] < address + memory for row in loads):
             raise Refusal('ELF load spans overlap')
+        if size and any(row['file_bytes'] and (flags | row['flags']) & 1
+                        and offset < file_start + row['file_bytes'] and file_start < offset + size
+                        for row, file_start in zip(loads, offsets)):
+            raise Refusal('ELF executable load file spans overlap')
         loads.append(dict(address=address, file_bytes=size, memory_bytes=memory, flags=flags))
         offsets.append(offset)
     # Read-only parameters end the window data in a third load, with the instruction images after them.
@@ -903,10 +1116,13 @@ def _elf_record(path, deployment, settings):
         start = offsets[index] + value - loads[index]['address']
         if hashlib.sha256(raw[start:start + size]).hexdigest() != name[12:]:
             raise Refusal('linked instruction image differs from its compiled program')
+        _device_errata_check(raw[start:start + size])
         images[name[12:]] = dict(address=value, bytes=size)
     if set(images) != {row['sha256'] for row in deployment['provider']['images']
                        if row.get('upload_convention') != 'resident_template_bind'}:
         raise Refusal('linked instruction images differ from the deployment image set')
+    _resident_image_check(raw, sections, symbols, loads, offsets, [
+        row for row in deployment['provider']['images'] if row.get('upload_convention') == 'resident_template_bind'])
     from .chiprunner.composed_sim import cleared_spans
     try:
         zero = cleared_spans(raw)
@@ -917,10 +1133,24 @@ def _elf_record(path, deployment, settings):
            or any(row['address'] < address + size and address < row['address'] + row['bytes'] for row in rows)
            for address, size in zero):
         raise Refusal('ELF window zero spans must lie in the window outside every bound row')
+    code = []
+    for _, kind, flags, address, offset, size, *_ in sections:
+        if not flags & 4 or not size:
+            continue
+        if kind == 8 or not flags & 2 or not any(
+                row['flags'] & 1 and row['address'] <= address
+                and address + size <= row['address'] + row['file_bytes']
+                and offset == file_start + address - row['address']
+                for row, file_start in zip(loads, offsets)):
+            raise Refusal(f'executable section differs from its load at 0x{address:x}')
+        if any(address < start + len(data) and start < address + size for start, data in code):
+            raise Refusal(f'ELF executable sections overlap at 0x{address:x}')
+        code.append((address, raw[offset:offset + size]))
     return dict(sha256=measurement['sha256'], entry=entry, loads=loads,
                 allocated_sections=measurement['sections'], clock_hz=clock,
                 receiver_baud=settings['receiver_baud'],
-                startup_qualification=_startup_check(path),
+                startup_qualification=_startup_check(path, code=code, entry=entry,
+                                                     allow_host_vector=settings.get('allow_host_vector', False)),
                 host_reservations={name: symbols[name][0] for name in (
                     '__heap_start', '__heap_end', '__stack_start', '__stack_end', '__sp')},
                 host_bytes=next(row['memory_bytes'] for row in loads if row['address'] == bounds[0][0]),

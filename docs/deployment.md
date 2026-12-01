@@ -47,9 +47,33 @@ write followed by an FP load to the same register, naming the address: the
 chip's Shuttle core keeps ucb-bar/shuttle issues 19 and 20 and the bug PR 22
 fixes. It decodes the executable section bytes with the core's 16- and 32-bit
 instruction lengths, so `.word` and `.insn` encodings, and instructions that
-straddle data directives, are refused too. A jump into the middle of an
-instruction it already decoded from an earlier start is not covered. No DRAM
-loading, paging, or larger-model slicing is covered here; see the board DDR deployment below.
+straddle data directives, are checked too. The Shuttle decoder follows immediate
+targets within executable sections. The scalar gate sweeps each executable section
+linearly from its start and verifies its file-backed load placement. It refuses vector
+instructions. `csrrs` with `x0` only reads. `csrrc` and `csrrci` only clear bits, and
+write and set immediates cannot set VS in bits 10:9. The gate allows a register
+write to `mstatus` only as the fourth instruction of the generated startup's
+fixed 24-byte status sequence. All 24 bytes must match at the ELF entry. It
+refuses other register writes to `mstatus`, `sstatus` and `vsstatus`, and any
+`csrrw`, `csrrs` with a nonzero register source, or `csrrwi` or `csrrsi` with a
+nonzero immediate on `mie`. Startup clears `mie`, enables FS for the hard-float
+ABI, and clears VS after the FS write.
+
+The loader starts the hart in M-mode at the ELF entry, and every later control
+transfer, including trap entry and return, lands on an instruction boundary of
+the linear decode of an executable section. Executable sections hold only
+instructions, and nothing outside the ELF's own code (a debugger or another
+image) changes `mstatus` or `mie`.
+
+`deploy(..., allow_host_vector=True)` warns once about the lowest-address vector
+instruction, or the lowest-address refused CSR write. Every opted-in receipt records
+`host vector unchecked against Saturn errata`. Other deployment checks still apply.
+
+Every fetched instruction, including fallthrough across a section end, must come
+from the unchanged bytes of a checked executable section. On the target, only
+`mie` controls maskable interrupt enables (no writable delegated aliases); initial
+entry and each recovery sequence must run without traps or non-maskable interrupts.
+No DRAM loading, paging, or larger-model slicing is covered here; see the board DDR deployment below.
 
 The resulting kit supports file-only validation:
 
