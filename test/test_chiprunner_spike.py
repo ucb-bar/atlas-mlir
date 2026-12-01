@@ -3,19 +3,15 @@
 Requires the simulator environment (Spike, dtc, g++, RISC-V GCC, and the pinned model);
 a missing tool fails the test.
 """
-import contextlib
 import hashlib
 import json
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
-from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
-from atlas_mlir.chiprunner import composed, preflight, run_kit
+from atlas_mlir.chiprunner import composed
 
 BASE = 0x200c0000
 PROGRAM = r'''
@@ -88,61 +84,6 @@ def bundle(root, timeout=120, steps=1, **options):
     return manifest
 
 
-def spike_bench(root, work, manifest):
-    """OpenOCD Tcl, UART, and process peers over Spike: the step ELF last loaded with `load_image` runs at `resume`.
-
-    The peer serves the runner's own Tcl commands; Spike, the Atlas devices, and the UART records are real.
-    """
-    from atlas_mlir.chiprunner.composed_sim import SimTransport
-    regions = {str(root / r['elf']): r for r in manifest['composed']['regions']}
-    state = dict(region=None, uart=b'')
-    commands = []
-    def sim():
-        if 'sim' not in state: state['sim'] = SimTransport(root, work, manifest)
-        return state['sim']
-
-    class RPC:
-        broken = False
-        timeout = 1
-        def __init__(self, **kwargs): pass
-        def command(self, text):
-            commands.append(text)
-            match = re.fullmatch(r'(load_image|verify_image|dump_image) \{([^}]+)\}(?: (0x[0-9a-f]+) (bin|[0-9]+))?', text)
-            if match and match[1] == 'load_image' and match[3] is None:
-                state['region'] = regions[match[2]]; sim().prepare(state['region'])
-            elif match and match[1] == 'load_image':
-                sim().write(int(match[3], 16), Path(match[2]).read_bytes())
-            elif match and match[1] == 'dump_image':
-                Path(match[2]).write_bytes(sim().read(int(match[3], 16), int(match[4])))
-            elif text.startswith('resume '):
-                region = state['region']
-                if int(text.split()[1], 16) != region['entry']: raise AssertionError('resume differs from the step entry')
-                sim().launch(region); sim().wait(region, manifest['composed']['timeout_seconds'])
-                state['uart'] = (sim().work / ('launch-%d-%s' % (sim().counter, region['id'])) / 'uart.log').read_bytes()
-            return ''
-        def close(self): pass
-
-    class UART:
-        def __init__(self, *args): pass
-        def clear(self): state['uart'] = b''
-        def close(self): pass
-        def records(self, timeout, console, tag):
-            console.write(state['uart'])
-            return state['uart']
-
-    class Process:
-        def poll(self): return None
-        def terminate(self): pass
-        def wait(self, **kwargs): return 0
-
-    patches = [patch.object(preflight, 'bench'), patch.object(run_kit, 'UART', UART),
-               patch.object(run_kit, 'TclRPC', RPC), patch.object(run_kit, 'launch_openocd', return_value=Process())]
-    return patches, commands
-
-
-BENCH = SimpleNamespace(openocd='/unused/openocd', serial='/unused/serial', tcl_port=1, rpc_timeout=1, start_timeout=1)
-
-
 class SpikeStepTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
@@ -188,20 +129,6 @@ class SpikeStepTests(unittest.TestCase):
         (self.root / 'SHA256SUMS').write_text(''.join(hashlib.sha256((self.root / n).read_bytes()).hexdigest() + '  ' + n + '\n' for n in names))
         journal = composed.execute(self.root, Path(self.tmp.name) / 'logs')
         self.assertEqual(journal['completed'][0]['outputs']['y']['after'], hashlib.sha256(b'\x06').hexdigest())
-
-    def test_live_transport_over_spike_matches_simulation(self):
-        manifest = bundle(self.root, steps=2)
-        simulated = composed.execute(self.root, Path(self.tmp.name) / 'sim')
-        patches, commands = spike_bench(self.root, Path(self.tmp.name) / 'spike', manifest)
-        with contextlib.ExitStack() as stack:
-            for item in patches: stack.enter_context(item)
-            live = composed.execute(self.root, Path(self.tmp.name) / 'live', backend='jtag', bench=BENCH)
-        outputs = lambda journal: [(r['id'], r['outputs']['y']['after']) for r in journal['completed']]
-        self.assertEqual(outputs(live), outputs(simulated))
-        self.assertEqual(outputs(live)[1][1], hashlib.sha256(b'\x03\x04\x05\x06').hexdigest())
-        self.assertEqual(sum(text.startswith('resume') for text in commands), 2)
-        self.assertEqual(len(list((Path(self.tmp.name) / 'live').glob('uart-*.log'))), 2)
-
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,13 +1,12 @@
-"""Package bound on-chip artifacts and authenticate the runner's dry contract."""
+"""Package bound on-chip and board artifacts."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 import json
 from pathlib import Path
 import shutil
 import struct
-import subprocess
-import sys
 
 from .deploy import HOST_VECTOR_UNCHECKED, Gate, Refusal, digest, safe_path
 from .deployment_link import RECORD_TAG
@@ -17,17 +16,13 @@ from .deployment_link import RECORD_TAG
 BOARD_TIMEOUT_CYCLES = 12_000_000_000
 
 
-def owned_tools():
-    """Return the installed runner sources used by every packaged kit."""
-    root = safe_path(Path(__file__).with_name('chiprunner'))
-    tools = {path.name: _member(root, path.name) for path in root.glob('*.py')}
+def owned_tools() -> dict[str, Path]:
+    """Return the installed sources used for exactness and packaging."""
     from atlas_mlir_native.soc import DECLARATION
-    tools['soc.json'] = DECLARATION
-    for name in ('atlas-soc.cfg', 'spike_atlas.cc', 'openocd-builds.json'):
-        tools[name] = _member(root, name)
-    if not {'run_kit.py', 'check_rung.py', 'kit_manifest.py', 'preflight.py', 'capture_run.py'} <= tools.keys():
-        raise Refusal('installed runner tools are incomplete')
-    return tools
+
+    root = safe_path(Path(__file__).with_name('chiprunner'))
+    names = ('__init__.py', 'composed.py', 'composed_sim.py', 'kit_manifest.py', 'spike_atlas.cc', 'step_inputs.py')
+    return {**{name: _member(root, name) for name in names}, 'soc.json': DECLARATION}
 
 
 _RUN_SH = '''#!/bin/sh
@@ -44,8 +39,9 @@ Python 3.10 or newer on Linux is required (macOS is not bench-qualified yet); no
 dependencies are needed.
 
 Export BUNDLE as this directory's absolute path and NOV_OPENOCD as the absolute
-path of an OpenOCD build declared in bench/openocd-builds.json (its sha256 and
-exact version banner). No executable is bundled. Before every rung,
+path of an OpenOCD build declared in bench/openocd-builds.json. Keep the conda
+install receipt and package cache when using a relocated Linux executable.
+No executable is bundled. Before every rung,
 obtain the bench owner's explicit authorization, fresh reviewer GO, and exclusive bench
 ownership; preserve supplies and stop after any unexpected result. Never retry
 or recover automatically.
@@ -206,67 +202,26 @@ def _member(root, name):
     return path
 
 
-def _verify_tools(paths):
-    sources = owned_tools()
-    if paths.keys() != sources.keys():
-        raise Refusal('runner offline contract changed: tool inventory')
-    for name, source in sources.items():
-        if digest(paths[name]) != digest(source):
-            raise Refusal('runner offline contract changed: ' + name)
+_JTAG_RUNNER_TOOLS = {
+    'capture_run.py', 'run_kit.py', 'check_rung.py', 'atlas-soc.cfg',
+    'openocd-builds.json', 'preflight.py', 'tcl_rpc.py', 'transport_log.py',
+}
 
 
-def dry_preflight(bundle, runner, checker=None):
-    """Execute only authenticated dry entry points; never supply live options."""
-    bundle, runner = safe_path(bundle), safe_path(runner)
-    checker = safe_path(checker) if checker is not None else _member(runner.parent, 'check_rung.py')
-    paths = {name: _member(runner.parent, name) for name in owned_tools()}
-    if {path.name for path in runner.parent.iterdir()} != paths.keys():
-        raise Refusal('runner offline contract changed: unexpected tool directory member')
-    if paths['run_kit.py'] != runner or paths['check_rung.py'] != checker:
-        raise Refusal('runner and checker must share the staged tool directory')
-    _verify_tools(paths)
-    # Validate every path before the external inventory loader sees it.
-    listed = set()
-    for line in _member(bundle, 'SHA256SUMS').read_text().splitlines():
-        try:
-            expected, name = line.split('  ', 1)
-        except ValueError:
-            raise Refusal('malformed kit inventory') from None
-        if name in listed or len(expected) != 64 or any(c not in '0123456789abcdef' for c in expected):
-            raise Refusal('malformed or duplicate kit inventory entry')
-        listed.add(name)
-        if digest(_member(bundle, name)) != expected:
-            raise Refusal('kit integrity mismatch: ' + name)
-    required = {'manifest.json', 'chip.elf', 'window.bin', 'application/deployment.json',
-                'negative/chip.elf', 'negative/manifest.json', 'run.sh'}
-    required |= {'bench/' + name for name in paths}
-    if not required <= listed:
-        raise Refusal('kit inventory omits required artifacts')
-    commands = (
-        ('runner', [str(runner), str(bundle), '--dry-run'],
-         'KIT DRY PASS authenticated preflight; no execution'),
-        ('checker', [str(checker), 'kit', '--bundle', str(bundle), '--dry-run'],
-         'KIT CHECKER DRY PASS authenticated preflight; no execution evidence checked'),
-        ('runner-negative', [str(runner), str(bundle), '--dry-run', '--elf', 'negative/chip.elf'],
-         'KIT DRY PASS authenticated preflight; no execution'),
-        ('checker-negative', [str(checker), 'kit', '--bundle', str(bundle), '--dry-run', '--negative'],
-         'KIT CHECKER DRY PASS authenticated preflight; no execution evidence checked'),
-    )
-    logs = {}
-    for name, arguments, expected in commands:
-        try:
-            result = subprocess.run([sys.executable, '-E', '-s', '-B', *arguments],
-                                    capture_output=True, text=True, timeout=60, cwd=bundle)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise Refusal('kit ' + name + ' dry check failed: ' + str(error)) from error
-        logs[name] = result.stdout + result.stderr
-        if result.returncode or result.stdout.strip() != expected or result.stderr:
-            raise Refusal('kit ' + name + ' dry check refused: ' + logs[name].strip())
-    _verify_tools(paths)
-    return logs
+def _package_tools(owned, runner_tools, *, required=()):
+    tools = dict(owned)
+    for name, path in (runner_tools or {}).items():
+        if (not isinstance(name, str) or Path(name).name != name or name in ('', '.', '..') or name in tools
+                or any(c in name for c in '\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029')):
+            raise Refusal(f'invalid or duplicate runner tool name: {name}')
+        tools[name] = _member(Path(path).parent, Path(path).name)
+    missing = set(required) - tools.keys()
+    if missing:
+        raise Refusal('JTAG requires runner tools from atlascc: ' + ', '.join(sorted(missing)))
+    return tools
 
 
-def package(context):
+def package(context, *, runner_tools: Mapping[str, Path] | None = None):
     """Publish a generalized on-chip kit after the bound EXACT gate and link."""
     import numpy as np
     from .deployment_link import _elf_record
@@ -285,8 +240,9 @@ def package(context):
     _elf_record(elf, json.loads(_member(bundle, 'application/deployment.json').read_text()), settings)
     # The bench runner and its JTAG rungs serve on-chip kits only; a board DDR kit keeps only the SoC declaration.
     jtag = context.get('transport') == 'jtag'
-    tools = {name: _member(source.parent, source.name) for name, source in owned_tools().items()
-             if jtag or name == 'soc.json'}
+    owned = owned_tools()
+    tools = (_package_tools(owned, runner_tools, required=_JTAG_RUNNER_TOOLS) if jtag
+             else {'soc.json': owned['soc.json']})
     kit = safe_path(context['out'] / 'kit')
     if kit.exists():
         raise Refusal('kit output must be fresh')
@@ -357,8 +313,8 @@ def package(context):
     shutil.copyfile(gate.receipt, kit / 'qualification/check.json')
     result = dict(settings=settings, elf_sha256=record['sha256'],
                   negative_elf_sha256=negative_record['sha256'],
-                  exact_receipt_sha256=digest(gate.receipt), dry_inventory=jtag,
-                  dry_static_preflight=jtag, qualification='diagnostic', checker_dry_run=jtag,
+                  exact_receipt_sha256=digest(gate.receipt), dry_inventory=False,
+                  dry_static_preflight=False, qualification='diagnostic', checker_dry_run=False,
                   transport_executed=False, scope='offline packaging; no silicon execution evidence')
     if settings.get('allow_host_vector'):
         result['host_vector_qualification'] = HOST_VECTOR_UNCHECKED
@@ -377,9 +333,6 @@ def package(context):
             (kit / name).write_text(json.dumps(data, indent=2) + '\n')
             members.add(name)
     (kit / 'SHA256SUMS').write_text(''.join(digest(_member(kit, name)) + '  ' + name + '\n' for name in sorted(members)))
-    logs = dry_preflight(kit, kit / 'bench/run_kit.py', kit / 'bench/check_rung.py') if jtag else {}
-    for name, log in logs.items():
-        (context['out'] / ('kit-' + name + '-dry.log')).write_text(log)
     gate.verify()
     if digest(elf) != record['sha256']:
         raise Refusal('linked ELF identity drift during packaging')
@@ -387,7 +340,7 @@ def package(context):
     (context['out'] / 'kit-preflight.json').write_text(json.dumps(result, indent=2) + '\n')
 
 
-def package_staged(context):
+def package_staged(context, *, runner_tools: Mapping[str, Path] | None = None):
     """Publish a staged kit: the gated composed plan with each linked step ELF in place of its application.
 
     A blocked step keeps its generated step application, so the kit simulates but
@@ -436,7 +389,9 @@ def package_staged(context):
             _device_errata_check(source.read_bytes())
     sources.update(added)
     sources['qualification/composed-check.json'] = gate.receipt
-    sources.update({'bench/' + name: path for name, path in owned_tools().items()})
+    required = _JTAG_RUNNER_TOOLS | {'composed_tcl.py'} if context.get('transport') == 'jtag' else ()
+    tools = _package_tools(owned_tools(), runner_tools, required=required)
+    sources.update({'bench/' + name: path for name, path in tools.items()})
     kit.mkdir()
     for name, source in sources.items():
         target = safe_path(kit / name)

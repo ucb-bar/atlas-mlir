@@ -1,17 +1,13 @@
 """Synthetic control-flow evidence only, never numerical qualification."""
-import contextlib
 from dataclasses import replace
-import io
 import json
 import os
 from pathlib import Path
 import tempfile
-import tomllib
 import unittest
 from unittest.mock import patch
 
 from atlas_mlir import deploy as b
-from atlas_mlir import cli
 
 
 class Stub:
@@ -71,26 +67,6 @@ class DeployTests(unittest.TestCase):
         self.export = self.root / 'export'
         self.export.mkdir()
         self.out = self.root / 'out'
-
-    def test_full_stub_sequence_and_transport_refusal(self):
-        for jtag in (False, True):
-            out = self.root / str(jtag)
-            stub = Stub()
-            b.deploy(self.export, out=out, jtag=jtag, stages=stub)
-            self.assertEqual(stub.calls, ['admit', 'build', 'measure', *([] if jtag else ['build']), 'reference', 'objects',
-                                          'bind', 'exact', 'link', 'package'])
-            self.assertIn('--capture', stub.arguments)
-            # SPI refuses; a live JTAG run refuses on the stub's missing staged tools. Neither starts a process.
-            refusal = (FileNotFoundError, 'kit/bench') if jtag else (b.Refusal, 'no SPI loader')
-            with patch('subprocess.run') as transport, patch('subprocess.Popen') as process:
-                with self.assertRaisesRegex(*refusal):
-                    b.run(out)
-                transport.assert_not_called()
-                process.assert_not_called()
-            status = json.loads((out / 'deploy-status.json').read_text())
-            # The on-chip bench board supplies 100 MHz; both DDR boards supply 500 MHz.
-            self.assertEqual((status['settings']['uart_divisor'], status['settings']['mtime_hz']),
-                             (867, 100000) if jtag else (4339, 500000))
 
     def test_an_onchip_host_that_does_not_fit_compiles_again_with_its_measured_size(self):
         class Over(Stub):
@@ -192,15 +168,6 @@ class DeployTests(unittest.TestCase):
             b.deploy(self.export, out=self.out, stages=stub)
         self.assertNotIn('package', stub.calls)
 
-    def test_authored_oot_refusals_allow_retry_at_same_output(self):
-        with patch.dict(os.environ, {'MERLIN_OOT_DESIGN': ''}):
-            with self.assertRaisesRegex(b.Refusal, 'set MERLIN_OOT_DESIGN'):
-                b.deploy(self.export, out=self.out)
-            with contextlib.redirect_stderr(io.StringIO()) as error:
-                self.assertEqual(cli.main(['deploy', str(self.export), '-o', str(self.out)]), 1)
-                self.assertIn('set MERLIN_OOT_DESIGN', error.getvalue())
-        self.assertFalse(self.out.exists())
-
     def test_fresh_output(self):
         self.out.mkdir()
         with self.assertRaisesRegex(b.Refusal, 'fresh'):
@@ -217,128 +184,11 @@ class DeployTests(unittest.TestCase):
             settings = b.board_settings('onchip')
         self.assertEqual((settings['receiver_baud'], settings['uart_divisor']), (57600, 1735))
 
-    def test_console_entrypoint(self):
-        metadata = tomllib.loads((Path(__file__).parents[1] / 'pyproject.toml').read_text())
-        scripts = metadata['project']['scripts']
-        self.assertEqual(scripts['atlascc'], 'atlas_mlir.cli:main')
-        self.assertNotIn('atlas-button', scripts)
-        self.assertFalse(hasattr(b, 'main'))
-
-    def test_cli_flags(self):
-        args = ['deploy', str(self.export), '--jtag', '-o', str(self.out)]
-        with patch.object(b, 'deploy') as deploy, contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(args), 0)
-        self.assertEqual(deploy.call_args.kwargs, dict(export=str(self.export), jtag=True, out=str(self.out)))
-        for option in ('--precision-policy', '--clock-mhz'):
-            with patch.object(b, 'deploy') as deploy, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
-                cli.main([*args, option, '500'])
-            self.assertEqual(result.exception.code, 2)
-            deploy.assert_not_called()
-
-    def test_scalar_opt_in_records_qualification_without_warning(self):
-        with contextlib.redirect_stderr(io.StringIO()) as error:
-            b.deploy(self.export, out=self.out, jtag=True, allow_host_vector=True, stages=Stub())
-        self.assertEqual(error.getvalue(), '')
-        status = json.loads((self.out / 'deploy-status.json').read_text())
-        self.assertEqual(status.get('host_vector_qualification'), 'host vector unchecked against Saturn errata')
-
-    def test_public_cli_help(self):
-        for args, expected in ((['--help'], ('deploy', 'run')),
-                               (['deploy', '--help'], ('--jtag',)),
-                               (['run', '--help'], ('run',))):
-            with self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as output:
-                with self.assertRaises(SystemExit) as result:
-                    cli.main(args)
-                self.assertEqual(result.exception.code, 0)
-                for option in expected:
-                    self.assertIn(option, output.getvalue())
-
-    def test_cli_run_flags(self):
-        with patch.object(b, 'run') as run, contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(['run', str(self.out)]), 0)
-            self.assertEqual(run.call_args.kwargs, dict(out=str(self.out)))
-            self.assertEqual(cli.main(['run', str(self.out), '--dry-run']), 0)
-            self.assertEqual(run.call_args.kwargs, dict(out=str(self.out), dry_run=True))
-            self.assertEqual(cli.main(['run', str(self.out), '--inputs', 'a.npz', 'b.npz', '--reference', 'r']), 0)
-            self.assertEqual(run.call_args.kwargs, dict(out=str(self.out), inputs=['a.npz', 'b.npz'], references=['r']))
-            self.assertEqual(cli.main(['run', str(self.out), '--serial', '/dev/cu.usbserial-1']), 0)
-            self.assertEqual(run.call_args.kwargs, dict(out=str(self.out), serial='/dev/cu.usbserial-1'))
-        # The live run is `atlascc run OUT`; the removed authorization flag has no alias.
-        with patch.object(b, 'run') as run, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
-            cli.main(['run', str(self.out), '--allow-transport'])
-        self.assertEqual(result.exception.code, 2)
-        run.assert_not_called()
-
-    def test_public_cli_stub_deploy_and_run_refusal(self):
-        stub = Stub()
-        with patch('atlas_mlir.deploy_authored.AuthoredStages', return_value=stub), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(['deploy', str(self.export), '-o', str(self.out)]), 0)
-        self.assertEqual(stub.calls, ['admit', 'build', 'measure', 'build', 'reference', 'objects', 'bind', 'exact',
-                                      'link', 'package'])
-        with patch('subprocess.run') as transport, contextlib.redirect_stderr(io.StringIO()) as error:
-            self.assertEqual(cli.main(['run', str(self.out)]), 1)
-            self.assertIn('no SPI loader', error.getvalue())
-            transport.assert_not_called()
-
-    def test_jtag_cli_keeps_the_legacy_route_without_an_oot_design(self):
-        stub = Stub()
-        with patch.dict(os.environ, {}, clear=True), \
-             patch.object(b, 'Stages', return_value=stub) as legacy, \
-             contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(['deploy', str(self.export), '--jtag', '-o', str(self.out)]), 0)
-        legacy.assert_called_once_with(jtag=True)
-        self.assertIn('package', stub.calls)
-
-    def test_cli_reference_uses_the_authored_source_capture(self):
-        from hashlib import sha256
-        from types import SimpleNamespace
-
-        import numpy as np
-        from atlas_mlir import deployment_run, deployment_stages
-
-        capture = self.out / 'capture'
-        (capture / 'bundle').mkdir(parents=True)
-        original = np.array([0x3f80], dtype=np.uint16)
-        supplied = np.array([0x4000], dtype=np.uint16)
-        inventory = {'fx/model.pt2': {'sha256': 'source'}}
-        (capture / 'source.json').write_text(json.dumps(dict(source_files=inventory, source_path=str(self.export))))
-        (self.out / 'deploy-status.json').write_text(json.dumps(dict(status='PACKAGED')))
-        bundle = SimpleNamespace(root=self.export, inventory=inventory, verify_unchanged=lambda: None,
-                                 fixtures=[SimpleNamespace(inputs=[SimpleNamespace(read_bytes=original.tobytes)])])
-        inputs = self.root / 'inputs.npz'
-        np.savez(inputs, input_000=supplied)
-        row = dict(index=0, id='x', address=0, bytes=2, type=dict(dtype='bf16', shape=[1]))
-        deployment = dict(inputs=[row], outputs=[dict(index=0, bytes=2)], window=dict(address=0, bytes=2))
-        expected = dict(status='EXPECTED', mode='source_export', inventory=inventory)
-
-        def evaluate(source, rules, destination, log, *, inputs):
-            self.assertEqual(source, self.export)
-            destination.mkdir()
-            values = np.load(inputs)['input_000']
-            np.savez(destination / 'expected.npz', output_0=values)
-            record = dict(expected, expected_sha256=b.digest(destination / 'expected.npz'),
-                          inputs={'input_000': sha256(values.tobytes()).hexdigest()})
-            (destination / 'reference.json').write_text(json.dumps(record))
-
-        destination = self.root / 'reference'
-        with patch.object(deployment_run, 'kit_tensors', return_value=(deployment, [original.tobytes()], [])), \
-             patch.object(deployment_run, '_packaged_record', return_value=expected), \
-             patch('atlas_mlir_native.export_loader.load_export', return_value=bundle), \
-             patch.object(deployment_stages, 'evaluate_authored', side_effect=evaluate), \
-             contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(['reference', str(self.out), '--inputs', str(inputs),
-                                       '-o', str(destination)]), 0)
-        np.testing.assert_array_equal(np.load(destination / 'expected.npz')['output_0'], supplied)
-
-    def test_cli_reference_needs_a_packaged_deployment_and_a_fresh_outside_directory(self):
-        self.out.mkdir()
-        for status, destination, message in (('INCOMPLETE', self.root / 'ref', 'deployment incomplete'),
-                                             ('PACKAGED', self.out / 'ref', 'fresh and outside OUT'),
-                                             ('PACKAGED', self.export, 'fresh and outside OUT')):
-            (self.out / 'deploy-status.json').write_text(json.dumps(dict(status=status)))
-            with self.subTest(message=message), contextlib.redirect_stderr(io.StringIO()) as error:
-                self.assertEqual(cli.main(['reference', str(self.out), '--inputs', 'x.npz', '-o', str(destination)]), 1)
-                self.assertIn(message, error.getvalue())
+    def test_authored_oot_refusals_allow_retry_at_same_output(self):
+        with patch.dict(os.environ, {"MERLIN_OOT_DESIGN": ""}):
+            with self.assertRaisesRegex(b.Refusal, "set MERLIN_OOT_DESIGN"):
+                b.deploy(self.export, out=self.out)
+        self.assertFalse(self.out.exists())
 
     def test_symlinks_refuse_without_following_targets(self):
         target = self.root / 'missing'
@@ -360,12 +210,6 @@ class DeployTests(unittest.TestCase):
         with self.assertRaisesRegex(b.Refusal, 'parent path components'):
             b.deploy(self.export, out=lexical_out, stages=Stub())
         self.assertFalse(self.out.exists())
-
-    def test_status_symlink_refuses(self):
-        self.out.mkdir()
-        (self.out / 'deploy-status.json').symlink_to(self.root / 'missing')
-        with self.assertRaisesRegex(b.Refusal, 'symlink'):
-            b.run(self.out)
 
     def test_gate_requires_authenticated_receipt(self):
         with self.assertRaisesRegex(b.Refusal, 'hashes'):

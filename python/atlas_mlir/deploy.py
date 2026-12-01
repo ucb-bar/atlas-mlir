@@ -5,11 +5,11 @@ Python only; the installed command always uses the fail-closed adapters below.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import json
 import os
-import subprocess
 from pathlib import Path
 import sys
 
@@ -87,66 +87,8 @@ class Gate:
             raise Refusal('bound positive EXACT and executed output-changing mutation required')
 
 
-class Stages:
-    """Replace each refusal only when its deployment adapter qualifies."""
-    def __init__(self, *, jtag=False):
-        self.jtag = jtag
-
-    def admit(self, export, out):
-        from .export_intake import prepare
-        from .toolchain import ToolFailure, ToolchainError
-        try:
-            return prepare(export, out, board_memory=not self.jtag)
-        except (ValueError, ToolFailure, ToolchainError) as error:
-            raise Refusal(str(error)) from error
-
-    def build(self, arguments):
-        # This is the sole compilation route, including when tests stub it.
-        subprocess.run([sys.executable, '-m', 'atlas_mlir.cli', 'build', *map(str, arguments)], check=True)
-
-    def measure(self, context, arguments):
-        from .deployment_link import measure_host, measure_onchip, staged
-        if self.jtag:
-            return measure_onchip(context, arguments)
-        if staged(context):
-            # A staged plan keeps every tensor on the bench host, which a board DDR program does not have.
-            raise Refusal('a bench-staged plan has no board DDR deployment')
-        return measure_host(context, arguments)
-
-    def reference(self, context):
-        from .deployment_stages import reference
-        reference(context)
-
-    # A staged plan takes the same stages per step package: objects and host fit, a composed
-    # plan, its composed EXACT and negative, then step links and one staged kit.
-    def objects(self, context):
-        from .deployment_link import objects, staged, step_objects
-        if 'objects' in context:
-            # The on-chip host measurement already compiled and sized these objects.
-            return context['objects']
-        return (step_objects if staged(context) else objects)(context)
-
-    def bind(self, context):
-        from .deployment_gate import bind, bind_staged
-        from .deployment_link import staged
-        return (bind_staged if staged(context) else bind)(context)
-
-    def exact(self, context):
-        from .deployment_gate import exact, exact_staged
-        from .deployment_link import staged
-        return (exact_staged if staged(context) else exact)(context)
-
-    def link(self, context):
-        from .deployment_link import link, link_steps, staged
-        return (link_steps if staged(context) else link)(context)
-
-    def package(self, context):
-        from .deployment_kit import package, package_staged
-        from .deployment_link import staged
-        return (package_staged if staged(context) else package)(context)
-
-
-def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None) -> Path:
+def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None,
+           runner_tools: Mapping[str, Path] | None = None) -> Path:
     settings = board_settings('onchip' if jtag else 'ddr')
     export = safe_path(export)
     if not export.is_dir():
@@ -157,12 +99,9 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
     if export.is_relative_to(out):
         raise Refusal('inputs must be outside output')
     if stages is None:
-        if jtag and not os.environ.get('MERLIN_OOT_DESIGN'):
-            stages = Stages(jtag=True)
-        else:
-            from .deploy_authored import AuthoredStages
+        from .deploy_authored import AuthoredStages
 
-            stages = AuthoredStages(jtag=jtag)
+        stages = AuthoredStages(jtag=jtag)
     out.mkdir(parents=True)
     context = dict(export=export, out=out, settings=settings,
                    transport='jtag' if jtag else 'spi', board='sophialake')
@@ -201,7 +140,8 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
             if first:
                 print(f'warning: {first[2]}. {HOST_VECTOR_UNCHECKED}', file=sys.stderr)
         gate.verify()
-        step('package', lambda: stages.package(context))
+        package_options = {} if runner_tools is None else {'runner_tools': runner_tools}
+        step('package', lambda: stages.package(context, **package_options))
         gate.verify()
         status['status'] = 'PACKAGED'
         if context.get('blocked'):
@@ -213,50 +153,3 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
     finally:
         (out / 'deploy-status.json').write_text(json.dumps(status, indent=2) + '\n')
     return out
-
-
-def run(out, **options):
-    from .deployment_run import execute
-    return execute(out, **options)
-
-
-def _deploy_command(args):
-    print(deploy(export=args.export, out=args.out, jtag=args.jtag))
-    return 0
-
-
-def _run_command(args):
-    options = {name: getattr(args, name) for name in
-               ('dry_run', 'simulate', 'negative', 'serial', 'inputs', 'references') if getattr(args, name)}
-    run(out=args.out, **options)
-    return 0
-
-
-def _reference_command(args):
-    from .deployment_stages import new_inputs
-    print(new_inputs(args.out, args.inputs, args.destination))
-    return 0
-
-
-def add_commands(commands):
-    dp = commands.add_parser('deploy', help='deploy an authenticated export through Merlin')
-    dp.add_argument('export', metavar='EXPORT')
-    dp.add_argument('--jtag', action='store_true', help='select small-module JTAG deployment')
-    dp.add_argument('-o', dest='out', metavar='OUT', help='fresh deployment directory')
-    dp.set_defaults(run=_deploy_command)
-    rp = commands.add_parser('run', help='run a packaged deployment on the chip (--dry-run only checks it)')
-    rp.add_argument('out', metavar='OUT')
-    mode = rp.add_mutually_exclusive_group()
-    mode.add_argument('--dry-run', action='store_true', help='authenticate and validate without transport')
-    mode.add_argument('--simulate', action='store_true',
-                      help='execute offline: a composed bundle, or a board DDR deployment on the simulated board')
-    rp.add_argument('--negative', action='store_true', help='run the expected-fail negative rung instead of the positive')
-    rp.add_argument('--serial', metavar='PATH', help="the board's UART device (default: the runner's Linux FTDI if01 path)")
-    rp.add_argument('--inputs', metavar='FILE', nargs='+', help='run one step per .npz of input_NNN arrays; - reads INPUTS [REFERENCE] lines from stdin')
-    rp.add_argument('--reference', dest='references', metavar='DIR', nargs='+', help='check each step against an atlascc reference made from its inputs')
-    rp.set_defaults(run=_run_command)
-    fp = commands.add_parser('reference', help='evaluate a packaged deployment on new inputs, for atlascc run --reference')
-    fp.add_argument('out', metavar='OUT')
-    fp.add_argument('--inputs', metavar='FILE', required=True, help='.npz of input_NNN arrays, as atlascc run takes')
-    fp.add_argument('-o', dest='destination', metavar='DIR', required=True, help='fresh reference directory outside OUT')
-    fp.set_defaults(run=_reference_command)

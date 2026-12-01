@@ -8,8 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from atlas_mlir.chiprunner.composed_sim import CLEARED_TABLE, _elf_loads, cleared_spans, step_loads
-from atlas_mlir.chiprunner.composed_tcl import TclTransport
+from atlas_mlir.chiprunner.composed_sim import CLEARED_TABLE, elf_loads, cleared_spans, step_loads
 from atlas_mlir.deployment_link import _HARNESS, WINDOW_NOT_CLEARED, window_zero_spans
 
 HOST, WINDOW = 0x08000000, 0x200c0000
@@ -79,7 +78,7 @@ class ClearedSpanTests(unittest.TestCase):
         # The zero input and the output poison are both left out: the runner writes each in full before the start.
         self.assertEqual(left_out, 256 + 448 + 64 + 64)
         self.assertEqual([(a, len(d)) for a, d, *_ in pieces if a >= WINDOW], [(WINDOW + 320, 192)])
-        full = [(a, d) for a, d, *_ in _elf_loads(self.raw)[1]]
+        full = [(a, d) for a, d, *_ in elf_loads(self.raw)[1]]
         writes = [(WINDOW + 256, b'\x01\x02' * 32), (WINDOW + 512, b'\xa5' * 64)]
         for byte in (0x00, 0x5a):
             background = {WINDOW + i: byte for i in range(1024)}
@@ -150,31 +149,6 @@ int main(void) {
                            check=True)
             lines = subprocess.run([str(Path(tmp) / 'clear')], check=True, capture_output=True, text=True).stdout.split('\n')
         self.assertEqual(lines[:4], ['0 0 90', '%d 90 90' % WINDOW_NOT_CLEARED] * 2)
-
-
-class TclLoadTests(unittest.TestCase):
-    def test_step_loads_its_sparse_image_and_other_images_load_as_packaged(self):
-        class RPC:
-            timeout, broken = 1, False
-            def __init__(self): self.commands = []
-            def command(self, text): self.commands.append(text); return ''
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            raw = elf([(HOST, 5, b'\x13' * 32), (WINDOW, 6, window_image())], [(WINDOW, 256), (WINDOW + 576, 448)])
-            (root / 'step.elf').write_bytes(raw)
-            (root / 'plain.elf').write_bytes(elf([(HOST, 5, b'\x13' * 32), (WINDOW, 6, b'\x01' * 64)]))
-            rpc = RPC(); transport = TclTransport(root, root, {}, rpc=rpc)
-            region = dict(kind='elf', elf='step.elf', inputs=[dict(address=WINDOW + 256, bytes=64)], weights=[],
-                          outputs=[dict(address=WINDOW + 512, bytes=64)])
-            transport.prepare(region)
-            transport.prepare(dict(region, elf='plain.elf'))
-            loaded = [re.fullmatch(r'(load|verify)_image \{([^}]+)\}', text).groups() for text in rpc.commands[1:]]
-            image = Path(loaded[0][1])
-            self.assertEqual(loaded, [('load', str(image)), ('verify', str(image)),
-                                      ('load', str(root / 'plain.elf')), ('verify', str(root / 'plain.elf'))])
-            expected = step_loads(raw, [(WINDOW + 256, 64), (WINDOW + 512, 64)])[0]
-            self.assertEqual([(a, d) for a, d, *_ in _elf_loads(image.read_bytes())[1]], [(a, d) for a, d, *_ in expected])
-            self.assertEqual(_elf_loads(image.read_bytes())[0], HOST)
 
 
 if __name__ == '__main__':

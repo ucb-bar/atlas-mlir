@@ -35,7 +35,7 @@ VMEM_BYTES = 1536 * 1024
 HOST_BASE, HOST_BYTES = HOST_WINDOW[0], HOST_WINDOW[1] - HOST_WINDOW[0]
 
 
-def _atlas_root():
+def atlas_root():
     """The Atlas support files (tools/, runtime/, docs/): ATLAS_ROOT if set, else the wheel's share/ or the source tree."""
     if __package__:
         from ..toolchain import data_root
@@ -48,7 +48,7 @@ def _hash(path):
     return hashlib.sha256(safe_path(path).read_bytes()).hexdigest()
 
 
-def _tool(name, default):
+def tool(name, default):
     value = os.environ.get(name) or shutil.which(default)
     if not value:
         raise ValueError(f'{name} or {default} on PATH is required')
@@ -60,7 +60,7 @@ def _tool(name, default):
     return os.path.abspath(value)
 
 
-def _model_root():
+def model_root():
     value = os.environ.get('ATLAS_NPU_MODEL_ROOT') or os.environ.get('NPU_MODEL_ROOT')
     if not value:
         raise ValueError('ATLAS_NPU_MODEL_ROOT is required')
@@ -76,7 +76,7 @@ def _model_root():
     return root
 
 
-def _application_runtime():
+def application_runtime():
     """The model checker's functional runtime (generated host callbacks over the pinned model).
 
     It is atlas_mlir/exactness of the importable atlas-mlir, found without importing the compiler, also from a kit's
@@ -94,10 +94,10 @@ def _application_runtime():
 
 def runtime_identity():
     """Identity bound into the resumable runner journal before any execution."""
-    root = _model_root()
-    atlas = _atlas_root()
-    python = _tool('COMPOSED_MODEL_PYTHON', 'python3.14')
-    spike = _tool('SPIKE', 'spike')
+    root = model_root()
+    atlas = atlas_root()
+    python = tool('COMPOSED_MODEL_PYTHON', 'python3.14')
+    spike = tool('SPIKE', 'spike')
     decoder = atlas / 'tools' / 'check_program_decode.py'
     binder = atlas / 'tools' / 'model_instructions.py'
     inventory = atlas / 'docs' / 'selected-variant-inventory.json'
@@ -106,7 +106,7 @@ def runtime_identity():
         decoder_sha256=_hash(decoder), binder_sha256=_hash(binder),
         decoder_inventory_check_sha256=_hash(atlas / 'tools' / 'check_variant_inventory.py'),
         inventory_sha256=_hash(inventory))
-    identity['step_runtime'] = _application_runtime()[1]
+    identity['step_runtime'] = application_runtime()[1]
     identity['spike_devices_sha256'] = _hash(Path(__file__).with_name('spike_atlas.cc'))
     return identity
 
@@ -158,12 +158,12 @@ class SimTransport:
         if region['kind'] == 'elf':
             # Load the step ELF as the bench loads it (step_loads), with each load's zero fill as before.
             raw = self._member(region['elf']).read_bytes()
-            for address, data, count, flags in _elf_loads(raw)[1]:
+            for address, data, count, flags in elf_loads(raw)[1]:
                 self.write(address + len(data), bytes(count-len(data)))
             for address, data, count, flags in step_loads(raw, runner_ranges(region))[0]:
                 self.write(address, data)
         if region['kind'] == 'host':
-            entry, loads = _elf_loads(self._member(region['elf']).read_bytes())
+            entry, loads = elf_loads(self._member(region['elf']).read_bytes())
             if entry != region['entry']:
                 raise ValueError('host entry differs from emitted ELF')
             for address, data, count, flags in loads:
@@ -199,12 +199,12 @@ class SimTransport:
             self.pending = None
 
     def _device(self, region, work, timeout):
-        root = _model_root()
-        atlas = _atlas_root()
+        root = model_root()
+        atlas = atlas_root()
         request = dict(program=str(self._member(region['program'])),
             format=region.get('format', 'physical'),
             inventory=str(self._member(region['inventory'])) if region.get('inventory') else str(atlas/'docs'/'selected-variant-inventory.json'),
-            model_root=str(root), atlas_root=str(atlas), runtime=str(_application_runtime()[0]),
+            model_root=str(root), atlas_root=str(atlas), runtime=str(application_runtime()[0]),
             max_cycles=region.get('max_cycles', 1_000_000),
             pages=[dict(address=page * PAGE, data=bytes(data).hex()) for page, data in sorted(self.pages.items())],
             outputs=region['outputs'])
@@ -213,25 +213,25 @@ class SimTransport:
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
         script = safe_path(Path(__file__).absolute())
         with (work/'model.log').open('wb') as log:
-            subprocess.run([_tool('COMPOSED_MODEL_PYTHON', 'python3.14'), str(script), '--device-worker', str(request_path)],
+            subprocess.run([tool('COMPOSED_MODEL_PYTHON', 'python3.14'), str(script), '--device-worker', str(request_path)],
                 cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout, check=True)
         result = json.loads((work/'result.json').read_text())
         for row in result.pop('outputs'):
             self.write(row['address'], bytes.fromhex(row['data']))
         # Verify the pin again so changes during a run cannot silently qualify.
-        _model_root()
+        model_root()
         return result
 
     def _step(self, region, work, timeout):
-        runtime, _ = _application_runtime()
+        runtime, _ = application_runtime()
         request = dict(kind=region['kind'], window=region['window'], launches=region['launches'], outputs=region['outputs'],
             deployment=str(self._member(region['deployment'])),
             images=[{key: str(self._member(row[key])) for key in ('program', 'plan')} for row in region['images']],
-            atlas_root=str(_atlas_root()), model_root=str(_model_root()), runtime=str(runtime),
+            atlas_root=str(atlas_root()), model_root=str(model_root()), runtime=str(runtime),
             cache=str(self.work / 'libraries'), timeout=timeout,
             pages=[dict(address=page * PAGE, data=bytes(data).hex()) for page, data in sorted(self.pages.items())])
         if region['kind'] == 'elf':
-            request.update(elf=str(self._member(region['elf'])), entry=region['entry'], spike=_tool('SPIKE', 'spike'),
+            request.update(elf=str(self._member(region['elf'])), entry=region['entry'], spike=tool('SPIKE', 'spike'),
                            record_tag=self.manifest['runner']['record_tag'])
         else:
             request.update(sources=[str(self._member(name)) for name in region['sources']])
@@ -239,7 +239,7 @@ class SimTransport:
         request_path.write_text(json.dumps(request))
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
         with (work/'model.log').open('wb') as log:
-            done = subprocess.run([_tool('COMPOSED_MODEL_PYTHON', 'python3.14'), str(safe_path(Path(__file__).absolute())),
+            done = subprocess.run([tool('COMPOSED_MODEL_PYTHON', 'python3.14'), str(safe_path(Path(__file__).absolute())),
                                    '--step-worker', str(request_path)],
                                   cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout + 60)
         if done.returncode:
@@ -248,12 +248,12 @@ class SimTransport:
         result = json.loads((work/'result.json').read_text())
         for row in result.pop('outputs'):
             self.write(row['address'], bytes.fromhex(row['data']))
-        _model_root()
+        model_root()
         return result
 
     def _host(self, region, work, timeout):
         original = self._member(region['elf']).read_bytes()
-        entry, loads = _elf_loads(original)
+        entry, loads = elf_loads(original)
         if region['entry'] != entry:
             raise ValueError('host entry differs from emitted ELF')
         for address, data, memory_bytes, flags in loads:
@@ -277,7 +277,7 @@ class SimTransport:
                             ((low & 0xfff) << 20) | (5 << 15) | 0x67)
         loads.append((reset_base, reset, len(reset), 5))
         payload = work/'payload.elf'
-        payload.write_bytes(_payload_elf(original[:64], loads))
+        payload.write_bytes(payload_elf(original[:64], loads))
         spans = [(HOST_BASE, HOST_BYTES), (reset_base, PAGE)]
         # A declared step window is host memory too, for example a workspace the host code fills.
         if 'window' in region:
@@ -287,7 +287,7 @@ class SimTransport:
         maps = _merge_spans(spans)
         commands = work/'commands.txt'
         commands.write_text(f'until mem {address:x} {done:x}\ndump\nquit\n')
-        argv = [_tool('SPIKE', 'spike'), '--isa=rv64gcv', '--priv=m', '--disable-dtb',
+        argv = [tool('SPIKE', 'spike'), '--isa=rv64gcv', '--priv=m', '--disable-dtb',
             '-m'+','.join(f'0x{a:x}:0x{n:x}' for a, n in maps), f'--pc=0x{entry:x}',
             '-d', '--debug-cmd='+str(commands), str(payload)]
         with (work/'spike.log').open('wb') as log:
@@ -329,7 +329,7 @@ def _merge_spans(spans):
     return result
 
 
-def _elf_loads(raw):
+def elf_loads(raw):
     if len(raw) < 64 or raw[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', raw, 18)[0] != 243:
         raise ValueError('host image must be ELF64 little-endian RISC-V')
     entry, phoff = struct.unpack_from('<QQ', raw, 24)
@@ -367,7 +367,7 @@ def cleared_spans(raw):
     Clearing them on chip leaves the memory that loading them gives, so a loader need not send them. An ELF
     without the table clears nothing.
     """
-    _, loads = _elf_loads(raw)
+    _, loads = elf_loads(raw)
     shoff, = struct.unpack_from('<Q', raw, 40)
     shsize, count = struct.unpack_from('<HH', raw, 58)
     if not shoff or shsize != 64 or shoff + count * shsize > len(raw):
@@ -408,7 +408,7 @@ def step_loads(raw, written=()):
     the start, such as the inputs and the output poison), whatever its image bytes. The memory at the start equals what
     loading every PT_LOAD and then the runner's writes give.
     """
-    _, loads = _elf_loads(raw)
+    _, loads = elf_loads(raw)
     cleared = cleared_spans(raw)
     skip = list(cleared)
     for address, size in written:
@@ -435,7 +435,7 @@ def step_loads(raw, written=()):
     return pieces, left_out
 
 
-def _payload_elf(header, loads):
+def payload_elf(header, loads):
     header = bytearray(header)
     struct.pack_into('<Q', header, 32, 64)
     struct.pack_into('<Q', header, 40, 0)
@@ -456,7 +456,7 @@ def _payload_elf(header, loads):
     return payload
 
 
-def _bind_sources(request, modules=None):
+def bind_sources(request, modules=None):
     """Put the pinned model on the path, then load the runtime and Atlas's decoder from the request's hashed files."""
     sys.path.insert(0, str(safe_path(request['model_root'])))
     runtime = safe_path(request['runtime'])
@@ -469,7 +469,7 @@ def _bind_sources(request, modules=None):
 def _device_worker(path):
     request_path = safe_path(path)
     request = json.loads(request_path.read_text())
-    _bind_sources(request, modules=())
+    bind_sources(request, modules=())
     import torch
     torch.set_num_threads(1)
     from npu_model.configs import isa_definition as isa
@@ -563,7 +563,7 @@ int model_run(void) { return merlin_deployment_run(); }
 '''
 
 
-def _build(compiler, arguments, sources, cache, suffix):
+def build(compiler, arguments, sources, cache, suffix):
     """Build once per source set; the key binds the compiler, flags, and every source byte."""
     compiler = shutil.which(compiler)
     if compiler is None:
@@ -579,7 +579,14 @@ def _build(compiler, arguments, sources, cache, suffix):
     return library, key
 
 
-def _step_runtime(request, work, base, size, resident_images=None):
+def resident_schedule(deployment):
+    """Validate the deployment's resident starts using the runtime loaded by bind_sources."""
+    from functional_runtime import resident_schedule as schedule
+
+    return schedule(deployment)
+
+
+def step_runtime(request, work, base, size, resident_images=None):
     from functional_runtime import FunctionalModelRuntime
     images = [safe_path(row['program']).read_bytes() for row in request['images']]
     plans = {hashlib.sha256(raw).hexdigest(): json.loads(safe_path(row['plan']).read_text())
@@ -615,10 +622,10 @@ def _run_application(request, work, base, size):
     shim = work / 'shim.c'
     shim.write_text(_SHIM)
     sources = _application_sources(request, shim)
-    library, key = _build('gcc', ['-O2', '-std=c11', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
+    library, key = build('gcc', ['-O2', '-std=c11', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
                                   '-I', str(sources[0].parent)], sources, safe_path(request['cache']), '.so')
     library = ct.CDLL(str(library))
-    runtime = _step_runtime(request, work, base, size)
+    runtime = step_runtime(request, work, base, size)
     library.model_bind.argtypes = [type(callback) for callback in runtime.callbacks]
     library.model_bind.restype = library.model_run.restype = ct.c_int
     bind_status = library.model_bind(*runtime.callbacks)
@@ -636,7 +643,7 @@ def _run_elf(request, work, base, size):
     with vmem_path.open('wb') as stream:
         stream.truncate(VMEM_BYTES)
     original = safe_path(request['elf']).read_bytes()
-    entry, _ = _elf_loads(original)
+    entry, _ = elf_loads(original)
     if entry != request['entry']:
         raise ValueError('step entry differs from emitted ELF')
     loads = []
@@ -650,11 +657,11 @@ def _run_elf(request, work, base, size):
             else:
                 raise ValueError('staged page is outside VMEM and the host scratchpad')
     payload = work / 'payload.elf'
-    payload.write_bytes(_payload_elf(original[:64], loads))
-    plugin, _ = _build('g++', ['-std=c++17', '-O2', '-shared', '-fPIC', '-Wall', '-I',
+    payload.write_bytes(payload_elf(original[:64], loads))
+    plugin, _ = build('g++', ['-std=c++17', '-O2', '-shared', '-fPIC', '-Wall', '-I',
                                os.environ.get('SPIKE_INCLUDE') or str(Path(os.path.realpath(request['spike'])).parents[1] / 'include')],
                        [Path(__file__).with_name('spike_atlas.cc')], safe_path(request['cache']), '.so')
-    runtime = _step_runtime(request, work, base, size)
+    runtime = step_runtime(request, work, base, size)
     descriptor = os.open(vmem_path, os.O_RDWR)
     shared = mmap.mmap(descriptor, size, offset=base - VMEM_BASE)
     os.close(descriptor)
@@ -708,9 +715,9 @@ def _run_elf(request, work, base, size):
         raise ValueError(f'step ELF did not report completion (exit {code}): ' + (records[-1] if records else 'no UART output'))
     # The bench's record rule: status 0, one hash per declared range, and each equals the dumped bytes.
     if __package__:
-        from .run_kit import step_hashes
+        from .kit_manifest import step_hashes
     else:
-        from run_kit import step_hashes
+        from kit_manifest import step_hashes
     rows = json.loads(safe_path(request['deployment']).read_text())['hash_ranges']
     reported = step_hashes(rows, text, tag)
     read = lambda address, count: bytes(shared[address - base:address - base + count])
@@ -723,7 +730,7 @@ def _run_elf(request, work, base, size):
 def _step_worker(path):
     request_path = safe_path(path)
     request = json.loads(request_path.read_text())
-    _bind_sources(request)
+    bind_sources(request)
     import torch
     torch.set_num_threads(1)
     base, size = request['window']['address'], request['window']['bytes']

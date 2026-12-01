@@ -14,7 +14,7 @@ Start with the [repository README](../README.md) for the build, and the
 | [CFG DMA timing](timing-dma-cfg.md) | Generic control-flow DMA proof and explicit immutable-input assumptions. |
 | [Host launch](host-launch.md) | Host C runtime, memory map, mailbox, cache hooks, reset entry, and board builds. |
 | [Deployment](deployment.md) | `atlascc deploy`: the on-chip window, board DDR, staged plans, and kits. |
-| [Chip runner](../python/atlas_mlir/chiprunner/README.md) | `atlascc run`: live, simulated, and resident runs of a kit. |
+| [Chip runner](https://github.com/ucb-bar/atlascc) | Live and simulated execution with `atlascc run`. |
 | [Baremetal-IDE integration](baremetal-c-integration.md) | Generated C/H, embedded program/data, platform callbacks and the host build. |
 | [Instruction memory](instruction-memory.md) | Final image size, branch ranges, reduction unrolling and profiling. |
 | [FP8 numerical contract](fp8-numerical-contract.md) | Codes, exponents, the admitted MXU1 code set, and the declared arithmetic. |

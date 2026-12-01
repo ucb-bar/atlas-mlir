@@ -270,7 +270,7 @@ def test_saved_mutation_signature_overrides_explicit_offline_weight_role(tmp_pat
         derive_generated_export_policy(export, capture)
 
 
-def test_prepare_names_the_export_and_build_generates_the_captured_state(tmp_path, monkeypatch):
+def test_prepare_names_the_export_and_derives_the_captured_state(tmp_path, monkeypatch):
     from atlas_mlir import driver, export_intake
     from atlas_mlir_native import export_loader
 
@@ -288,13 +288,8 @@ def test_prepare_names_the_export_and_build_generates_the_captured_state(tmp_pat
     monkeypatch.setattr(driver, "capture", lambda *args, **kwargs: capture)
     out = tmp_path / "intake"
     out.mkdir()
-    arguments = export_intake.prepare(export.parent, out)
-    assert arguments[arguments.index("--export") + 1] == export
-    assert "--precision-policy" not in arguments and "--application-state" not in arguments
-    assert arguments[arguments.index("--application-parameters") + 1] == "external"
-    policy_file, state_file = driver._generated_policy(export, capture, out)
-    policy = json.loads(policy_file.read_text())
-    assert json.loads(state_file.read_text()) == policy["application_state"]
+    export_intake.prepare(export.parent, out)
+    policy = derive_generated_export_policy(export, capture)
     assert [
         port["argument_index"] for port in policy["application_state"]["ports"]
     ] == [2, 3]

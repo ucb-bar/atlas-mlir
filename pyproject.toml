@@ -34,7 +34,6 @@ capture = [
 ]
 
 [project.scripts]
-atlascc = "atlas_mlir.cli:main"
 atlas-opt = "atlas_mlir.toolchain:atlas_opt"
 atlas-emit = "atlas_mlir.toolchain:atlas_emit"
 

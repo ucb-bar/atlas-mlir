@@ -124,10 +124,10 @@ def load_plan(root):
         code=[]
         if 'elf' in region:
             if __package__:
-                from .composed_sim import _elf_loads
+                from .composed_sim import elf_loads
             else:
-                from composed_sim import _elf_loads
-            entry, loads = _elf_loads(bound(region['elf']).read_bytes())
+                from composed_sim import elf_loads
+            entry, loads = elf_loads(bound(region['elf']).read_bytes())
             if region['entry']!=entry or not any(a<=entry<a+n and flags&1 for a,data,n,flags in loads):
                 raise ValueError('invalid host entry')
             code=[(start,start+length) for start,data,length,flags in loads if flags&1]
@@ -215,16 +215,16 @@ def atomic_json(path, value):
 def _spans(manifest, bound):
     """Byte ranges each plan member writes, keyed by owner."""
     if __package__:
-        from .composed_sim import _elf_loads
+        from .composed_sim import elf_loads
     else:
-        from composed_sim import _elf_loads
+        from composed_sim import elf_loads
     spans=[]
     for region in manifest['composed']['regions']:
         rid=region['id']
         for role in ('inputs','weights','outputs'):
             for row in region.get(role,[]): spans.append((row['address'],row['address']+row['bytes'],(rid,role,row['id'])))
         if 'elf' in region:
-            for a,data,n,flags in _elf_loads(bound(region['elf']).read_bytes())[1]: spans.append((a,a+n,(rid,'code','')))
+            for a,data,n,flags in elf_loads(bound(region['elf']).read_bytes())[1]: spans.append((a,a+n,(rid,'code','')))
         if 'status' in region:
             status=region['status']; spans.append((status['address'],status['address']+status.get('bytes',8),(rid,'status','')))
         if region['kind']=='application':
@@ -242,7 +242,8 @@ class Session:
     re-verifies the inventory against the digest pinned at open.
     """
 
-    def __init__(self, root, work, backend='sim', transport_factory=None, **options):
+    def __init__(self, root, work, backend='sim', transport_factory=None, lifecycle=None, **options):
+        self.lifecycle = lifecycle
         self.root=safe_path(root)
         self.manifest, self.inventory, self.bound = load_plan(self.root)
         self.pin=sha((self.root/'SHA256SUMS').read_bytes())
@@ -264,10 +265,10 @@ class Session:
                 factory=SimTransport
             else:
                 if __package__:
-                    from .composed_tcl import TclTransport
-                else:
-                    from composed_tcl import TclTransport
+                    raise ValueError('non-sim backend requires transport_factory')
+                from composed_tcl import TclTransport
                 factory=lambda r,w,m:TclTransport(r,w,m,**self.options)
+        if self.lifecycle is not None: self.lifecycle(self, 'opening')
         self.transport=factory(self.root,self.work,self.manifest)
         for region in self.manifest['composed']['regions']:
             self._load(region,resident=True)
@@ -280,30 +281,15 @@ class Session:
             if ((rid,'weights',row['id']) in self.resident)==resident:
                 self.transport.write(row['address'],gather(self.bound(row['file']).read_bytes(),row.get('range'),row['bytes']))
 
-    def call(self, logs, inputs=None, mutation=False, resume=False):
+    def call(self, logs, mutation=False, resume=False):
         manifest, inventory, bound = load_plan(self.root)
         if sha((self.root/'SHA256SUMS').read_bytes())!=self.pin or manifest!=self.manifest:
             raise ValueError('bundle changed during session')
         logs=safe_path(logs)
-        staged = []
-        if inputs is not None:
-            if __package__:
-                from .step_inputs import load_inputs
-            else:
-                from step_inputs import load_inputs
-            staged = load_inputs(manifest.get('deployment', {}), inputs)
         overrides = {}
-        for item in staged:
-            matches = [(region['id'], row['id']) for region in manifest['composed']['regions']
-                       for row in region.get('inputs', []) if 'file' in row
-                       and row['address'] == item['row']['address'] and row['bytes'] == item['row']['bytes']]
-            if len(matches) != 1:
-                raise ValueError('deployment input must match exactly one composed input range')
-            overrides[matches[0]] = item['data']
         plan = manifest['composed']
         value_files = {row['id']: row['file'] for row in plan.get('values', []) if 'file' in row}
         if mutation:
-            if staged: raise ValueError('mutation qualification cannot override step inputs')
             candidates = [(region, row) for region in plan['regions']
                           for row in region.get('inputs', []) if 'file' in row]
             if 'negative' in plan:
@@ -370,10 +356,10 @@ class Session:
                     data=safe_path(logs/meta['file']).read_bytes()
                     if len(data)!=row['bytes'] or sha(data)!=meta['after']:
                         raise ValueError('checkpoint byte drift')
-                    if not staged and 'reference' in row and data!=bound(row['reference']).read_bytes():
+                    if 'reference' in row and data!=bound(row['reference']).read_bytes():
                         raise ValueError('checkpoint reference mismatch')
                     if 'value' in row:
-                        if not staged and not mutation and differs(row,data): raise ValueError('checkpoint reference mismatch')
+                        if not mutation and differs(row,data): raise ValueError('checkpoint reference mismatch')
                         scatter(row,data)
                     actual[region['id'],row['id']]=data
             for region in regions[len(journal['completed']):]:
@@ -420,9 +406,9 @@ class Session:
                     name=rid+'/'+row['id']
                     if len(data)!=row['bytes']: errors.append('short output read: '+name); fatal=True
                     elif data==b'\xa5'*row['bytes']: errors.append('output remained poisoned: '+name); fatal=True
-                    elif not staged and 'reference' in row and data!=bound(row['reference']).read_bytes():
+                    elif 'reference' in row and data!=bound(row['reference']).read_bytes():
                         errors.append('boundary mismatch: '+name)
-                    elif not staged and 'value' in row and differs(row,data):
+                    elif 'value' in row and differs(row,data):
                         errors.append('boundary mismatch: '+name+' (value '+row['value']['id']+')')
                 if errors:
                     journal['rejected']=dict(receipt,errors=errors); atomic_json(journal_path,journal)
@@ -440,7 +426,10 @@ class Session:
             os.close(fd); lock.unlink()
 
     def close(self):
-        if self.transport is not None: self.transport.close()
+        try:
+            if self.transport is not None: self.transport.close()
+        finally:
+            if self.lifecycle is not None: self.lifecycle(self, 'closed')
 
 
 def recheck(root, logs):
@@ -487,11 +476,11 @@ def recheck(root, logs):
     return result
 
 
-def execute(root, logs, backend='sim', resume=False, transport_factory=None, inputs=None, mutation=False, **options):
+def execute(root, logs, backend='sim', resume=False, transport_factory=None, mutation=False, lifecycle=None, **options):
     """One call on a fresh session; the journal supports resume."""
-    session=Session(root, logs, backend, transport_factory, **options)
+    session=Session(root, logs, backend, transport_factory, lifecycle=lifecycle, **options)
     try:
-        return session.call(logs, inputs=inputs, mutation=mutation, resume=resume)
+        return session.call(logs, mutation=mutation, resume=resume)
     finally:
         # A cleanup error always surfaces; a call failure it replaces is its __context__.
         session.close()

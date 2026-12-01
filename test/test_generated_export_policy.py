@@ -58,7 +58,7 @@ def test_generated_export_policy_rejects_export_authorization_change(tmp_path):
         derive_generated_export_policy(capture.parent / "export", capture)
 
 
-def test_export_intake_and_build_generate_the_graph_policy(tmp_path, monkeypatch):
+def test_export_intake_and_generated_graph_policy(tmp_path, monkeypatch):
     from atlas_mlir import driver, export_intake
     from atlas_mlir_native import export_loader
 
@@ -75,11 +75,8 @@ def test_export_intake_and_build_generate_the_graph_policy(tmp_path, monkeypatch
     monkeypatch.setattr(export_intake, "host_math_contract", unwanted_archive)
     out = tmp_path / "intake"
     out.mkdir()
-    arguments = export_intake.prepare(capture.parent, out)
-    assert arguments[arguments.index("--export") + 1] == authenticated.export_dir
-    assert "--capture" in arguments and "--precision-policy" not in arguments
-    path, state = driver._generated_policy(authenticated.export_dir, capture, out)
-    policy = json.loads(path.read_text())
+    export_intake.prepare(capture.parent, out)
+    policy = derive_generated_export_policy(authenticated.export_dir, capture)
     assert policy["schema"] == "atlas.generated_application_precision.v1"
     assert policy["generated_policy"]["parameter_mode"] == "external"
-    assert state is None
+    assert policy["application_state"] is None

@@ -60,7 +60,7 @@ def capture_authored(source, output):
         source.verify_unchanged()
         binding = {"schema": "atlas.authored_capture.v1",
                    "bundle_sha256": digest(bundle / "bundle.json"),
-                   "source_files": source.inventory, "source_path": str(source.root), "adapter": receipt}
+                   "source_files": source.inventory, "adapter": receipt}
         (stage / "source.json").write_text(json.dumps(binding, sort_keys=True, indent=2) + "\n")
         stage.rename(output)
     return output / "bundle"
