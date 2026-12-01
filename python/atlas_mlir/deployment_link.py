@@ -488,6 +488,8 @@ def objects(context, *, directory='objects'):
         hashes[str(source)] = digest(source)
     phases = []
     phase_stack = 0
+    phase_libraries = set()
+    phase_entries = set()
     for row in interface.get('host_phases', []):
         entry, member = row['entry'], row['rv64']
         if not re.fullmatch(r'atlas_phase_[0-9]+', entry) or member != f'{entry}.rv64.o':
@@ -495,11 +497,13 @@ def objects(context, *, directory='objects'):
         source = safe_path(application / 'handoff' / member)
         target = generated / member
         target.write_bytes(source.read_bytes())
-        stack_bytes = leaf_stack(target, entry)
+        stack_bytes, libraries = phase_stack_usage(target, entry)
         if target in phases:
             raise Refusal('duplicate merlin.c host phase')
         phases.append(target)
+        phase_entries.add(entry)
         phase_stack = max(phase_stack, stack_bytes)
+        phase_libraries.update(libraries)
         hashes[str(source)] = digest(source)
     for member, data in prepared['generated'].items():
         path = Path(member)
@@ -621,6 +625,7 @@ target_link_options(atlas_deployment PRIVATE "-T''' + str(generated / 'chip.ld')
     if phases:
         usage['merlin_phase_stack_bytes'] = phase_stack
         usage['generated_stack_bytes'] += phase_stack
+        usage['library_callees'] = sorted((set(usage['library_callees']) - phase_entries) | phase_libraries)
     _, symbols = _elf_symbols(safe_path(root / 'sizing.elf').read_bytes())
     usage['heap_allocator_linked'] = any(name in symbols for name in _ALLOCATOR)
     declared = {row['name']: row['bytes'] for row in deployment['host_allocation']['declared_reservations']}
@@ -1265,9 +1270,9 @@ def _link(context, objects, receipt):
     if context['transport'] != 'jtag':
         # A board ELF is measured again: its linked host must leave the window Merlin's budget placed.
         if deployment.get('placement') == 'oot_fixed_window':
-            from atlas_mlir_native.soc import SOC
+            from atlas_mlir_native.soc import deployment_ddr
 
-            ddr = SOC.memory_region('ddr')
+            ddr, _, _ = deployment_ddr(deployment)
             window = deployment['window']
             start, end = window['address'], window['address'] + window['bytes']
             free = record['host_reservations']['__stack_end']
@@ -1407,18 +1412,39 @@ def link_steps(context):
     return {package: context['steps'][package]['elf'] for package in linked}
 
 
-def leaf_stack(object_path, entry):
-    """Measure an LLVM-generated RV64 leaf phase before admitting it to a static driver."""
+def _phase_library_calls(code):
+    """Recognize direct compiler-emitted scalar libm calls, one relocation per call."""
+    instructions = {int(address, 16): op.strip() for address, op in re.findall(
+        r"^[ \t]*([0-9a-f]+):[ \t]+((?!R_RISCV_)\S[^\n]*)", code, flags=re.M)}
+    indirect = {address for address, op in instructions.items()
+                if re.match(r"(?:c\.)?(?:call|tail|jal|jalr|jr)\b", op)}
+    direct = {}
+    for address, target in re.findall(
+            r"^[ \t]*([0-9a-f]+):[ \t]+R_RISCV_CALL(?:_PLT)?[ \t]+(\S+)", code, flags=re.M):
+        pc = int(address, 16)
+        if (target != "expf" or pc + 4 in direct
+                or not re.fullmatch(r"auipc\s+ra,\s*0x0", instructions.get(pc, ""))
+                or not re.fullmatch(r"jalr\s+ra(?:\s+<[^>]+>)?", instructions.get(pc + 4, ""))):
+            raise ValueError("static merlin.c phase has an unverified call relocation")
+        direct[pc + 4] = target
+    if set(direct) != indirect:
+        raise ValueError("static merlin.c phase contains an unverified call instruction")
+    return set(direct.values())
+
+
+def phase_stack_usage(object_path, entry):
+    """Measure the generated frame and verify external calls to a callback-free library."""
     from merlin.infra.processes import run
     from merlin.runtime.artifact import llvm_tool
 
     symbols = run([llvm_tool("llvm-nm"), "--defined-only", "--extern-only", object_path]).output.splitlines()
-    unresolved = run([llvm_tool("llvm-nm"), "--undefined-only", object_path]).output.strip()
-    code = run([llvm_tool("llvm-objdump"), "--disassemble", "--no-show-raw-insn", object_path]).output
+    unresolved = {line.split()[-1] for line in
+                  run([llvm_tool("llvm-nm"), "--undefined-only", object_path]).output.splitlines() if line.strip()}
+    code = run([llvm_tool("llvm-objdump"), "--disassemble", "--reloc", "--no-show-raw-insn", object_path]).output
     stack = run([llvm_tool("llvm-readobj"), "--stack-sizes", object_path]).output
     frames = re.findall(r"Functions: \[([^]]+)\]\s+Size: (0x[0-9a-fA-F]+)", stack)
-    if (len(symbols) != 1 or symbols[0].split()[1:] != ["T", entry] or unresolved
-            or re.search(r"^\s*[0-9a-f]+:\s+(?:call|tail|jal|jalr|jr)\b", code, flags=re.M)
+    libraries = _phase_library_calls(code)
+    if (len(symbols) != 1 or symbols[0].split()[1:] != ["T", entry] or unresolved != libraries
             or len(frames) != 1 or frames[0][0] != entry):
-        raise ValueError("static merlin.c phase needs a measured RV64 leaf entry")
-    return int(frames[0][1], 16)
+        raise ValueError(f"static merlin.c phase needs one measured RV64 entry: {entry}")
+    return int(frames[0][1], 16), libraries

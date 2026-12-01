@@ -16,9 +16,9 @@ def describe(elf, deployment, record):
     from atlas_mlir_native import soc
     from atlas_mlir_native.deployment_platform import DDR_ALIGNMENT
 
-    ddr = soc.SOC.memory_region('ddr')
+    ddr, identity, soc_bytes = soc.deployment_ddr(deployment)
     base, end = ddr.base, ddr.end
-    declaration = dict(identity=soc.IDENTITY, sha256=soc.DECLARATION_SHA256, kit_member='bench/soc.json')
+    declaration = dict(identity=identity, sha256=hashlib.sha256(soc_bytes).hexdigest(), kit_member='bench/soc.json')
     host, window = deployment['host_allocation'], deployment['window']
     reserved = host['bytes']
     # A resident deployment's window ends where its resident arena starts, and the arena ends within the DDR.

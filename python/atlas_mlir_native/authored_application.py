@@ -21,7 +21,7 @@ from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
 from .mixed_authored import _literals
-from .soc import HOST_STACK_BYTES, SOC
+from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
 from .source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
 from .tile_abi import TileABI
 from .static_quantize import emit_pack
@@ -138,9 +138,11 @@ def _align(size, alignment=64):
     return -(-size // alignment) * alignment
 
 
-def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onchip):
+def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None):
     base = ports[0][0][0]["address"]
-    memory = SOC.memory_region("atlas_data" if onchip else "ddr")
+    if onchip and target_memory is not None:
+        raise ValueError("external DDR profiles require a board deployment")
+    memory = SOC.memory_region("atlas_data") if onchip else deployment_ddr({"target_memory": target_memory})[0]
     if base % DDR_ALIGNMENT or (base != memory.base if onchip else not memory.base < base < memory.end):
         raise ValueError("OOT tile ABI lies outside its selected device window")
     scratch = SOC.memory_region("host_scratch")
@@ -205,6 +207,8 @@ def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onc
                       provider=provider, window=window, parameters=parameters, max_polls=10_000_000,
                       calls=calls,
                       window_required_bytes=cursor, window_image_reserve_bytes=image_bytes)
+    if target_memory is not None:
+        deployment["target_memory"] = target_memory
     return deployment, plans, workspace, bytes(params), offsets
 
 
@@ -421,7 +425,7 @@ int merlin_deployment_run(void) {{
 """
 
 
-def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False):
+def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None):
     adapter, manifest = mixed.adapter, mixed.manifest
     geometry = TileABI.selected(design, binaries)
     if onchip:
@@ -492,7 +496,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     _, images, ports = zip(*tiles.values(), strict=True)
     driver = static_driver(mixed.graph, inputs=inputs, returns=adapter.returns, types=types, entries=entries)
     placement, plans, workspace, params, offsets = _layout(adapter, types, images, ports, clock=clock,
-                                                         workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip)
+                                                         workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
+                                                         target_memory=target_memory)
     mapped = {row["id"]: row["address"] for row in placement["inputs"]}
     mapped.update({key: placement["parameters"]["address"] + offset for key, offset in offsets.items()})
     header, binding = _driver(placement, workspace, [mapped[key] for key in inputs])

@@ -351,9 +351,16 @@ def package(context, *, runner_tools: Mapping[str, Path] | None = None):
     members |= negative_members | {'README.md'} | ({'run.sh'} if jtag else set())
     members |= {'reference/output_%03d.bin' % row['index'] for row in ranges}
     if not jtag:
-        from atlas_mlir_native.soc import DECLARATION_SHA256
+        from atlas_mlir_native.soc import DECLARATION_SHA256, deployment_ddr
         from .deployment_loader import describe
-        if digest(kit / 'bench/soc.json') != DECLARATION_SHA256:
+        _, _, soc_bytes = deployment_ddr(deployment)
+        soc_path = kit / 'bench/soc.json'
+        if memory := deployment.get('target_memory'):
+            pmu = manifest['runner'].get('pmu', {})
+            if any(memory[key] != pmu.get(key) for key in ('agfi', 'profile_sha256')):
+                raise Refusal('kit memory and PMU profiles select different FireSim images')
+            soc_path.write_bytes(soc_bytes)
+        elif digest(soc_path) != DECLARATION_SHA256:
             raise Refusal('kit SoC declaration differs from the declaration the deployment was placed against')
         plan, loader = describe(kit / 'chip.elf', deployment, record)
         for name, data in (('memory-plan.json', plan), ('loader-manifest.json', loader)):

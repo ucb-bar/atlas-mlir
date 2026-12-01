@@ -38,3 +38,28 @@ def stage_headers(platform, generated):
         shutil.copyfile(source, generated / name)
         headers[name] = actual
     return {**identity, **metadata, "headers_sha256": headers}
+
+
+def deploy_memory():
+    """Intersect the image's backed guest DRAM with the current Atlas device-address ABI."""
+    from atlas_mlir_native.soc import SOC, deployment_ddr
+
+    selected = os.environ.get("ATLAS_F2_PMU_PLATFORM")
+    if not selected:
+        return None
+    profile = safe_path(selected)
+    document = json.loads(profile.read_text())
+    backing = document["build"].get("guest_dram")
+    if backing is None:
+        return None
+    dma = SOC.memory_region("dma")
+    base = backing["base"]
+    size = backing["capacity_bytes"]
+    if type(base) is not int or type(size) is not int or size <= 0:
+        raise Refusal("invalid backed guest DRAM range")
+    memory = {"profile": document["name"], "agfi": document["remote"]["agfi"],
+              "profile_sha256": digest(profile), "base": base,
+              "capacity_bytes": min(base + size, dma.end) - base,
+              "evidence": backing["evidence"]}
+    deployment_ddr({"target_memory": memory})
+    return memory

@@ -186,3 +186,32 @@ def carrier_clock(placement, rows=None):
         raise ValueError(f"{placement} carriers supply different chip clocks: "
                          + ", ".join(f"{row['id']} {row['clock_hz']} Hz" for row in rows))
     return rows[0]["clock_hz"], tuple(row["id"] for row in rows)
+
+
+def deployment_ddr(deployment):
+    """Resolve the native DDR window and the exact SoC declaration for a deployment."""
+    memory = deployment.get("target_memory")
+    if memory is None:
+        return SOC.memory_region("ddr"), IDENTITY, _DECLARATION_BYTES
+    if (not isinstance(memory, dict) or set(memory) !=
+            {"profile", "agfi", "profile_sha256", "base", "capacity_bytes", "evidence"}):
+        raise ValueError("incomplete FireSim memory profile")
+    for field in ("profile", "agfi", "profile_sha256", "evidence"):
+        _text_fact(memory[field], field)
+    if (len(memory["profile_sha256"]) != 64
+            or any(char not in "0123456789abcdef" for char in memory["profile_sha256"])):
+        raise ValueError("invalid FireSim memory profile digest")
+    base = SOC.memory_region("ddr").base
+    dma = SOC.memory_region("dma")
+    size = memory["capacity_bytes"]
+    if (type(memory["base"]) is not int or memory["base"] != base or type(size) is not int or not 0 < size
+            or not dma.base <= base < base + size <= dma.end):
+        raise ValueError("FireSim deployment DDR exceeds the 32-bit Atlas DMA aperture")
+    document = json.loads(_DECLARATION_BYTES)
+    region = next(row for row in document["memory_regions"] if row["id"] == "ddr")
+    region.update(base=base, capacity_bytes=size, owner="firesim.dram", evidence=memory["evidence"])
+    old_owner = SOC.memory_region("ddr").owner
+    device = next(row for row in document["resources"] if row["id"] == old_owner)
+    device.update(id="firesim.dram", capacity_bytes=size, evidence=memory["evidence"])
+    document["deployment_platform"] = {key: memory[key] for key in ("profile", "agfi", "profile_sha256")}
+    return MemoryRegion(**region), memory["profile"], (json.dumps(document, indent=2) + "\n").encode()

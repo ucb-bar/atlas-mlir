@@ -29,3 +29,28 @@ def test_selected_image_pins_headers(tmp_path, monkeypatch):
     (headers / HEADERS[0]).write_text("different")
     with pytest.raises(Refusal, match="pinned digest"):
         stage_headers(tmp_path, generated)
+
+
+def test_f2_memory_is_intersected_with_atlas_dma_aperture(tmp_path, monkeypatch):
+
+    from atlas_mlir.deployment_pmu import deploy_memory
+    from atlas_mlir_native.soc import DECLARATION_SHA256, deployment_ddr
+
+    profile = tmp_path / "platform.json"
+    profile.write_text(json.dumps({
+        "name": "qualified-firesim",
+        "remote": {"agfi": "agfi-123"},
+        "build": {"guest_dram": {"base": 0x80000000, "capacity_bytes": 16 << 30, "evidence": "guest memory map"}},
+    }))
+    monkeypatch.setenv("ATLAS_F2_PMU_PLATFORM", str(profile))
+    memory = deploy_memory()
+    ddr, identity, description = deployment_ddr({"target_memory": memory})
+    assert ddr.end == 0x100000000
+    assert ddr.capacity_bytes == 2 << 30
+    assert identity == "qualified-firesim"
+    assert json.loads(description)["deployment_platform"]["agfi"] == "agfi-123"
+    default, _, default_description = deployment_ddr({})
+    assert default.capacity_bytes == 1 << 30
+    assert hashlib.sha256(default_description).hexdigest() == DECLARATION_SHA256
+    with pytest.raises(ValueError, match="32-bit Atlas DMA aperture"):
+        deployment_ddr({"target_memory": {**memory, "capacity_bytes": 16 << 30}})
