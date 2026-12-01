@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 
+from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import op_name, parse
 from merlin.compiler.interface.tiles import verify_tile
 from merlin.contracts import isa, load_design
@@ -126,6 +127,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             raise ValueError("native emitter returned no instructions")
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
+        dma = check_binary(image)
+        if dma["status"] != "PASS":
+            raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
         (work / "program.bin").write_bytes(image)
         record = {
             "schema": "merlin.oot.compile", "input_sha256": hashlib.sha256(text.encode()).hexdigest(),

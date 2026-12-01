@@ -511,10 +511,9 @@ struct DMAState {
   // A widened pending key need not have executed on every represented path.
   // Never use a may-pending transfer to establish a must-known memory word.
   bool widened = false;
-  // Slot masks contain channel owners. The enqueue index advances even when
-  // earlier slots retire, so a bound on live channels alone is insufficient.
+  // Each position tracks its possible pending channel owners.
   std::optional<unsigned> nextSlot = 0;
-  std::array<unsigned, kAtlasDMAChannels> slotOwners{};
+  std::array<unsigned, kAtlasDMALaunchWindow> slotOwners{};
 };
 
 bool joinDMA(DMAState &a, const DMAState &b) {
@@ -543,7 +542,7 @@ bool joinDMA(DMAState &a, const DMAState &b) {
     a.nextSlot.reset();
     changed = true;
   }
-  for (unsigned slot = 0; slot < kAtlasDMAChannels; ++slot) {
+  for (unsigned slot = 0; slot < a.slotOwners.size(); ++slot) {
     unsigned owners = a.slotOwners[slot] | b.slotOwners[slot];
     changed |= owners != a.slotOwners[slot];
     a.slotOwners[slot] = owners;
@@ -701,7 +700,8 @@ LogicalResult mlir::atlas::checkAtlasDMACFG(
   // At the bound, replace the entire disjunction by its interval hull and
   // union of pending launches. Subsequent updates only ascend this finite
   // lattice: each register becomes unknown at most once, each launch is added
-  // at most once, and each ring-slot owner mask gains at most eight bits.
+  // at most once, and each launch-window owner mask gains at most one bit per
+  // channel.
   // A bound never causes an unchecked path to be accepted.
   auto lessState = [](const DMAState &a, const DMAState &b) {
     return std::tie(a.regs, a.pending, a.nextSlot, a.slotOwners, a.upper, a.widened, *a.memory) <
@@ -783,14 +783,14 @@ LogicalResult mlir::atlas::checkAtlasDMACFG(
                    << " may still be in flight; add atlas.dma_wait first, "
                       "which a delay cannot replace";
       if (command) {
-        // DMA.scala writes commandQueue(enqueueIdx) without checking active
-        // ownership. An unknown index may target any occupied slot.
         bool occupied = state.nextSlot
                             ? state.slotOwners[*state.nextSlot] != 0
                             : llvm::any_of(state.slotOwners, [](unsigned owners) { return owners != 0; });
         if (occupied)
-          return s.ops[i]->emitOpError(
-              "may overwrite a pending DMA command ring slot; add atlas.dma_wait for its owner first");
+          return s.ops[i]->emitOpError()
+                 << "may issue before the DMA launch " << kAtlasDMALaunchWindow
+                 << " launches earlier completes, so the pending DMA command ring slot can be reused; "
+                    "add atlas.dma_wait for its owner first";
       }
       for (const auto &[k, captured] : state.pending) {
         Footprint dmaTemporary;
@@ -831,7 +831,7 @@ LogicalResult mlir::atlas::checkAtlasDMACFG(
         state.pending.emplace(i, PendingDMA{state.regs, state.upper});
         if (state.nextSlot) {
           state.slotOwners[*state.nextSlot] = 1u << op.channel;
-          state.nextSlot = (*state.nextSlot + 1) % kAtlasDMAChannels;
+          state.nextSlot = (*state.nextSlot + 1) % kAtlasDMALaunchWindow;
         } else {
           for (unsigned &owners : state.slotOwners)
             owners |= 1u << op.channel;
