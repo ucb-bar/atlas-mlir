@@ -30,11 +30,12 @@ _STORAGE = {"bf16": np.dtype("uint16"), "f32": np.dtype("uint32"),
 _HOST_OPS = frozenset({
     "aten.embedding.default", "aten.unsqueeze.default", "aten.expand.default", "aten.expand_as.default",
     "aten._assert_tensor_metadata.default", "aten.to.dtype", "aten.to.dtype_layout",
-    "aten.transpose.int", "aten.permute.default", "aten.cat.default",
+    "aten.transpose.int", "aten.permute.default", "aten.cat.default", "aten.stack.default",
     "aten.reshape.default", "aten.view.default", "aten.flatten.using_ints", "aten.contiguous.default",
     "aten.clone.default", "aten.detach.default", "aten.alias.default", "aten.dropout.default",
     "aten.slice.Tensor", "aten.select.int", "<built-in function getitem>", "aten.im2col.default",
-    "aten.pad.default", "aten.split.Tensor",
+    "aten.pad.default", "aten.split.Tensor", "aten.chunk.default", "aten.repeat.default",
+    "aten.repeat_interleave.self_int", "aten.index.Tensor",
 })
 
 
@@ -283,6 +284,11 @@ def _cpu_options(kwargs):
         raise ValueError("asynchronous or pinned transfer semantics are unsupported")
 
 
+def _round_f32_to_bf16(raw):
+    rounded = raw + np.uint32(0x7fff) + ((raw >> np.uint32(16)) & np.uint32(1))
+    return (rounded >> np.uint32(16)).astype(np.uint16)
+
+
 def _convert(value, dtype):
     value, dtype = _tensor(value), _dtype(dtype)
     if value.dtype == dtype:
@@ -294,14 +300,15 @@ def _convert(value, dtype):
         magnitude = {"f32": np.uint32(0x7fffffff), "bf16": np.uint16(0x7fff)}.get(value.dtype)
         raw = value.raw & magnitude if magnitude is not None else value.raw
         return Tensor(raw != 0, "bool")
+    if value.dtype == "i64" and dtype == "i32":
+        return Tensor(value.raw.astype(np.int32), "i32")
     if value.dtype in {"i64", "i32", "u8", "bool"} and dtype == "f32":
         return Tensor(value.raw.astype(np.float32), "f32")
     if value.dtype == "f32" and dtype == "bf16":
         raw = value.raw
         if np.any((raw & np.uint32(0x7f800000)) == np.uint32(0x7f800000)):
             raise ValueError("F32-to-BF16 conversion is qualified only for finite source values")
-        rounded = (raw + np.uint32(0x7fff) + ((raw >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)
-        return Tensor(rounded.astype(np.uint16), "bf16")
+        return Tensor(_round_f32_to_bf16(raw), "bf16")
     raise ValueError(f"unsupported source dtype conversion {value.dtype} to {dtype}")
 
 
@@ -710,17 +717,37 @@ def _walk(nodes, constants, inputs, target_rules, observer, decisions, audit, en
                         if {value.dtype, args[0].dtype} != {"f32", "bf16"}:
                             raise ValueError("in-place result dtype cannot be cast to its destination's")
                         value = _convert(value, args[0].dtype)
-                elif node["target"] == "aten.cat.default":
+                elif node["target"] in {"aten.cat.default", "aten.stack.default"}:
                     _route("evaluator")
-                    _arity(args, kwargs, 1, 2)
+                    _arity(args, kwargs, 1, 2, ("dim",))
+                    if len(args) == 2 and "dim" in kwargs:
+                        raise ValueError("duplicate tensor sequence dimension")
+                    stack = node["target"] == "aten.stack.default"
                     tensors = [_tensor(x) for x in args[0]]
-                    if not tensors or len({x.dtype for x in tensors}) != 1:
-                        raise ValueError("cat requires tensors of one logical dtype")
-                    axis = _axis(args[1] if len(args) > 1 else 0, tensors[0].raw.ndim)
-                    value = Tensor(np.concatenate([x.raw for x in tensors], axis=axis), tensors[0].dtype)
+                    dtypes = {x.dtype for x in tensors}
+                    if not dtypes or (len(dtypes) != 1 and dtypes != {"bf16", "f32"}):
+                        operation = "stack" if stack else "cat"
+                        raise ValueError(f"{operation} requires a nonempty tensor sequence with matching dtypes or mixed BF16/F32")
+                    dtype = "f32" if "f32" in dtypes else tensors[0].dtype
+                    storage = [x.raw if x.dtype == dtype else _convert(x, dtype).raw for x in tensors]
+                    dim = args[1] if len(args) == 2 else kwargs.get("dim", 0)
+                    participating = storage if stack else [raw for raw in storage if raw.shape != (0,)]
+                    if participating:
+                        axis = _axis(dim, participating[0].ndim, insert=stack)
+                        value = Tensor((np.stack if stack else np.concatenate)(participating, axis=axis), dtype)
+                    else:
+                        if type(dim) is not int:
+                            raise ValueError("axis must be an integer")
+                        value = Tensor(storage[0].copy(), dtype)
                 else:
                     rules = (decisions.node_rules(node, target_rules or {}, input_free=node["id"] in input_free)
                              if decisions else target_rules)
+                    if node["target"].startswith("aten._upsample_bilinear2d_aa."):
+                        capability = node.get("source_cpu_capability")
+                        override = (target_rules or {}).get("source_cpu_capability")
+                        if override is not None and str(override).lower() != capability:
+                            raise ValueError("source_cpu_capability override conflicts with the authenticated capture")
+                        rules = {**(rules or {}), "source_cpu_capability": capability}
                     value = _call(node["target"], args, kwargs, rules)
             _bind(node, value, env, owners)
             completed.append(node["id"])

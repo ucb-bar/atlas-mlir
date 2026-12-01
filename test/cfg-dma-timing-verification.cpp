@@ -408,29 +408,39 @@ void memoryHazards(MLIRContext &context) {
 }
 
 void commandRing(MLIRContext &context) {
+  constexpr unsigned window = kAtlasDMALaunchWindow;
+  // A low pending count can still hide a live launch from one window ago.
   for (bool drain : {false, true}) {
     Program p(context); p.prefix(); p.constant(9, 32); p.launch();
     p.constant(4, 512);
-    for (unsigned n = 0; n < 8; ++n) {
-      if (drain && n == 7) p.wait();
+    for (unsigned n = 1; n <= window; ++n) {
+      if (drain && n == window) p.wait();
       p.launch(1); p.wait(1);
     }
     p.wait(); p.halt();
-    p.expect(drain ? "full drain permits the ninth command" : "ninth command cannot overwrite pending slot zero",
+    p.expect(drain ? "completing launch zero permits the launch one window later"
+                   : "the launch one window later cannot issue while launch zero is pending",
              drain, drain ? ArrayRef<StringRef>{} : ArrayRef<StringRef>{"pending DMA command ring slot"});
   }
-  // Slot zero can be reused while slot one is still pending. A blanket limit
-  // of eight launches since the last full drain would reject this safe case.
-  for (unsigned count : {7u, 8u}) {
+  for (unsigned count : {window, window + 1}) {
+    Program p(context); p.prefix(); p.constant(9, 32);
+    for (unsigned n = 0; n < count; ++n) { p.constant(4, 256 + 64 * n); p.launch(n); }
+    for (unsigned n = 0; n < count; ++n) p.wait(n);
+    p.halt();
+    p.expect(std::to_string(count) + " launches in flight", count == window,
+             count == window ? ArrayRef<StringRef>{} : ArrayRef<StringRef>{"pending DMA command ring slot"});
+  }
+  for (unsigned count : {window - 1, window}) {
     Program p(context); p.prefix(); p.constant(9, 32); p.launch();
     p.constant(4, 512); p.launch(1); p.wait(); p.constant(4, 768);
     Operation *jump = p.jump(); p.nop();
     size_t target = p.ops.size();
     for (unsigned n = 0; n < count; ++n) { p.launch(2); p.wait(2); }
     p.wait(1); p.halt(); p.aim(jump, target);
-    p.expect(count == 7 ? "retired slot zero is reusable across a CFG edge while slot one stays live"
-                       : "ring index survives CFG edges and protects pending slot one",
-             count == 7, count == 7 ? ArrayRef<StringRef>{} : ArrayRef<StringRef>{"pending DMA command ring slot"});
+    bool safe = count == window - 1;
+    p.expect(safe ? "retired launch zero is reusable across a CFG edge while launch one stays live"
+                  : "the launch index survives CFG edges and protects pending launch one",
+             safe, safe ? ArrayRef<StringRef>{} : ArrayRef<StringRef>{"pending DMA command ring slot"});
   }
   {
     Program p(context); p.prefix(); p.launch(); p.constant(4, 512); p.launch(1);
