@@ -319,6 +319,8 @@ def package(context, *, runner_tools: Mapping[str, Path] | None = None):
     manifest['runner'] = dict(schema='atlas.kit.v1', record_tag=RECORD_TAG)
     if context.get('f2_pmu'):
         manifest['runner']['target'] = F2_PMU_TARGET
+        if pmu := context.get('pmu_profile'):
+            manifest['runner']['pmu'] = pmu
     manifest.setdefault('sizes', {})['chip'] = dict(loads=record['loads'], sha256=record['sha256'])
     manifest['bench_facts'] = dict(core_clock_hz=settings['clock_hz'], receiver_baud=settings['receiver_baud'],
                                  uart_divisor=settings['uart_divisor'], requested_uart_baud=settings['receiver_baud'],

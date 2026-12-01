@@ -24,8 +24,8 @@ _HARNESS = '#define RECORD_TAG "%s"\n#define WINDOW_NOT_CLEARED (%d)\n' % (RECOR
 #include <sys/types.h>
 #ifdef ATLAS_F2_PMU
 #include "tile_pmu_platform.h"
-_Static_assert(TILE_PMU_BASE == 0x41000 && TILE_PMU_COUNTER_COUNT == 180 &&
-               TILE_PMU_COUNTER_BITS == 64, "F2 TL200 tile PMU ABI");
+_Static_assert(TILE_PMU_BASE == ATLAS_PMU_BASE && TILE_PMU_COUNTER_COUNT == ATLAS_PMU_COUNT &&
+               TILE_PMU_COUNTER_BITS == ATLAS_PMU_BITS, "F2 tile PMU ABI");
 #define PMU_EVENT(symbol, id, name, unit) [id]=name,
 const char *const atlas_pmu_events[TILE_PMU_COUNTER_COUNT]={TILE_PMU_EVENTS(PMU_EVENT)};
 #undef PMU_EVENT
@@ -513,13 +513,12 @@ def objects(context, *, directory='objects'):
     zero = window_zero_spans(deployment, (generated / 'window.bin').read_bytes())
     harness = _HARNESS.replace('ATLAS_WINDOW_ZERO', ''.join('{%#x,%d},' % span for span in zero))
     if context.get('f2_pmu'):
-        headers = platform / 'platform/penguin26/include'
-        for name in ('tile_pmu_platform.h', 'tile_pmu.h', 'pmu_mmio.h'):
-            source = safe_path(headers / name)
-            if not source.is_file():
-                raise Refusal('the F2 package requires the patched TL200 tile-PMU headers')
-            (generated / name).write_bytes(source.read_bytes())
-        harness = '#define ATLAS_F2_PMU\n' + harness
+        from .deployment_pmu import stage_headers
+
+        pmu = stage_headers(platform, generated)
+        context['pmu_profile'] = pmu
+        harness = (f"#define ATLAS_F2_PMU\n#define ATLAS_PMU_BASE {pmu['base']:#x}u\n"
+                   f"#define ATLAS_PMU_COUNT {pmu['count']}u\n#define ATLAS_PMU_BITS {pmu['bits']}u\n" + harness)
     (generated / 'harness.c').write_text(harness)
     sources = [generated / interface['source'], generated / 'harness.c', generated / 'window.S']
     if all(call['placement'] == 'host' for call in deployment['calls']):
