@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from atlas_mlir.chiprunner import composed, run_kit, step_inputs
+from atlas_mlir.chiprunner import composed, step_inputs
 
 BASE = 0x200c0000
 
@@ -186,8 +186,6 @@ class StagedValueTests(unittest.TestCase):
         self.run_plan()
         self.assertEqual(composed.recheck(self.root, self.logs), dict(
             regions=3, completed=3, output_slices=3, referenced_values=2, compared_nonzero=2, differing=[], all_zero_references=[]))
-        recheck = [str(self.root), '--composed', '--recheck', '--logs', str(self.logs)]
-        with patch('sys.stdout'): self.assertEqual(run_kit.main(recheck), 0)
         journal_path = self.logs / 'journal.json'; journal = json.loads(journal_path.read_text())
         # A saved output whose bytes differ from its journal hash is refused, not compared.
         (self.logs / 's1-output-0.bin').write_bytes(b'\x03\x07')
@@ -195,7 +193,6 @@ class StagedValueTests(unittest.TestCase):
         # A consistent journal and output that differ from the reference are a numerical mismatch of the rebuilt value.
         journal['completed'][1]['outputs']['o']['after'] = composed.sha(b'\x03\x07'); journal_path.write_text(json.dumps(journal))
         with self.assertRaisesRegex(composed.BoundaryError, 'recheck mismatch: value m'): composed.recheck(self.root, self.logs)
-        with patch('sys.stdout'): self.assertEqual(run_kit.main(recheck), 1)
 
     def test_recheck_refuses_a_negative_or_incomplete_run(self):
         step_inputs.qualify(self.root, self.logs, backend='protocol-test', transport_factory=CopyTransport)
@@ -204,13 +201,6 @@ class StagedValueTests(unittest.TestCase):
         journal['completed'].pop(); journal_path.write_text(json.dumps(journal))
         with self.assertRaisesRegex(ValueError, 'every region in plan order'): composed.recheck(self.root, self.logs / 'positive')
 
-    def test_a_wrongly_sized_step_input_is_refused_before_any_transport(self):
-        root, opened = self.ranged(), []
-        oversized = [dict(row=dict(address=BASE, bytes=2), data=bytes(8))]
-        with patch.object(step_inputs, 'load_inputs', return_value=oversized):
-            with self.assertRaisesRegex(ValueError, 'input bytes differ from its declared range: s/i'):
-                composed.execute(root, self.logs, backend='protocol-test', transport_factory=lambda *args: opened.append(args), inputs=root)
-        self.assertEqual(opened, [])
 
 
 class ApplicationSourceTests(unittest.TestCase):

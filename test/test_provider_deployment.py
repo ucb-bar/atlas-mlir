@@ -1004,14 +1004,14 @@ host, contract = json.loads(sys.stdin.read())
 binding = application_c_context.application_binding("sample", host, contract)
 assert "} atlas_host;" in binding.declarations
 assert ("atlas-runtime", toolchain.data_root() / "runtime", (".c", ".h")) in compiler_interface._source_roots()
-assert composed_sim._atlas_root() == toolchain.data_root()
+assert composed_sim.atlas_root() == toolchain.data_root()
 # A kit's bench/ runs its copy of composed_sim.py by path, outside the package.
 import importlib.util
 spec = importlib.util.spec_from_file_location("composed_sim", Path(composed_sim.__file__))
 bench = importlib.util.module_from_spec(spec)
 sys.path.insert(0, str(Path(composed_sim.__file__).parent))
 spec.loader.exec_module(bench)
-assert bench._atlas_root() == toolchain.data_root()
+assert bench.atlas_root() == toolchain.data_root()
 print(toolchain.data_root())
 """
 

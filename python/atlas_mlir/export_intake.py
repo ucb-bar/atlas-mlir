@@ -101,8 +101,6 @@ def check_board_capacity(weights, io_bytes):
 def prepare(export, out, *, board_memory=False):
     """Authenticate and capture the export with the legacy capture stack.
 
-    Return the arguments for the retained diagnostic deployment.
-
     board_memory places the deployment in the declared board DDR instead of the on-chip window.
     """
     from atlas_mlir_native.export_loader import load_export
@@ -132,17 +130,3 @@ def prepare(export, out, *, board_memory=False):
     bundle.verify_unchanged()
     if board_memory:
         check_board_capacity(captured / 'weights.safetensors', minimum)
-    from atlas_mlir_native.provider_deployment import WINDOW_BYTES
-    from atlas_mlir_native.soc import SOC
-
-    memory = SOC.memory_region('ddr').capacity_bytes if board_memory else WINDOW_BYTES
-    arguments = ['--capture', captured, '--export', bundle.export_dir,
-        '--application-deployment', 'board' if board_memory else 'onchip',
-        '--application-name', 'capsule', '--application-memory-bytes',
-        str(memory),
-        '--application-parameters', 'external', '-o', out / 'compiled']
-    snapshot = os.environ.get('MERLIN_NATIVE_SNAPSHOT')
-    # An installed snapshot is built for the on-chip window; atlascc build makes the board's from the pinned Merlin.
-    if snapshot and not board_memory:
-        arguments += ['--snapshot', Path(snapshot)]
-    return arguments

@@ -18,10 +18,10 @@ block in a RISC-V object. A RISC-V CPU cannot run those words; a host loads them
 into Atlas and starts it ([host launch](docs/host-launch.md)).
 
 The repository also ships the `atlas-mlir` Python package (modules `atlas_mlir`
-and `atlas_mlir_native`), which plugs Atlas into Merlin's native compiler and
-provides `atlascc`, and a small C runtime for the host side.
+and `atlas_mlir_native`), which plugs Atlas into Merlin's native compiler,
+and a small C runtime for the host side.
 
-`pyproject.toml` pins the Merlin and model2MLIR commits this package works with.
+`pyproject.toml` pins the model2MLIR capture dependency.
 The [design page](docs/design.md) explains how a model reaches Atlas.
 
 ## Merlin OOT compiler
@@ -157,33 +157,37 @@ The [already-quantized intake guide](docs/already-quantized-intake.md) records b
 The [design page](docs/design.md) lists the optional schedules, such as operand
 reuse and exponent page caching, none of which changes arithmetic.
 
-## Small on-chip deployment and bench handoff
+## Deploy and run an authored export
 
-Use the configured compiler environment and an authenticated small export:
+Use the [atlascc CLI](https://github.com/ucb-bar/atlascc) with the configured
+compiler environment and an authenticated export:
 
 ```sh
-atlascc deploy EXPORT --jtag -o OUT
+atlascc deploy EXPORT -o OUT
+atlascc deploy EXPORT -o OUT --jtag
+atlascc run OUT
+atlascc run OUT --simulate
+```
+
+`OUT` must be fresh. Deploy uses the authored Merlin OOT compiler and requires
+bound EXACT against an independent nonzero reference and an executed
+output-changing mutation before linking and packaging. DDR is the default for
+FireSim and boards with an SPI DDR loader. `--jtag` places the application in
+scratchpad for Puffin over JTAG and refuses an overflow. `--simulate` runs the
+packaged positive and negative in Spike. See the [deployment guide](docs/deployment.md)
+for compiler prerequisites and limits.
+
+For a JTAG bench handoff, run both packaged file-only checks:
+
+```sh
 python3 OUT/kit/bench/run_kit.py OUT/kit --dry-run
 python3 OUT/kit/bench/check_rung.py kit --bundle OUT/kit --dry-run
 ```
 
-`OUT` must be fresh. Deployment with `MERLIN_OOT_DESIGN` uses the authored
-Merlin OOT compiler, an independent nonzero reference, and bound EXACT plus
-an executed output-changing mutation before
-linking and packaging. Both file-only checks must pass. Builds are diagnostic; the `--jtag` scope is
-small Linear plus ReLU exports at K32 and K64: host code, data, zero-fill, heap,
-and stack must fit 64 KiB, and device storage must fit 786,432 bytes. Without `--jtag`, deploy places the
-application in the board's DDR instead, and plans that fit neither are staged;
-those kits carry simulation evidence only. See the
-[deployment guide](docs/deployment.md) for compiler prerequisites and limits.
-
 Packaging and dry checks grant no hardware authorization or silicon evidence.
-`atlascc run OUT` is the live run: fresh preflight and one rung on the chip
-(`--negative` selects the expected-fail rung). `atlascc run OUT --dry-run`
-repeats the file-only checks without opening transport. The bench ladder below uses the kit's `run.sh`, not
-`atlascc run`. The bench handoff uses the packaged runner,
-operator procedure at `OUT/kit/README.md`, and
-[deployment contract](docs/deployment.md). Every step below needs the bench
+`atlascc run OUT` performs a fresh preflight and one live rung on the chip.
+The bench ladder below uses the packaged wrapper and operator procedure at
+`OUT/kit/README.md`. See the [deployment contract](docs/deployment.md). Every step below needs the bench
 owner's explicit word for that step, fresh reviewer GO, exclusive ownership, a
 fresh UTC stamp, and a fresh authenticated preflight. Preserve supply settings.
 Run the ladder in this order:

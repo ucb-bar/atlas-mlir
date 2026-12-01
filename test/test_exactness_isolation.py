@@ -2,7 +2,7 @@
 
 Each case runs in its own interpreter, which must import npu_model, with an audit hook that records every module
 import, dynamic ones included. It binds the sources as the checker (check_model.bind_sources) or a staged worker
-(composed_sim._bind_sources) does, then executes: a functional runtime over the pinned model, the native dot build,
+(composed_sim.bind_sources) does, then executes: a functional runtime over the pinned model, the native dot build,
 and the sparse memory. A compiler module loaded at any depth, or a declared module loaded from another file, is a
 violation. The negative cases show the check fails for a compiler import inside a declared interface and for a
 runtime in the Atlas root under the workers' old import order, and that binding refuses a runtime already loaded
@@ -51,7 +51,7 @@ DRIVER = textwrap.dedent('''
             Path(atlas), ("model_runtime", "qualified_native_dot", "functional_runtime"))
     elif mode == "worker":
         sys.path.insert(0, str(Path(exactness).parent / "chiprunner"))  # as when composed_sim.py runs by path
-        load("composed_sim", Path(exactness).parent / "chiprunner/composed_sim.py")._bind_sources(
+        load("composed_sim", Path(exactness).parent / "chiprunner/composed_sim.py").bind_sources(
             dict(runtime=exactness, atlas_root=atlas, model_root=model))
         from atlas_mlir_native import soc
         assert soc.SOC.memory_region("ddr").capacity_bytes > 0

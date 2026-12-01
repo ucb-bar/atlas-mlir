@@ -1,6 +1,6 @@
 # Numerical contracts and section capture
 
-[Capture a section](capture.py) with the loaded design, selected mapping, logical float32 A[M,K] and B[K,N], and an empty output directory. Set ATLAS_TORCHAO_ROOT to the exporter checkout prepared with atlascc setup-capture. The model47 route reads src/reference/ref_numerics.py and src/mxu/accum_torch.py and verifies the digest of each. A pinned checkout containing those two files is sufficient.
+[Capture a section](capture.py) with the loaded design, selected mapping, logical float32 A[M,K] and B[K,N], and an empty output directory. Set ATLAS_TORCHAO_ROOT to the exporter checkout prepared with `python -c 'from atlas_mlir.torchao import setup; setup()'`. The model47 route reads src/reference/ref_numerics.py and src/mxu/accum_torch.py and verifies the digest of each. A pinned checkout containing those two files is sufficient.
 
 With Atlas and its pinned exporter on the Python path, `merlin design recipe SPEC --oot . --mapping mxu1_matmul` inspects the policy admitted by this checkout. `merlin design quant-section SPEC --oot . --mapping mxu1_matmul --inputs operands.npz --out SECTION` applies it to logical float32 matrices named `lhs` and `rhs`. Section capture and mixed-program compilation use Merlin's OOT provider to check the same policy against [schemes.json](schemes.json).
 

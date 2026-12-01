@@ -64,13 +64,13 @@ class ExactnessGateTest(unittest.TestCase):
         self.assertEqual(hashes, {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in files})
 
     def test_step_runtime_is_the_shipped_runtime(self):
-        runtime, hashes = composed_sim._application_runtime()
+        runtime, hashes = composed_sim.application_runtime()
         self.assertEqual(runtime, gate.CHECKER)
         self.assertEqual(set(hashes), {'functional_runtime.py', 'model_runtime.py', 'sources.py'})
         for value in (str(self.root), ''):
             os.environ['COMPOSED_RUNTIME_PATH'] = value
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'COMPOSED_RUNTIME_PATH is retired'):
-                composed_sim._application_runtime()
+                composed_sim.application_runtime()
 
     def test_retired_external_checker_refuses_even_when_empty(self):
         for value in (str(self.root / 'check-model.py'), ''):
