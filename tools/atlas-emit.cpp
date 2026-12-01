@@ -1,3 +1,4 @@
+#include "Atlas/AtlasBoundaryABI.h"
 #include "Atlas/AtlasDialect.h"
 #include "Atlas/AtlasEncoding.h"
 #include "Atlas/AtlasGeneratedArtifact.h"
@@ -40,6 +41,7 @@ int main(int argc, char **argv) {
     const auto &placement = plan.fixed();
     constexpr int wordBytes = kAtlasRegisterBytes / kAtlasRegisterWords;
     llvm::json::Object limits{
+        {"tile_input_base", mlir::atlas::AtlasBoundaryABI::kTileInputBase},
         {"tile_side", kAtlasTileSide}, {"register_bytes", kAtlasRegisterBytes},
         {"register_count", kAtlasTensorRegisters}, {"slot_bytes", kAtlasBF16TileBytes},
         {"word_bytes", wordBytes}, {"vmem_bytes", kAtlasVmemBytes},

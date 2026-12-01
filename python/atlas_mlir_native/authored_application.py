@@ -1,0 +1,430 @@
+from dataclasses import asdict, replace
+from hashlib import sha256
+import json
+import os
+import shlex
+import subprocess
+from math import prod
+
+import numpy as np
+
+from merlin.runtime.abi import Param, signature
+from merlin.runtime.artifact import llvm_tool, link_input
+from merlin.runtime.host_phase import HostProfile, compile_host, outline_host
+from merlin.runtime.native import rename_phase
+from merlin.runtime.static import static_driver
+
+from atlas_mlir.toolchain import data_root
+
+from .authored_host import static_host_ir
+from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
+from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
+from .mixed import digest
+from .mixed_authored import _literals
+from .soc import HOST_STACK_BYTES, SOC
+from .source_ops import QConv2DOp, QLinearOp, QuantizeActOp
+from .tile_abi import TileABI
+from .static_quantize import emit_pack
+
+
+def _write(root, name, value):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not isinstance(value, bytes):
+        value = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+    path.write_bytes(value)
+    return digest(path)
+
+
+def _dtype(value):
+    typ = value.type
+    return str(typ.element_type), list(typ.get_shape())
+
+
+def _linear_contract(adapter, quantizer, linear):
+    q, l = _literals(quantizer), _literals(linear)
+    exponent = q.get("static_exp")
+    if (q.get("mode"), q.get("reduce"), q.get("rule"), q.get("code_dtype")) != ("static", "tensor", "ref", "uint8"):
+        raise ValueError("the Atlas host pack requires static per-tensor reference FP8")
+    if type(exponent) is not int or not -127 <= exponent <= 127 or _dtype(quantizer.input)[0] != "bf16":
+        raise ValueError("static FP8 pack requires BF16 and a representable operand exponent")
+    shape = linear.lhs_codes.type.get_shape()
+    n, k = linear.rhs_codes.type.get_shape()
+    if min(*shape, n) <= 0:
+        raise ValueError("the bound contraction requires positive static extents")
+    spatial = None
+    result = [*shape[:-1], n]
+    if isinstance(linear, QConv2DOp):
+        batch, height, width = (l.pop(key) for key in ("batch", "out_h", "out_w"))
+        spatial = height * width
+        result = [batch, n, height, width]
+    if l.get("bias") is None:
+        l.pop("bias", None)
+    if (tuple(linear.operands[:2]) != tuple(quantizer.results)
+            or _dtype(linear.result) != ("bf16", result)
+            or _dtype(linear.lhs_exp) != ("i32", [])
+            or _dtype(linear.rhs_exp) not in (("i32", []), ("i32", [1]), ("i32", [n, 1]))
+            or linear.bias is not None and _dtype(linear.bias) != ("bf16", [n])
+            or l != {"out_dtype": "bfloat16", "weight_format": "atlas_e4m3"}):
+        raise ValueError("the bound linear requires the authored BF16 epilogue and K-invariant exponents")
+    by_value = {value: key for key, value in adapter.slots.items()}
+    if not all(by_value[value] in adapter.constants for value in linear.operands[2:]):
+        raise ValueError("the bound linear requires immutable codes, exponents and bias")
+    weight = adapter.constants[by_value[linear.rhs_codes]]
+    scales = adapter.constants[by_value[linear.rhs_exp]].astype(np.int64) + exponent
+    if ((weight != 0) & ((weight & 0x7f) < 8)).any() or ((weight & 0x7f) == 127).any():
+        raise ValueError("the authored weights contain unsupported FP8 codes")
+    if ((scales < -126) | (scales > 127)).any():
+        raise ValueError("the bound readout requires a normal binary32 power-of-two scale")
+    return prod(shape[:-1]), n, k, spatial
+
+
+def _tile_ports(abi, geometry, panels, seeded):
+    inputs, outputs = abi["inputs"], abi["outputs"]
+    fp8 = ("fp8_e4m3fn", "row_major", geometry.register_bytes)
+    bf16 = ("bf16", "bf16_column_halves", geometry.result_bytes)
+    expected_inputs = [fp8] * (2 * panels) + ([bf16] if seeded else [])
+    stride = geometry.result_bytes
+    base = geometry.input_base
+    input_rows = [(i, base + i * stride, *port) for i, port in enumerate(expected_inputs)]
+    output_rows = [(0, base + len(input_rows) * stride, *bf16)]
+    if (abi.get("schema") != "atlas.oot.tile-abi.v1" or abi.get("entry") != "forward"
+            or abi.get("geometry") != asdict(geometry)
+            or [(p["index"], p["address"], p["dtype"], p["layout"], p["bytes"]) for p in inputs]
+            != input_rows
+            or [(p["index"], p["address"], p["dtype"], p["layout"], p["bytes"]) for p in outputs] != output_rows):
+        raise ValueError("Atlas tile image lacks its ordered operand or continuation ABI")
+    return inputs, outputs[0]
+
+
+def _tiles(design, geometry, k, out, tiles, *, onchip):
+    from .model_executor import _compile
+
+    selected = []
+    for panels, seeded in geometry.segments(k):
+        key = panels, seeded
+        if key not in tiles:
+            index = len(tiles)
+            job = out / f"tile-{index}"
+            _compile(design, geometry, panels, seeded, job, root=data_root(), onchip=onchip)
+            root = job / "compiled"
+            abi = json.loads((root / "abi.json").read_text())
+            raw = (root / "program.bin").read_bytes()
+            tiles[key] = index, raw, _tile_ports(abi, geometry, panels, seeded)
+        selected.append(tiles[key][0])
+    return selected
+
+
+def _align(size, alignment=64):
+    return -(-size // alignment) * alignment
+
+
+def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onchip):
+    base = ports[0][0][0]["address"]
+    memory = SOC.memory_region("atlas_data" if onchip else "ddr")
+    if base % DDR_ALIGNMENT or (base != memory.base if onchip else not memory.base < base < memory.end):
+        raise ValueError("OOT tile ABI lies outside its selected device window")
+    scratch = SOC.memory_region("host_scratch")
+    host_address = scratch.base if onchip else memory.base
+    host_bytes = scratch.capacity_bytes if onchip else base - memory.base
+    imem = SOC.memory_region("atlas_imem")
+    host = dict(address=host_address, bytes=host_bytes, usable_bytes=host_bytes,
+                measurement="measured_sections", declared_reservations=[
+                    dict(name="stack", bytes=HOST_STACK_BYTES), dict(name="heap", bytes=0)])
+    host_map = dict(imem_address=imem.base, imem_bytes=imem.capacity_bytes,
+                    csr_address=SOC.resource("atlas.csr").address)
+    window = dict(address=base, bytes=memory.end - base)
+    extent, reservations, image_rows, plans = 0, [], [], []
+
+    for index, ((inputs, output), raw) in enumerate(zip(ports, images, strict=True)):
+        folder = f"tiles/{index}"
+        extent = max(extent, output["address"] + output["bytes"] - base)
+        reservations.extend(dict(name=f"{folder}/{i}", address=p["address"], bytes=p["bytes"])
+                            for i, p in enumerate([*inputs, output]))
+        image_rows.append(dict(path=f"{folder}/program.bin", bytes=len(raw), sha256=sha256(raw).hexdigest(),
+                               capacity_bytes=imem.capacity_bytes, imem_offset_bytes=0,
+                               upload_convention="counted_ensure_loaded"))
+        plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in inputs],
+                          input_payload_bytes=[p["bytes"] for p in inputs],
+                          output_addresses=[output["address"]], output_bytes=output["bytes"]))
+    cursor, allocations = _align(extent), []
+
+    def allocate(name, count, role):
+        nonlocal cursor
+        row = dict(name=name, bytes=count, address=base + cursor, alignment=64, role=role)
+        allocations.append(row)
+        cursor = _align(cursor + count)
+        return row
+
+    def public(slot, index, role):
+        dtype, shape = _dtype(adapter.slots[slot])
+        row = allocate(f"{role}:{slot}", types[slot].nbytes, f"public_{role}")
+        return dict(**row, id=slot, index=index, layout="dense", endianness="little", ownership="caller",
+                    type=dict(dtype=dtype, shape=shape, numerical_policy="raw-bit-pattern"))
+
+    workspace = allocate("workspace", workspace_bytes, "application_workspace")
+    inputs = [dict(**public(slot, i, "input"), path=f"inputs/input_{i:03d}.bin")
+              for i, slot in enumerate(adapter.inputs)]
+    outputs = [public(slot, i, "output") for i, slot in enumerate(adapter.returns)]
+    params, offsets = bytearray(), {}
+    for slot, value in adapter.constants.items():
+        offsets[slot] = len(params)
+        params.extend(value.tobytes(order="C"))
+        params.extend(bytes(_align(len(params)) - len(params)))
+    parameters = dict(**allocate("parameters", len(params), "immutable_parameters"), path="handoff/parameters.bin",
+                      sha256=sha256(params).hexdigest())
+    image_bytes = sum(_align(row["bytes"], 16) for row in image_rows)
+    if cursor + image_bytes > window["bytes"]:
+        target = "device scratchpad" if onchip else "DDR window"
+        raise ValueError(f"OOT application and instruction images exceed the {target}")
+    provider = dict(window=window, host_allocation=host, host_map=host_map, allocation_alignment=64,
+                    window_section=WINDOW_SECTION, parameter_section=PARAMETER_SECTION, image_section=IMAGE_SECTION,
+                    sys_clk_freq_hz=clock, images=image_rows, reservations=reservations)
+    deployment = dict(schema="merlin.onchip_deployment.v1", placement="onchip" if onchip else "oot_fixed_window",
+                      host_linker_abi="symbolic_reservations_v1", host_allocation=host, host_map=host_map,
+                      inputs=inputs, outputs=outputs, hash_ranges=outputs, allocations=allocations,
+                      provider=provider, window=window, parameters=parameters, max_polls=10_000_000,
+                      calls=calls,
+                      window_required_bytes=cursor, window_image_reserve_bytes=image_bytes)
+    return deployment, plans, workspace, bytes(params), offsets
+
+
+def _tile_source(geometry, images, ports):
+    rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
+    parts = [f"""
+typedef struct {{
+  atlas_host *host;
+  atlas_tile_memory_io io;
+  size_t polls;
+  uint8_t operand[{geometry.register_bytes}];
+  uint16_t result[{rows * cols}];
+}} atlas_authored_context;
+static void atlas_panel(uint8_t *dst, const uint8_t *src, size_t stride, size_t offset,
+                        size_t active_rows, size_t tile_rows) {{
+  const size_t width = {width}u;
+  const size_t valid = stride - offset < width ? stride - offset : width;
+  if (active_rows < tile_rows || valid < width) memset(dst, 0, tile_rows * width);
+  for (size_t row = 0; row < active_rows; ++row)
+    memcpy(dst + row * width, src + row * stride + offset, valid);
+}}
+static inline float atlas_float(uint32_t bits) {{
+  float result;
+  memcpy(&result, &bits, sizeof result);
+  return result;
+}}
+static inline uint16_t atlas_bf16(float value) {{
+  uint32_t bits;
+  memcpy(&bits, &value, sizeof bits);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) return 0x7fc0u;
+  return (uint16_t)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}}
+"""]
+    for index, ((inputs, output), image) in enumerate(zip(ports, images, strict=True)):
+        symbol = f"tile_image_{index}"
+        parts.append(program_array(symbol, image))
+        access = [f"{{{p['address']}u, {p['bytes']}u, ATLAS_HOST_DEVICE_READ}}" for p in inputs]
+        access.append(f"{{{output['address']}u, {output['bytes']}u, ATLAS_HOST_DEVICE_WRITE}}")
+        parts.append(f"static const atlas_host_buffer tile_buffers_{index}[] = {{{', '.join(access)}}};")
+        calls = []
+        for position, port in enumerate(inputs[:len(inputs) // 2 * 2]):
+            operand, count = ("activation", rows) if position % 2 == 0 else ("weight", cols)
+            offset = position // 2 * width
+            calls.append(f"""  atlas_panel(ctx->operand, {operand}, stride, offset + {offset}u, {operand}_rows, {count}u);
+  if (ctx->io.write(ctx->io.context, {port['address']}u, ctx->operand, {port['bytes']}u)) return -2;""")
+        if len(inputs) % 2:
+            seed = inputs[-1]
+            calls.append(f"  if (ctx->io.write(ctx->io.context, {seed['address']}u, (const uint8_t *)ctx->result, {seed['bytes']}u)) return -2;")
+        parts.append(f"""
+static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activation, const uint8_t *weight,
+                             size_t stride, size_t offset, size_t activation_rows, size_t weight_rows) {{
+{chr(10).join(calls)}
+  int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
+  if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs)+1}u);
+  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (status) return status;
+  return ctx->io.read(ctx->io.context, {output['address']}u, (uint8_t *)ctx->result, {output['bytes']}u) ? -2 : 0;
+}}
+""")
+    return "\n".join(parts)
+
+
+def _linear(geometry, shape, linear, selected, panels, entry):
+    m, n, k, spatial = shape
+    rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
+    group = cols // geometry.result_registers
+    calls, offset = [], 0
+    for index in selected:
+        calls.append(f"""      status = atlas_tile_{index}(ctx, activation + row * {k}u, weight + col * {k}u,
+                            {k}u, {offset}u, mr, nr);
+      if (status) return status;""")
+        offset += panels[index] * width
+    bias = linear.bias is not None
+    scale_index = "channel" if _dtype(linear.rhs_exp)[1] == [n, 1] else "0"
+    slot = (f"((pixel / {spatial}u) * {n}u + channel) * {spatial}u + pixel % {spatial}u"
+            if spatial is not None else f"pixel * {n}u + channel")
+    return f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+  const uint8_t *activation = inputs[0], *weight = inputs[2];
+  int32_t sx = *(const int32_t *)inputs[1];
+  const int32_t *sw = inputs[3];
+  const uint16_t *bias = {'inputs[4]' if bias else 'NULL'};
+  uint16_t *result = outputs[0];
+  int status;
+  for (size_t row = 0; row < {m}u; row += {rows}u) {{
+    const size_t mr = {m}u - row < {rows}u ? {m}u - row : {rows}u;
+    for (size_t col = 0; col < {n}u; col += {cols}u) {{
+      const size_t nr = {n}u - col < {cols}u ? {n}u - col : {cols}u;
+{chr(10).join(calls)}
+      for (size_t j = 0; j < nr; ++j) {{
+        const size_t channel = col + j;
+        const int64_t exponent = (int64_t)sx + sw[{scale_index}];
+        const float scale = atlas_float((uint32_t)(exponent + 127) << 23);
+        const float addend = bias ? atlas_float((uint32_t)bias[channel] << 16) : 0.0f;
+        for (size_t i = 0; i < mr; ++i) {{
+          const size_t pixel = row + i;
+          const size_t physical = (j / {group}u) * {rows * group}u + i * {group}u + j % {group}u;
+          const float accumulator = atlas_float((uint32_t)ctx->result[physical] << 16);
+          const uint16_t scaled = atlas_bf16(accumulator * scale);
+          result[{slot}] = bias ? atlas_bf16(atlas_float((uint32_t)scaled << 16) + addend) : scaled;
+        }}
+      }}
+    }}
+  }}
+  return 0;
+}}
+"""
+
+
+def _address(address):
+    return f"(void *)(uintptr_t)UINT64_C({address})"
+
+
+def _driver(deployment, workspace, sources):
+    outputs = deployment["outputs"]
+    host_map = deployment["host_map"]
+    adapter = f"""#pragma once
+#include "capsule_combined.h"
+#define MERLIN_DEPLOYMENT_IMEM_BASE UINT64_C({host_map['imem_address']})
+#define MERLIN_DEPLOYMENT_CSR_BASE UINT64_C({host_map['csr_address']})
+#define MERLIN_DEPLOYMENT_IMEM_BYTES {host_map['imem_bytes']}u
+#define MERLIN_DEPLOYMENT_MAX_POLLS {deployment['max_polls']}u
+int merlin_deployment_bind(atlas_host *, atlas_tile_memory_io, size_t);
+int merlin_deployment_run(void);
+typedef struct {{ uintptr_t address; size_t bytes; const char *name; const char *role; }} atlas_authored_hash_range;
+extern const atlas_authored_hash_range merlin_deployment_hash_ranges[];
+extern const size_t merlin_deployment_hash_count;
+"""
+    hashes = ",\n  ".join(f"{{{row['address']}u, {row['bytes']}u, \"{row['id']}\", \"{row['role']}\"}}" for row in outputs)
+    return adapter, f"""
+static atlas_authored_context driver;
+const atlas_authored_hash_range merlin_deployment_hash_ranges[] = {{
+  {hashes}
+}};
+const size_t merlin_deployment_hash_count = {len(outputs)}u;
+int merlin_deployment_bind(atlas_host *host, atlas_tile_memory_io io, size_t polls) {{
+  if (!host || !io.write || !io.read || !polls) return -1;
+  int status = atlas_host_keep_images(host, NULL, 0, NULL, 0);
+  if (status) return status;
+  driver.host = host;
+  driver.io = io;
+  driver.polls = polls;
+  return 0;
+}}
+int merlin_deployment_run(void) {{
+  if (!driver.host || driver.host->active) return -1;
+  const void *inputs[] = {{{', '.join(_address(addr) for addr in sources)}}};
+  void *outputs[] = {{{', '.join(_address(row['address']) for row in outputs)}}};
+  return merlin_forward(&driver, inputs, outputs, {_address(workspace['address'])}, {workspace['bytes']}u);
+}}
+"""
+
+
+def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False):
+    adapter, manifest = mixed.adapter, mixed.manifest
+    geometry = TileABI.selected(design, binaries)
+    if onchip:
+        geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)
+    inputs = (*adapter.inputs, *adapter.constants)
+    types = {slot: Param(slot, str(value.type.element_type), value.type.get_shape())
+             for slot, value in adapter.slots.items() if hasattr(value.type, "get_shape")}
+    phases, entries, sources, members, tiles = [], [], [], {}, {}
+    calls = [dict(placement="accelerator" if step.target == "device" else "host") for step in mixed.graph.steps]
+    for index, (region, step) in enumerate(zip(manifest["regions"], mixed.graph.steps, strict=True)):
+        ops = [adapter.nodes[key] for key in region["operations"]]
+        entry = f"atlas_phase_{index}"
+        reads = [adapter.slots[key] for key in step.inputs]
+        writes = [adapter.slots[key] for key in step.outputs]
+        if len(ops) == 1 and isinstance(ops[0], QuantizeActOp):
+            quantizer = ops[0]
+            sources.append(emit_pack(entry, count=prod(quantizer.input.type.get_shape()),
+                                     fixed=_literals(quantizer)["static_exp"], dtype="bf16",
+                                     code_index=writes.index(quantizer.results[0]),
+                                     exponent_index=writes.index(quantizer.results[1])))
+            entries.append((entry, None))
+        elif step.target == "device":
+            if len(ops) != 1 or not isinstance(ops[0], (QLinearOp, QConv2DOp)):
+                raise ValueError("the Atlas device phase requires one typed contraction")
+            linear = ops[0]
+            quantizer = linear.lhs_codes.owner
+            if not isinstance(quantizer, QuantizeActOp) or reads != list(linear.operands):
+                raise ValueError("authored contraction differs from placed operand order")
+            shape = _linear_contract(adapter, quantizer, linear)
+            selected = _tiles(design, geometry, shape[2], out.parent / "oot", tiles, onchip=onchip)
+            m, n, _, _ = shape
+            calls[index]["launches_per_invocation"] = (-(-m // geometry.tile_m)
+                                                       * -(-n // geometry.tile_n) * len(selected))
+            sources.append(_linear(geometry, shape, linear, selected, [key[0] for key in tiles], entry))
+            entries.append((entry, None))
+        else:
+            directory = out.parent / f"host-{index}"
+            directory.mkdir(parents=True)
+            ir = directory / "source.mlir"
+            text = outline_host(reads, writes, ops)
+            params = signature(text)
+            ir.write_text(text)
+            profile = HostProfile.load(runtime.parent)
+            profile = replace(profile, object_flags=(*profile.object_flags, "-stack-size-section"))
+            rv64 = compile_host(static_host_ir(ir, entry), directory, len(params), 120, profile=profile)
+            objcopy = llvm_tool("llvm-objcopy")
+            rv64 = rename_phase(rv64, directory, entry, objcopy)
+
+            native_dir = directory / "native"
+            native_dir.mkdir()
+            (native_dir / "host.llvm.mlir").write_bytes((directory / "host.llvm.mlir").read_bytes())
+            record = json.loads((directory / "compile.json").read_text())
+            compiler = shlex.split(os.environ.get("ATLAS_MODEL_CHECKER_CC", "cc"))
+            triple = subprocess.check_output([*compiler, "-dumpmachine"], text=True).strip()
+            native = link_input(native_dir, record, parameter_count=len(params),
+                                target_triple=triple, object_flags=("-relocation-model=pic",))
+            native = rename_phase(native, native_dir, entry, objcopy)
+            phase = dict(entry=entry, rv64=f"{entry}.rv64.o", native=f"{entry}.native.o")
+            phases.append(phase)
+            members[f"handoff/{phase['rv64']}"] = rv64.read_bytes()
+            members[f"handoff/{phase['native']}"] = native.read_bytes()
+            entries.append((entry, params))
+    if not tiles:
+        raise ValueError("the authored deployment needs an Atlas device contraction")
+    _, images, ports = zip(*tiles.values(), strict=True)
+    driver = static_driver(mixed.graph, inputs=inputs, returns=adapter.returns, types=types, entries=entries)
+    placement, plans, workspace, params, offsets = _layout(adapter, types, images, ports, clock=clock,
+                                                         workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip)
+    mapped = {row["id"]: row["address"] for row in placement["inputs"]}
+    mapped.update({key: placement["parameters"]["address"] + offset for key, offset in offsets.items()})
+    header, binding = _driver(placement, workspace, [mapped[key] for key in inputs])
+    headers = runtime_headers(runtime)
+    combined_h = (headers["atlas_host_layout.h"] + headers["atlas_host.h"].replace('#include "atlas_host_layout.h"', ""))
+    source = '#include "deployment_adapter.h"\n' + (runtime / "atlas_host.c").read_text().replace('#include "atlas_host.h"', "")
+    source += driver.source + _tile_source(geometry, images, ports) + "\n".join(sources) + binding
+    members.update({
+        "deployment.json": placement, "application-c.json": {},
+        "handoff/abi.json": {"source": "capsule_combined.c", "header": "capsule_combined.h", "host_phases": phases},
+        "handoff/capsule_combined.c": source.encode(), "handoff/capsule_combined.h": combined_h.encode(),
+        "handoff/deployment_adapter.h": header.encode(), "handoff/parameters.bin": params,
+    })
+    for index, (image, plan) in enumerate(zip(images, plans, strict=True)):
+        members[f"tiles/{index}/program.bin"] = image
+        members[f"tiles/{index}/execution_plan.json"] = plan
+    inventory = {name: _write(out, name, value) for name, value in members.items()}
+    _write(out, "manifest.json", {"schema": "atlas.oot.application.v1", "mixed_sha256": mixed.program_sha256,
+                                  "stage_artifacts": inventory})

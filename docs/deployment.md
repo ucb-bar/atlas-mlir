@@ -1,6 +1,16 @@
 # Small on-chip deployment
 
-Use the configured compiler environment and a fresh output directory:
+For the retained diagnostic CLI, install `atlas-mlir[capture]` in a Python 3.12+
+environment with the PyTorch CPU package index, then run `atlascc setup-capture`
+and `atlascc doctor --capture`. This extra supplies the legacy Merlin and xDSL
+0.68 stack used by `atlascc build` and by JTAG deployment with no
+`MERLIN_OOT_DESIGN` configured. For these builds, install the pinned Merlin
+checkout in editable mode for its host-math sources. Building a native snapshot
+also requires Cargo and the locked bridge dependencies in its local cache.
+Use a separate `atlas-mlir[oot]` environment and set `MERLIN_OOT_DESIGN` to the
+Atlas design spec for authored deployment.
+
+Deploy an authenticated export to a fresh output directory:
 
 ```sh
 atlascc deploy EXPORT --jtag -o OUT
@@ -20,10 +30,10 @@ Device storage must fit 786,432 bytes, with a separate 65,536-byte host window.
 Instruction images load with the device window, after its bound bytes, and the
 host copies them to IMEM from there. A sizing link places the measured host
 sections; they and the provider-declared stack must fit the host window
-together, with no separate code or data ceiling. Deploy links the compiled host
-once right after `atlascc build`; when that host exceeds the declared host memory,
-it compiles again with the measured size, and Merlin then stages the plan
-(`deployment_host_overflow`) instead of placing it on chip. The generated C is compiled
+together, with no separate code or data ceiling. The authored route refuses an
+on-chip overflow. The legacy JTAG route measures the host from `atlascc build`
+and recompiles with the measured size on overflow, allowing Merlin to stage
+the plan (`deployment_host_overflow`). The generated C is compiled
 with `-fstack-usage -fcallgraph-info=su`, and the object stage sums generated
 frames from GCC's own data. It refuses malformed or missing usage data, dynamic
 frames, a generated function symbol without parsed static usage, any executable

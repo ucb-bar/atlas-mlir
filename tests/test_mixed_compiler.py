@@ -3,6 +3,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from m2m import convert
+from m2m.bundle import write_manifest, write_program
+from merlin.compiler.frontend import BundleError
 from merlin.contracts import load_design
 import numpy as np
 import pytest
@@ -100,3 +102,53 @@ def test_runtime_forwards_and_reuses_live_results(calculation, tmp_path):
     np.testing.assert_array_equal(second[0], (a + b + b).numpy())
     np.testing.assert_array_equal(second[1], b.numpy())
     assert trace["regions_executed"] == 1
+
+
+def test_bundle_handoff_keeps_lifted_tensors_and_refuses_tampering(calculation, tmp_path, monkeypatch):
+    class Bound(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("offset", torch.tensor([2., -4.]), persistent=False)
+            self.scale = torch.tensor([3., 5.])
+
+        def forward(self, x):
+            return x * self.scale, x + self.offset
+
+    _, design, _ = calculation
+    model = Bound()
+    x = torch.tensor([7., -2.])
+    converted = convert(model, (x,))
+    bundle = tmp_path / "bundle"
+    directory = bundle / "programs" / "selected"
+    program = write_program(directory, mlir_text=converted.mlir_text, arguments=converted.arguments,
+                            outputs=model(x))
+    write_manifest(bundle, {"format": "fp32", "workload": {"name": "mixed"}, "programs": [
+        {"name": "selected", "dir": "programs/selected", **program}]})
+
+    from merlin.verification import numerical
+
+    argument_files = {row["source"] for row in program["arguments"]}
+
+    def arguments_only(read):
+        def read_argument_archive(path):
+            assert path.name in argument_files, "mixed compilation must only materialize arguments"
+            return read(path)
+        return read_argument_archive
+
+    monkeypatch.setattr(numerical, "read_npz", arguments_only(numerical.read_npz))
+    monkeypatch.setattr(numerical, "read_safetensors", arguments_only(numerical.read_safetensors))
+    output = tmp_path / "linked"
+    compile_mixed(bundle, output, design=design, program="selected")
+    linked = load_mixed(bundle, output)
+    np.testing.assert_array_equal(linked.fixture[0], x.numpy())
+    assert len(linked.manifest["bindings"]) == 2
+    fresh_input = torch.tensor([-1., 8.])
+    values, evidence = linked.run([fresh_input.numpy()], SimpleNamespace(design=design))
+    for actual, expected in zip(values, model(fresh_input), strict=True):
+        np.testing.assert_array_equal(actual, expected.numpy())
+    assert evidence["region_counts"] == {"host": 1}
+
+    weight_file = directory / "weights.safetensors"
+    weight_file.write_bytes(weight_file.read_bytes() + b"x")
+    with pytest.raises(BundleError, match="weights.safetensors differs from its recorded sha256"):
+        load_mixed(bundle, output)

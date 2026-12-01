@@ -422,7 +422,7 @@ def objects(context):
     """Compile application, checker, startup and drivers without an ELF link."""
     from atlas_mlir_native.elf_build.sections import measure
     from atlas_mlir_native.c_runtime import IMAGE_SECTION
-    from atlas_mlir_native.provider_deployment import PARAMETER_SECTION, WINDOW_SECTION
+    from atlas_mlir_native.deployment_platform import PARAMETER_SECTION, WINDOW_SECTION
     from .deployment_gate import prepare_binding
 
     root_value = os.environ.get('ATLAS_BAREMETAL_IDE')
@@ -458,6 +458,21 @@ def objects(context):
             raise Refusal('handoff source must be a direct member')
         source = safe_path(application / 'handoff' / member)
         (generated / member).write_bytes(source.read_bytes())
+        hashes[str(source)] = digest(source)
+    phases = []
+    phase_stack = 0
+    for row in interface.get('host_phases', []):
+        entry, member = row['entry'], row['rv64']
+        if not re.fullmatch(r'atlas_phase_[0-9]+', entry) or member != f'{entry}.rv64.o':
+            raise Refusal('invalid merlin.c host phase member')
+        source = safe_path(application / 'handoff' / member)
+        target = generated / member
+        target.write_bytes(source.read_bytes())
+        stack_bytes = leaf_stack(target, entry)
+        if target in phases:
+            raise Refusal('duplicate merlin.c host phase')
+        phases.append(target)
+        phase_stack = max(phase_stack, stack_bytes)
         hashes[str(source)] = digest(source)
     for member, data in prepared['generated'].items():
         path = Path(member)
@@ -511,7 +526,7 @@ target_link_libraries(atlas_deployment_objects PRIVATE glossy)
 add_custom_target(atlas_deployment_sizing DEPENDS atlas_deployment_objects glossy)
 add_executable(atlas_deployment $<TARGET_OBJECTS:atlas_deployment_objects>)
 target_link_libraries(atlas_deployment PRIVATE -Wl,--whole-archive glossy -Wl,--no-whole-archive '''
-                     + ''.join(_quoted(path) + ' ' for path in host_archives) + '''m)
+                     + ''.join(_quoted(path) + ' ' for path in [*phases, *host_archives]) + '''m)
 target_link_options(atlas_deployment PRIVATE "-T''' + str(generated / 'chip.ld').replace('\\', '/').replace('"', '\\"')
                      + '''" -Wl,--gc-sections "-Wl,-Map,'''
                      + str(root / 'chip.map').replace('\\', '/').replace('"', '\\"') + '''")
@@ -537,7 +552,7 @@ target_link_options(atlas_deployment PRIVATE "-T''' + str(generated / 'chip.ld')
     _configure_check(root / 'configure.log')
     _run([cmake, '--build', build, '--target', 'atlas_deployment_sizing', '-j2'], root / 'objects.log', env=env)
     paths, runtime_sources = _object_paths(build)
-    measurements = [measure(path) for path in paths]
+    measurements = [measure(path) for path in [*paths, *phases]]
     link_command = build / 'CMakeFiles' / 'atlas_deployment.dir' / 'link.txt'
     archives = []
     for argument in shlex.split(link_command.read_text()):
@@ -561,12 +576,16 @@ target_link_options(atlas_deployment PRIVATE "-T''' + str(generated / 'chip.ld')
         raise Refusal('instruction image objects exceed the placed window image reservation')
     if -(-window_bytes // 16) * 16 + image_bytes > deployment['window']['bytes']:
         raise Refusal('bound window plus instruction images exceed the deployment window')
-    linked = _sizing_link(build, link_command, root, env)
+    relocated_host = deployment['host_allocation'].get('placement') == 'after_window_data'
+    linked = _sizing_link(build, link_command, root, env, relocating=relocated_host)
     readelf = shutil.which('riscv64-unknown-elf-readelf')
     if readelf is None:
         raise Refusal('RISC-V readelf must be available on PATH to read generated stack usage')
     usage = generated_stack([path for path in paths if Path(path).name.startswith(tuple(
         p.name for p in generated.iterdir() if p.suffix == '.c'))], readelf)
+    if phases:
+        usage['merlin_phase_stack_bytes'] = phase_stack
+        usage['generated_stack_bytes'] += phase_stack
     _, symbols = _elf_symbols(safe_path(root / 'sizing.elf').read_bytes())
     usage['heap_allocator_linked'] = any(name in symbols for name in _ALLOCATOR)
     declared = {row['name']: row['bytes'] for row in deployment['host_allocation']['declared_reservations']}
@@ -905,11 +924,12 @@ def measure_onchip(context, arguments):
     return [*arguments, '--measured-host-bytes', str(host)]
 
 
-def _sizing_link(build, link_command, root, env):
+def _sizing_link(build, link_command, root, env, *, relocating=False):
     """Link the measured objects once to measure exact placement; the ELF is never shipped.
 
     Uses the deployment link command unchanged except for its outputs and
     --noinhibit-exec, so an over-budget layout still reports its extent.
+    When the host will move after measurement, reserve the unrelaxed extent.
     """
     arguments = shlex.split(link_command.read_text())
     if arguments.count('-o') != 1 or sum(a.startswith('-Wl,-Map,') for a in arguments) != 1:
@@ -917,6 +937,8 @@ def _sizing_link(build, link_command, root, env):
     elf = root / 'sizing.elf'
     arguments[arguments.index('-o') + 1] = str(elf)
     arguments = ['-Wl,-Map,' + str(root / 'sizing.map') if a.startswith('-Wl,-Map,') else a for a in arguments]
+    if relocating:
+        arguments.append('-Wl,--no-relax')
     with safe_path(root / 'sizing.log').open('w') as stream:
         subprocess.run([*arguments, '-Wl,--noinhibit-exec'], cwd=build, stdout=stream, stderr=subprocess.STDOUT, env=env)
     if not elf.is_file():
@@ -1201,7 +1223,18 @@ def link(context):
         raise Refusal('final link placement differs from the measured sizing link')
     if context['transport'] != 'jtag':
         # A board ELF is measured again: its linked host must leave the window Merlin's budget placed.
-        record['memory_budget'] = final_budget_check(elf, deployment)
+        if deployment.get('placement') == 'oot_fixed_window':
+            from atlas_mlir_native.soc import SOC
+
+            ddr = SOC.memory_region('ddr')
+            window = deployment['window']
+            start, end = window['address'], window['address'] + window['bytes']
+            free = record['host_reservations']['__stack_end']
+            if not ddr.base < free <= start < end <= ddr.end:
+                raise Refusal('linked host overlaps the OOT device window or exceeds DDR')
+            record['memory_budget'] = dict(free_ranges=[[free, ddr.end]], window=[start, end])
+        else:
+            record['memory_budget'] = final_budget_check(elf, deployment)
     record['gate_receipt_sha256'] = digest(gate.receipt)
     record['object_receipt_sha256'] = digest(objects['receipt'])
     (context['out'] / 'link.json').write_text(json.dumps(record, indent=2) + '\n')
@@ -1331,3 +1364,20 @@ def link_steps(context):
         context['steps'][package].update(result)
     gate.verify()
     return {package: context['steps'][package]['elf'] for package in linked}
+
+
+def leaf_stack(object_path, entry):
+    """Measure an LLVM-generated RV64 leaf phase before admitting it to a static driver."""
+    from merlin.infra.processes import run
+    from merlin.runtime.artifact import llvm_tool
+
+    symbols = run([llvm_tool("llvm-nm"), "--defined-only", "--extern-only", object_path]).output.splitlines()
+    unresolved = run([llvm_tool("llvm-nm"), "--undefined-only", object_path]).output.strip()
+    code = run([llvm_tool("llvm-objdump"), "--disassemble", "--no-show-raw-insn", object_path]).output
+    stack = run([llvm_tool("llvm-readobj"), "--stack-sizes", object_path]).output
+    frames = re.findall(r"Functions: \[([^]]+)\]\s+Size: (0x[0-9a-fA-F]+)", stack)
+    if (len(symbols) != 1 or symbols[0].split()[1:] != ["T", entry] or unresolved
+            or re.search(r"^\s*[0-9a-f]+:\s+(?:call|tail|jal|jalr|jr)\b", code, flags=re.M)
+            or len(frames) != 1 or frames[0][0] != entry):
+        raise ValueError("static merlin.c phase needs a measured RV64 leaf entry")
+    return int(frames[0][1], 16)

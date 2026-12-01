@@ -13,14 +13,21 @@ requires-python = ">=3.12"
 dependencies = [
   "numpy",
   "safetensors",
-  "xdsl==0.68.0",
-  "merlin[semantic-search] @ https://github.com/ucb-bar/merlin/archive/99066dad4d1a70d3df28721e37f6b897a848bbd9.zip",
 ]
 
 [project.optional-dependencies]
+oot = [
+  "xdsl==0.72.0",
+  "merlin @ https://github.com/reed-nicolas/merlin/archive/ca51fa9f67bb28d304002acf717bbda6a659794e.zip",
+  "m2m @ git+https://github.com/reed-nicolas/model2MLIR.git@9bb991e4f778f0bd1e72880ea907588f1e32d8dd",
+  "ml_dtypes>=0.5",
+  "z3-solver==4.16.0.0",
+]
 test = ["pytest", "numpy", "safetensors"]
 # Captured Linalg and the native tools do not need a PyTorch installation.
 capture = [
+  "xdsl==0.68.0",
+  "merlin[semantic-search] @ https://github.com/ucb-bar/merlin/archive/99066dad4d1a70d3df28721e37f6b897a848bbd9.zip",
   "torch==2.11.0+cpu",
   "ml_dtypes>=0.4.0",
   "m2m @ git+https://github.com/ucb-bar/model2MLIR.git@d4bcb8411d2fd572f482911f0f4600aae693f5a1",

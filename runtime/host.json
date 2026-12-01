@@ -1,0 +1,24 @@
+{
+  "expand_bf16": true,
+  "target_triple": "riscv64-unknown-elf",
+  "compatible_triples": ["riscv64", "riscv64-unknown-unknown", "riscv64-unknown-none-elf"],
+  "object_flags": ["-mattr=+m,+a,+f,+d,+c", "-target-abi=lp64d", "-code-model=medium"],
+  "toolchain": {
+    "checkout_env": "MERLIN_EXT_CHIPYARD",
+    "cc": "riscv64-unknown-elf-gcc",
+    "objcopy": "riscv64-unknown-elf-objcopy",
+    "bin_dir": ".conda-env/riscv-tools/bin",
+    "runtime_root": "toolchains/riscv-tools/riscv-tests",
+    "cflags": [
+      "-march=rv64gc", "-mabi=lp64d", "-mcmodel=medany", "-static", "-nostdlib",
+      "-nostartfiles", "-O2", "-std=gnu99", "-fno-common", "-fno-builtin-printf",
+      "-fno-tree-loop-distribute-patterns", "-DPREALLOCATE=1", "-Wl,--no-warn-rwx-segments"
+    ],
+    "includes": ["env", "benchmarks/common"],
+    "startup": ["benchmarks/common/crt.S", "benchmarks/common/syscalls.c"],
+    "linker_script": "benchmarks/common/test.ld"
+  },
+  "cycle_reader": "cycle.h",
+  "link_inputs": [{"file": "host_heap.c"}, "-Wl,--start-group", "-lc", "-lgcc", "-lnosys", "-Wl,--end-group"],
+  "device_link_inputs": ["-lgcc"]
+}

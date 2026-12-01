@@ -8,9 +8,12 @@ from pathlib import Path
 
 from merlin.runtime import assemble_regions, link_regions
 
+from atlas_mlir.toolchain import data_root
+
 
 SCHEMA = "atlas.mixed.program.v1"
-OOT_ROOT = Path(__file__).resolve().parents[2]
+
+OOT_ROOT = data_root()
 SCHEMES = OOT_ROOT / "global-opt/quantization/schemes.json"
 
 
@@ -30,15 +33,52 @@ def partition(commands, returns):
 
 
 def _source(source, output, *, build, manifest):
-    if manifest["format"] == "linalg":
+    if manifest["format"] in {"linalg", "bundle", "authored_bundle"}:
         from .mixed_linalg import LinalgSource, lower
+        authored = manifest["format"] == "authored_bundle"
+        arguments, values = (), ()
+        if manifest["format"] in {"bundle", "authored_bundle"}:
+            from merlin.compiler.frontend import open_bundle
+            from merlin.compiler.frontend.prepare import prepare_program
+            from merlin.verification.numerical import load_arguments
+
+            dialects = ()
+            if authored:
+                from .mixed_authored import AuthoredSource
+
+                dialects = AuthoredSource.dialects
+            bundle = open_bundle(source, dialects=dialects)
+            if bundle.format not in {"fp32", "as_authored"} or bundle.manifest.get("quantization"):
+                raise ValueError("mixed bundle intake requires a floating or as-authored source without a capture recipe")
+            program = bundle.program(manifest["bundle_program"])
+            elements = frozenset({"bf16"}) if bundle.format == "as_authored" else frozenset()
+            storage_types = None
+            if authored:
+                def storage_types(binding):
+                    dtype = binding.tensor.dtype
+                    return "i8" if dtype == "ui8" else dtype
+                binding_path = source.parent / "source.json"
+                binding = json.loads(binding_path.read_text())
+                if (binding["schema"] != "atlas.authored_capture.v1"
+                        or digest(binding_path) != manifest["source_binding_sha256"]
+                        or binding["bundle_sha256"] != digest(source / "bundle.json")
+                        or binding["adapter"]["policy_sha256"] != manifest["policy_sha256"]):
+                    raise ValueError("authored Atlas source binding differs from capture or policy")
+            source_text = prepare_program(program, bundle.format, elements=elements, dialects=dialects,
+                                          storage_type=storage_types).prepared_text
+            arguments = program.arguments
+            values = load_arguments(program)
+        else:
+            source_text = source.read_text()
         path = output / "program.mlir"
-        text = lower(source.read_text(), quantized=manifest["recipe"] is not None)
+        text = source_text if authored else lower(source_text, quantized=manifest["recipe"] is not None)
         if build:
             path.write_text(text)
         elif path.read_text() != text:
             raise ValueError("stored placement does not follow from the input MLIR and precision policy")
-        return LinalgSource(path)
+        if authored:
+            return AuthoredSource(path, arguments=arguments, values=values, receipt=binding["adapter"])
+        return LinalgSource(path, arguments=arguments, values=values)
     from .mixed_torch import TorchSource
     return TorchSource(source, manifest)
 
@@ -50,7 +90,8 @@ def _describe(adapter):
             "regions": regions, "returns": adapter.returns}
 
 
-def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, policy_sha=None):
+def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, policy_sha=None, program=None,
+                  authored=False):
     """Write a reusable mixed program. Floating source matmuls require explicit precision authorization."""
     from .tile_abi import MAPPING
     from merlin.oot.repository.quantization import QuantizationProvider
@@ -61,21 +102,34 @@ def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, polic
     output.parent.mkdir(parents=True, exist_ok=True)
     linalg = source.is_file()
     native = not linalg and (source / "fx_manifest.json").is_file()
-    if recipe is not None or native:
+    bundle_path = source / "bundle.json"
+    bundle = not linalg and not native and bundle_path.is_file()
+    if bundle and program is None:
+        raise ValueError("select a program for mixed bundle compilation")
+    if program is not None and not bundle:
+        raise ValueError("a program selector requires an m2m.bundle source")
+    if authored and (not bundle or not policy_sha):
+        raise ValueError("authored Atlas compilation requires an authenticated bundle and policy")
+    if recipe is not None or native or authored:
         expected = QuantizationProvider(OOT_ROOT, design).recipe(MAPPING)
         if recipe is not None and recipe != expected:
             raise ValueError("precision authorization does not match the target's live contract")
         recipe = expected
-    kind = "linalg" if linalg else "native" if native else "torch"
+    kind = "authored_bundle" if authored else "linalg" if linalg else "bundle" if bundle else "native" if native else "torch"
     manifest = {"schema": SCHEMA, "format": kind, "design_sha256": design.sha256, "recipe": recipe,
                 "scheme_sha256": digest(SCHEMES) if recipe is not None else None,
                 "bundle_sha256": bundle_sha, "policy_sha256": policy_sha}
+    if bundle:
+        manifest["bundle_program"] = program
+    if authored:
+        manifest["source_binding_sha256"] = digest(source.parent / "source.json")
     # Publish a complete linked program only after successful validation and lowering.
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".mixed-compile-") as work:
         stage = Path(work) / "published"
         stage.mkdir()
         adapter = _source(source, stage, build=True, manifest=manifest)
-        manifest["source_sha256"] = digest(source) if linalg else digest(source / "model.pt2")
+        source_file = source if linalg else bundle_path if bundle else source / "model.pt2"
+        manifest["source_sha256"] = digest(source_file)
         manifest["mlir_sha256"] = adapter.mlir_sha256
         manifest.update(_describe(adapter))
         (stage / "program.json").write_text(json.dumps(manifest, indent=1) + "\n")
@@ -113,11 +167,12 @@ def load_mixed(source, output):
     source, output = Path(source), Path(output)
     path = output / "program.json"
     manifest = json.loads(path.read_text())
-    if manifest["schema"] != SCHEMA or manifest["format"] not in {"linalg", "native", "torch"}:
+    if manifest["schema"] != SCHEMA or manifest["format"] not in {"linalg", "bundle", "native", "torch", "authored_bundle"}:
         raise ValueError("unsupported mixed program")
     if manifest["recipe"] is not None and manifest.get("scheme_sha256") != digest(SCHEMES):
         raise ValueError("mixed program quantization scheme changed")
-    source_file = source if manifest["format"] == "linalg" else source / "model.pt2"
+    source_file = (source if manifest["format"] == "linalg"
+                   else source / ("bundle.json" if manifest["format"] in {"bundle", "authored_bundle"} else "model.pt2"))
     if digest(source_file) != manifest["source_sha256"]:
         raise ValueError("mixed program source digest changed")
     adapter = _source(source, output, build=False, manifest=manifest)

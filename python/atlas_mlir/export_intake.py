@@ -24,15 +24,11 @@ def wrapper_prefix(fx_sites, export_sites):
     return candidates.pop()
 
 
-def get_model_and_inputs():
-    """Load the authenticated FX program and original positional fixture inputs."""
-    from atlas_mlir_native.export_loader import load_export
+def load_saved_program(bundle):
+    """Load an authenticated FX program and its original positional fixture inputs."""
     from .torchao import activate
     import torch
-    from m2m.capture.external_quantization import ExternalQuantizationConfig, apply_external_quantization
-    from .deploy import digest
 
-    bundle = load_export(os.environ['ATLAS_DEPLOY_EXPORT'])
     activate()
     # Saved native-FP8 programs name the exporter's custom operators.
     import exporter.atlas_fx_ops  # noqa: F401
@@ -49,10 +45,21 @@ def get_model_and_inputs():
     if kwargs or any(not isinstance(item, torch.Tensor) for item in args):
         raise ValueError('capture requires flat positional tensor inputs')
     program._atlas_saved_program_path = bundle.graph_path
-    program._atlas_saved_program_sha256 = digest(bundle.graph_path)
+    program._atlas_saved_program_sha256 = bundle.inventory['fx/model.pt2']['sha256']
     program._atlas_export_dir = bundle.export_dir
     program._atlas_export_prefix = wrapper_prefix(
         bundle.metadata['fx_manifest'].get('native_fp8', {}).get('sites', []), bundle.metadata['policy']['sites'])
+    return program, tuple(args)
+
+
+def get_model_and_inputs():
+    """Load the saved program through the legacy capture adapter."""
+    from atlas_mlir_native.export_loader import load_export
+    from m2m.capture.external_quantization import ExternalQuantizationConfig, apply_external_quantization
+    from .deploy import digest
+
+    bundle = load_export(os.environ['ATLAS_DEPLOY_EXPORT'])
+    program, args = load_saved_program(bundle)
     program = apply_external_quantization(program, tuple(args), ExternalQuantizationConfig(
         'atlas_fp8', bundle.export_dir / 'manifest.json', bundle.export_dir / 'policy.json',
         digest(bundle.export_dir / 'manifest.json'), digest(bundle.export_dir / 'policy.json')))
@@ -92,7 +99,9 @@ def check_board_capacity(weights, io_bytes):
 
 
 def prepare(export, out, *, board_memory=False):
-    """Authenticate, capture with atlascc, and give the build arguments; atlascc build generates the policy.
+    """Authenticate and capture the export with the legacy capture stack.
+
+    Return the arguments for the retained diagnostic deployment.
 
     board_memory places the deployment in the declared board DDR instead of the on-chip window.
     """

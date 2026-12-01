@@ -166,10 +166,21 @@ def _native_name(node):
     return None
 
 
-def _calls(program, policy, buffers, *, allow_no_native_calls=False):
-    from m2m.capture.trace import _literal, snapshot_exported_program
+def _calls(program, policy, buffers, *, allow_no_native_calls=False, authored=False):
+    if authored:
+        def literal(value):
+            if type(value) not in (str, bool, int, float, type(None)):
+                raise ValueError(f"unsupported authored Atlas literal: {value!r}")
+            return value
 
-    snapshot_exported_program(program, stage="original")
+        def node_id(node):
+            return node.name
+    else:
+        from m2m.capture.trace import _literal as literal, snapshot_exported_program
+
+        snapshot_exported_program(program, stage="original")
+        def node_id(node):
+            return node.meta["_m2m_node_id"]
     inputs = {spec.arg.name: (index, str(spec.target)) for index, spec in
               enumerate(program.graph_signature.input_specs) if hasattr(spec.arg, "name")}
     nodes = list(program.graph.nodes)
@@ -219,18 +230,25 @@ def _calls(program, policy, buffers, *, allow_no_native_calls=False):
         for role, value in _bound_arguments(node):
             if isinstance(value, torch.fx.Node):
                 producer, result = _tuple_source(value)
+                if (authored and producer.target is torch.ops.aten.to.dtype and result == 0
+                        and len(producer.args) == 2 and not producer.kwargs):
+                    original, dtype = producer.args
+                    if (isinstance(original, torch.fx.Node) and original.name in inputs
+                            and dtype == original.meta["val"].dtype == producer.meta["val"].dtype
+                            and _value_abi(original.meta["val"]) == _value_abi(producer.meta["val"])):
+                        producer = original
                 input_index, target = inputs.get(producer.name, (None, None))
-                operands.append({"role": role, "node_id": producer.meta["_m2m_node_id"],
+                operands.append({"role": role, "node_id": node_id(producer),
                                  "result_index": result, "buffer": target if target in buffers else None,
                                  "input_index": input_index, **_type(value.meta.get("val"))})
             else:
-                literals[role] = _literal(value)
+                literals[role] = literal(value)
         if name == "pv_matmul" and literals.get("pop_shift", 0):
             raise ValueError("nonzero PV pop_shift is unsupported")
         values = node.meta.get("val")
         values = list(values) if isinstance(values, (tuple, list)) else [values]
         key = (site, name)
-        records.append({"node_id": node.meta["_m2m_node_id"], "site_id": site,
+        records.append({"node_id": node_id(node), "site_id": site,
                         "invocation": counts[key], "target": str(node.target),
                         "schema": str(node.target._schema), "operands": operands, "literals": literals,
                         "results": [{"index": index, **_type(value)} for index, value in enumerate(values)]})
@@ -241,7 +259,7 @@ def _calls(program, policy, buffers, *, allow_no_native_calls=False):
 
 
 def atlas_fp8_adapter(model, example_inputs, *, contract_bytes, policy_bytes,
-                      original_frontend_snapshot=None):
+                      original_frontend_snapshot=None, authored=False):
     """Implement ``m2m.quantization_adapters`` without modifying export tensors."""
     saved = isinstance(model, torch.export.ExportedProgram)
     if not saved and (model.training or any(module.training for module in model.modules())):
@@ -329,7 +347,8 @@ def atlas_fp8_adapter(model, example_inputs, *, contract_bytes, policy_bytes,
     required = {name for name, record in before.items() if record["source_name"].endswith((".weight_codes", ".weight_scale_exp"))}
     if not required <= set(buffers):
         raise ValueError("capture dropped declared raw codes or exponents")
-    calls = _calls(program, policy, buffers, allow_no_native_calls=saved)
+    calls = _calls(program, policy, buffers, allow_no_native_calls=saved and not authored,
+                   authored=authored)
     native_sites = {call["site_id"] for call in calls}
     site_records = []
     for name, site in policy["sites"].items():

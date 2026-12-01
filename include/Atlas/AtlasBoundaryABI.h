@@ -14,6 +14,7 @@ namespace mlir::atlas {
 // window spans at least one slot, and through the highest index a boundary
 // tile uses.
 struct AtlasBoundaryABI {
+  static constexpr uint64_t kTileInputBase = 0x90000000;
   uint64_t inputBase = 0, outputBase = 0;
   uint64_t inputSlots = 1, outputSlots = 1;
   // Compact loops can write a checked byte extent beyond indexed outputs.
