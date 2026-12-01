@@ -153,3 +153,31 @@ def test_inference_dropout_is_identity_and_training_dropout_refuses():
     assert host.call("aten.dropout.default", [x, 0.5, False], {}).raw.tolist() == [0x3f80, 0x8000, 0x7fc1]
     with pytest.raises(ValueError, match="training"):
         host.call("aten.dropout.default", [x, 0.5, True], {})
+
+
+def test_scaled_add_refuses_unqualified_i64_f32_mix():
+    # For broadcast vectors eager gives 0x4326C331, while separate multiply/add gives 0x4326C332.
+    integer = Tensor(np.full(64, 62, dtype=np.int64), "i64")
+    floating = Tensor(np.full(64, 0x42BE7A2B, dtype=np.uint32), "f32")
+    with pytest.raises(ValueError, match="mixed host tensor dtype promotion"):
+        host.call("aten.add.Tensor", [integer, floating], {"alpha": 1.1})
+
+
+@pytest.mark.parametrize("factor", [3.0, Tensor(np.array(3, np.float32), "f32")])
+def test_signed_i64_promotes_before_f32_multiply(factor):
+    source = Tensor(np.array([16777217, -3], np.int64), "i64")
+    result = host.call("aten.mul.Tensor", [source, factor], {})
+    assert result.dtype == "f32"
+    np.testing.assert_array_equal(result.raw, np.array([50331648, -9], np.float32).view(np.uint32))
+
+
+def test_bf16_multiply_preserves_rounded_overflow_and_signed_zero():
+    lhs = Tensor(np.array([0x7F7F, 0xFF7F, 0x8001, 0x0001], np.uint16), "bf16")
+    rhs = Tensor(np.array([0x4000, 0x4000, 0x3F00, 0x3F40], np.uint16), "bf16")
+    result = host.call("aten.mul.Tensor", [lhs, rhs], {})
+    np.testing.assert_array_equal(result.raw, [0x7F80, 0xFF80, 0x8000, 0x0001])
+
+    infinity = Tensor(np.array([0x7F80], np.uint16), "bf16")
+    zero = Tensor(np.array([0], np.uint16), "bf16")
+    with pytest.raises(ValueError, match="zero times infinity"):
+        host.call("aten.mul.Tensor", [infinity, zero], {})

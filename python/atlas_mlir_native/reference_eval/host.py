@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .evaluator import Tensor, _axis, _convert, _cpu_options, _dtype, _tensor
+from .evaluator import Tensor, _axis, _convert, _cpu_options, _dtype, _round_f32_to_bf16, _tensor
 from .source_io import checked_path
 from ..export_loader import _safe_path
 
@@ -39,21 +39,23 @@ _COMPOSITES = {"aten.softmax.int", "aten._softmax.default", "aten.silu.default",
                "aten.native_layer_norm.default"}
 _MATMUL = {"aten.matmul.default", "aten.mm.default", "aten.bmm.default", "aten.linear.default"}
 _CONVOLUTIONS = {"aten.conv2d.default", "aten.conv2d.padding"}
+_ANTIALIAS = {"aten._upsample_bilinear2d_aa.vec", "aten._upsample_bilinear2d_aa.default"}
 _OTHER = {"aten.where.self", "aten.masked_fill.Scalar", "aten.clamp.default",
           "aten.triu.default", "aten.tril.default"}
 
 _EXTRA = {"aten.rsub.Scalar", "aten.reciprocal.default", "aten.flatten.using_ints",
           "aten.bucketize.Tensor", "aten.new_ones.default", "aten.__and__.Tensor",
           "aten.lift_fresh_copy.default", "aten.detach_.default", "aten.where.ScalarOther",
-          "aten.expand_as.default", "aten.split.Tensor", "aten.min.dim",
+          "aten.expand_as.default", "aten.split.Tensor", "aten.chunk.default", "aten.min.dim",
+          "aten.repeat.default", "aten.repeat_interleave.self_int",
           "aten.broadcast_tensors.default", "aten.im2col.default", "aten.cumsum.default",
           "aten.to.device", "aten.max_pool2d.default", "aten.batch_norm.default", "aten.dropout.default",
-          "aten.index.Tensor"}
+          "aten.index.Tensor", "aten.argmax.default"}
 
 
 def handles(target):
     return target in (_CONSTRUCTORS | _BINARY.keys() | _UNARY.keys() | _MATH.keys()
-                      | _REDUCTIONS | _COMPOSITES | _MATMUL | _CONVOLUTIONS | _OTHER | _EXTRA)
+                      | _REDUCTIONS | _COMPOSITES | _MATMUL | _CONVOLUTIONS | _ANTIALIAS | _OTHER | _EXTRA)
 
 
 def _signature(args, kwargs, lo, hi=None, allowed=()):
@@ -77,19 +79,23 @@ def _pack(value, dtype):
                                          "u8": np.uint8, "bool": np.bool_}[dtype]), dtype)
 
 
-def _result_dtype(*values):
+def _result_dtype(*values, integer_multiply=False):
     types = {x.dtype for x in values if isinstance(x, Tensor)}
     if not types:
         raise ValueError("host arithmetic requires a logical Tensor operand")
     if len(types) == 1:
+        if integer_multiply and types == {"i64"} and any(type(x) is float for x in values):
+            return "f32"
         return next(iter(types))
-    if types <= {"bf16", "f32"}:
+    if types == {"bf16", "f32"} or (integer_multiply and types == {"i64", "f32"}):
         return "f32"
     raise ValueError("mixed host tensor dtype promotion is not qualified")
 
 
 def _operand(value, dtype):
     if isinstance(value, Tensor):
+        if value.dtype == "i64" and dtype == "f32":
+            return _numbers(_convert(value, "f32"))
         return _numbers(value)
     if not isinstance(value, (int, float, bool)):
         raise ValueError("host arithmetic operand must be a tensor or source scalar")
@@ -288,9 +294,16 @@ def _constructor(target, args, kwargs):
 def _binary(target, args, kwargs):
     op = _BINARY[target]
     _signature(args, kwargs, 2, allowed=("alpha",) if op in {"add", "sub"} else ())
-    dtype = _result_dtype(*args)
+    dtype = _result_dtype(*args, integer_multiply=op == "mul")
     if op in {"add", "sub"} and dtype == "bf16" and all(isinstance(x, Tensor) for x in args) and kwargs.get("alpha", 1) == 1:
         return _bf16_add(args[0].raw, args[1].raw, subtract=op == "sub")
+    if op == "mul" and all(isinstance(x, Tensor) and x.dtype == "bf16" for x in args):
+        # The two 8-bit significands multiply exactly in F32 wherever a BF16 rounding boundary is reachable.
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            product = np.multiply(*map(_numbers, args), dtype=np.float32)
+        if np.any(np.isnan(product)):
+            raise ValueError("BF16 multiplication has a NaN operand or zero times infinity")
+        return Tensor(_round_f32_to_bf16(np.asarray(product).view(np.uint32)), "bf16")
     a, b = (_operand(x, dtype) for x in args)
     if op in {"add", "sub"}:
         alpha = kwargs.get("alpha", 1)
@@ -419,6 +432,8 @@ def call(target, args, kwargs, target_rules=None):
         return _binary(target, args, kwargs)
     if target in _MATMUL:
         return _matmul(target, args, kwargs, rules)
+    if target in _ANTIALIAS:
+        return _antialias(target, args, kwargs, rules)
     if target in _CONVOLUTIONS:
         return _conv2d(target, args, kwargs, rules)
     if target in _MATH:
@@ -506,7 +521,24 @@ def _index(args, kwargs):
     return Tensor(np.asarray(value.raw[tuple(keys)]).copy(order="C"), value.dtype)
 
 
+def _split_by_step(value, dim, step):
+    return tuple(Tensor(part, value.dtype)
+                 for part in np.split(value.raw, range(step, value.raw.shape[dim], step), axis=dim))
+
+
 def _extra(target, args, kwargs, rules):
+    if target == "aten.argmax.default":
+        _signature(args, kwargs, 1, 3, ("dim", "keepdim"))
+        options = dict(zip(("dim", "keepdim"), args[1:]))
+        if options.keys() & kwargs.keys():
+            raise ValueError("duplicate argmax argument")
+        options.update(kwargs)
+        value = _tensor(args[0])
+        dim, keep = options.get("dim"), options.get("keepdim", False)
+        if value.dtype != "i32" or type(dim) is not int or type(keep) is not bool:
+            raise ValueError("argmax needs signed I32, one dimension and Boolean keepdim")
+        axis = _axis(dim, value.raw.ndim)
+        return _pack(np.argmax(value.raw, axis=axis, keepdims=keep), "i64")
     if target == "aten.index.Tensor":
         return _index(args, kwargs)
     if target == "aten.rsub.Scalar":
@@ -581,6 +613,45 @@ def _extra(target, args, kwargs, rules):
         return _batch_norm(args, kwargs)
     if target == "aten.im2col.default":
         return _im2col(args, kwargs)
+    if target == "aten.repeat.default":
+        _signature(args, kwargs, 2)
+        value = _tensor(args[0])
+        repeats = args[1]
+        if (not isinstance(repeats, (tuple, list)) or len(repeats) < value.raw.ndim
+                or any(type(n) is not int or n < 0 for n in repeats)):
+            raise ValueError("repeat requires nonnegative integer counts for each source axis")
+        return Tensor(np.tile(value.raw, repeats), value.dtype)
+    if target == "aten.repeat_interleave.self_int":
+        _signature(args, kwargs, 2, 3, ("dim", "output_size"))
+        value = _tensor(args[0])
+        repeats = args[1]
+        if type(repeats) is not int or repeats < 0:
+            raise ValueError("repeat_interleave requires a nonnegative integer count")
+        if len(args) == 3 and "dim" in kwargs:
+            raise ValueError("duplicate repeat_interleave dimension")
+        dim = args[2] if len(args) == 3 else kwargs.get("dim")
+        axis = _axis(dim, value.raw.ndim) if dim is not None else None
+        size = value.raw.size if axis is None else value.raw.shape[axis]
+        output_size = kwargs.get("output_size")
+        if output_size is not None and (type(output_size) is not int or output_size != size * repeats):
+            raise ValueError("repeat_interleave output size differs from the source")
+        return Tensor(np.repeat(value.raw, repeats, axis=axis), value.dtype)
+    if target == "aten.chunk.default":
+        _signature(args, kwargs, 1, 3, ("chunks", "dim"))
+        options = dict(zip(("chunks", "dim"), args[1:]))
+        if options.keys() & kwargs.keys():
+            raise ValueError("duplicate chunk argument")
+        options.update(kwargs)
+        chunks = options.get("chunks")
+        if type(chunks) is not int or chunks <= 0:
+            raise ValueError("chunk requires a positive integer count")
+        value = _tensor(args[0])
+        dim = _axis(options.get("dim", 0), value.raw.ndim)
+        size = value.raw.shape[dim]
+        if size == 0:
+            return tuple(Tensor(value.raw, value.dtype) for _ in range(chunks))
+        step = (size + chunks - 1) // chunks
+        return _split_by_step(value, dim, step)
     _signature(args, kwargs, 1, {"aten.flatten.using_ints": 3, "aten.expand_as.default": 2,
                                 "aten.split.Tensor": 3, "aten.min.dim": 3,
                                 "aten.cumsum.default": 2}.get(target, 1),
@@ -608,7 +679,7 @@ def _extra(target, args, kwargs, rules):
         if len(args) < 2 or type(args[1]) is not int or args[1] <= 0:
             raise ValueError("split requires a positive integer split size")
         dim = _axis(args[2] if len(args) > 2 else 0, value.raw.ndim)
-        return tuple(Tensor(x, value.dtype) for x in np.split(value.raw, range(args[1], value.raw.shape[dim], args[1]), axis=dim))
+        return _split_by_step(value, dim, args[1])
     if target == "aten.min.dim":
         if len(args) < 2:
             raise ValueError("min.dim requires a dimension")
@@ -890,6 +961,57 @@ def _fma32(a, b, c):
         options = (low, np.nextafter(low, np.float32(np.inf)), np.nextafter(low, np.float32(-np.inf)))
         result.flat[i] = min(options, key=lambda v: (abs(Fraction(float(v)) - exact), int(np.array(v).view(np.uint32)) & 1))
     return result if result.ndim else np.float32(result)
+
+
+def _antialias(target, args, kwargs, rules):
+    """F32 half-pixel linear downsampling in the pinned CPU tap order."""
+    names = ("output_size", "align_corners", "scale_factors") if target.endswith(".vec") else (
+        "output_size", "align_corners", "scales_h", "scales_w")
+    _signature(args, kwargs, 1, len(names) + 1, names)
+    options = dict(zip(names, args[1:]))
+    if set(options) & kwargs.keys():
+        raise ValueError("duplicate antialias resize argument")
+    options.update(kwargs)
+    source = _tensor(args[0])
+    extents = options.get("output_size")
+    if (source.dtype != "f32" or source.raw.ndim != 4 or not all(source.raw.shape)
+            or not isinstance(extents, (tuple, list)) or len(extents) != 2
+            or any(type(extent) is not int or extent <= 0 for extent in extents)
+            or options.get("align_corners") is not False
+            or any(options.get(name) is not None for name in names[2:])):
+        raise ValueError("antialias resize needs NCHW F32, half-pixel coordinates and no explicit scales")
+    if extents[1] == 1 and tuple(extents) != source.raw.shape[2:]:
+        raise ValueError("antialias resize to width one is unqualified")
+    capability = rules.get("source_cpu_capability")
+    if capability not in {"default", "avx2", "avx512"}:
+        raise ValueError("antialias resize requires the capture's source_cpu_capability")
+    values = _numbers(source)
+    if not np.isfinite(values).all():
+        raise ValueError("antialias resize requires finite input")
+    for axis in (3, 2):
+        length, extent = values.shape[axis], extents[axis - 2]
+        scale, remainder = divmod(length, extent)
+        if remainder or scale not in (1, 2) or length > 1 << 23:
+            raise ValueError("antialias resize requires unchanged or factor-two dimensions")
+        if scale == 1:
+            continue
+        lines = np.moveaxis(values, axis, -1)
+        resized = np.empty((*lines.shape[:-1], extent), dtype=np.float32)
+        for index in range(extent):
+            center = (index + 0.5) * scale
+            start, end = max(0, int(center - scale)), min(length, int(center + scale))
+            weights = [scale - abs(pixel + 0.5 - center) for pixel in range(start, end)]
+            weight_sum = sum(weights)
+            weighted = np.multiply(lines[..., start], np.float32(weights[0] / weight_sum))
+            for pixel, weight in enumerate(weights[1:], start + 1):
+                coefficient = np.float32(weight / weight_sum)
+                if capability == "default":
+                    weighted = np.add(weighted, np.multiply(lines[..., pixel], coefficient))
+                else:
+                    weighted = _fma32(lines[..., pixel], coefficient, weighted)
+            resized[..., index] = weighted
+        values = np.moveaxis(resized, -1, axis)
+    return Tensor(np.ascontiguousarray(values), "f32")
 
 
 def _add_moments_vec(add, m1_add, m2_add, m0, m1, m2):

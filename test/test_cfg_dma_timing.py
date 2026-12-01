@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from test_delay_insertion import OPT, ROOT, addi, nop, program, run
+
+WINDOW = json.loads((ROOT / "runtime/selected-host-map.json").read_text())["dma_command_slots"] - 1
 
 
 def dma(base: int = 4) -> tuple[str, str]:
@@ -60,15 +63,17 @@ class CFGDMATimingTest(unittest.TestCase):
             "DMA size must be nonzero, a multiple of 32 bytes, and less than 8192 bytes")
 
     def test_command_ring_overwrite_two_pending(self) -> None:
-        other = ("dma", 'direction = "load", channel = 1 : i32, reg = 6 : i32, '
+        # Later waits do not complete the old store.
+        store = ("dma", 'direction = "store", channel = 0 : i32, reg = 4 : i32, '
                         'dram = 7 : i32, size = 9 : i32')
+        other = ("dma", 'direction = "load", channel = 1 : i32, reg = 6 : i32, '
+                        'dram = 10 : i32, size = 9 : i32')
         wait_other = ("dma_wait", "channel = 1 : i32")
-        ops = [addi(4, 0, 256), addi(6, 0, 512), addi(9, 0, 32), upper(7, 0x90000), dma()]
-        self.assert_timing_rejects(ops + [other, wait_other] * 8 + [WAIT, HALT],
+        ops = [addi(4, 0, 256), addi(6, 0, 512), addi(9, 0, 32), upper(7, 0x90000), upper(10, 0x90001), store]
+        self.assert_timing_rejects(ops + [other, wait_other] * WINDOW + [WAIT, HALT],
                                    "pending DMA command ring slot")
-        # Drain the old slot before the ninth launch wraps the enqueue index.
-        source = program(ops + [other, wait_other] * 7 + [WAIT, other, wait_other, HALT])
-        result = run(OPT, source, "--verify-atlas-machine-stream", "--verify-atlas-timing")
+        safe = ops + [other, wait_other] * (WINDOW - 1) + [WAIT, other, wait_other, HALT]
+        result = run(OPT, program(safe), "--verify-atlas-machine-stream", "--verify-atlas-timing")
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_dma_store_size_8160_overflows_queue(self) -> None:

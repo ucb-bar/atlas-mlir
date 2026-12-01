@@ -34,20 +34,31 @@ def capture_sources(path, *, receipt_sha256):
     """Authenticate only inputs, constants, and original source trace against receipt."""
     root = checked_path(path)
     receipt_path = checked_path(root / "capture_receipt.json")
-    if digest(receipt_path) != receipt_sha256:
+    receipt_bytes = receipt_path.read_bytes()
+    if sha256(receipt_bytes).hexdigest() != receipt_sha256:
         raise ValueError("capture receipt differs from trusted digest")
-    receipt = json.loads(receipt_path.read_text())
+    receipt = json.loads(receipt_bytes)
     inventory = receipt["artifacts"]
-    authenticated = {}
-    for name in ("frontend-trace.json", "weights.safetensors", "inputs.npz"):
+    trace_name = "frontend-trace.json"
+    trace_bytes = checked_path(root / trace_name).read_bytes()
+    trace_digest = sha256(trace_bytes).hexdigest()
+    trace_record = inventory[trace_name]
+    if len(trace_bytes) != trace_record["bytes"] or trace_digest != trace_record["sha256"]:
+        raise ValueError("capture artifact differs: " + trace_name)
+    authenticated = {trace_name: trace_digest}
+    for name in ("weights.safetensors", "inputs.npz"):
         record = inventory[name]
         file = checked_path(root / name)
         if file.stat().st_size != record["bytes"] or digest(file) != record["sha256"]:
             raise ValueError("capture artifact differs: " + name)
         authenticated[name] = record["sha256"]
-    trace = json.loads(checked_path(root / "frontend-trace.json").read_text())
+    trace = json.loads(trace_bytes)
     nodes = trace["graphs"]["quantized"]["nodes"]
-    return root, nodes, {"receipt_sha256": digest(receipt_path), "artifacts": authenticated}
+    capability = (receipt.get("environment") or {}).get("cpu_capability")
+    for node in nodes:
+        if (node.get("target") or "").startswith("aten._upsample_bilinear2d_aa."):
+            node["source_cpu_capability"] = capability
+    return root, nodes, {"receipt_sha256": receipt_sha256, "artifacts": authenticated}
 
 
 def safetensor_constants(path):

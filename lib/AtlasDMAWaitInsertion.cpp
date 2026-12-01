@@ -4,8 +4,9 @@
 // instruction that needs it complete:
 //   - a VLOAD or VSTORE touching its staging window (its own staging read, or
 //     a later transfer reusing the window);
-//   - a launch on its channel or command-ring slot, or one whose DRAM bytes
-//     overlap where either side writes;
+//   - a launch on its channel, a launch kAtlasDMALaunchWindow launches
+//     later (AtlasTarget.h), or one whose DRAM bytes overlap where either
+//     side writes;
 //   - a helper DMA (boundary tile or mailbox), or any instruction the
 //     generated interval policy does not admit beside a pending transfer
 //     (canOverlapAtlasGeneratedDMA): scalar memory outside an analyzed
@@ -46,6 +47,7 @@ struct Span {
 struct Transfer {
   int32_t id = -1;
   unsigned channel = 0;
+  // Launch index modulo kAtlasDMALaunchWindow, counted from the last drain.
   unsigned ringSlot = 0;
   Span staging, dram;
   bool store = false;
@@ -202,8 +204,8 @@ LogicalResult mlir::atlas::insertAtlasDMAWaits(ModuleOp module) {
         ++it;
       }
     }
-    // Once every explicit transfer is complete, the next enqueue can be
-    // coordinate zero. Helper DMAs also complete before explicit work resumes.
+    // Once every explicit transfer is complete, the launch count can restart
+    // at zero. Helper DMAs also complete before explicit work resumes.
     if (pending.empty())
       nextSlot = 0;
   };
@@ -230,15 +232,13 @@ LogicalResult mlir::atlas::insertAtlasDMAWaits(ModuleOp module) {
         return op->emitOpError("explicit DMA launch has no DMA contract record");
       Transfer &launch = found->second;
       complete(pc, [&](const Transfer &t) {
-        // DMA.scala enqueues without checking slot ownership. Free channels
-        // and staging windows do not imply that the next ring slot is free.
         return t.ringSlot == nextSlot || t.channel == launch.channel ||
                t.staging.overlaps(launch.staging) ||
                ((t.store || launch.store) && t.dram.overlaps(launch.dram));
       });
       launch.ringSlot = nextSlot;
       pending.push_back(*id);
-      nextSlot = (nextSlot + 1) % kAtlasDMAChannels;
+      nextSlot = (nextSlot + 1) % kAtlasDMALaunchWindow;
     } else if (isa<VLoadOp, VStoreOp>(op)) {
       auto command = contractTag(op, kAtlasTagTileCommand);
       auto record = command ? tiles->find(*command) : tiles->end();

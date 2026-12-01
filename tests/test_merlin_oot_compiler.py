@@ -81,6 +81,26 @@ class AtlasTileTests(unittest.TestCase):
                              record["device_image"]["word_count"])
             self.assertEqual(record["input_sha256"], hashlib.sha256(source.read_bytes()).hexdigest())
             self.assertEqual(record["device_image"]["sha256"], hashlib.sha256((out / "program.bin").read_bytes()).hexdigest())
+
+            fake_bin = temporary / "bin"
+            fake_bin.mkdir()
+            (fake_bin / "atlas-opt").symlink_to(BIN / "atlas-opt")
+            fake_emit = fake_bin / "atlas-emit"
+            fake_emit.write_text(
+                f"#!{sys.executable}\n"
+                "import subprocess, sys\n"
+                "if sys.argv[1] != '--tile-abi':\n"
+                "    for channel in range(8):\n"
+                "        print(f'{0x0093827b | (channel << 12):08x}', flush=True)\n"
+                f"sys.exit(subprocess.call([{str(BIN / 'atlas-emit')!r}, *sys.argv[1:]]))\n"
+            )
+            fake_emit.chmod(0o755)
+            unsafe = temporary / "unsafe"
+            result = subprocess.run([*command, unsafe, "--native-bin", fake_bin], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("DMA ring order check failed at word 7", result.stderr)
+            self.assertFalse(unsafe.exists())
+
             wrong = text.replace(contract_digest(design, "mxu1_matmul"), "0" * 64)
             source.write_text(wrong)
             rejected = temporary / "rejected"
