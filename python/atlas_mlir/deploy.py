@@ -36,13 +36,17 @@ def safe_path(value):
     return path
 
 
-def board_settings(placement):
+F2_PMU_TARGET = 'f2-pmu'
+
+
+def board_settings(placement, *, f2_pmu=False):
     """Settings from the declared carriers of this placement: their chip clock, and the SoC's UART0 baud."""
     from atlas_mlir_native import soc
 
     baud = soc.SOC.resource('penguin.uart0').baud
     try:
-        hz, carriers = soc.carrier_clock(placement)
+        rows = [row for row in soc.CARRIERS if row['id'] == 'firesim-tethered'] if f2_pmu else None
+        hz, carriers = soc.carrier_clock(placement, rows)
     except ValueError as error:
         raise Refusal(str(error)) from None
     if not baud <= hz <= 0xffffffff or hz % 1000 != 0:
@@ -87,9 +91,9 @@ class Gate:
             raise Refusal('bound positive EXACT and executed output-changing mutation required')
 
 
-def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None,
+def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None, f2_pmu=False,
            runner_tools: Mapping[str, Path] | None = None) -> Path:
-    settings = board_settings('onchip' if jtag else 'ddr')
+    settings = board_settings('onchip' if jtag else 'ddr', f2_pmu=f2_pmu)
     export = safe_path(export)
     if not export.is_dir():
         raise Refusal('EXPORT must be an export directory')
@@ -101,14 +105,15 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
     if stages is None:
         from .deploy_authored import AuthoredStages
 
-        stages = AuthoredStages(jtag=jtag)
+        stages = AuthoredStages(jtag=jtag, f2_pmu=f2_pmu)
     out.mkdir(parents=True)
     context = dict(export=export, out=out, settings=settings,
-                   transport='jtag' if jtag else 'spi', board='sophialake')
+                   transport='jtag' if jtag else 'spi', board='sophialake', f2_pmu=f2_pmu)
     status = dict(status='INCOMPLETE', completed=[], settings=settings, transport=context['transport'])
     if allow_host_vector:
         settings['allow_host_vector'] = True
         status['host_vector_qualification'] = HOST_VECTOR_UNCHECKED
+
     def step(name, action):
         result = action()
         status['completed'].append(name)

@@ -14,8 +14,9 @@ class AuthoredStages:
     link = staticmethod(deployment_link.link)
     package = staticmethod(deployment_kit.package)
 
-    def __init__(self, *, jtag=False):
+    def __init__(self, *, jtag=False, f2_pmu=False):
         self.jtag = jtag
+        self.f2_pmu = f2_pmu
         design = os.environ.get('MERLIN_OOT_DESIGN')
         if not design:
             raise Refusal('set MERLIN_OOT_DESIGN to the Atlas design spec')
@@ -40,7 +41,7 @@ class AuthoredStages:
         mixed = out / 'compiled' / 'mixed'
         compile_mixed(bundle, mixed, design=self.design, program='forward', authored=True,
                       policy_sha=source.metadata['policy_sha256'])
-        settings = board_settings('onchip' if self.jtag else 'ddr')
+        settings = board_settings('onchip' if self.jtag else 'ddr', f2_pmu=self.f2_pmu)
         publish_application(load_mixed(bundle, mixed), self.design, out / 'compiled' / 'application',
                             clock=settings['clock_hz'], binaries=bin_dir(),
                             runtime=data_root() / 'runtime', onchip=self.jtag)
@@ -80,4 +81,10 @@ class AuthoredStages:
         context['reference'] = root
 
     def objects(self, context):
+        if self.f2_pmu:
+            simulator = deployment_link.objects(
+                {**context, 'f2_pmu': False}, directory='simulation-objects',
+            )
+            context['objects']['hashes'].update(simulator['hashes'])
+            context['simulation_objects'] = simulator
         return context['objects']
