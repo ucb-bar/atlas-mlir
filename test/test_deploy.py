@@ -248,6 +248,13 @@ class DeployTests(unittest.TestCase):
             self.assertEqual(result.exception.code, 2)
             deploy.assert_not_called()
 
+    def test_scalar_opt_in_records_qualification_without_warning(self):
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            b.deploy(self.export, out=self.out, jtag=True, allow_host_vector=True, stages=Stub())
+        self.assertEqual(error.getvalue(), '')
+        status = json.loads((self.out / 'deploy-status.json').read_text())
+        self.assertEqual(status.get('host_vector_qualification'), 'host vector unchecked against Saturn errata')
+
     def test_public_cli_help(self):
         for args, expected in ((['--help'], ('deploy', 'run')),
                                (['deploy', '--help'], ('--jtag',)),

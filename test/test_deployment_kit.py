@@ -121,6 +121,7 @@ class KitTests(unittest.TestCase):
         return self.out / 'kit'
 
     def test_generalized_layout_and_both_dry_commands(self):
+        self.settings['allow_host_vector'] = True
         manifest_before = (self.bundle / 'manifest.json').read_bytes()
         kit = self.stage()
         logs = dry_preflight(kit, kit / 'bench/run_kit.py')
@@ -137,6 +138,9 @@ class KitTests(unittest.TestCase):
         self.assertEqual(manifest['bench_facts']['carriers'], ['albatross'])
         self.assertEqual(manifest['platform_assumptions'], dict(timeout_cycles=12000000000, timeout_seconds=120.0))
         result = json.loads((self.out / 'kit-preflight.json').read_text())
+        for receipt in (result, json.loads((kit / 'result.json').read_text())):
+            self.assertEqual(receipt.get('host_vector_qualification'), 'host vector unchecked against Saturn errata')
+        self.assertIn(f"{digest(kit / 'result.json')}  result.json", (kit / 'SHA256SUMS').read_text())
         self.assertTrue(result['checker_dry_run'])
         self.assertFalse(result['transport_executed'])
         self.assertEqual(self.context['kit'], kit)
@@ -152,6 +156,13 @@ class KitTests(unittest.TestCase):
         self.assertEqual(negative['sizes']['chip']['sha256'], digest(kit / 'negative/chip.elf'))
         self.assertTrue((kit / 'run.sh').is_file())
         self.assertTrue((kit / 'bench/capture_run.py').is_file())
+
+    def test_package_rechecks_stale_record_before_creating_kit(self):
+        with patch('atlas_mlir.deployment_link._elf_record', side_effect=Refusal('sp26-fp-units PR 19')) as inspect:
+            with self.assertRaisesRegex(Refusal, 'sp26-fp-units PR 19'):
+                self.stage()
+        inspect.assert_called_once()
+        self.assertFalse((self.out / 'kit').exists())
 
     def test_board_ddr_kit_keeps_only_the_soc_declaration_and_makes_no_dry_claims(self):
         self.context['transport'] = 'spi'

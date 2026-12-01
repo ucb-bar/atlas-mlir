@@ -231,15 +231,20 @@ def deployment_requirements(regions, native_root, *, soc=None):
             digest = sha256(binary).hexdigest()
             image_words[digest] = [int.from_bytes(binary[i:i + 4], "little") for i in range(0, len(binary), 4)]
             relocatable_images[digest] = relocatable(physical)
-            images.append(dict(path=relative + "/program.bin", sha256=digest,
-                               bytes=len(binary), imem_offset_bytes=0, capacity_bytes=imem.capacity_bytes,
-                               # A counted resident image is bound to its resident addresses at run time from
-                               # the region's checked template runtime, so no linked image symbol carries it.
-                               # Any other resident image (a row child, a device layout) is an ordinary linked
-                               # image with its resident addresses compiled in.
-                               upload_convention="resident_template_bind" if plan.get("resident_bindings")
-                               and region["description"].get("resident_loop_runtime") is not None
-                               else "counted_ensure_loaded"))
+            description = region["description"]
+            runtime = description.get("resident_loop_runtime") if plan.get("resident_bindings") else None
+            image = dict(path=relative + "/program.bin", sha256=digest, bytes=len(binary), imem_offset_bytes=0,
+                         capacity_bytes=imem.capacity_bytes, upload_convention="counted_ensure_loaded")
+            if runtime is not None:
+                template = runtime["image"]
+                image.update(upload_convention="resident_template_bind", resident_template=dict(
+                    symbol=description["package_name"], sha256=template["template_sha256"],
+                    word_count=template["word_count"], address_count=len(template["address_ports"]),
+                    sites=template["relocation_sites"], bindings=[
+                        dict(addresses=row["addresses"], sha256=row["binding"]["binary_sha256"])
+                        for row in runtime["trip_bindings"]]))
+            images.append(image)
+
         merged = []
         for address, end, name, role in sorted(tile_buffers):
             if merged and address < merged[-1][1]:
