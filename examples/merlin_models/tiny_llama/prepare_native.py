@@ -81,8 +81,12 @@ def main():
     parser.add_argument("phase", choices=("prefill", "decode"))
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
+    phase = args.root / args.phase
+    manifest = json.loads((phase / "fx_manifest.json").read_text())
+    if manifest["provenance"]["phase"] != args.phase:
+        raise ValueError(f"{phase} does not contain the requested {args.phase} capture")
     args.out.mkdir(parents=True)
-    mixed = prepare(args.root / args.phase, bundle_sha=digest(args.root / "model2mlir/bundle.json"),
+    mixed = prepare(phase, bundle_sha=digest(args.root / "model2mlir/bundle.json"),
                     policy_sha=digest(args.root / "export/manifest.json"), out=args.out)
     summary = {"inputs": len(mixed.adapter.inputs), "constants": len(mixed.adapter.constants),
                "storage_bytes": sum(value.nbytes for value in mixed.adapter.constants.values()),
