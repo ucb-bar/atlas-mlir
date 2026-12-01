@@ -6,6 +6,12 @@ The atlas-torchao reference profile selects seven linear layers and two attentio
 
 The reference starts separately from the original BF16 checkpoint. It uses the exporter's RefQuantLinear and patched attention, with its integer IPT implementation configured for the model47 short-sum conversion. The run compares the BF16 bits of 32,000 logits and the complete 44-tensor K/V cache after each phase. The generated file `execution/run.json` includes the source digests, per-phase host operation counts, every dispatched graph site, the image execution records and both comparisons.
 
+`compose_native.py` takes the two verified phase captures and produces one typed program with a shared parameter set. It binds the decode cache arguments to the prefill graph's results, inserts the static cache writes, and takes the teacher-forced tokens from the authenticated model2MLIR bundle. It publishes both phases' logits and complete caches so the resulting program can be checked against the same two reference checkpoints.
+
+```sh
+python examples/merlin_models/tiny_llama/compose_native.py "$out" "$out/native-session"
+```
+
 ## Replay
 
 Select the atlas-torchao source revision `6400f1258dadc7c14ce623320062adda42cd826f`, the TinyLlama-1.1B-Chat-v1.0 checkpoint revision `fe8a4ea1ffedaf415f4da2f062534de366a451e6`, the source and simulator environments, and an empty output directory. The following commands use the model2MLIR Python environment. Set `ATLAS_MODEL_CHECKER_PYTHON`, `NPU_MODEL_ROOT` and `ATLAS_CHECKER_QUALIFICATION` to the Python interpreter, source tree and passing qualification receipt of the pinned Atlas model. Point `ATLAS_TORCHAO_ROOT` at the source checkout and `PYTHONPATH` at its `src` directory, the OOT `python` directory, model2MLIR and Merlin `src`.
@@ -35,9 +41,8 @@ The OOT compiles the native phase MLIR and linked host graph into one reloadable
 ## Native deployment preparation
 
 The captured phases include typed source MLIR and the saved PyTorch program.
-Prepare each phase for the static application compiler in a fresh directory.
-The preparation reimports the authenticated source, checks the ordered argument
-identities and typed SSA, and records the region plan and constant footprint.
+Prepare either phase separately to inspect the typed SSA, ordered arguments,
+region plan, and constant footprint.
 
 ```sh
 python "$model/prepare_native.py" "$out" prefill "$out/native-prefill"
@@ -45,6 +50,13 @@ python "$model/prepare_native.py" "$out" decode "$out/native-decode"
 python "$model/compile_host_regions.py" "$out/decode" --out "$out/rv64-decode"
 ```
 
-These commands qualify capture and individual object generation. The full native
-session also needs the live cache binding, shared parameters and a memory map
-qualified for the selected carrier.
+For a composed native application, set `MERLIN_OOT_DESIGN` to the Atlas spec
+and `ATLAS_F2_PMU_PLATFORM` to the staged TL100 `platform.json`. The following
+command composes the graph and publishes host objects, device images, driver,
+and memory layout in `native-f2/compiled/application`.
+
+```sh
+python "$model/compose_native.py" "$out" "$out/native-f2" --compile-f2
+```
+
+Application publication precedes the native numerical check and ELF link.
