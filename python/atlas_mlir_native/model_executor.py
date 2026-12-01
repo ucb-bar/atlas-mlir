@@ -16,8 +16,10 @@ import threading
 import numpy as np
 import torch
 
-ROOT = Path(__file__).resolve().parents[2]
+from atlas_mlir.toolchain import bin_dir, data_root
 from atlas_mlir_native.tile_abi import MAPPING, TileABI
+
+ROOT = data_root().resolve()
 
 
 def _digest(path):
@@ -25,34 +27,45 @@ def _digest(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
+def _source_files(root, suffix):
+    restricted = ("hammer", "vlsi", "tstech16c", "tstech16i")
+    for directory, subdirs, files in os.walk(root):
+        subdirs[:] = [name for name in subdirs if not any(word in name.lower() for word in restricted)]
+        for name in files:
+            if name.endswith(suffix) and not any(word in name.lower() for word in restricted):
+                path = Path(directory) / name
+                if not path.is_symlink():
+                    yield path
+
+
 def _compiler_inputs():
     """Hash the Python lowering sources, policy, and native binaries used to build these images."""
     import merlin
     import m2m
 
-    binaries = Path(os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
+    binaries = bin_dir(ROOT)
     inputs = {"torch": str(torch.__version__), "xdsl": version("xdsl")}
     for package in (merlin, m2m):
         tree = Path(package.__file__).resolve().parent
-        files = sorted(tree.rglob("*.py"))
+        files = sorted(_source_files(tree, ".py"))
         entries = {str(path.relative_to(tree)): _digest(path) for path in files}
         inputs[package.__name__] = sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
     for name in ("atlas-opt", "atlas-emit"):
         inputs[name] = _digest(binaries / name)
+    module_root = Path(__file__).resolve().parent
+    for name in ("model_executor.py", "mxu1_capture.py", "tile_abi.py"):
+        inputs[f"python/atlas_mlir_native/{name}"] = _digest(module_root / name)
     sources = [
-        Path(__file__),
-        ROOT / "python/atlas_mlir_native/mxu1_capture.py",
-        ROOT / "python/atlas_mlir_native/tile_abi.py",
         ROOT / "tools/compile.py",
         ROOT / "merlin-oot.json",
-        *sorted((ROOT / "global-opt").rglob("*.json")),
+        *sorted(_source_files(ROOT / "global-opt", ".json")),
     ]
     for path in sources:
         inputs[str(path.resolve().relative_to(ROOT))] = _digest(path)
     return inputs
 
 
-def _compile(design, geometry, panels, seeded, dest):
+def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -125,12 +138,15 @@ def _compile(design, geometry, panels, seeded, dest):
     )
     validate_bundle(bundle)
     lowered = dest / "lowered"
-    result = lower(ROOT, bundle, [design], lowered, check_level="none")
+    result = lower(root, bundle, [design], lowered, check_level="none")
     if not result["ok"] or result["programs"]["tile"]["forms"] != {"dispatch_tile": panels}:
         raise ValueError("OOT did not place all the source contractions")
-    oot_compile(
-        ROOT, lowered / "tile/interface.mlir", dest / "compiled", context=lowered / "tile/context.json"
-    )
+    context = lowered / "tile/context.json"
+    if onchip:
+        record = json.loads(context.read_text())
+        record["atlas_placement"] = "onchip"
+        context.write_text(json.dumps(record, indent=2) + "\n")
+    oot_compile(root, lowered / "tile/interface.mlir", dest / "compiled", context=context)
 
 
 class ModelExecutor:
@@ -139,7 +155,7 @@ class ModelExecutor:
 
         self.design = load_design(spec)
         self.geometry = TileABI.selected(
-            self.design, Path(os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
+            self.design, bin_dir(ROOT)
         )
         self.root = Path(cache_dir).resolve()
         self.root.mkdir(parents=True, exist_ok=True)

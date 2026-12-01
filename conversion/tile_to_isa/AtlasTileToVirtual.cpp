@@ -14,7 +14,6 @@ using namespace mlir::atlas;
 using namespace mlir::atlas_tile;
 
 namespace {
-constexpr uint64_t inputBase = 0x90000000;
 constexpr unsigned unit = 1;
 
 bool isTile(Type type, bool bf16) {
@@ -35,6 +34,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   TileToVirtual() = default;
   TileToVirtual(const TileToVirtual &other) : PassWrapper(other) {}
   Option<std::string> abiReport{*this, "abi-report", llvm::cl::desc("Write the entry's DRAM ABI JSON")};
+  Option<uint64_t> windowBase{*this, "window-base", llvm::cl::init(AtlasBoundaryABI::kTileInputBase),
+                              llvm::cl::desc("Start of the selected device window")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<AtlasDialect>();
@@ -55,12 +56,13 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     }
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
     AtlasBoundaryABI abi;
-    abi.inputBase = inputBase;
+    abi.inputBase = windowBase;
     abi.inputSlots = source.getNumArguments();
     abi.outputBase = abi.inputEnd();
     abi.outputSlots = source.getNumResults();
-    if (abi.outputEnd() > (uint64_t(1) << 32)) {
-      source.emitError("tile entry exceeds the DRAM address space");
+    if (abi.inputBase >= (uint64_t(1) << 32) ||
+        abi.inputBase % kAtlasBF16TileBytes || failed(abi.verifySpans(source, false))) {
+      source.emitError("tile entry requires an aligned, backed device window");
       return signalPassFailure();
     }
     llvm::json::Array inputs, outputs;

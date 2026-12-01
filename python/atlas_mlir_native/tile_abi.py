@@ -18,6 +18,7 @@ class TileABI:
     input_slots: int
     output_slots: int
     imem_bytes: int
+    input_base: int
 
     @property
     def result_bytes(self):
@@ -115,4 +116,4 @@ class TileABI:
         ]
         if slots[0] < 2 or slots[1] < 1:
             raise ValueError("insufficient boundary storage for one product")
-        return cls(m, n, k, reg_bytes, result_bytes // reg_bytes, *slots, cfg["imem_bytes"])
+        return cls(m, n, k, reg_bytes, result_bytes // reg_bytes, *slots, cfg["imem_bytes"], native["tile_input_base"])

@@ -48,7 +48,6 @@ def _archive(path):
 
 def prepare_binding(context):
     """Reuse compiler binding with original raw inputs and a packaging clock."""
-    from atlas_mlir_native.reference_eval.source_io import capture_inputs, capture_sources
     from atlas_mlir_native.deployment_platform import bind_deployment_payloads
 
     out = context['out']
@@ -61,18 +60,24 @@ def prepare_binding(context):
     deployment = _json(application / 'deployment.json')
     if deployment.get('schema') != 'merlin.onchip_deployment.v1' or deployment.get('paging'):
         raise Refusal('only a complete nonpaged onchip deployment is supported')
-    capture = out / 'capture'
-    capture_root, nodes, _ = capture_sources(capture, receipt_sha256=digest(capture / 'capture_receipt.json'))
-    inputs = list(capture_inputs(capture_root, nodes).values())
+    if source := context.get('authored_export'):
+        source.verify_unchanged()
+        inputs = [(row.dtype.lower(), row.shape, row.read_bytes()) for row in source.fixtures[0].inputs]
+    else:
+        from atlas_mlir_native.reference_eval.source_io import capture_inputs, capture_sources
+
+        capture = out / 'capture'
+        capture_root, nodes, _ = capture_sources(capture, receipt_sha256=digest(capture / 'capture_receipt.json'))
+        inputs = [(tensor.dtype, tensor.raw.shape, tensor.raw.tobytes(order='C'))
+                  for tensor in capture_inputs(capture_root, nodes).values()]
     if sorted(row['index'] for row in deployment['inputs']) != list(range(len(inputs))):
         raise Refusal('source and deployment input indices differ')
     payloads = {}
     for row in deployment['inputs']:
-        tensor = inputs[row['index']]
-        if (tensor.dtype != row['type']['dtype'] or list(tensor.raw.shape) != row['type']['shape']
-                or tensor.raw.nbytes != row['bytes']):
+        dtype, shape, raw = inputs[row['index']]
+        if (dtype, list(shape), len(raw)) != (row['type']['dtype'], row['type']['shape'], row['bytes']):
             raise Refusal('source input type or size differs from deployment')
-        payloads[row['path']] = tensor.raw.tobytes(order='C')
+        payloads[row['path']] = raw
     for row in deployment.get('state_inputs', []):
         if (row.get('role') != 'persistent_state_input'
                 or row.get('state_mode') != 'read_only'
@@ -118,12 +123,17 @@ def _reference(context, deployment):
             or record.get('compiler_arithmetic_or_emitted_program_inputs') is not False
             or digest(root / 'expected.npz') != record.get('expected_sha256')):
         raise Refusal('independent source reference authentication missing')
-    if record.get('authentication', {}).get('receipt_sha256') != digest(context['out'] / 'capture/capture_receipt.json'):
-        raise Refusal('reference capture identity differs')
-    identities = record.get('compiler_decision_inputs', {}).get('identities', {})
-    app_manifest = context['out'] / 'compiled/application/manifest.json'
-    if identities.get(str(app_manifest)) != digest(app_manifest):
-        raise Refusal('reference selected application identity differs')
+    source = context.get('authored_export')
+    if source:
+        if record.get('mode') != 'source_export' or record.get('inventory') != source.inventory:
+            raise Refusal('reference authenticated export inventory differs')
+    else:
+        if record.get('authentication', {}).get('receipt_sha256') != digest(context['out'] / 'capture/capture_receipt.json'):
+            raise Refusal('reference capture identity differs')
+        identities = record.get('compiler_decision_inputs', {}).get('identities', {})
+        app_manifest = context['out'] / 'compiled/application/manifest.json'
+        if identities.get(str(app_manifest)) != digest(app_manifest):
+            raise Refusal('reference selected application identity differs')
     values = _archive(root / 'expected.npz')
     rows = deployment['outputs']
     if not rows or set(values) != {f"output_{row['index']}" for row in rows}:
@@ -232,13 +242,18 @@ def bind(context):
     for name in selected_members:
         path = _member(bundle, name)
         hashes[str(path)] = digest(path)
-    for name in ('capture_receipt.json', 'frontend-trace.json', 'inputs.npz', 'weights.safetensors'):
-        path = context['out'] / 'capture' / name
-        hashes[str(path)] = digest(path)
+    if source := context.get('authored_export'):
+        source.verify_unchanged()
+        hashes.update({str(_member(source.root, name)): item['sha256'] for name, item in source.inventory.items()})
+        hashes.update(context['authored_hashes'])
+    else:
+        for name in ('capture_receipt.json', 'frontend-trace.json', 'inputs.npz', 'weights.safetensors'):
+            path = context['out'] / 'capture' / name
+            hashes[str(path)] = digest(path)
+        policy = context['out'] / 'compiled' / 'precision-policy.json'
+        hashes[str(policy)] = digest(policy)
     rules = context['out'] / 'target-rules.json'
     hashes[str(rules)] = digest(rules)
-    policy = context['out'] / 'compiled' / 'precision-policy.json'
-    hashes[str(policy)] = digest(policy)
     context.update(bundle=bundle, deployment=bundle, bound_hashes=hashes)
 
 
@@ -337,6 +352,15 @@ def checker_inputs():
     return CHECKER / 'check_model.py', atlas, qualification, {str(path): digest(path) for path in files}
 
 
+def checker_environment(environment):
+    env = dict(environment)
+    roots = [env[key] for key in ('ATLAS_NPU_MODEL_ROOT', 'ATLAS_MODEL_CHECKER_PYTHONPATH', 'PYTHONPATH')
+             if env.get(key)]
+    if roots:
+        env['PYTHONPATH'] = os.pathsep.join(roots)
+    return env
+
+
 def exact(context):
     """Run both cases and retain the checker PASS plus all bound identities."""
     checker, atlas, qualification, inputs = checker_inputs()
@@ -349,10 +373,7 @@ def exact(context):
     interpreter_command = os.environ.get('ATLAS_MODEL_CHECKER_PYTHON', sys.executable)
     interpreter = safe_path(Path(interpreter_command).resolve(strict=True))
     hashes[str(interpreter)] = digest(interpreter)
-    environment = os.environ.copy()
-    extra_imports = environment.get('ATLAS_MODEL_CHECKER_PYTHONPATH')
-    if extra_imports:
-        environment['PYTHONPATH'] = extra_imports + os.pathsep + environment.get('PYTHONPATH', '')
+    environment = checker_environment(os.environ)
     # The checker's mutation flips bit 7 of the first byte of input zero with a nonzero low seven bits. When that
     # reaches no output (a low mantissa bit), the one retry flips the sign of the first nonzero element instead. The
     # checker writes no receipt when it refuses, so its log line is the only signal of that case.
@@ -399,6 +420,9 @@ def exact(context):
                       ('deployment_adapter.h', 'adapter_header_sha256')]:
         if digest(handoff / name) != build.get(key):
             raise Refusal('executed generated host source identity differs')
+    phases = _json(handoff / 'abi.json').get('host_phases', [])
+    if {row['native']: digest(_member(handoff, row['native'])) for row in phases} != build.get('host_phases', {}):
+        raise Refusal('executed merlin.c host phase identity differs')
     if digest(output / 'model-shim.c') != build.get('shim_sha256'):
         raise Refusal('executed model shim identity differs')
     library = output / 'application.so'
@@ -534,7 +558,9 @@ def bind_staged(context):
     import numpy as np
     from atlas_mlir_native.reference_eval.source_io import capture_inputs, capture_sources
     from .chiprunner import composed
-    from .chiprunner.step_inputs import DTYPES
+    # Storage widths for the compiler's authenticated staged tensors.
+    dtypes = {'bf16': 'uint16', 'f32': 'float32', 'i64': 'int64', 'i32': 'int32',
+              'i8': 'int8', 'u8': 'uint8', 'bool': 'bool'}
     from .deployment_link import RECORD_TAG
 
     out = context['out']
@@ -548,7 +574,7 @@ def bind_staged(context):
         raise Refusal('only bench staged onchip plans are composed')
     request = _json(application / 'source-request.json')
     types = {node['id']: node['type'] for node in request['nodes']}
-    size = lambda value: prod(types[value]['shape']) * np.dtype(DTYPES[types[value]['dtype']]).itemsize
+    size = lambda value: prod(types[value]['shape']) * np.dtype(dtypes[types[value]['dtype']]).itemsize
     outputs = [row['value'] for row in plan['application_outputs']]
     if outputs != request['outputs']:
         raise Refusal('staged application outputs differ from the source outputs')
@@ -628,7 +654,7 @@ def bind_staged(context):
     # output is the one input change executed. Temporary rule; replacement: referenced step boundaries, where any
     # one-bit flip is seen at its first consumer.
     data = bytearray(_member(bundle, first['file']).read_bytes())
-    width = np.dtype(DTYPES[types[first['id']]['dtype']]).itemsize
+    width = np.dtype(dtypes[types[first['id']]['dtype']]).itemsize
     mutation = _choose_negative(context, sources, first_index, first['id'], bytes(data), width, expected, hashes)
     offset = mutation['byte_offset']
     data[offset] ^= mutation['xor_mask']

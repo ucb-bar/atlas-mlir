@@ -1,0 +1,83 @@
+"""Deploy an authenticated as-authored FP8 program through the Merlin OOT compiler."""
+
+import json
+import os
+
+from .deploy import Refusal, check_hashes, digest, safe_path
+from . import deployment_gate, deployment_link, deployment_kit, deployment_stages
+from .toolchain import bin_dir, data_root
+
+
+class AuthoredStages:
+    bind = staticmethod(deployment_gate.bind)
+    exact = staticmethod(deployment_gate.exact)
+    link = staticmethod(deployment_link.link)
+    package = staticmethod(deployment_kit.package)
+
+    def __init__(self, *, jtag=False):
+        self.jtag = jtag
+        design = os.environ.get('MERLIN_OOT_DESIGN')
+        if not design:
+            raise Refusal('set MERLIN_OOT_DESIGN to the Atlas design spec')
+        from merlin.contracts import load_design
+
+        self.design = load_design(safe_path(design))
+
+    def admit(self, export, out):
+        from atlas_mlir_native.export_loader import load_export
+
+        source = load_export(export)
+        from atlas_mlir_native.authored_capture import capture_authored
+        bundle = capture_authored(source, out / 'capture')
+        return source, bundle, out
+
+    def build(self, arguments):
+        from atlas_mlir_native.authored_application import publish_application
+        from atlas_mlir_native.mixed import compile_mixed, load_mixed
+        from .deploy import board_settings
+
+        source, bundle, out = arguments
+        mixed = out / 'compiled' / 'mixed'
+        compile_mixed(bundle, mixed, design=self.design, program='forward', authored=True,
+                      policy_sha=source.metadata['policy_sha256'])
+        settings = board_settings('onchip' if self.jtag else 'ddr')
+        publish_application(load_mixed(bundle, mixed), self.design, out / 'compiled' / 'application',
+                            clock=settings['clock_hz'], binaries=bin_dir(),
+                            runtime=data_root() / 'runtime', onchip=self.jtag)
+
+    def measure(self, context, arguments):
+        from merlin.compiler.frontend import open_bundle
+        from atlas_mlir_native.source_ops import Atlas
+
+        source, root, out = arguments
+        program = open_bundle(root, dialects=(Atlas,)).program('forward')
+        binding = root.parent / 'source.json'
+        record = json.loads(binding.read_text())
+        mixed, application = out / 'compiled/mixed/program.json', out / 'compiled/application/manifest.json'
+        compiled = json.loads(application.read_text())
+        if (record['source_files'] != source.inventory or record['bundle_sha256'] != digest(root / 'bundle.json')
+                or compiled['mixed_sha256'] != digest(mixed)):
+            raise Refusal('authored capture drift between source and application')
+        hashes = {str(path): digest(path) for path in (binding, root / 'bundle.json', mixed, application)}
+        hashes.update({str(program.directory / name): entry['sha256']
+                       for name, entry in program.record['files'].items()})
+        check_hashes(hashes)
+        context.update(authored_export=source, authored_hashes=hashes)
+        deployment_link.objects(context)
+
+    def reference(self, context):
+        from atlas_mlir_native.reference_eval.device import MODEL_REVISION
+
+        out = context['out']
+        root = out / 'reference'
+        rules = out / 'target-rules.json'
+        rules.write_text(json.dumps(dict(npu_model_revision=MODEL_REVISION, numerics='rtl',
+                                         k_order='ascending-k32', selected_unit='mxu1'), indent=2) + '\n')
+        source = context['authored_export']
+        source.verify_unchanged()
+        deployment_stages.evaluate_authored(source.root, rules, root, out / 'reference.log')
+        source.verify_unchanged()
+        context['reference'] = root
+
+    def objects(self, context):
+        return context['objects']

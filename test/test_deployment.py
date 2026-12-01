@@ -119,5 +119,18 @@ class DeploymentTest(unittest.TestCase):
                 provenance.install_urls(broken)
 
 
+def test_capture_provenance_records_the_selected_exporter_pin():
+    for xdsl, torch, pin in (
+        (provenance.CAPTURE_XDSL, "2.11.0+cpu", provenance.PINS["atlas-torchao"]),
+        (provenance.OOT_XDSL, "2.11.0+cpu", provenance.OOT_EXPORTER),
+    ):
+        versions = {"xdsl": xdsl, "torch": torch}
+        with patch.object(provenance.metadata, "version", side_effect=versions.__getitem__), \
+             patch.object(provenance, "unique_plugins"), patch.object(provenance, "build_record", return_value={}), \
+             patch.object(provenance, "dependency_record",
+                          side_effect=lambda name: {"version": versions.get(name, "pinned")}):
+            assert provenance.environment_record(capture=True)["atlas-torchao"] == {"revision": pin}
+
+
 if __name__ == "__main__":
     unittest.main()

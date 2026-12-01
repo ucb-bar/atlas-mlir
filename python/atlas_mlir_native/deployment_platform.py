@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import json
 from hashlib import sha256
+from importlib.util import find_spec
 
-from merlin.compiler.build.deployment import provider_sections, section_name
-from merlin.compiler.semantic.target_binding import NativeCompilationError
+from atlas_mlir.toolchain import data_root
+
+WINDOW_SECTION = ".atlas_window"
+PARAMETER_SECTION = ".atlas_parameters"
+DDR_ALIGNMENT = 4096
 
 # A saved deployment that predates the provider's window section name passes its own (from its frozen window.S)
 # as deployment["window_section"], so its platform files regenerate byte for byte.
@@ -33,8 +37,31 @@ _REQUIREMENT_CHARACTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")
 
 
 def _refuse(reason, message):
+    detail = f"{reason}: {message}"
+    if not all(find_spec(name) is not None for name in ("merlin", "merlin.compiler",
+            "merlin.compiler.semantic", "merlin.compiler.semantic.target_binding")):
+        raise ValueError(detail)
+    from merlin.compiler.semantic.target_binding import NativeCompilationError
     status = "resource_limit" if reason.endswith("_overflow") else "unsupported_semantics"
-    raise NativeCompilationError(status, reason + ": " + message)
+    raise NativeCompilationError(status, detail)
+
+
+def section_name(value, name):
+    label = value[1:] if isinstance(value, str) and value.startswith(".") else ""
+    if not (label.isascii() and label.isidentifier()):
+        _refuse("deployment_provider_contract", "invalid " + name + " section name")
+    return value
+
+
+def provider_sections(provider):
+    window = section_name(provider.get("window_section"), "window")
+    image = section_name(provider.get("image_section"), "image")
+    parameters = provider.get("parameter_section")
+    if parameters is not None:
+        section_name(parameters, "parameter")
+    if len({window, image, parameters}) != 3:
+        _refuse("deployment_provider_contract", "window, image, and parameter sections must differ")
+    return window, image, parameters
 
 
 def _integer(value, name, *, positive=False):
@@ -248,8 +275,7 @@ def platform_files(deployment, payloads=None):
             f'.section {resident[0]},"a",@progbits\n.incbin "resident.bin"\n'.encode() if resident else b""),
         "handoff/platform-cflags.txt": f"-DSYS_CLK_FREQ={clock}\n".encode(),
     }
-    from merlin.common.paths import data_path
-    output["handoff/harness_sha256.h"] = data_path("runtime", "baremetal", "spike", "output_sha256.h").read_bytes()
+    output["handoff/harness_sha256.h"] = (data_root() / "runtime/output_sha256.h").read_bytes()
     requirements = {
         "SYS_CLK_FREQ": {"value": clock, "owner": "compiler-required",
                          "source": "deployment.json:provider.sys_clk_freq_hz",

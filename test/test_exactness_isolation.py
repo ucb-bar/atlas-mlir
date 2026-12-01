@@ -22,10 +22,9 @@ from atlas_mlir.deployment_gate import CHECKER
 from atlas_mlir.toolchain import data_root
 
 COMPILER = ('atlas_mlir', 'atlas_mlir_native', 'atlas_m2m_adapter', 'm2m', 'xdsl')
-MERLIN = ('merlin', 'merlin.runtime', 'merlin.runtime.uniform_sparse_memory')
 # The staged worker's runner (chiprunner/kit_manifest.py) reads its memory windows from the SoC declaration when it
 # runs outside a kit; that declaration is its one other interface. The checker loads none of it.
-SOC = ('atlas_mlir_native', 'atlas_mlir_native.soc', 'merlin.target', 'merlin.target.soc')
+SOC = ('atlas_mlir_native', 'atlas_mlir_native.soc')
 SHIPPED = ('check_model', 'model_runtime', 'functional_runtime', 'qualified_native_dot')
 INTERFACES = ('tools.check_variant_inventory', 'tools.check_program_decode', 'tools.model_instructions')
 
@@ -54,6 +53,8 @@ DRIVER = textwrap.dedent('''
         sys.path.insert(0, str(Path(exactness).parent / "chiprunner"))  # as when composed_sim.py runs by path
         load("composed_sim", Path(exactness).parent / "chiprunner/composed_sim.py")._bind_sources(
             dict(runtime=exactness, atlas_root=atlas, model_root=model))
+        from atlas_mlir_native import soc
+        assert soc.SOC.memory_region("ddr").capacity_bytes > 0
     else:  # "old-worker": the step worker's import path before binding, then imports by name
         for root in (exactness, atlas, model):  # its runtime, atlas_root, and model_root, each inserted at index zero
             sys.path.insert(0, root)
@@ -64,10 +65,9 @@ DRIVER = textwrap.dedent('''
         import qualified_native_dot
         from npu_model.configs import numerics, rtl_math
         from npu_model.functional import state
-        from merlin.runtime.uniform_sparse_memory import UniformSparseByteMemory, verify_qualification
         qualified_native_dot.candidate_for_qualification(rtl_math.product, Path(work) / "native")
         import torch
-        memory = UniformSparseByteMemory(8192)
+        memory = state.SparseByteMemory(8192)
         memory[4096:4100] = torch.ones(4, dtype=torch.uint8)
         assert memory[4096:4100].tolist() == [1, 1, 1, 1]
 ''')
@@ -77,7 +77,7 @@ def violations(record, atlas, model, allowed=()):
     """Compiler modules loaded at any depth, and declared modules loaded from other files than the bound ones."""
     found = [f'compiler module {name}' for name in sorted(set(record['imported']) | set(record['files']))
              if name not in allowed
-             and (name.split('.')[0] in COMPILER or (name.split('.')[0] == 'merlin' and name not in MERLIN))]
+             and (name.split('.')[0] in COMPILER or name.split('.')[0] == 'merlin')]
     expected = {**{name: CHECKER / f'{name}.py' for name in SHIPPED},
                 **{name: atlas / 'tools' / f'{name.split(".")[1]}.py' for name in INTERFACES}}
     for name, path in record['files'].items():
@@ -106,8 +106,9 @@ class ExactnessIsolationTest(unittest.TestCase):
     def copy_atlas(self):
         """A support root with copies of the decoder's Python files and the variant inventory."""
         atlas = self.root / f'atlas-{len(list(self.root.iterdir()))}'
-        shutil.copytree(self.atlas / 'tools', atlas / 'tools',
-                        ignore=lambda folder, names: [name for name in names if not name.endswith('.py')])
+        (atlas / 'tools').mkdir(parents=True)
+        for name in INTERFACES:
+            shutil.copy(self.atlas / 'tools' / f'{name.split(".")[1]}.py', atlas / 'tools')
         (atlas / 'docs').mkdir()
         shutil.copy(self.atlas / 'docs/selected-variant-inventory.json', atlas / 'docs')
         return atlas

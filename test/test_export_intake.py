@@ -4,8 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from atlas_mlir import deploy
-from atlas_mlir.export_intake import host_math_contract, wrapper_prefix
+from atlas_mlir.export_intake import host_math_contract, prepare, wrapper_prefix
 
 
 def test_unprefixed_and_prefixed_sites_select_one_prefix():
@@ -50,7 +49,7 @@ def admit(root, dtypes, nbytes=64):
     with patch('atlas_mlir_native.export_loader.load_export', return_value=bundle(root, dtypes, nbytes)), \
             patch('atlas_mlir.driver.capture', side_effect=Reached) as capture:
         try:
-            deploy.Stages(jtag=True).admit(root, root)
+            prepare(root, root)
         except Reached:
             pass
     return capture
@@ -64,7 +63,7 @@ def test_mixed_declared_dtypes_reach_capture(tmp_path, dtypes):
 
 @pytest.mark.parametrize('dtype', ['F8_E4M3', 'F8_E5M2'])
 def test_float8_input_refuses_before_capture(tmp_path, dtype):
-    with pytest.raises(deploy.Refusal, match='float8 fixture input conversion is unqualified'):
+    with pytest.raises(ValueError, match='float8 fixture input conversion is unqualified'):
         admit(tmp_path, ['BF16', dtype])
     assert not (tmp_path / 'export-intake.json').exists()
 

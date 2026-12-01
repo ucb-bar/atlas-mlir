@@ -30,6 +30,9 @@ def application_binding(name, regions, interface):
     def capacity(key):
         return f"{sizes[key]}u" if deployment is not None else f"sizeof(ctx->{key})"
 
+    regions_per_helper = 32
+    chunked = sum(row["placement"] != "host" for row in regions) > regions_per_helper
+    io_argument = "*io" if chunked else "io"
     declarations, initialization, pointers = [], [], []
     for i, row in enumerate(regions):
         if row["placement"] == "host":
@@ -41,7 +44,7 @@ def application_binding(name, regions, interface):
                        if 'source_binding_index_function' in data else
                        f"{data['source_binding_function']}(&ctx->source_{i},&ctx->region_{i},ctx->conversion_scratch,{capacity('conversion_scratch')})")
         initialization += [
-            f"  if ({data['binding_function']}(&ctx->region_{i},host,io,ctx->device_scratch,{capacity('device_scratch')},max_polls)) return -1;",
+            f"  if ({data['binding_function']}(&ctx->region_{i},host,{io_argument},ctx->device_scratch,{capacity('device_scratch')},max_polls)) return -1;",
             f"  if ({source_bind}) return -1;",
         ]
         pointers.append(f"&ctx->source_{i}")
@@ -96,7 +99,25 @@ int {name}_bind_parameters({name}_context *ctx,const void *data,size_t bytes) {{
   return {name}_parameters_bind(&ctx->parameters,data,bytes);
 }}
 """ if external else ""
-    implementation = f"""
+    helpers = []
+    if chunked:
+        # Each helper binds at most 32 regions. Passing IO by pointer keeps the
+        # caller from holding one by-value temporary per region.
+        calls = []
+        lines_per_helper = 2 * regions_per_helper
+        for index, start in enumerate(range(0, len(initialization), lines_per_helper)):
+            helper = f"{name}_bind_chunk_{index}"
+            body = "\n".join(initialization[start:start + lines_per_helper])
+            helpers.append(f"""
+static __attribute__((noinline)) int {helper}({name}_context *ctx,atlas_host *host,
+    const atlas_tile_memory_io *io,size_t max_polls) {{
+{body}
+  return 0;
+}}
+""")
+            calls.append(f"  if ({helper}(ctx,host,&io,max_polls)) return -1;")
+        initialization = calls
+    implementation = "".join(helpers) + f"""
 int {name}_bind({name}_context *ctx,atlas_host *host,atlas_tile_memory_io io,size_t max_polls) {{
   if (!ctx || !host || !max_polls || {name}_overlap(ctx,sizeof(*ctx),host,sizeof(*host))) return -1;
   if (ctx->state.active || host->active) return -2;

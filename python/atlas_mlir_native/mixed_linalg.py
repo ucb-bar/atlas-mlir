@@ -129,12 +129,13 @@ class Runtime:
 class LinalgSource:
     """Bind typed SSA regions to host tensor operations and the OOT contraction ABI."""
     runtime = Runtime
-    fixture = ()
-    bindings = {}
 
-    def __init__(self, path):
+    dialects = ()
+    device_operations = (DEVICE,)
+
+    def __init__(self, path, *, arguments=(), values=()):
         self.mlir_sha256 = digest(path)
-        module = parse_module(path.read_text())
+        module = parse_module(path.read_text(), dialects=self.dialects)
         module.verify()
         functions = list(module.body.block.ops)
         body, = [func for func in functions if isinstance(func, FuncOp) and func.body.blocks]
@@ -142,31 +143,51 @@ class LinalgSource:
         decls = {op.sym_name.data: op for op in functions if isinstance(op, FuncOp) and not op.body.blocks}
         self.inputs = [f"arg{i}" for i in range(len(block.args))]
         self.slots = dict(zip(self.inputs, block.args, strict=True))
+        self.fixture, self.bindings, self.constants = (), {}, {}
+        if arguments:
+            inputs, fixture = [], []
+            for slot, argument, value in zip(self.inputs, arguments, values, strict=True):
+                if argument.kind == "input":
+                    inputs.append(slot)
+                    fixture.append(value)
+                else:
+                    self.bindings[slot] = argument.name
+                    self.constants[slot] = value
+            self.inputs, self.fixture = inputs, tuple(fixture)
         names = {value: key for key, value in self.slots.items()}
         self.commands, self.nodes, self.intrinsics = [], {}, {}
         for index, op in enumerate(block.ops):
             key = f"op{index}"
             reads = [names[v] for v in op.operands]
+            # Linalg regions can capture a tensor used by a nested extract.
+            reads.extend(dict.fromkeys(names[v] for inner in op.walk() if inner is not op
+                                       for v in inner.operands if v in names and names[v] not in reads))
             if op.name == "func.return":
                 self.returns = reads
                 break
             writes = [f"{key}_{i}" for i in range(len(op.results))]
             names.update(zip(op.results, writes, strict=True))
             self.slots.update(zip(writes, op.results, strict=True))
-            implementation = None
-            if isinstance(op, CallOp):
-                decl = decls[op.callee.root_reference.data]
-                implementation = _at(decl, "atlas.implementation")
-                if implementation not in (HOST_BN, DEVICE) or _at(op, "prov.aten") != _at(decl, "prov.aten"):
-                    raise ValueError(f"unsupported or inconsistent external call {op.callee}")
+            implementation = self.implementation(op, decls)
+            if implementation:
                 self.intrinsics[key] = (implementation, index, op)
             self.nodes[key] = op
-            self.commands.append(instruction(key, "device" if implementation == DEVICE else "host",
+            self.commands.append(instruction(key, "device" if implementation in self.device_operations else "host",
                                             implementation or op.name, reads, writes, intrinsic=bool(implementation)))
+
+    def implementation(self, op, decls):
+        if not isinstance(op, CallOp):
+            return None
+        decl = decls[op.callee.root_reference.data]
+        implementation = _at(decl, "atlas.implementation")
+        if implementation not in (HOST_BN, DEVICE) or _at(op, "prov.aten") != _at(decl, "prov.aten"):
+            raise ValueError(f"unsupported or inconsistent external call {op.callee}")
+        return implementation
 
     def frame(self, inputs):
         frame = {}
-        for name, value in zip(self.inputs, inputs, strict=True):
+        arguments = self.constants | dict(zip(self.inputs, inputs, strict=True))
+        for name, value in arguments.items():
             kind = self.slots[name].type
             array = np.asarray(value)
             expected_shape = kind.get_shape() if hasattr(kind, "get_shape") else ()
@@ -213,7 +234,8 @@ class LinalgSource:
                 return (result.numpy(),) if outputs else ()
             return invoke
         ops = [self.nodes[key] for key in keys]
-        last_use = {id(v): i for i, op in enumerate(ops) for v in (*op.operands, *op.results)}
+        last_use = {id(v): i for i, root in enumerate(ops) for op in root.walk()
+                    for v in (*op.operands, *op.results)}
         free = defaultdict(list)
         for value, i in last_use.items():
             if value not in outputs:
