@@ -30,3 +30,21 @@ python "$model/run.py" --bundle "$out/model2mlir" --export "$out/export" \
 ```
 
 The OOT compiles the native phase MLIR and linked host graph into one reloadable mixed SSA program per phase. Inspect `execution/mixed/prefill/program.json` and `execution/mixed/decode/program.json` for its region boundaries, placement and returns. It checks every executed Atlas node, tensor shape and dtype, result signature, and literal against that ordered plan. The FP32 model2MLIR bundle supplies the declared inputs, phase binding and unconditioned graph. The native BF16 Torch export supplies the executed host graph and quantized operator arguments. The exporter's `ref_conv` capture checks the stored graph against its framework-accumulation source on two inputs per phase. Device execution uses the independent model47 comparison described above. The single teacher-forced continuation measures numerical replay. Model-wide perplexity and board performance require separate experiments.
+
+
+## Native deployment preparation
+
+The captured phases include typed source MLIR and the saved PyTorch program.
+Prepare each phase for the static application compiler in a fresh directory.
+The preparation reimports the authenticated source, checks the ordered argument
+identities and typed SSA, and records the region plan and constant footprint.
+
+```sh
+python "$model/prepare_native.py" "$out" prefill "$out/native-prefill"
+python "$model/prepare_native.py" "$out" decode "$out/native-decode"
+python "$model/compile_host_regions.py" "$out/decode" --out "$out/rv64-decode"
+```
+
+These commands qualify capture and individual object generation. The full native
+session also needs the live cache binding, shared parameters and a memory map
+qualified for the selected carrier.
