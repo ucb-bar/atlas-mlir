@@ -30,7 +30,7 @@ def main():
     parser.add_argument("--application-manifest-sha256", help="trusted selected application manifest digest")
     parser.add_argument("--audit", action="store_true",
                         help="with --capture: report the rule for every source node and every refusal at once (coverage.py)")
-    parser.add_argument("--inputs", type=Path, help=".npz of user inputs input_000, ... for capture or export evaluation")
+    parser.add_argument("--inputs", type=Path, help="with --capture: .npz of user inputs input_000, ... to evaluate instead of the capture's")
     args = parser.parse_args()
     rules = json.loads(checked_path(args.target_rules).read_text()) if args.target_rules else {}
     record = {"compiler_decision_metadata_inputs": bool(args.selected_application),
@@ -53,8 +53,8 @@ def main():
         supplier_hashes = {str(path): digest(path) for path in supplier_paths}
         record["host_math_identity"] = supplier_hashes
     try:
-        if args.inputs and not (args.capture or args.evaluate_export):
-            raise ValueError("--inputs requires --capture or --evaluate-export")
+        if args.inputs and not args.capture:
+            raise ValueError("--inputs requires --capture")
         if args.audit and not args.capture:
             raise ValueError("--audit requires --capture")
         if args.capture:
@@ -99,23 +99,6 @@ def main():
             if args.evaluate_export:
                 from .export_io import export_sources
                 nodes, constants, inputs = export_sources(bundle)
-                if args.inputs:
-                    from . import Tensor
-
-                    names = [f"input_{i:03d}" for i in range(len(inputs))]
-                    with np.load(checked_path(args.inputs), allow_pickle=False) as arrays:
-                        if set(arrays.files) != set(names):
-                            raise ValueError("supplied inputs must match the export user inputs")
-                        for (key, value), name in zip(inputs.items(), names):
-                            raw = arrays[name]
-                            storage = raw.view(np.uint32) if value.dtype == "f32" else raw
-                            if raw.shape != value.raw.shape or storage.dtype != value.raw.dtype:
-                                raise ValueError(f"supplied input shape or dtype differs: {name}")
-                            if value.dtype == "f32" and raw.dtype != np.float32:
-                                raise ValueError(f"supplied input dtype differs: {name}")
-                            inputs[key] = Tensor(storage, value.dtype)
-                        record["inputs"] = {name: sha256(value.raw.tobytes()).hexdigest()
-                                            for name, value in zip(names, inputs.values())}
                 result = evaluate(nodes, constants, inputs, rules)
                 values = result.outputs if isinstance(result.outputs, (list, tuple)) else [result.outputs]
                 outputs = {f"output_{i}": v.raw for i, v in enumerate(values)}

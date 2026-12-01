@@ -169,11 +169,7 @@ def load(bundle, elf='chip.elf'):
             raise ValueError('negative patch preimage differs from bound window')
         if not any(row['address'] <= address < row['address'] + row['bytes'] for row in dep.get('inputs', [])):
             raise ValueError('negative patch is outside declared inputs')
-    result = dict(manifest=m,dep=dep,elf=image,window=window,config=bound(paths['config']),elf_bytes=sum(x['file_bytes'] for x in meta['loads']),references=refs,negative=negs,settings=settings,paths=paths,negative_patch=patch if elf==paths['negative'] else None)
-    if __package__:
-        from .preflight import physical
-    else:
-        from preflight import physical
+    result = dict(manifest=m,dep=dep,elf=image,window=window,config=bound(paths['config']) if paths['config'] is not None else None,elf_bytes=sum(x['file_bytes'] for x in meta['loads']),references=refs,negative=negs,settings=settings,paths=paths,negative_patch=patch if elf==paths['negative'] else None)
     physical(result)
     return result
 
@@ -190,3 +186,59 @@ def console_errors(manifest, data, tag):
     actual=lines[1:-1]
     if sorted(actual)!=sorted(wanted): errors.append('UART hashes differ from bound reference')
     return errors
+
+
+def physical(kit):
+    raw = read_bytes(kit['elf'])
+    if struct.unpack_from('<H', raw, 18)[0] != 243:
+        raise ValueError('ELF must target RISC-V')
+    off = struct.unpack_from('<Q', raw, 32)[0]
+    size, count = struct.unpack_from('<HH', raw, 54)
+    if size != 56 or count == 0 or off + size * count > len(raw):
+        raise ValueError('invalid ELF program headers')
+    loads = []
+    for i in range(count):
+        typ, flags, pos, va, pa, files, mem, align = struct.unpack_from('<IIQQQQQQ', raw, off+i*size)
+        if typ != 1:
+            continue
+        if files > mem or pos + files > len(raw):
+            raise ValueError('invalid ELF segment')
+        host = (HOST_WINDOW[0], min(HOST_WINDOW[1], kit['manifest']['bench'].get('usable_host_end', HOST_WINDOW[1])))
+        if not (inside(host, pa, mem) or inside(DATA_WINDOW, pa, mem)):
+            raise ValueError('ELF exceeds on-chip host or VMEM capacity')
+        if any(pa < row['address']+row['memory_bytes'] and row['address'] < pa+mem for row in loads):
+            raise ValueError('overlapping ELF segments')
+        loads.append(dict(address=pa, file_bytes=files, memory_bytes=mem))
+    meta = json.loads(read_bytes(kit['elf'].parent/'manifest.json'))['sizes']['chip']['loads']
+    if not loads or loads != [{k: row[k] for k in ('address','file_bytes','memory_bytes')} for row in meta]:
+        raise ValueError('ELF PT_LOAD differs from metadata')
+    start, n = kit['dep']['window']['address'], kit['dep']['window']['bytes']
+    if n <= 0 or not inside(DATA_WINDOW, start, n):
+        raise ValueError('data exceeds banks 3 to 5')
+    for row in kit['dep'].get('allocations', []):
+        if row['bytes'] < 0 or row['address'] < start or row['address']+row['bytes'] > start+n:
+            raise ValueError('allocation exceeds declared window')
+
+
+class NumericalError(RuntimeError):
+    pass
+
+
+def step_hashes(rows, records, tag):
+    """Runtime digests of `rows` from one completed call's UART records; no frozen oracle applies."""
+    records = records.replace('\r\n', '\n')
+    hashes = {}
+    expected = {(r['id'], r['role']) for r in rows}
+    lines = records.splitlines()
+    if (not records.endswith('\n') or len(lines) != len(rows)+2
+            or not re.fullmatch(re.escape(tag) + r' STATUS 0 CYCLES [0-9]+', lines[0])
+            or lines[-1] != tag + ' COMPLETE'):
+        raise NumericalError('missing or malformed step completion')
+    for line in lines[1:-1]:
+        match = re.fullmatch(re.escape(tag) + r' HASH (\S+) (\S+) ([0-9a-f]{64})', line)
+        if not match or (match[1], match[2]) not in expected or match[1] in hashes:
+            raise NumericalError('malformed step output hash')
+        hashes[match[1]] = match[3]
+    if set(hashes) != {r['id'] for r in rows}:
+        raise NumericalError('missing step output hash')
+    return hashes

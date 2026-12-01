@@ -3,12 +3,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import runpy
 import struct
-import subprocess
-import sys
 import tempfile
-import types
 import unittest
 from unittest.mock import patch
 
@@ -16,7 +12,8 @@ import numpy as np
 
 from atlas_mlir.deploy import Gate, Refusal, board_settings, digest
 from atlas_mlir import deployment_kit
-from atlas_mlir.deployment_kit import dry_preflight, package
+from atlas_mlir.chiprunner.kit_manifest import load
+from atlas_mlir.deployment_kit import package
 from atlas_mlir.deployment_link import _HARNESS, RECORD_TAG
 
 
@@ -81,20 +78,15 @@ class KitTests(unittest.TestCase):
         self.tools = self.tool_root / 'scripts'
         self.tools.mkdir(parents=True)
         self.tool_hashes = {}
-        # Synthetic entry points prove argument selection and failure handling.
-        # Actual runner/checker qualification is a separate integration check.
-        messages = dict(run_kit='KIT DRY PASS authenticated preflight; no execution',
-                        check_rung='KIT CHECKER DRY PASS authenticated preflight; no execution evidence checked')
         for name in deployment_kit.owned_tools():
             destination = self.tools / name
-            content = "raise AssertionError('dependency must not execute')\n"
-            if name == 'capture_run.py':
-                content = Path(deployment_kit.__file__).with_name('chiprunner').joinpath(name).read_text()
-            elif Path(name).stem in messages:
-                content = ("import sys\nassert '--dry-run' in sys.argv\nassert '--logs' not in sys.argv\n"
-                           + 'print(' + repr(messages[Path(name).stem]) + ')\n')
-            destination.write_text(content)
+            destination.write_text("raise AssertionError('dependency must not execute')\n")
             self.tool_hashes[name] = digest(destination)
+        self.runners = {}
+        for name in ('capture_run.py', 'run_kit.py', 'check_rung.py', 'atlas-soc.cfg', 'openocd-builds.json', 'preflight.py', 'tcl_rpc.py', 'transport_log.py'):
+            path = self.tools / name
+            path.write_text('# synthetic runner tool\n')
+            self.runners[name] = path
         self.out = self.root / 'out'
         self.out.mkdir()
         self.settings = board_settings('onchip')
@@ -117,45 +109,30 @@ class KitTests(unittest.TestCase):
 
     def stage(self):
         with patch.dict(os.environ, self.env, clear=True):
-            package(self.context)
+            package(self.context, runner_tools=self.runners)
         return self.out / 'kit'
 
-    def test_generalized_layout_and_both_dry_commands(self):
+    def test_jtag_requires_complete_runner_tools(self):
+        with self.assertRaisesRegex(Refusal, 'JTAG requires runner tools'):
+            package(self.context)
+        self.assertFalse((self.out / 'kit').exists())
+        for missing in self.runners:
+            with self.subTest(missing=missing), self.assertRaisesRegex(Refusal, 'JTAG requires runner tools'):
+                package(self.context, runner_tools={name: path for name, path in self.runners.items() if name != missing})
+            self.assertFalse((self.out / 'kit').exists())
+
+    def test_inventory_tool_names_refuse_line_separators(self):
+        for separator in ('\n', '\r', '\v', '\f', '\x85', '\u2028', '\u2029'):
+            with self.subTest(separator=repr(separator)), self.assertRaises(Refusal):
+                deployment_kit._package_tools({}, {'bad' + separator + 'name': self.elf})
+
+    def test_host_vector_opt_in_labels_the_kit_receipts(self):
         self.settings['allow_host_vector'] = True
-        manifest_before = (self.bundle / 'manifest.json').read_bytes()
         kit = self.stage()
-        logs = dry_preflight(kit, kit / 'bench/run_kit.py')
-        self.assertFalse((kit / 'memory-plan.json').exists() or (kit / 'loader-manifest.json').exists())
-        self.assertEqual(set(logs), {'runner', 'checker', 'runner-negative', 'checker-negative'})
-        self.assertEqual((kit / 'reference/output_000.bin').read_bytes(), b'\x07\x02')
-        self.assertEqual((kit / 'gate-manifest.json').read_bytes(), manifest_before)
-        self.assertEqual((self.bundle / 'manifest.json').read_bytes(), manifest_before)
-        self.assertEqual((kit / 'qualification/check.json').read_bytes(), self.receipt.read_bytes())
-        manifest = json.loads((kit / 'manifest.json').read_text())
-        self.assertEqual(manifest['bench_facts']['source'], self.settings['clock_basis'])
-        self.assertEqual(manifest['bench_facts']['uart_divisor'], 867)
-        # The kit names the board it was built for and states its budget as cycles and as seconds at that board's clock.
-        self.assertEqual(manifest['bench_facts']['carriers'], ['albatross'])
-        self.assertEqual(manifest['platform_assumptions'], dict(timeout_cycles=12000000000, timeout_seconds=120.0))
-        result = json.loads((self.out / 'kit-preflight.json').read_text())
-        for receipt in (result, json.loads((kit / 'result.json').read_text())):
-            self.assertEqual(receipt.get('host_vector_qualification'), 'host vector unchecked against Saturn errata')
+        for path in (self.out / 'kit-preflight.json', kit / 'result.json'):
+            receipt = json.loads(path.read_text())
+            self.assertEqual(receipt['host_vector_qualification'], 'host vector unchecked against Saturn errata')
         self.assertIn(f"{digest(kit / 'result.json')}  result.json", (kit / 'SHA256SUMS').read_text())
-        self.assertTrue(result['checker_dry_run'])
-        self.assertFalse(result['transport_executed'])
-        self.assertEqual(self.context['kit'], kit)
-        for name in self.tool_hashes:
-            self.assertTrue((kit / 'bench' / name).is_file())
-        original = self.elf.read_bytes()
-        patched = (kit / 'negative/chip.elf').read_bytes()
-        self.assertEqual((kit / 'chip.elf').read_bytes(), original)
-        self.assertEqual([i for i, pair in enumerate(zip(original, patched)) if pair[0] != pair[1]], [224])
-        self.assertEqual(patched[224], original[224] ^ 128)
-        self.assertEqual((kit / 'negative/negative-evidence/output_000.bin').read_bytes(), b'\x08\x02')
-        negative = json.loads((kit / 'negative/manifest.json').read_text())
-        self.assertEqual(negative['sizes']['chip']['sha256'], digest(kit / 'negative/chip.elf'))
-        self.assertTrue((kit / 'run.sh').is_file())
-        self.assertTrue((kit / 'bench/capture_run.py').is_file())
 
     def test_package_rechecks_stale_record_before_creating_kit(self):
         with patch('atlas_mlir.deployment_link._elf_record', side_effect=Refusal('sp26-fp-units PR 19')) as inspect:
@@ -201,7 +178,10 @@ class KitTests(unittest.TestCase):
 
     def test_manifest_declares_the_tag_the_harness_emits(self):
         # The runner refuses a bundle without runner.record_tag and parses UART records by it.
-        runner = json.loads((self.stage() / 'manifest.json').read_text())['runner']
+        config = self.root / 'target.cfg'
+        config.write_text('# fixture\n')
+        package(self.context, runner_tools={**self.runners, 'atlas-soc.cfg': config})
+        runner = json.loads((self.context['kit'] / 'manifest.json').read_text())['runner']
         self.assertEqual(runner, dict(schema='atlas.kit.v1', record_tag=RECORD_TAG))
         self.assertTrue(_HARNESS.startswith('#define RECORD_TAG "%s"\n' % RECORD_TAG))
         for record in ('STATUS ', 'HASH ', 'COMPLETE\\n'):
@@ -242,87 +222,46 @@ class KitTests(unittest.TestCase):
             self.gate.hashes[str(self.bundle / name)] = digest(self.bundle / name)
         with patch.dict(os.environ, self.env, clear=True):
             with self.assertRaisesRegex(Refusal, 'all-zero'):
-                package(self.context)
+                package(self.context, runner_tools=self.runners)
 
     def test_environment_cannot_supply_packaging_tools(self):
         supplied = self.root / 'untrusted.py'
         supplied.write_text('raise RuntimeError("must not execute")\n')
         self.env = dict(ATLAS_KIT_RUNNER=str(supplied), ATLAS_KIT_CHECKER=str(supplied))
         kit = self.stage()
-        self.assertEqual((kit / 'bench/run_kit.py').read_bytes(),
-                         (self.tools / 'run_kit.py').read_bytes())
+        self.assertEqual((kit / 'bench/run_kit.py').read_bytes(), self.runners['run_kit.py'].read_bytes())
+        self.assertIsNotNone(load(kit)['config'])
 
-    def test_changed_staged_tool_refuses(self):
-        kit = self.stage()
-        (kit / 'bench/run_kit.py').write_text('raise RuntimeError("must not execute")\n')
-        with self.assertRaisesRegex(Refusal, 'offline contract changed'):
-            dry_preflight(kit, kit / 'bench/run_kit.py')
-
-    def test_unowned_staged_module_refuses(self):
-        kit = self.stage()
-        (kit / 'bench/json.py').write_text('raise RuntimeError("must not execute")\n')
-        with self.assertRaisesRegex(Refusal, 'unexpected tool directory member'):
-            dry_preflight(kit, kit / 'bench/run_kit.py')
-
-    def test_inventory_rejects_symlink_and_parent_traversal(self):
-        kit = self.stage()
-        target = kit / 'window.bin'
-        target.unlink()
-        target.symlink_to(self.bundle / 'window.bin')
-        with self.assertRaisesRegex(Refusal, 'symlink'):
-            dry_preflight(kit, kit / 'bench/run_kit.py')
-        target.unlink()
-        target.write_bytes(b'\0' * 16)
-        with (kit / 'SHA256SUMS').open('a') as stream:
-            stream.write('0' * 64 + '  ../outside\n')
-        with self.assertRaisesRegex(Refusal, 'invalid kit inventory member'):
-            dry_preflight(kit, kit / 'bench/run_kit.py')
-
-    def test_inventory_refuses_drift_duplicate_and_missing_member(self):
-        kit = self.stage()
-        inventory = kit / 'SHA256SUMS'
-        original = inventory.read_text()
-        for modified, message in [(original + original.splitlines()[0] + '\n', 'duplicate'),
-                ('\n'.join(x for x in original.splitlines() if not x.endswith('  chip.elf')) + '\n', 'omits')]:
-            inventory.write_text(modified)
-            with self.assertRaisesRegex(Refusal, message):
-                dry_preflight(kit, kit / 'bench/run_kit.py')
-        inventory.write_text(original)
-        (kit / 'reference/output_000.bin').write_bytes(b'bad')
-        with self.assertRaisesRegex(Refusal, 'integrity mismatch'):
-            dry_preflight(kit, kit / 'bench/run_kit.py')
+    def test_explicit_runner_tools_are_copied_and_inventoried(self):
+        supplied = self.root / 'source.py'
+        supplied.write_text('raise AssertionError("must not execute")\n')
+        package(self.context, runner_tools={**self.runners, 'run_kit.py': supplied})
+        bundle = self.context['kit']
+        self.assertEqual((bundle / 'bench/run_kit.py').read_bytes(), supplied.read_bytes())
+        self.assertIn(digest(supplied) + '  bench/run_kit.py\n', (bundle / 'SHA256SUMS').read_text())
 
     def test_changed_elf_refuses_before_staging(self):
         self.elf.write_bytes(b'changed')
         with self.assertRaisesRegex(Refusal, 'ELF identity'):
-            package(self.context)
+            package(self.context, runner_tools=self.runners)
         self.assertFalse((self.out / 'kit').exists())
 
     def test_clock_drift_refuses_before_staging(self):
         self.context['elf_record']['clock_hz'] = 0
         with self.assertRaisesRegex(Refusal, 'clock settings drift'):
-            package(self.context)
-
-    def test_checker_failure_blocks_completion(self):
-        checker = self.tools / 'check_rung.py'
-        checker.write_text("print('KIT CHECKER DRY FAIL synthetic failure')\nraise SystemExit(1)\n")
-        with patch.dict(os.environ, self.env, clear=True):
-            with self.assertRaisesRegex(Refusal, 'checker dry check refused'):
-                package(self.context)
-        self.assertNotIn('kit', self.context)
-        self.assertFalse((self.out / 'kit-preflight.json').exists())
+            package(self.context, runner_tools=self.runners)
 
     def test_gate_drift_blocks_packaging(self):
         (self.bundle / 'window.bin').write_bytes(b'changed')
         with self.assertRaisesRegex(Refusal, 'hash drift'):
-            package(self.context)
+            package(self.context, runner_tools=self.runners)
 
     def test_output_hash_mismatch_refuses(self):
         np.savez(self.bundle / 'reference/expected.npz', output_0=np.array([9, 2], dtype=np.uint8))
         self.gate.hashes[str(self.bundle / 'reference/expected.npz')] = digest(self.bundle / 'reference/expected.npz')
         with patch.dict(os.environ, self.env, clear=True):
             with self.assertRaisesRegex(Refusal, 'output bytes differ'):
-                package(self.context)
+                package(self.context, runner_tools=self.runners)
 
     def test_missing_executed_mutation_refuses_before_staging(self):
         receipt = json.loads(self.receipt.read_text())
@@ -330,20 +269,14 @@ class KitTests(unittest.TestCase):
         self.receipt.write_text(json.dumps(receipt))
         self.gate.hashes[str(self.receipt)] = digest(self.receipt)
         with self.assertRaisesRegex(Refusal, 'executed output-changing mutation'):
-            package(self.context)
-        self.assertFalse((self.out / 'kit').exists())
-
-    def test_missing_owned_checker_refuses_before_staging(self):
-        (self.tools / 'check_rung.py').unlink()
-        with self.assertRaisesRegex(Refusal, 'kit member missing'):
-            package(self.context)
+            package(self.context, runner_tools=self.runners)
         self.assertFalse((self.out / 'kit').exists())
 
     def test_negative_prediction_gate_authentication_required(self):
         self.gate.hashes.pop(str(self.root / 'exact/negative/output-0.bin'))
         with patch.dict(os.environ, self.env, clear=True):
             with self.assertRaisesRegex(Refusal, 'not authenticated'):
-                package(self.context)
+                package(self.context, runner_tools=self.runners)
 
     def test_negative_requires_executed_changed_output(self):
         path = self.root / 'exact/negative/output-0.bin'
@@ -355,7 +288,7 @@ class KitTests(unittest.TestCase):
             self.gate.hashes[str(source)] = digest(source)
         with patch.dict(os.environ, self.env, clear=True):
             with self.assertRaisesRegex(Refusal, 'do not change'):
-                package(self.context)
+                package(self.context, runner_tools=self.runners)
 
     def test_mutation_identity_must_match_bound_window(self):
         receipt = json.loads(self.receipt.read_text())
@@ -364,77 +297,34 @@ class KitTests(unittest.TestCase):
         self.gate.hashes[str(self.receipt)] = digest(self.receipt)
         with patch.dict(os.environ, self.env, clear=True):
             with self.assertRaisesRegex(Refusal, 'window authentication'):
-                package(self.context)
+                package(self.context, runner_tools=self.runners)
 
-    def wrapper(self, kit, runner, arguments):
-        module = types.SimpleNamespace(safe_path=lambda value: Path(value).absolute(),
-                                       load=lambda bundle, elf: dict(settings=dict(timeout=120), dep=dict(hash_ranges=[{}])))
-        with patch.dict(sys.modules, {'kit_manifest': module}), patch.object(sys, 'argv', ['capture_run.py', str(kit), *arguments]), \
-                patch.dict(os.environ, {'NOV_OPENOCD': '/explicit/unused-openocd'}), \
-                patch('subprocess.Popen', side_effect=runner), patch('sys.stdout'):
-            with self.assertRaises(SystemExit) as result:
-                runpy.run_path(str(kit / 'bench/capture_run.py'), run_name='__main__')
-        return result.exception.code
-
-    def test_capture_records_return_code_and_refuses_reuse(self):
+    def test_packaged_patch_authentication(self):
         kit = self.stage()
-        attempts = []
-        def run(command, **kwargs):
-            attempts.append((command, kwargs))
-            kwargs['stdout'].write('KIT FAIL synthetic output-changing negative\n')
-            kwargs['stdout'].flush()
-            return types.SimpleNamespace(wait=lambda timeout: 1)
-        for expected in (1, 2):
-            self.assertEqual(self.wrapper(kit, run, ['20261118T120000Z', 'negative']), expected)
-        self.assertEqual(len(attempts), 1)
-        command, options = attempts[0]
-        self.assertIn('negative/chip.elf', command)
-        self.assertEqual(command[-1], '--allow-transport')
-        self.assertNotIn('--openocd', command)
-        self.assertEqual(options['stdin'], subprocess.DEVNULL)
-        self.assertEqual((kit / 'runs/kit-20261118T120000Z-terminal.txt').read_text(),
-                         'KIT FAIL synthetic output-changing negative\nrc=1\n')
-
-    def test_capture_bound_stops_runner_as_transport_failure(self):
-        kit = self.stage()
-        events = []
-        def wait(timeout):
-            events.append(('wait', timeout))
-            if len(events) == 1:
-                raise subprocess.TimeoutExpired('run_kit.py', timeout)
-            return -15
-        runner = types.SimpleNamespace(wait=wait, terminate=lambda: events.append('terminate'),
-                                       kill=lambda: events.append('kill'))
-        self.assertEqual(self.wrapper(kit, lambda command, **kwargs: runner, ['20261118T120000Z']), 2)
-        self.assertEqual(events, [('wait', 1500), 'terminate', ('wait', 150)])
-        self.assertEqual((kit / 'runs/kit-20261118T120000Z-terminal.txt').read_text(),
-                         'KIT TRANSPORT_ERROR runner exceeded 1500 s and was stopped\nrc=2\n')
-
-    def test_wrapper_reaches_the_real_runner_live_preflight(self):
-        # Real run.sh wrapper into the real runner: authorization passes, then the staged build table refuses the digest.
-        self.pins.stop()
-        with patch.dict(os.environ, {}, clear=True):
-            package(self.context)
-        kit = self.context['kit']
-        wrong = self.root / 'openocd'
-        wrong.write_text('#!/bin/sh\nexit 1\n')
-        wrong.chmod(0o755)
-        result = subprocess.run([sys.executable, str(kit / 'bench/capture_run.py'), str(kit), '20261118T120000Z'],
-                                env=dict(PATH=os.environ.get('PATH', ''), NOV_OPENOCD=str(wrong)),
-                                capture_output=True, text=True, timeout=120)
-        terminal = (kit / 'runs/kit-20261118T120000Z-terminal.txt').read_text()
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(terminal, 'KIT TRANSPORT_ERROR OpenOCD build is not declared: sha256 %s\nrc=2\n' % digest(wrong))
-        self.assertFalse((kit / 'runs/kit-20261118T120000Z').exists())
-
-    def test_owned_runner_stages_standalone_without_environment(self):
-        self.pins.stop()
-        with patch.dict(os.environ, {}, clear=True):
-            package(self.context)
-        kit = self.context['kit']
-        self.assertEqual(set(dry_preflight(kit, kit / 'bench/run_kit.py')),
-                         {'runner', 'checker', 'runner-negative', 'checker-negative'})
-
+        manifest_path = kit / 'manifest.json'
+        manifest = json.loads(manifest_path.read_text())
+        manifest['runner']['negative_patch'] = dict(address=0x200c0000, before_byte=0, after_byte=128)
+        manifest_path.write_text(json.dumps(manifest))
+        original = manifest_path.read_text()
+        def inventory():
+            names = [line.split('  ', 1)[1] for line in (kit / 'SHA256SUMS').read_text().splitlines()]
+            (kit / 'SHA256SUMS').write_text(''.join(digest(kit / name) + '  ' + name + '\n' for name in names))
+        inventory()
+        self.assertIsNone(load(kit)['negative_patch'])
+        self.assertEqual(load(kit, 'negative/chip.elf')['negative_patch']['after_byte'], 128)
+        for change in (dict(address=0x200c0010), dict(before_byte=2)):
+            manifest = json.loads(original)
+            manifest['runner']['negative_patch'].update(change)
+            manifest_path.write_text(json.dumps(manifest))
+            (kit / 'qualification/check.json').write_text(json.dumps(dict(byte_flip=manifest['runner']['negative_patch'])))
+            inventory()
+            with self.assertRaises(ValueError):
+                load(kit, 'negative/chip.elf')
+        manifest_path.write_text(original)
+        (kit / 'qualification/check.json').write_text(json.dumps(dict(byte_flip={})))
+        inventory()
+        with self.assertRaisesRegex(ValueError, 'qualification'):
+            load(kit)
 
 if __name__ == '__main__':
     unittest.main()

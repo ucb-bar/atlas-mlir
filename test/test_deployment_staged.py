@@ -46,7 +46,7 @@ def elf(entry=0x08000000):
     header = bytearray(64)
     header[:7] = b'\x7fELF\x02\x01\x01'
     struct.pack_into('<HHIQ', header, 16, 2, 243, 1, entry)
-    return bytes(composed_sim._payload_elf(header, [(entry, b'\x13\x00\x00\x00', 4, 5)]))
+    return bytes(composed_sim.payload_elf(header, [(entry, b'\x13\x00\x00\x00', 4, 5)]))
 
 
 class StagedDeployTests(unittest.TestCase):
@@ -362,6 +362,32 @@ class StagedDeployTests(unittest.TestCase):
         self.assertEqual(manifest['composed']['receiver_baud'], 115200)
         self.assertIn('qualification/composed-check.json', members)
         self.assertNotIn('application/steps/region_000/handoff/step.c', members)
+
+    def test_staged_jtag_requires_its_runner_and_transport(self):
+        path = self.out / 'steps/region_000/chip.elf'
+        path.parent.mkdir(parents=True)
+        path.write_bytes(elf())
+        (path.parent / 'link.json').write_text('{}')
+        steps = {'region_000': dict(elf=path, record=dict(
+            sha256=digest(path), entry=0x08000000, clock_hz=100000000))}
+        gate.bind_staged(self.context)
+        self.context.update(gate=self.exact(), steps=steps, transport='jtag')
+        runners = {}
+        for name in ('capture_run.py', 'run_kit.py', 'check_rung.py', 'atlas-soc.cfg',
+                     'openocd-builds.json', 'preflight.py', 'tcl_rpc.py', 'transport_log.py'):
+            runner = self.out / name
+            runner.touch()
+            runners[name] = runner
+        with patch('atlas_mlir.deployment_link._elf_record', return_value={}):
+            for tools in (None, runners):
+                with self.assertRaisesRegex(Refusal, 'JTAG requires runner tools'):
+                    kit.package_staged(self.context, runner_tools=tools)
+                self.assertFalse((self.out / 'kit').exists())
+            transport = self.out / 'composed_tcl.py'
+            transport.touch()
+            kit.package_staged(self.context, runner_tools={**runners, transport.name: transport})
+        _, members, _ = composed.load_plan(self.out / 'kit')
+        self.assertTrue({'bench/composed_tcl.py', 'bench/run_kit.py'} <= members.keys())
 
     def test_a_blocked_step_keeps_its_application(self):
         self.context['settings']['allow_host_vector'] = True

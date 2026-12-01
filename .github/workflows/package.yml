@@ -9,11 +9,11 @@ permissions:
 concurrency:
   group: package-${{ github.ref }}
   cancel-in-progress: true
+env:
+  MERLIN_REVISION: 99066dad4d1a70d3df28721e37f6b897a848bbd9
 jobs:
   build:
     runs-on: ubuntu-24.04
-    outputs:
-      merlin_revision: ${{ steps.pins.outputs.merlin_sha }}
     defaults:
       run:
         shell: bash -el {0}
@@ -32,18 +32,19 @@ jobs:
         shell: bash
         run: |
           python - <<'PYCODE' >> "$GITHUB_OUTPUT"
-          import re, tomllib
+          import tomllib
           from pathlib import Path
           project = tomllib.loads(Path('pyproject.toml').read_text())['project']
-          merlin = next(r for r in project['optional-dependencies']['capture'] if r.startswith('merlin['))
           m2m = next(r for r in project['optional-dependencies']['capture'] if r.startswith('m2m '))
-          print('merlin_sha=' + re.search(r'[0-9a-f]{40}', merlin).group())
           print('m2m_requirement=' + m2m)
+          import os
+          merlin = next(r for r in project['optional-dependencies']['capture'] if r.startswith('merlin['))
+          assert os.environ['MERLIN_REVISION'] in merlin
           PYCODE
       - uses: actions/checkout@v4
         with:
           repository: ucb-bar/merlin
-          ref: ${{ steps.pins.outputs.merlin_sha }}
+          ref: ${{ env.MERLIN_REVISION }}
           path: out/package-merlin
       - uses: actions/setup-python@v5
         with:
@@ -66,7 +67,7 @@ jobs:
           python -m build
       - name: Build and test compiler with the updated numerical model
         run: |
-          "$MODEL_PYTHON" -m pip install dist/*.whl "xdsl==0.68.0" "merlin[semantic-search] @ https://github.com/ucb-bar/merlin/archive/${{ steps.pins.outputs.merlin_sha }}.zip" pytest tabulate
+          "$MODEL_PYTHON" -m pip install dist/*.whl "xdsl==0.68.0" "merlin[semantic-search] @ https://github.com/ucb-bar/merlin/archive/$MERLIN_REVISION.zip" pytest tabulate
           "$MODEL_PYTHON" -m pip install torch==2.11.0+cpu --index-url https://download.pytorch.org/whl/cpu
           "$MODEL_PYTHON" -m pip install --no-deps --editable 'git+https://github.com/ucb-ee194-tapeout/npu_model@b97b2f5a97e432141c4ef8504bec396651d77a8f#egg=npu-model'
           "$MODEL_PYTHON" -m pip install "${{ steps.pins.outputs.m2m_requirement }}"
@@ -90,26 +91,21 @@ jobs:
         with:
           name: atlas-mlir-linux-x86_64
           path: dist
-      - uses: actions/checkout@v4
-        with:
-          repository: ucb-bar/merlin
-          ref: ${{ needs.build.outputs.merlin_revision }}
-          path: out/package-merlin
       - name: Install pinned CPU capture stack and exporter sources
         run: |
-          python -m pip install "$(echo dist/*.whl)[capture]" --extra-index-url https://download.pytorch.org/whl/cpu
-          python -m pip install pytest transformers==5.5.4
-          python -m pip install --no-deps -e out/package-merlin
-          atlascc setup-capture
-          bridge=$(python -c 'from merlin.compiler.semantic.target_binding import packaged_egg_bridge_path; print(packaged_egg_bridge_path())')
-          cargo fetch --locked --manifest-path "$bridge/Cargo.toml"
-      - name: Compile and verify authenticated quantized models outside the checkout
+          python -m venv "$RUNNER_TEMP/capture-env"
+          echo "$RUNNER_TEMP/capture-env/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/capture-env/bin/python" -m pip install "$(echo dist/*.whl)[capture]" --extra-index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/capture-env/bin/python" -m pip check
+          "$RUNNER_TEMP/capture-env/bin/python" -m pip install pytest transformers==5.5.4
+          "$RUNNER_TEMP/capture-env/bin/python" -c 'from atlas_mlir.torchao import setup; setup()'
+      - name: Capture an authenticated quantized model outside the checkout
         run: |
           export TMPDIR="$RUNNER_TEMP/atlas-work"
           mkdir -p "$TMPDIR"
           cd "$RUNNER_TEMP"
-          python "$GITHUB_WORKSPACE/ci/smoke_wheel.py" --legacy
-          python -m pytest "$GITHUB_WORKSPACE/test/test_atlascc_merlin.py" -q --basetemp "$TMPDIR/pytest-driver"
+          python "$GITHUB_WORKSPACE/ci/smoke_wheel.py"
+          python -m pytest "$GITHUB_WORKSPACE/test/test_deployment.py" -q --basetemp "$TMPDIR/pytest-driver"
       - name: Check raw export preservation and adapter rejection cases
         run: |
           export TMPDIR="$RUNNER_TEMP/atlas-work"
@@ -129,7 +125,8 @@ jobs:
           path: dist
       - name: Install pinned CPU numerical model
         run: |
-          python -m pip install "$(echo dist/*.whl)[capture]" --extra-index-url https://download.pytorch.org/whl/cpu pytest tabulate
+          python -m pip install dist/*.whl "xdsl==0.68.0" "merlin[semantic-search] @ https://github.com/ucb-bar/merlin/archive/$MERLIN_REVISION.zip" pytest tabulate
+          python -m pip install torch==2.11.0+cpu --index-url https://download.pytorch.org/whl/cpu
           python -m pip install --no-deps --editable 'git+https://github.com/ucb-ee194-tapeout/npu_model@b97b2f5a97e432141c4ef8504bec396651d77a8f#egg=npu-model'
       - name: Requalify the CPU model with emitted programs
         env:
