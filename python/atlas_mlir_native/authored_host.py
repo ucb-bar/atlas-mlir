@@ -1,9 +1,13 @@
 """Lower fixed-size host temporaries to static storage for the Atlas ELF."""
 
+from dataclasses import replace
+
 from m2m.ir.text import module_to_text, parse_module
 from merlin.infra.mlir import tensor_to_llvm
 from merlin.infra.processes import run
+from merlin.runtime.abi import signature
 from merlin.runtime.artifact import llvm_tool
+from merlin.runtime.host_phase import compile_host, outline_host
 from xdsl.dialects.builtin import NoneAttr, StringAttr, UnitAttr
 from xdsl.dialects.func import FuncOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp
@@ -42,3 +46,14 @@ def static_host_ir(ir, entry):
     header, body = module_to_text(mod).split("\n", 1)
     path.write_text("\n".join([header, *globals_, body]))
     return path
+
+
+def compile_region(directory, entry, reads, writes, operations, profile):
+    """Use Merlin to outline, lower, and assemble one Atlas host region."""
+    directory.mkdir(parents=True)
+    source = directory / "source.mlir"
+    text = outline_host(reads, writes, operations)
+    params = signature(text)
+    source.write_text(text)
+    profile = replace(profile, object_flags=(*profile.object_flags, "-stack-size-section"))
+    return compile_host(static_host_ir(source, entry), directory, len(params), 120, profile=profile), params

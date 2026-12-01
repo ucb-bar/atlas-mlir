@@ -8,21 +8,21 @@ from math import prod
 
 import numpy as np
 
-from merlin.runtime.abi import Param, signature
+from merlin.runtime.abi import Param
 from merlin.runtime.artifact import llvm_tool, link_input
-from merlin.runtime.host_phase import HostProfile, compile_host, outline_host
+from merlin.runtime.host_phase import HostProfile
 from merlin.runtime.native import rename_phase
 from merlin.runtime.static import static_driver
 
 from atlas_mlir.toolchain import data_root
 
-from .authored_host import static_host_ir
+from .authored_host import compile_region
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC
-from .source_ops import QConv2DOp, QLinearOp, QuantizeActOp
+from .source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
 from .tile_abi import TileABI
 from .static_quantize import emit_pack
 
@@ -41,13 +41,32 @@ def _dtype(value):
     return str(typ.element_type), list(typ.get_shape())
 
 
+def _quantizer_contract(op):
+    attrs = _literals(op)
+    mode, reduction, rule, code = (attrs.get(key) for key in ("mode", "reduce", "rule", "code_dtype"))
+    dtype, shape = _dtype(op.input)
+    exponent = attrs.get("static_exp")
+    if (rule, code) != ("ref", "uint8") or dtype != "bf16" or any(size <= 0 for size in shape):
+        raise ValueError("the Atlas host pack requires nonempty BF16 reference FP8 operands")
+    if mode == "static" and reduction == "tensor" and type(exponent) is int and -127 <= exponent <= 127:
+        exponent_shape, groups = [], 1
+    elif mode == "dynamic" and exponent is None and reduction in ("tensor", "head"):
+        if reduction == "head" and len(shape) < 2:
+            raise ValueError("head-wise quantization requires matrix dimensions")
+        exponent_shape = shape[:-2] + [1, 1] if reduction == "head" else []
+        groups = prod(exponent_shape)
+    else:
+        raise ValueError("unsupported Atlas host quantization granularity")
+    if _dtype(op.exponent) != ("i32", exponent_shape):
+        raise ValueError("quantizer exponent shape disagrees with its reduction")
+    return exponent, groups
+
+
 def _linear_contract(adapter, quantizer, linear):
     q, l = _literals(quantizer), _literals(linear)
-    exponent = q.get("static_exp")
-    if (q.get("mode"), q.get("reduce"), q.get("rule"), q.get("code_dtype")) != ("static", "tensor", "ref", "uint8"):
-        raise ValueError("the Atlas host pack requires static per-tensor reference FP8")
-    if type(exponent) is not int or not -127 <= exponent <= 127 or _dtype(quantizer.input)[0] != "bf16":
-        raise ValueError("static FP8 pack requires BF16 and a representable operand exponent")
+    fixed, _ = _quantizer_contract(quantizer)
+    if q["reduce"] != "tensor":
+        raise ValueError("the bound linear requires one tensor exponent")
     shape = linear.lhs_codes.type.get_shape()
     n, k = linear.rhs_codes.type.get_shape()
     if min(*shape, n) <= 0:
@@ -71,10 +90,10 @@ def _linear_contract(adapter, quantizer, linear):
     if not all(by_value[value] in adapter.constants for value in linear.operands[2:]):
         raise ValueError("the bound linear requires immutable codes, exponents and bias")
     weight = adapter.constants[by_value[linear.rhs_codes]]
-    scales = adapter.constants[by_value[linear.rhs_exp]].astype(np.int64) + exponent
+    scales = adapter.constants[by_value[linear.rhs_exp]].astype(np.int64) + (fixed or 0)
     if ((weight != 0) & ((weight & 0x7f) < 8)).any() or ((weight & 0x7f) == 127).any():
         raise ValueError("the authored weights contain unsupported FP8 codes")
-    if ((scales < -126) | (scales > 127)).any():
+    if fixed is not None and ((scales < -126) | (scales > 127)).any():
         raise ValueError("the bound readout requires a normal binary32 power-of-two scale")
     return prod(shape[:-1]), n, k, spatial
 
@@ -248,16 +267,21 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
     return "\n".join(parts)
 
 
-def _linear(geometry, shape, linear, selected, panels, entry):
-    m, n, k, spatial = shape
-    rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
-    group = cols // geometry.result_registers
+def _tile_calls(geometry, k, selected, panels):
     calls, offset = [], 0
     for index in selected:
         calls.append(f"""      status = atlas_tile_{index}(ctx, activation + row * {k}u, weight + col * {k}u,
                             {k}u, {offset}u, mr, nr);
       if (status) return status;""")
-        offset += panels[index] * width
+        offset += panels[index] * geometry.tile_k
+    return "\n".join(calls)
+
+
+def _linear(geometry, shape, linear, selected, panels, entry):
+    m, n, k, spatial = shape
+    rows, cols = geometry.tile_m, geometry.tile_n
+    group = cols // geometry.result_registers
+    calls = _tile_calls(geometry, k, selected, panels)
     bias = linear.bias is not None
     scale_index = "channel" if _dtype(linear.rhs_exp)[1] == [n, 1] else "0"
     slot = (f"((pixel / {spatial}u) * {n}u + channel) * {spatial}u + pixel % {spatial}u"
@@ -275,10 +299,11 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     const size_t mr = {m}u - row < {rows}u ? {m}u - row : {rows}u;
     for (size_t col = 0; col < {n}u; col += {cols}u) {{
       const size_t nr = {n}u - col < {cols}u ? {n}u - col : {cols}u;
-{chr(10).join(calls)}
+{calls}
       for (size_t j = 0; j < nr; ++j) {{
         const size_t channel = col + j;
         const int64_t exponent = (int64_t)sx + sw[{scale_index}];
+        if (exponent < -126 || exponent > 127) return -3;
         const float scale = atlas_float((uint32_t)(exponent + 127) << 23);
         const float addend = bias ? atlas_float((uint32_t)bias[channel] << 16) : 0.0f;
         for (size_t i = 0; i < mr; ++i) {{
@@ -287,6 +312,62 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
           const float accumulator = atlas_float((uint32_t)ctx->result[physical] << 16);
           const uint16_t scaled = atlas_bf16(accumulator * scale);
           result[{slot}] = bias ? atlas_bf16(atlas_float((uint32_t)scaled << 16) + addend) : scaled;
+        }}
+      }}
+    }}
+  }}
+  return 0;
+}}
+"""
+
+
+def _attention_contract(op):
+    _, lhs = _dtype(op.lhs_codes)
+    _, rhs = _dtype(op.rhs_codes)
+    if len(lhs) < 2 or len(rhs) < 2 or any(size <= 0 for size in lhs + rhs):
+        raise ValueError("attention requires nonempty static operands")
+    batch, m, k = lhs[:-2], *lhs[-2:]
+    n = rhs[-2]
+    exponent = ("i32", batch + [1, 1])
+    if (rhs[:-2] != batch or rhs[-1] != k or _dtype(op.lhs_exp) != exponent
+            or _dtype(op.rhs_exp) != exponent or _dtype(op.result) != ("f32", batch + [m, n])):
+        raise ValueError("attention requires matching batches and one exponent per matrix")
+    literals = _literals(op)
+    shift = literals.get("pop_shift", 0)
+    if type(shift) is not int or not -127 <= shift <= 127 or (shift and not isinstance(op, PVMatmulOp)):
+        raise ValueError("unsupported attention readout shift")
+    return prod(batch), m, n, k, shift
+
+
+def _attention(geometry, shape, selected, panels, entry):
+    batch, m, n, k, shift = shape
+    rows, cols = geometry.tile_m, geometry.tile_n
+    group = cols // geometry.result_registers
+    calls = _tile_calls(geometry, k, selected, panels)
+    return f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+  const uint8_t *lhs = inputs[0], *rhs = inputs[2];
+  const int32_t *lhs_exp = inputs[1], *rhs_exp = inputs[3];
+  float *result = outputs[0];
+  for (size_t matrix = 0; matrix < {batch}u; ++matrix) {{
+    const uint8_t *activation = lhs + matrix * {m * k}u;
+    const uint8_t *weight = rhs + matrix * {n * k}u;
+    const int64_t exponent = (int64_t)lhs_exp[matrix] + rhs_exp[matrix] + ({shift});
+    if (exponent < -126 || exponent > 127) return -3;
+    const float scale = atlas_float((uint32_t)(exponent + 127) << 23);
+    for (size_t row = 0; row < {m}u; row += {rows}u) {{
+      const size_t mr = {m}u - row < {rows}u ? {m}u - row : {rows}u;
+      for (size_t col = 0; col < {n}u; col += {cols}u) {{
+        const size_t nr = {n}u - col < {cols}u ? {n}u - col : {cols}u;
+        int status;
+{calls}
+        for (size_t i = 0; i < mr; ++i) {{
+          for (size_t j = 0; j < nr; ++j) {{
+            const size_t physical = (j / {group}u) * {rows * group}u + i * {group}u + j % {group}u;
+            const float accumulator = atlas_float((uint32_t)ctx->result[physical] << 16);
+            result[(matrix * {m}u + row + i) * {n}u + col + j] = accumulator * scale;
+          }}
         }}
       }}
     }}
@@ -357,35 +438,38 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         writes = [adapter.slots[key] for key in step.outputs]
         if len(ops) == 1 and isinstance(ops[0], QuantizeActOp):
             quantizer = ops[0]
+            fixed, groups = _quantizer_contract(quantizer)
             sources.append(emit_pack(entry, count=prod(quantizer.input.type.get_shape()),
-                                     fixed=_literals(quantizer)["static_exp"], dtype="bf16",
+                                     fixed=fixed, groups=groups, dtype="bf16",
                                      code_index=writes.index(quantizer.results[0]),
                                      exponent_index=writes.index(quantizer.results[1])))
             entries.append((entry, None))
         elif step.target == "device":
-            if len(ops) != 1 or not isinstance(ops[0], (QLinearOp, QConv2DOp)):
-                raise ValueError("the Atlas device phase requires one typed contraction")
-            linear = ops[0]
-            quantizer = linear.lhs_codes.owner
-            if not isinstance(quantizer, QuantizeActOp) or reads != list(linear.operands):
+            if len(ops) != 1 or reads != list(ops[0].operands):
                 raise ValueError("authored contraction differs from placed operand order")
-            shape = _linear_contract(adapter, quantizer, linear)
-            selected = _tiles(design, geometry, shape[2], out.parent / "oot", tiles, onchip=onchip)
-            m, n, _, _ = shape
-            calls[index]["launches_per_invocation"] = (-(-m // geometry.tile_m)
+            operation = ops[0]
+            if isinstance(operation, (QKMatmulOp, PVMatmulOp)):
+                shape = _attention_contract(operation)
+                batch, m, n, k, _ = shape
+                selected = _tiles(design, geometry, k, out.parent / "oot", tiles, onchip=onchip)
+                sources.append(_attention(geometry, shape, selected, [key[0] for key in tiles], entry))
+            elif isinstance(operation, (QLinearOp, QConv2DOp)):
+                quantizer = operation.lhs_codes.owner
+                if not isinstance(quantizer, QuantizeActOp):
+                    raise ValueError("authored linear requires a typed activation quantizer")
+                shape = _linear_contract(adapter, quantizer, operation)
+                m, n, k, _ = shape
+                batch = 1
+                selected = _tiles(design, geometry, k, out.parent / "oot", tiles, onchip=onchip)
+                sources.append(_linear(geometry, shape, operation, selected, [key[0] for key in tiles], entry))
+            else:
+                raise ValueError("the Atlas device phase requires one typed contraction")
+            calls[index]["launches_per_invocation"] = (batch * -(-m // geometry.tile_m)
                                                        * -(-n // geometry.tile_n) * len(selected))
-            sources.append(_linear(geometry, shape, linear, selected, [key[0] for key in tiles], entry))
             entries.append((entry, None))
         else:
             directory = out.parent / f"host-{index}"
-            directory.mkdir(parents=True)
-            ir = directory / "source.mlir"
-            text = outline_host(reads, writes, ops)
-            params = signature(text)
-            ir.write_text(text)
-            profile = HostProfile.load(runtime.parent)
-            profile = replace(profile, object_flags=(*profile.object_flags, "-stack-size-section"))
-            rv64 = compile_host(static_host_ir(ir, entry), directory, len(params), 120, profile=profile)
+            rv64, params = compile_region(directory, entry, reads, writes, ops, HostProfile.load(runtime.parent))
             objcopy = llvm_tool("llvm-objcopy")
             rv64 = rename_phase(rv64, directory, entry, objcopy)
 

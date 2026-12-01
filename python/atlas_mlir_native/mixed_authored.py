@@ -5,7 +5,7 @@ import json
 from xdsl.ir import BlockArgument
 
 from .mixed_linalg import LinalgSource
-from .source_ops import Atlas, QConv2DOp, QLinearOp, QuantizeActOp
+from .source_ops import Atlas, PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
 
 
 def _literals(op):
@@ -13,9 +13,20 @@ def _literals(op):
             for key, value in op.attributes.items() if key.startswith("m2m.literal.")}
 
 
-class AuthoredSource(LinalgSource):
+class TypedSource(LinalgSource):
     dialects = (Atlas,)
-    device_operations = (QLinearOp.name, QConv2DOp.name)
+    device_operations = (QLinearOp.name, QConv2DOp.name, QKMatmulOp.name, PVMatmulOp.name)
+
+    def implementation(self, op, decls):
+        if isinstance(op, (QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp, QuantizeActOp)):
+            return op.name
+        if op.name.startswith("atlas."):
+            raise ValueError(f"unsupported authored mixed operation {op.name}")
+        return super().implementation(op, decls)
+
+
+class AuthoredSource(TypedSource):
+    """Check prepared typed operations against the authenticated export binding."""
 
     def __init__(self, path, *, arguments, values, receipt):
         super().__init__(path, arguments=arguments, values=values)
@@ -52,13 +63,6 @@ class AuthoredSource(LinalgSource):
                     if value is not expected:
                         raise ValueError("Atlas operand differs from its authenticated producer result")
             producers.update({(call["node_id"], i): value for i, value in enumerate(op.results)})
-
-    def implementation(self, op, decls):
-        if isinstance(op, (QLinearOp, QConv2DOp, QuantizeActOp)):
-            return op.name
-        if op.name.startswith("atlas."):
-            raise ValueError(f"unsupported authored mixed operation {op.name}")
-        return super().implementation(op, decls)
 
     def bind(self, region):
         return self._require_deployment
