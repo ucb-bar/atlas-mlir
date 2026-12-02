@@ -15,15 +15,24 @@ class AuthoredStages:
     link = staticmethod(deployment_link.link)
     package = staticmethod(deployment_kit.package)
 
-    def __init__(self, *, jtag=False, f2_pmu=False):
+    def __init__(self, *, jtag=False, f2_pmu=False, profile=None):
         self.jtag = jtag
         self.f2_pmu = f2_pmu
-        design = os.environ.get('MERLIN_OOT_DESIGN')
-        if not design:
-            raise Refusal('set MERLIN_OOT_DESIGN to the Atlas design spec')
+        self.profile = profile
         from merlin.contracts import load_design
+        from merlin.oot import designs
 
+        design = os.environ.get(designs.ENV)
+        if not design:
+            catalog, _ = designs.find('atlas', 'sims/fpga-sim.json')
+            if catalog is None:
+                raise Refusal('the Merlin Atlas design catalog is missing')
+            design = catalog.parent.parent / 'spec'
         self.design = load_design(safe_path(design))
+        if profile is not None:
+            expected = load_design(safe_path(designs.root() / 'atlas/spec'))
+            if self.design.sha256 != expected.sha256:
+                raise Refusal('the Atlas design conflicts with the staged FireSim platform')
 
     def admit(self, export, out):
         from atlas_mlir_native.export_loader import load_export
@@ -47,7 +56,7 @@ class AuthoredStages:
         publish_application(load_mixed(bundle, mixed), self.design, out / 'compiled' / 'application',
                             clock=settings['clock_hz'], binaries=bin_dir(),
                             runtime=data_root() / 'runtime', onchip=self.jtag,
-                            target_memory=deploy_memory() if self.f2_pmu else None)
+                            target_memory=deploy_memory(self.profile) if self.f2_pmu else None)
 
     def measure(self, context, arguments):
         from merlin.compiler.frontend import open_bundle

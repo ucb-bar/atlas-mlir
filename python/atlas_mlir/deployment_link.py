@@ -542,7 +542,7 @@ def objects(context, *, directory='objects'):
     if context.get('f2_pmu'):
         from .deployment_pmu import stage_headers
 
-        pmu = stage_headers(platform, generated)
+        pmu = stage_headers(platform, generated, context.get('profile'))
         context['pmu_profile'] = pmu
         harness = (f"#define ATLAS_F2_PMU\n#define ATLAS_PMU_BASE {pmu['base']:#x}u\n"
                    f"#define ATLAS_PMU_COUNT {pmu['count']}u\n#define ATLAS_PMU_BITS {pmu['bits']}u\n" + harness)

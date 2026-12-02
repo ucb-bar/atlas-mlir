@@ -54,7 +54,7 @@ def _member(base: Path, name: str) -> Path:
     return _safe_path(base / relative)
 
 
-def _json(path: Path) -> dict[str, Any]:
+def _json(path: Path, *, raw=None) -> dict[str, Any]:
     def pairs(items):
         result = {}
         for key, value in items:
@@ -63,7 +63,7 @@ def _json(path: Path) -> dict[str, Any]:
             result[key] = value
         return result
     try:
-        value = json.loads(path.read_text(), object_pairs_hook=pairs,
+        value = json.loads(path.read_bytes() if raw is None else raw, object_pairs_hook=pairs,
                            parse_constant=lambda value: _fail(f"nonfinite JSON: {value}"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ExportLoadError(f"cannot read JSON {path}: {exc}") from exc
