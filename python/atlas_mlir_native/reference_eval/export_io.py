@@ -6,6 +6,7 @@ Graph outputs retain the serialized export's flat output order.
 """
 from __future__ import annotations
 
+from collections import defaultdict
 import json
 import math
 from pathlib import PurePosixPath
@@ -14,7 +15,7 @@ import zipfile
 
 import numpy as np
 
-from .evaluator import Tensor
+from .evaluator import Tensor, _arity, _references, _select_indices
 from .source_io import checked_path
 
 
@@ -25,6 +26,80 @@ _DTYPES = {1: ("uint8", "u1", "u8"), 4: ("int32", "<i4", "i32"),
            12: ("bool", "?", "bool"), 13: ("bfloat16", "<u2", "bf16")}
 _FIXTURE_DTYPES = {"U8": "u8", "I32": "i32", "I64": "i64",
                    "F32": "f32", "BOOL": "bool", "BF16": "bf16"}
+_DISCARDABLE = frozenset({"aten.select.int", "aten.layer_norm.default"})
+
+
+def _validate_discardable(node, metadata):
+    def tensor_meta(ref):
+        if not isinstance(ref, dict):
+            raise ValueError("discarded source operation requires a tensor")
+        record = metadata.get(ref.get("value_id", ref.get("node_id")), {})
+        if "shape" not in record or "dtype" not in record:
+            raise ValueError("discarded source operation has unverified tensor metadata")
+        return record["shape"], record["dtype"]
+
+    args, kwargs = node.get("args", ()), node.get("kwargs", {})
+    if node["target"] == "aten.select.int":
+        _arity(args, kwargs, 3)
+        shape, dtype = tensor_meta(args[0])
+        axis, _ = _select_indices(shape, args[1], args[2])
+        shape = shape[:axis] + shape[axis + 1:]
+    else:
+        names = ("weight", "bias", "eps", "cudnn_enable")
+        _arity(args, kwargs, 2, 6, names)
+        options = dict(zip(names, args[2:]))
+        if options.keys() & kwargs.keys():
+            raise ValueError("duplicate discarded layer norm argument")
+        options.update(kwargs)
+        shape, dtype = tensor_meta(args[0])
+        normalized = args[1]
+        if (dtype not in ("float32", "bfloat16") or not isinstance(normalized, list)
+                or not normalized or any(type(d) is not int or d <= 0 for d in normalized)
+                or normalized != shape[-len(normalized):]
+                or type(options.get("eps", 1e-5)) not in (float, int)
+                or type(options.get("cudnn_enable", True)) is not bool):
+            raise ValueError("discarded layer norm has invalid arguments")
+        for name in ("weight", "bias"):
+            affine = options.get(name)
+            if affine is not None and tensor_meta(affine) != (normalized, dtype):
+                raise ValueError("discarded layer norm affine tensor differs from its normalized shape or dtype")
+    results = node["results"]
+    if len(results) != 1 or (results[0].get("shape"), results[0].get("dtype")) != (shape, dtype):
+        raise ValueError("discarded source operation differs from result metadata")
+
+
+def dead_forward_values(nodes):
+    users = defaultdict(set)
+    available = set()
+    metadata = {}
+    unproven = set()
+    for node in nodes:
+        refs = set(_references((node.get("args", ()), node.get("kwargs", {}))))
+        for ref in refs:
+            if ref not in available:
+                raise ValueError(f"unknown or forward source value {ref}")
+            users[ref].add(node["id"])
+        available.add(node["id"])
+        results = node.get("results", ())
+        available.update(result["id"] for result in results)
+        if node.get("target") == "aten.empty_like.default" or refs & unproven:
+            unproven.update([node["id"], *(result["id"] for result in results)])
+        metadata.update((result["id"], result) for result in results)
+        if len(results) == 1 and not node.get("result_container"):
+            metadata[node["id"]] = results[0]
+
+    dead = {}
+    for node in reversed(nodes):
+        if node["op"] != "call_function" or node["target"] not in _DISCARDABLE:
+            continue
+        if node["target"] == "aten.layer_norm.default" and node["id"] in unproven:
+            continue
+        references = [node["id"], *(result["id"] for result in node["results"])]
+        readers = set().union(*(users[ref] for ref in references))
+        if readers <= dead.keys():
+            _validate_discardable(node, metadata)
+            dead[node["id"]] = {"operator": node["target"], "source_users": sorted(readers)}
+    return dead
 
 
 def _member(name):

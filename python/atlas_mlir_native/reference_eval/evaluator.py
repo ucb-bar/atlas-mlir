@@ -270,6 +270,14 @@ def _axis(value, rank, *, insert=False):
     return value % extent
 
 
+def _select_indices(shape, dim, index):
+    axis = _axis(dim, len(shape))
+    extent = shape[axis]
+    if type(index) is not int or not -extent <= index < extent:
+        raise ValueError("source select index is out of bounds")
+    return axis, index
+
+
 def _arity(args, kwargs, lo, hi=None, allowed=()):
     if not lo <= len(args) <= (lo if hi is None else hi) or set(kwargs) - set(allowed):
         raise ValueError("unsupported source argument signature")
@@ -513,9 +521,9 @@ def _call(target, args, kwargs, target_rules=None):
         return Tensor(value.raw[tuple(slices)], value.dtype)
     if target == "aten.select.int":
         _arity(args, kwargs, 3)
-        axis = _axis(args[1], value.raw.ndim)
+        axis, index = _select_indices(value.raw.shape, args[1], args[2])
         slices = [slice(None)] * value.raw.ndim
-        slices[axis] = args[2]
+        slices[axis] = index
         return Tensor(value.raw[tuple(slices)], value.dtype)
     raise ValueError("source handler is not implemented")
 

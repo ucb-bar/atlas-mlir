@@ -10,7 +10,7 @@ import pytest
 
 from atlas_mlir_native.export_loader import ExportBundle, FixtureCase, TensorRecord
 from atlas_mlir_native.reference_eval import evaluate
-from atlas_mlir_native.reference_eval.export_io import export_sources
+from atlas_mlir_native.reference_eval.export_io import dead_forward_values, export_sources
 
 
 def meta(dtype=13, shape=(2,)):
@@ -136,6 +136,54 @@ def test_reauthenticate_before_source_storage_access(tmp_path):
     source.graph_path.write_bytes(b"changed")
     with pytest.raises(ValueError, match="changed after intake"):
         export_sources(source)
+
+
+@pytest.mark.parametrize("reader", [None, "output", "aten.copy_.default"])
+def test_dead_forward_values_require_every_reader_to_be_discardable(reader):
+    nodes = [dict(id="x", op="placeholder", results=[dict(id="value:x", shape=[2, 3], dtype="float32")]),
+             dict(id="select", op="call_function", target="aten.select.int", args=[{"node_id": "x"}, 0, 1],
+                  results=[dict(id="value:selected", shape=[3], dtype="float32")]),
+             dict(id="norm", op="call_function", target="aten.layer_norm.default",
+                  args=[{"value_id": "value:selected"}, [3]],
+                  results=[dict(id="value:normalized", shape=[3], dtype="float32")])]
+    if reader == "aten.copy_.default":
+        nodes.append(dict(id="write", op="call_function", target=reader,
+                          args=[{"node_id": "x"}, {"value_id": "value:normalized"}]))
+    nodes.append(dict(id="out", op="output", args=[{"value_id": "value:normalized"}
+                                                    if reader == "output" else {"node_id": "x"}]))
+    expected = {} if reader else {"select": {"operator": "aten.select.int", "source_users": ["norm"]},
+                                  "norm": {"operator": "aten.layer_norm.default", "source_users": []}}
+    assert dead_forward_values(nodes) == expected
+
+
+def test_dead_forward_refuses_out_of_bounds_select(tmp_path):
+    doc = document()
+    graph = doc["graph_module"]["graph"]
+    graph["nodes"].insert(0, dict(name="select", target="torch.ops.aten.select.int",
+                                inputs=[argument("self", tensor("x")), argument("dim", {"as_int": 0}),
+                                        argument("index", {"as_int": 2})], outputs=[tensor("selected")]))
+    graph["tensor_values"]["selected"] = meta(shape=())
+    nodes, _, _ = export_sources(bundle(tmp_path, doc))
+    with pytest.raises(ValueError, match="select index is out of bounds"):
+        dead_forward_values(nodes)
+
+
+def test_dead_forward_keeps_layer_norm_on_unwritten_storage(tmp_path):
+    doc = document()
+    graph = doc["graph_module"]["graph"]
+    graph["nodes"][:0] = [
+        dict(name="empty", target="torch.ops.aten.empty_like.default",
+             inputs=[argument("self", tensor("x"))], outputs=[tensor("empty")]),
+        dict(name="norm", target="torch.ops.aten.layer_norm.default",
+             inputs=[argument("input", tensor("empty")), argument("normalized_shape", {"as_ints": [2]})],
+             outputs=[tensor("norm")]),
+    ]
+    graph["tensor_values"].update(empty=meta(), norm=meta())
+    nodes, constants, inputs = export_sources(bundle(tmp_path, doc))
+    dead = dead_forward_values(nodes)
+    assert not dead
+    with pytest.raises(ValueError, match="empty_like buffer that no copy_ has written"):
+        evaluate([node for node in nodes if node["id"] not in dead], constants, inputs)
 
 
 @pytest.mark.parametrize("index", [-1, 1, True])

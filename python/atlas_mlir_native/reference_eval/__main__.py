@@ -97,9 +97,11 @@ def main():
             if bundle.graph_path is None:
                 raise ValueError("export has no authenticated source graph")
             if args.evaluate_export:
-                from .export_io import export_sources
+                from .export_io import dead_forward_values, export_sources
                 nodes, constants, inputs = export_sources(bundle)
-                result = evaluate(nodes, constants, inputs, rules)
+                dead = dead_forward_values(nodes)
+                record["dead_forward_values"] = dead
+                result = evaluate([node for node in nodes if node["id"] not in dead], constants, inputs, rules)
                 values = result.outputs if isinstance(result.outputs, (list, tuple)) else [result.outputs]
                 outputs = {f"output_{i}": v.raw for i, v in enumerate(values)}
                 if not outputs or not any(np.count_nonzero(a) for a in outputs.values()):
