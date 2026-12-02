@@ -9,6 +9,24 @@ from . import deployment_gate, deployment_link, deployment_kit, deployment_stage
 from .toolchain import bin_dir, data_root
 
 
+def deployment_design(profile):
+    from merlin.contracts import load_design
+    from merlin.oot import designs
+
+    design = os.environ.get(designs.ENV)
+    if not design:
+        catalog, _ = designs.find('atlas', 'sims/fpga-sim.json')
+        if catalog is None:
+            raise Refusal('the Merlin Atlas design catalog is missing')
+        design = catalog.parent.parent / 'spec'
+    design = load_design(safe_path(design))
+    if profile is not None:
+        expected = load_design(safe_path(designs.root() / 'atlas/spec'))
+        if design.sha256 != expected.sha256:
+            raise Refusal('the Atlas design conflicts with the staged FireSim platform')
+    return design
+
+
 class AuthoredStages:
     bind = staticmethod(deployment_gate.bind)
     exact = staticmethod(deployment_gate.exact)
@@ -19,20 +37,7 @@ class AuthoredStages:
         self.jtag = jtag
         self.f2_pmu = f2_pmu
         self.profile = profile
-        from merlin.contracts import load_design
-        from merlin.oot import designs
-
-        design = os.environ.get(designs.ENV)
-        if not design:
-            catalog, _ = designs.find('atlas', 'sims/fpga-sim.json')
-            if catalog is None:
-                raise Refusal('the Merlin Atlas design catalog is missing')
-            design = catalog.parent.parent / 'spec'
-        self.design = load_design(safe_path(design))
-        if profile is not None:
-            expected = load_design(safe_path(designs.root() / 'atlas/spec'))
-            if self.design.sha256 != expected.sha256:
-                raise Refusal('the Atlas design conflicts with the staged FireSim platform')
+        self.design = deployment_design(profile)
 
     def admit(self, export, out):
         from atlas_mlir_native.export_loader import load_export
@@ -121,10 +126,4 @@ class AuthoredStages:
         context['reference'] = root
 
     def objects(self, context):
-        if self.f2_pmu:
-            simulator = deployment_link.objects(
-                {**context, 'f2_pmu': False}, directory='simulation-objects',
-            )
-            context['objects']['hashes'].update(simulator['hashes'])
-            context['simulation_objects'] = simulator
-        return context['objects']
+        return deployment_link.with_simulation_objects(context)

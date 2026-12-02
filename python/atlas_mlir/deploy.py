@@ -113,7 +113,7 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
     if stages is None:
         from .deploy_authored import AuthoredStages
 
-        stages = AuthoredStages(jtag=jtag, f2_pmu=f2_pmu, profile=profile)
+        authored = AuthoredStages(jtag=jtag, f2_pmu=f2_pmu, profile=profile)
     out.mkdir(parents=True)
     context = dict(export=export, out=out, settings=settings,
                    transport='jtag' if jtag else 'spi', board='sophialake', f2_pmu=f2_pmu, profile=profile)
@@ -130,8 +130,24 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
             check_hashes(profile_hashes)
         status['completed'].append(name)
         return result
+
+    def admit():
+        nonlocal stages
+        if stages is None:
+            from .deploy_session import SessionStages, session_root
+
+            if session := session_root(export):
+                root, hashes = session
+                if jtag or profile is None:
+                    raise Refusal('composed sessions require a staged FireSim DDR platform')
+                stages = SessionStages(profile, authored.design, hashes)
+                context['export'] = root
+            else:
+                stages = authored
+        return stages.admit(context['export'], out)
+
     try:
-        arguments = step('admit', lambda: stages.admit(export, out))
+        arguments = step('admit', admit)
         archive = out / 'host-math' / 'rv64' / 'libmerlin-host-math.a'
         context['host_archives'] = [archive] if archive.is_file() else []
         step('compile Atlas OOT application', lambda: stages.build(arguments))

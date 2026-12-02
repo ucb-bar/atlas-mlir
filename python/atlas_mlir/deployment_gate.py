@@ -39,8 +39,10 @@ class SessionInvocation:
                 or manifest.get('mixed_sha256') != self.source_hashes[str(self.program)]
                 or str(self.evaluator) not in self.source_hashes):
             raise Refusal('session identity differs from the compiled application')
-        if _json(self.program).get('inputs_sha256') != [hashlib.sha256(raw).hexdigest() for _, _, raw in self.inputs]:
+        program = _json(self.program)
+        if program.get('inputs_sha256') != [hashlib.sha256(raw).hexdigest() for _, _, raw in self.inputs]:
             raise Refusal('session input bytes differ from the compiled program')
+        return program
 
 
 def _json(path):
@@ -278,6 +280,17 @@ def bind(context):
                                      policy_sha256=math['policy_sha256'])
         hashes[str(path)] = archive['sha256']
         selected_members.append('host-math.a')
+    if session:
+        program = session.verify(manifest)
+        groups = program['phase_outputs']
+        if (set(groups) != {'prefill', 'decode'} or not all(groups.values())
+                or sorted(groups['prefill'] + groups['decode']) != sorted(row['index'] for row in deployment['outputs'])):
+            raise Refusal('session phases must cover the deployed outputs exactly once')
+        selected = program.get('mutation_input')
+        if not isinstance(selected, str) or not selected:
+            raise Refusal('session requires one bound decode token input')
+        bundle_manifest.update(phases=groups, mutation_input=selected)
+        mutation_input(bundle_manifest)
     _write(bundle / 'manifest.json', bundle_manifest)
     selected_members += ['reference/reference.json', 'binding.json', 'manifest.json']
     selected_members += ['reference/' + name for name in members]
@@ -285,7 +298,6 @@ def bind(context):
         path = _member(bundle, name)
         hashes[str(path)] = digest(path)
     if session:
-        session.verify(manifest)
         hashes.update(session.source_hashes)
     elif source := context.get('authored_export'):
         source.verify_unchanged()
@@ -454,6 +466,13 @@ def exact(context):
     checked_files = []
     for label in ('positive', 'negative'):
         checked_files += _case(context['bundle'], output, label, record[label], deployment)
+    if groups := manifest.get('phases'):
+        mismatches = {row['index'] for row in record['negative']['outputs'] if not row['exact']}
+        if not mismatches or not mismatches <= set(groups['decode']):
+            raise Refusal('the decode mutation must change only decode outputs')
+        record['phases'] = {name: dict(positive='EXACT', negative='MISMATCH' if name == 'decode' else 'EXACT',
+                                      outputs=indices) for name, indices in groups.items()}
+        _write(receipt, record)
     pin = 'b97b2f5a97e432141c4ef8504bec396651d77a8f'
     identity = record.get('model_checkout', {})
     if (record.get('model_revision') != pin or record.get('backend') != 'qualified_native'

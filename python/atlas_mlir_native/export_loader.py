@@ -21,6 +21,13 @@ class ExportLoadError(ValueError):
     """A saved export is incomplete, inconsistent, or unsafe to read."""
 
 
+SESSION_PHASES = ('prefill', 'decode')
+SESSION_EXPORT = 'export/manifest.json'
+SESSION_BUNDLE = 'model2mlir/bundle.json'
+SESSION_SOURCES = (SESSION_EXPORT, SESSION_BUNDLE, *(
+    f'{phase}/{name}' for phase in SESSION_PHASES for name in ('fx_manifest.json', 'verification.json')))
+
+
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _DTYPES = {"BOOL": 1, "U8": 1, "I8": 1, "I16": 2, "U16": 2,
            "I32": 4, "U32": 4, "I64": 8, "U64": 8,
@@ -228,6 +235,16 @@ def _fixtures(tensors: dict[str, TensorRecord]) -> tuple[FixtureCase, ...]:
     return tuple(result)
 
 
+def verify_bundle_receipt(path):
+    verification = _json(path)
+    checks = verification.get("checks")
+    if (verification.get("ok") is not True or verification.get("failed") != []
+            or not isinstance(checks, dict) or not checks
+            or any(not isinstance(v, dict) or v.get("ok") is not True for v in checks.values())):
+        _fail("supplied bundle verification did not pass")
+    return verification
+
+
 def load_export(path: str | os.PathLike[str]) -> ExportBundle:
     """Read an export_module out_dir or a saved export/fx bundle.
 
@@ -296,12 +313,7 @@ def load_export(path: str | os.PathLike[str]) -> ExportBundle:
             record(_member(root, name), expected)
     verification_path = _member(root, "verify_bundle.json")
     record(verification_path)
-    verification = _json(verification_path)
-    checks = verification.get("checks")
-    if (verification.get("ok") is not True or verification.get("failed") != []
-            or not isinstance(checks, dict) or not checks
-            or any(not isinstance(v, dict) or v.get("ok") is not True for v in checks.values())):
-        _fail("supplied bundle verification did not pass")
+    verification = verify_bundle_receipt(verification_path)
     policy = _json(_member(export_dir, "policy.json"))
     fx_policy = _json(_member(fx_dir, "policy.json"))
     if policy.get("schema") != "atlas_torchao.execution_policy.v1" or fx_policy.get("schema") != policy["schema"]:

@@ -1250,6 +1250,14 @@ def read_only_parameters(deployment):
     return deployment['parameters'] if deployment['provider'].get('parameter_section') else None
 
 
+def with_simulation_objects(context):
+    if context.get('f2_pmu'):
+        simulator = objects({**context, 'f2_pmu': False}, directory='simulation-objects')
+        context['objects']['hashes'].update(simulator['hashes'])
+        context['simulation_objects'] = simulator
+    return context['objects']
+
+
 def link(context):
     """Link the measured objects after checking the gate at the actual boundary."""
     if 'simulation_objects' in context:
