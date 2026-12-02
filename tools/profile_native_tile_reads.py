@@ -27,7 +27,8 @@ from atlas_mlir_native.mxu1_lane import mxu1_cap448_lane
 from atlas_mlir_native.tile_abi import TileABI
 from check_dma_ring import check_binary
 from merlin.contracts import load_design
-from rust_model import Application
+from rust_model import Application, execute as legacy_execute
+from penguin_model import build_record, execute as penguin_execute
 
 
 def digest(path):
@@ -157,12 +158,12 @@ def oracle(lhs, rhs):
     return (words.astype(np.uint32) << 16).view(np.float32)
 
 
-def measure(module, geometry, shape, keys, selected_segments, images, ports, lhs, rhs, expected, out):
+def measure(module, geometry, shape, keys, selected_segments, images, ports, lhs, rhs, expected, out, executor):
     package(module, geometry, shape, keys, selected_segments, images, ports, out)
     base = geometry.input_base
     extent = max(port["address"] + port["bytes"] for _, port in ports) - base
     size = (extent + 4096 + 4095) // 4096 * 4096
-    app = Application(out, "profile", out / "run", base=base, size=size)
+    app = Application(out, "profile", out / "run", base=base, size=size, executor=executor)
     exponent = ctypes.c_int32(0)
     inputs = [ctypes.create_string_buffer(lhs.tobytes()), exponent,
               ctypes.create_string_buffer(rhs.tobytes()), exponent]
@@ -205,6 +206,8 @@ def main():
     parser.add_argument("--design", type=Path, default=os.environ.get("MERLIN_OOT_DESIGN"))
     parser.add_argument("--native-bin", type=Path, default=os.environ.get("ATLAS_OOT_BIN_DIR"))
     parser.add_argument("--rust-model", type=Path, default=os.environ.get("ATLAS_RUST_NPU_MODEL"))
+    parser.add_argument("--simulator", choices=("penguin", "legacy"), default="penguin",
+                        help="Penguin adapter by default; legacy reproduces the earlier npu_model_rs checkpoint")
     parser.add_argument("--pipeline", choices=("atlas-compile-unscheduled", "atlas-compile"),
                         default="atlas-compile-unscheduled")
     parser.add_argument("--panels-per-launch", type=int,
@@ -218,6 +221,8 @@ def main():
     args.out.mkdir(parents=True, exist_ok=False)
     args.native_bin, args.rust_model = args.native_bin.resolve(), args.rust_model.resolve()
     os.environ["ATLAS_RUST_NPU_MODEL"] = str(args.rust_model)
+    adapter = build_record(args.rust_model) if args.simulator == "penguin" else None
+    executor = penguin_execute if args.simulator == "penguin" else legacy_execute
     args.baseline_ref = subprocess.check_output(
         ["git", "-C", str(ROOT), "rev-parse", "--verify", f"{args.baseline_ref}^{{commit}}"], text=True).strip()
     baseline, baseline_sha = baseline_module(args.baseline_ref, args.out)
@@ -236,13 +241,14 @@ def main():
     expected = oracle(lhs, rhs)
     np.savez(args.out / "inputs.npz", lhs=lhs, rhs=rhs)
     rows = {name: measure(module, geometry, args.shape, keys, selected_segments, images, ports,
-                         lhs, rhs, expected, args.out / name)
+                         lhs, rhs, expected, args.out / name, executor)
             for name, module in (("baseline", baseline), ("candidate", candidate))}
     if rows["baseline"]["final_memory_sha256"] != rows["candidate"]["final_memory_sha256"]:
         raise ValueError("host-read optimization changed complete final device memory")
     import merlin
     import m2m
     report = {"schema": "atlas.native-tile-read-profile.v1", "shape": args.shape, "pipeline": args.pipeline,
+              "simulator": args.simulator,
               "panels_per_launch_limit": args.panels_per_launch, "segments": selected_segments,
               "images": [{"panels": p, "seeded": s, "sha256": sha256(image).hexdigest(), "ports": port}
                          for (p, s), image, port in zip(keys, images, ports, strict=True)],
@@ -251,7 +257,8 @@ def main():
                              "model2mlir": revision(Path(m2m.__file__).parent), "design_sha256": design.sha256,
                              "baseline_ref": args.baseline_ref, "baseline_module_sha256": baseline_sha,
                              "candidate_module_sha256": digest(Path(candidate.__file__)),
-                             "rust": revision(args.rust_model.parent), "rust_binary_sha256": digest(args.rust_model),
+                             "rust": revision(Path(adapter["simulator_source"]) if adapter else args.rust_model.parent),
+                             "rust_binary_sha256": digest(args.rust_model), "penguin_adapter": adapter,
                              "evaluator_sha256": digest(Path(__file__)),
                              "python": sys.version,
                              "packages": {name: version(name) for name in ("torch", "xdsl", "numpy")},

@@ -36,13 +36,20 @@ bool overlaps(Span a, Span b) {
   return a.first < b.second && b.first < a.second;
 }
 
-bool onlyWeightUses(Value value) {
-  return !value.use_empty() && llvm::all_of(value.getUses(), [](OpOperand &use) {
+bool onlyOperandUses(Value value, bool includeActivations) {
+  return !value.use_empty() && llvm::all_of(value.getUses(), [&](OpOperand &use) {
     Operation *user = use.getOwner();
     if (auto matmul = dyn_cast<VirtualMXUMatmulOp>(user))
-      return &use == &matmul.getWeightMutable();
+      return &use == &matmul.getWeightMutable() ||
+             (includeActivations && &use == &matmul.getActivationMutable());
     if (auto load = dyn_cast<VirtualMXULoadWeightOp>(user))
       return &use == &load.getSrcMutable();
+    if (includeActivations) {
+      if (auto reset = dyn_cast<VirtualMXUResetOp>(user))
+        return &use == &reset.getActivationMutable();
+      if (auto accumulate = dyn_cast<VirtualMXUAccumulateOp>(user))
+        return &use == &accumulate.getActivationMutable();
+    }
     return false;
   });
 }
@@ -56,7 +63,7 @@ std::optional<Span> dmaSpan(Operation *op) {
   return Span{*address, uint64_t(*address) + *size};
 }
 
-SmallVector<Input> candidates(func::FuncOp function) {
+SmallVector<Input> candidates(func::FuncOp function, bool includeActivations) {
   // The required virtual-module verification has a closed operation whitelist:
   // only the boundary output and explicit DMA stores below can write DRAM.
   // Extend this effect scan when admitting another DRAM-writing operation to
@@ -82,7 +89,7 @@ SmallVector<Input> candidates(func::FuncOp function) {
       uint64_t first = abi.outputAddress(output.getIndexAttr().getValue().getZExtValue());
       writes.push_back({first, first + kAtlasBF16TileBytes});
     } else if (auto input = dyn_cast<VirtualInputFP8Op>(op)) {
-      if (onlyWeightUses(input.getValue())) {
+      if (onlyOperandUses(input.getValue(), includeActivations)) {
         uint64_t index = input.getIndexAttr().getValue().getZExtValue();
         uint64_t first = abi.inputAddress(index);
         inputs.push_back({&op, {false, index}, {first, first + kAtlasRegisterBytes},
@@ -91,7 +98,7 @@ SmallVector<Input> candidates(func::FuncOp function) {
     } else if (auto load = dyn_cast<VirtualDMALoadFP8Op>(op)) {
       // Restrict to direct constants, so removing a transfer can clean up
       // precisely its newly dead address/size constants, without global DCE.
-      if (!onlyWeightUses(load.getValue()) ||
+      if (!onlyOperandUses(load.getValue(), includeActivations) ||
           !load.getDramByte().getDefiningOp<arith::ConstantOp>() ||
           !load.getSizeBytes().getDefiningOp<arith::ConstantOp>())
         continue;
@@ -138,31 +145,37 @@ void rewrite(ArrayRef<Input> inputs) {
   }
 }
 
-struct ReuseAtlasImmutableWeightsPass
-    : PassWrapper<ReuseAtlasImmutableWeightsPass, OperationPass<ModuleOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ReuseAtlasImmutableWeightsPass)
-  StringRef getArgument() const final { return "reuse-atlas-immutable-weights"; }
+template <bool IncludeActivations>
+struct ReuseAtlasImmutableInputsPass
+    : PassWrapper<ReuseAtlasImmutableInputsPass<IncludeActivations>, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ReuseAtlasImmutableInputsPass)
+  StringRef getArgument() const final {
+    return IncludeActivations ? "reuse-atlas-immutable-operands" : "reuse-atlas-immutable-weights";
+  }
   StringRef getDescription() const final {
-    return "Reuse provably unwritten FP8 weight inputs across token tiles when they allocate";
+    return IncludeActivations
+        ? "Reuse provably unwritten FP8 MXU operands when their extended lifetimes allocate"
+        : "Reuse provably unwritten FP8 weight inputs across token tiles when they allocate";
   }
   void runOnOperation() override {
-    ModuleOp module = getOperation();
+    ModuleOp module = this->getOperation();
     if (failed(verifyAtlasVirtualModule(module)))
-      return signalPassFailure();
+      return this->signalPassFailure();
     for (func::FuncOp function : module.getOps<func::FuncOp>())
-      if (failed(reuseAtlasImmutableWeights(function)))
-        return signalPassFailure();
+      if (failed(IncludeActivations ? reuseAtlasImmutableOperands(function)
+                                   : reuseAtlasImmutableWeights(function)))
+        return this->signalPassFailure();
     if (failed(verifyAtlasVirtualModule(module)))
-      signalPassFailure();
+      this->signalPassFailure();
   }
 };
 } // namespace
 
-LogicalResult mlir::atlas::reuseAtlasImmutableWeights(func::FuncOp function) {
-  if (!llvm::hasSingleElement(function.getBody()) || !hasRepeat(candidates(function)))
+static LogicalResult reuseImmutableInputs(func::FuncOp function, bool includeActivations) {
+  if (!llvm::hasSingleElement(function.getBody()) || !hasRepeat(candidates(function, includeActivations)))
     return success();
   OwningOpRef<func::FuncOp> trial(cast<func::FuncOp>(function->clone()));
-  rewrite(candidates(*trial));
+  rewrite(candidates(*trial, includeActivations));
   // Reuse extends register lifetimes. Trial the actual greedy allocator and
   // its independent checks rather than assuming a cached-weight count fits.
   VirtualAllocationPlan plan;
@@ -182,6 +195,15 @@ LogicalResult mlir::atlas::reuseAtlasImmutableWeights(func::FuncOp function) {
   return success();
 }
 
+LogicalResult mlir::atlas::reuseAtlasImmutableWeights(func::FuncOp function) {
+  return reuseImmutableInputs(function, false);
+}
+
+LogicalResult mlir::atlas::reuseAtlasImmutableOperands(func::FuncOp function) {
+  return reuseImmutableInputs(function, true);
+}
+
 void mlir::atlas::registerReuseAtlasImmutableWeightsPass() {
-  PassRegistration<ReuseAtlasImmutableWeightsPass>();
+  PassRegistration<ReuseAtlasImmutableInputsPass<false>>();
+  PassRegistration<ReuseAtlasImmutableInputsPass<true>>();
 }

@@ -33,7 +33,8 @@ def repeated(*, typed=False, explicit=False, alias=False, partial=False,
             lines.append(inp(state, after, f"w{i}", 0, "fp8"))
         state = after
         if typed:
-            lines += mxu_chain(state, 0, f"w{i}", "x", f"y{i}", f"m{i}")
+            lines += mxu_chain(state, 0, "x" if activation_use else f"w{i}",
+                               f"w{i}" if activation_use else "x", f"y{i}", f"m{i}")
             state = f"m{i}s3"
         else:
             lines.append(matmul(f"y{i}", f"w{i}" if activation_use else "x", f"w{i}"))
@@ -92,6 +93,24 @@ class ImmutableWeightReuseTest(unittest.TestCase):
     def test_activation_or_mixed_uses_are_not_weight_candidates(self):
         source = repeated(activation_use=True)
         self.assertEqual(self.checked(source, PASS), self.checked(source))
+
+    def test_operand_reuse_admits_mxu_activations_and_preserves_alias_guards(self):
+        operand_pass = "--reuse-atlas-immutable-operands"
+        for typed in (False, True):
+            for explicit in (False, True):
+                with self.subTest(typed=typed, explicit=explicit):
+                    source = repeated(typed=typed, explicit=explicit, activation_use=True)
+                    self.assertEqual(self.checked(source, PASS), self.checked(source))
+                    reused = self.checked(source, operand_pass, "--verify-atlas-virtual-stream")
+                    op = '"atlas.virtual_dma_load_fp8"' if explicit else '"atlas.virtual_input_fp8"'
+                    self.assertEqual(reused.count(op), 1 if explicit else 2)
+                    self.assertEqual(self.checked(reused, operand_pass), reused)
+                    self.checked(reused, "--atlas-compile-unscheduled")
+                    self.checked(reused, "--atlas-compile")
+                    for partial in (False, True):
+                        alias = repeated(typed=typed, explicit=explicit, activation_use=True,
+                                         alias=True, partial=partial)
+                        self.assertEqual(self.checked(alias, operand_pass), self.checked(alias))
 
     def test_distinct_weights_and_cfg_are_exact_noops(self):
         source = repeated().replace("index = 0 : i32", "index = 2 : i32", 1)
@@ -168,6 +187,13 @@ class ImmutableWeightReuseTest(unittest.TestCase):
                   outp("last", "done", "final", 32), f"return %done : {S}"]
         source = function("pressure", lines, attrs=ABI)
         self.assertEqual(self.checked(source, PASS), self.checked(source))
+        operand_pass = "--reuse-atlas-immutable-operands"
+        self.assertEqual(self.checked(source, operand_pass), self.checked(source))
+        # Hold a repeated activation, rather than a weight, across the same
+        # pressure region. The opt-in pass must retain its allocation fallback.
+        activation = source.replace(matmul("early", "x", "first"), matmul("early", "first", "x"))
+        activation = activation.replace(matmul("final", "x", "again"), matmul("final", "again", "x"))
+        self.assertEqual(self.checked(activation, operand_pass), self.checked(activation))
         self.checked(source, "--lower-atlas-virtual-to-machine", "--insert-atlas-dma-waits",
                      "--insert-atlas-delays", "--verify-atlas-generated-schedule")
 
