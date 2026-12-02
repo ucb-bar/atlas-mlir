@@ -109,7 +109,7 @@ def compile_tiles(geometry, selected_segments, binaries, out, pipeline):
     return keys, images, ports
 
 
-def package(module, geometry, shape, keys, selected_segments, images, ports, out):
+def package(module, geometry, shape, keys, selected_segments, images, ports, out, *, groups=1):
     m, n, k = shape
     selected = [keys.index(segment) for segment in selected_segments]
     header = (ROOT / "runtime/atlas_host.h").read_text()
@@ -123,7 +123,8 @@ int profile_run(profile_context *, const void *const *, void *const *);
     runtime = (ROOT / "runtime/atlas_host.c").read_text().replace(
         '#include "atlas_host.h"', '#include "profile_combined.h"')
     source = runtime + module._tile_source(geometry, images, ports)
-    source += module._attention(geometry, (1, m, n, k, 0), selected, [p for p, _ in keys], "contract")
+    source += module._attention(geometry, (1, m, n, k, 0), selected, [key[0] for key in keys],
+                                "contract", **({"groups": groups} if groups != 1 else {}))
     source += """
 static atlas_authored_context current;
 int profile_bind(profile_context *unused, atlas_host *host, atlas_tile_memory_io io, size_t polls) {
@@ -158,10 +159,11 @@ def oracle(lhs, rhs):
     return (words.astype(np.uint32) << 16).view(np.float32)
 
 
-def measure(module, geometry, shape, keys, selected_segments, images, ports, lhs, rhs, expected, out, executor):
-    package(module, geometry, shape, keys, selected_segments, images, ports, out)
+def measure(module, geometry, shape, keys, selected_segments, images, ports, lhs, rhs, expected, out, executor, *, groups=1):
+    package(module, geometry, shape, keys, selected_segments, images, ports, out, groups=groups)
     base = geometry.input_base
-    extent = max(port["address"] + port["bytes"] for _, port in ports) - base
+    outputs = lambda p: [p] if isinstance(p, dict) else p
+    extent = max(port["address"] + port["bytes"] for _, ports_ in ports for port in outputs(ports_)) - base
     size = (extent + 4096 + 4095) // 4096 * 4096
     app = Application(out, "profile", out / "run", base=base, size=size, executor=executor)
     exponent = ctypes.c_int32(0)
@@ -181,12 +183,15 @@ def measure(module, geometry, shape, keys, selected_segments, images, ports, lhs
         launch = out / "run" / f"launch-{index}"
         bundle = json.loads((launch / "program.json").read_text())
         image = b"".join(word.to_bytes(4, "little") for word in bundle["words"])
-        port = image_ports[sha256(image).hexdigest()]
+        returned = outputs(image_ports[sha256(image).hexdigest()])
         before = (launch / "input.bin").read_bytes()
         after = b"".join((launch / "state" / f"dram_{address:016x}.bin").read_bytes()
                          for address in range(base, base + size, 4096))
-        begin, end = port["address"] - base, port["address"] - base + port["bytes"]
-        if before[:begin] != after[:begin] or before[end:] != after[end:]:
+        masked = bytearray(after)
+        for port in returned:
+            begin, end = port["address"] - base, port["address"] - base + port["bytes"]
+            masked[begin:end] = before[begin:end]
+        if bytes(masked) != before:
             raise ValueError("device wrote outside its declared output port")
     (out / "output.bin").write_bytes(view.tobytes())
     return {"exact": True, "output_sha256": digest(out / "output.bin"),

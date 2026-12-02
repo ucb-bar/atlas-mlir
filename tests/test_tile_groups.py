@@ -1,0 +1,85 @@
+"""Bounded group selection, ordered continuation, and failure classification."""
+
+from dataclasses import asdict, replace
+
+import pytest
+
+from atlas_mlir_native import authored_application as application
+from atlas_mlir_native.tile_abi import TileABI
+from atlas_mlir_native.tile_groups import GroupReuseUnavailable, candidates
+
+GEOMETRY = TileABI(32, 32, 32, 1024, 2, 128, 128, 131072, 0x90000000)
+
+
+@pytest.mark.parametrize("n,k,groups", [(35, 65, 2), (100, 65, 4), (128, 2048, 4),
+                                       (65, 65, 1), (32, 2051, 1), (64, 2048, 1)])
+def test_bounded_selection_preserves_work_and_reduces_transfer_cost(n, k, groups):
+    choices = candidates(GEOMETRY, n, k)
+    assert choices[0].groups == groups
+    baseline = choices[-1]
+    assert baseline.groups == 1
+    for plan in choices:
+        assert sum(p for p, _ in plan.segments) == (k + 31) // 32
+        assert [s for _, s in plan.segments] == [False] + [True] * (len(plan.segments) - 1)
+        assert plan.launches <= baseline.launches
+        for p, seeded in plan.segments:
+            assert (plan.groups + 1) * p + plan.groups * seeded <= GEOMETRY.input_slots
+        if plan.groups > 1:
+            assert plan.read_bytes + plan.write_bytes < baseline.read_bytes + baseline.write_bytes
+            assert ((n + 31) // 32) % plan.groups == 0
+    assert candidates(GEOMETRY, n, k, enabled=False) == (baseline,)
+
+
+@pytest.mark.parametrize("slots", [6, 10, 16, 64, 128])
+def test_narrower_windows_retain_legal_seeded_fallback(slots):
+    geometry = replace(GEOMETRY, input_slots=slots)
+    for plan in candidates(geometry, 128, 2051):
+        assert sum(p for p, _ in plan.segments) == 65
+        assert all((plan.groups + 1) * p + plan.groups * s <= slots for p, s in plan.segments)
+
+
+def test_reuse_refusal_discards_trial_images_and_retries_smaller_groups(monkeypatch, tmp_path):
+    attempted, tiles = [], {}
+
+    def compile_group(*args, groups, **kwargs):
+        trial = args[4]
+        attempted.append(groups)
+        trial[(1, False, groups)] = (0, b"image", None)
+        if groups > 1:
+            raise GroupReuseUnavailable("register pressure")
+        return [0]
+
+    monkeypatch.setattr(application, "_tiles", compile_group)
+    plan, selected = application._select_tiles(None, GEOMETRY, 128, 65, tmp_path, tiles,
+                                              onchip=False, cache={}, enabled=True)
+    assert attempted == [4, 2, 1]
+    assert plan.groups == 1 and selected == [0]
+    assert list(tiles) == [(1, False, 1)]
+
+
+def test_compilation_errors_and_work_exhaustion_are_not_fallbacks(monkeypatch, tmp_path):
+    def fail(*args, **kwargs):
+        raise RuntimeError("allocation work budget exhausted")
+
+    monkeypatch.setattr(application, "_tiles", fail)
+    with pytest.raises(RuntimeError, match="work budget exhausted"):
+        application._select_tiles(None, GEOMETRY, 128, 65, tmp_path, {},
+                                  onchip=False, cache={}, enabled=True)
+
+
+def test_grouped_abi_authenticates_each_output_and_seed():
+    g, panels = 4, 2
+    inputs = [dict(index=i, address=GEOMETRY.input_base + i * 2048,
+                   bytes=1024, dtype="fp8_e4m3fn", layout="row_major") for i in range(10)]
+    inputs += [dict(index=i, address=GEOMETRY.input_base + i * 2048,
+                    bytes=2048, dtype="bf16", layout="bf16_column_halves") for i in range(10, 14)]
+    outputs = [dict(index=i, address=GEOMETRY.input_base + (14 + i) * 2048,
+                    bytes=2048, dtype="bf16", layout="bf16_column_halves") for i in range(4)]
+    abi = dict(schema="atlas.oot.tile-abi.v1", entry="forward", geometry=asdict(GEOMETRY),
+               inputs=inputs, outputs=outputs)
+    assert application._tile_ports(abi, GEOMETRY, panels, True, g) == (inputs, outputs)
+    for bad in ({**abi, "outputs": list(reversed(outputs))},
+                {**abi, "inputs": inputs[:-1]},
+                {**abi, "outputs": outputs[:-1]}):
+        with pytest.raises(ValueError, match="ordered operand or continuation ABI"):
+            application._tile_ports(bad, GEOMETRY, panels, True, g)

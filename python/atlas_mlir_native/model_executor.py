@@ -53,7 +53,7 @@ def _compiler_inputs():
     for name in ("atlas-opt", "atlas-emit"):
         inputs[name] = _digest(binaries / name)
     module_root = Path(__file__).resolve().parent
-    for name in ("model_executor.py", "mxu1_capture.py", "tile_abi.py"):
+    for name in ("model_executor.py", "mxu1_capture.py", "tile_abi.py", "tile_groups.py"):
         inputs[f"python/atlas_mlir_native/{name}"] = _digest(module_root / name)
     sources = [
         ROOT / "tools/compile.py",
@@ -65,7 +65,7 @@ def _compiler_inputs():
     return inputs
 
 
-def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False):
+def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -73,11 +73,25 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False)
     from merlin.oot.grading.probe import compile as oot_compile
     from merlin.oot.repository.hooks import lower
     from atlas_mlir_native.mxu1_capture import recipe, register_tile
+    from atlas_mlir_native.tile_groups import GROUPS, IMAGE_POLICY, MAX_PANELS
+
+    if (groups not in GROUPS or panels < 1 or groups > geometry.output_slots
+            or (groups + 1) * panels + groups * int(seeded) > geometry.input_slots
+            or groups > 1 and panels > MAX_PANELS):
+        raise ValueError("tile group exceeds the bounded native ABI")
 
     identity = register_tile(design)
 
     class Block(torch.nn.Module):
         def forward(self, *args):
+            if groups > 1:
+                outputs = []
+                for group in range(groups):
+                    partial = args[(groups + 1) * panels + group] if seeded else None
+                    for k in range(panels):
+                        partial = tile(args[k], args[panels + group * panels + k], *identity, partial)
+                    outputs.append(partial)
+                return tuple(outputs)
             partial = args[-1] if seeded else None
             for k in range(panels):
                 partial = tile(args[2 * k], args[2 * k + 1], *identity, partial)
@@ -88,7 +102,10 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False)
     lhs = torch.zeros(geometry.tile_m, geometry.tile_k, dtype=torch.float8_e4m3fn)
     rhs = torch.zeros(geometry.tile_n, geometry.tile_k, dtype=torch.float8_e4m3fn)
     zero = torch.zeros(geometry.tile_m, geometry.tile_n, dtype=torch.bfloat16)
-    args = tuple(x.clone() for _ in range(panels) for x in (lhs, rhs)) + ((zero,) if seeded else ())
+    args = (tuple(x.clone() for _ in range(panels) for x in (lhs, rhs))
+            if groups == 1 else tuple(lhs.clone() for _ in range(panels))
+            + tuple(rhs.clone() for _ in range(groups * panels)))
+    args += tuple(zero.clone() for _ in range(groups)) if seeded else ()
     ep = torch.export.export(Block(), args)
     bundle = dest / "bundle"
     bundle.mkdir(parents=True)
@@ -100,7 +117,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False)
         bundle / "programs" / "tile",
         mlir_text=captured.mlir_text,
         arguments=captured.arguments,
-        outputs=[zero],
+        outputs=[zero.clone() for _ in range(groups)],
     )
     (bundle / "workload.toml").write_text('name = "contract"\n')
     policy = recipe(design)
@@ -139,12 +156,15 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False)
     validate_bundle(bundle)
     lowered = dest / "lowered"
     result = lower(root, bundle, [design], lowered, check_level="none")
-    if not result["ok"] or result["programs"]["tile"]["forms"] != {"dispatch_tile": panels}:
+    if not result["ok"] or result["programs"]["tile"]["forms"] != {"dispatch_tile": panels * groups}:
         raise ValueError("OOT did not place all the source contractions")
     context = lowered / "tile/context.json"
-    if onchip:
+    if onchip or groups > 1:
         record = json.loads(context.read_text())
-        record["atlas_placement"] = "onchip"
+        if onchip:
+            record["atlas_placement"] = "onchip"
+        if groups > 1:
+            record["atlas_image_policy"] = IMAGE_POLICY
         context.write_text(json.dumps(record, indent=2) + "\n")
     oot_compile(root, lowered / "tile/interface.mlir", dest / "compiled", context=context)
 
