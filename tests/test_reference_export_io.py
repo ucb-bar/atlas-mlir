@@ -64,13 +64,17 @@ def bundle(tmp_path, doc=None, *, config=None, compression=zipfile.ZIP_STORED, d
         archive.writestr("model/data/weights/weight_0", bytes.fromhex("0080c17f"))
         if duplicate:
             archive.writestr("model/byteorder", "little")
-    fixture_path = tmp_path / "fixture.raw"
+    return authenticated_bundle(path)
+
+
+def authenticated_bundle(path):
+    fixture_path = path.with_name("fixture.raw")
     fixture_path.write_bytes(bytes.fromhex("803f0080"))
     fixture = TensorRecord("input", "BF16", (2,), fixture_path, 0, 4)
     inventory = {file.name: dict(bytes=file.stat().st_size,
                                 sha256=hashlib.sha256(file.read_bytes()).hexdigest())
                  for file in (path, fixture_path)}
-    return ExportBundle(tmp_path, tmp_path, tmp_path, path, fixture_path,
+    return ExportBundle(path.parent, path.parent, path.parent, path, fixture_path,
                         (FixtureCase(0, (fixture,), (PoisonOutput(),)),), {}, inventory)
 
 
@@ -91,6 +95,35 @@ def test_raw_source_and_fixture_bits_without_framework_or_goldens(tmp_path, comp
     assert inputs["x"].raw.tolist() == [0x3f80, 0x8000]
     assert result.outputs[0].raw.tolist() == [0x3f80, 0x8000]
     assert not constants["weight"].raw.flags.writeable
+    assert not result.ordinary_framework_kernels_called
+
+
+def test_read_real_torch_export(tmp_path):
+    torch = pytest.importorskip("torch")
+    minor = {"2.10": 15, "2.11": 17}.get(".".join(torch.__version__.split(".")[:2]))
+    if minor is None:
+        pytest.skip("requires a Torch release with a qualified export schema")
+
+    class ReluWithWeight(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor([-2, 3], dtype=torch.bfloat16))
+
+        def forward(self, x):
+            return torch.relu(x + self.weight), self.weight
+
+    path = tmp_path / "model.pt2"
+    example = torch.tensor([1, -0.0], dtype=torch.bfloat16)
+    torch.export.save(torch.export.export(ReluWithWeight(), (example,)), path)
+    with zipfile.ZipFile(path) as archive:
+        model, = (name for name in archive.namelist() if name.endswith("/models/model.json"))
+        assert json.loads(archive.read(model))["schema_version"] == {"major": 8, "minor": minor}
+
+    nodes, constants, inputs = export_sources(authenticated_bundle(path))
+    result = evaluate(nodes, constants, inputs)
+    assert constants["weight"].raw.tolist() == [0xc000, 0x4040]
+    assert inputs["x"].raw.tolist() == [0x3f80, 0x8000]
+    assert [output.raw.tolist() for output in result.outputs] == [[0, 0x4040], [0xc000, 0x4040]]
     assert not result.ordinary_framework_kernels_called
 
 
@@ -363,11 +396,17 @@ def test_traversal_storage_member_refused_before_read(tmp_path):
         export_sources(bundle(tmp_path, config=config))
 
 
-def test_schema_revision_and_source_mutations_refused(tmp_path):
+@pytest.mark.parametrize("version", [None, {"major": 8, "minor": 14}, {"major": 8, "minor": 16},
+                                    {"major": 8, "minor": 18}, {"major": 9, "minor": 15},
+                                    {"major": 8, "minor": 15.0}, {"major": 8, "minor": 15, "extra": 0}])
+def test_unqualified_schema_revision_refused(tmp_path, version):
     doc = document()
-    doc["schema_version"]["minor"] = 18
-    with pytest.raises(ValueError, match="expected 8.17"):
+    doc["schema_version"] = version
+    with pytest.raises(ValueError, match=r"expected 8\.15 or 8\.17"):
         export_sources(bundle(tmp_path, doc))
+
+
+def test_source_mutations_refused(tmp_path):
     doc = document()
     doc["graph_module"]["signature"]["output_specs"] = [
         {"buffer_mutation": {"arg": {"name": "alias"}, "buffer_name": "weight"}}]
