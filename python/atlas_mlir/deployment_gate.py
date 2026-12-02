@@ -154,6 +154,9 @@ def _reference(context, deployment):
     elif source := context.get('authored_export'):
         if record.get('mode') != 'source_export' or record.get('inventory') != source.inventory:
             raise Refusal('reference authenticated export inventory differs')
+        binding = str(context['authored_capture_binding'])
+        if record.get('export_capture_binding_sha256') != context['authored_hashes'][binding]:
+            raise Refusal('reference authenticated capture binding differs')
     else:
         if record.get('authentication', {}).get('receipt_sha256') != digest(context['out'] / 'capture/capture_receipt.json'):
             raise Refusal('reference capture identity differs')

@@ -9,7 +9,7 @@ import numpy as np
 
 from atlas_mlir_native.export_loader import load_export
 from . import EvaluationError, evaluate, inspect_ops
-from .source_io import capture_inputs, capture_sources, checked_path, digest, export_capture_capability, export_nodes, safetensor_constants
+from .source_io import capture_inputs, capture_sources, checked_path, digest, export_capture_rules, export_nodes, safetensor_constants
 
 
 class _Audited(Exception):
@@ -101,19 +101,21 @@ def main():
                 from .export_io import dead_forward_values, export_sources
                 if args.export_capture_binding is None or not args.receipt_sha256:
                     raise ValueError("--evaluate-export requires --export-capture-binding and --receipt-sha256")
-                capability = export_capture_capability(args.export_capture_binding, args.receipt_sha256,
-                                                       bundle.inventory)
+                nodes, constants, inputs = export_sources(bundle)
+                capability, host_orders = export_capture_rules(args.export_capture_binding, args.receipt_sha256,
+                                                               bundle.inventory, nodes)
                 record["export_capture_binding_sha256"] = args.receipt_sha256
+                record["host_orders"] = host_orders
                 declared = rules.get("source_cpu_capability")
                 if declared is not None and str(declared).lower() != capability:
                     raise ValueError("source_cpu_capability override conflicts with the authenticated capture")
-                nodes, constants, inputs = export_sources(bundle)
                 for node in nodes:
                     if node["target"].startswith("aten._upsample_bilinear2d_aa."):
                         node["source_cpu_capability"] = capability
                 dead = dead_forward_values(nodes)
                 record["dead_forward_values"] = dead
-                result = evaluate([node for node in nodes if node["id"] not in dead], constants, inputs, rules)
+                result = evaluate([node for node in nodes if node["id"] not in dead], constants, inputs, rules,
+                                  host_orders=host_orders)
                 values = result.outputs if isinstance(result.outputs, (list, tuple)) else [result.outputs]
                 outputs = {f"output_{i}": v.raw for i, v in enumerate(values)}
                 if not outputs or not any(np.count_nonzero(a) for a in outputs.values()):

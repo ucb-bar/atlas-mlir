@@ -5,6 +5,7 @@ import os
 import shlex
 import subprocess
 from math import prod
+from pathlib import Path
 
 import numpy as np
 
@@ -13,6 +14,7 @@ from merlin.runtime.artifact import llvm_tool, link_input
 from merlin.runtime.host_phase import HostProfile
 from merlin.runtime.native import rename_phase
 from merlin.runtime.static import static_driver
+from xdsl.dialects.math import FmaOp
 
 from atlas_mlir.toolchain import data_root
 
@@ -25,6 +27,22 @@ from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
 from .source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
 from .tile_abi import TileABI
 from .static_quantize import emit_pack
+
+
+def _native_object_flags(triple, ops):
+    flags = ("-relocation-model=pic",)
+    if not any(isinstance(child, FmaOp) for op in ops for child in op.walk()):
+        return flags
+    try:
+        cpu_flags = [line.partition(":")[2].split()
+                     for line in Path("/proc/cpuinfo").read_text().splitlines()
+                     if line.partition(":")[0].strip() == "flags"]
+    except OSError:
+        cpu_flags = []
+    if not triple.startswith("x86_64-") or not cpu_flags or not all(
+            {"avx", "fma"}.issubset(features) for features in cpu_flags):
+        raise ValueError("native authored FMA requires verified x86-64 AVX and FMA support")
+    return (*flags, "-mattr=+fma")
 
 
 def _write(root, name, value):
@@ -488,7 +506,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             compiler = shlex.split(os.environ.get("ATLAS_MODEL_CHECKER_CC", "cc"))
             triple = subprocess.check_output([*compiler, "-dumpmachine"], text=True).strip()
             native = link_input(native_dir, record, parameter_count=len(params) + bool(temporary_bytes),
-                                target_triple=triple, object_flags=("-relocation-model=pic",))
+                                target_triple=triple, object_flags=_native_object_flags(triple, ops))
             native = rename_phase(native, native_dir, entry, objcopy)
             phase = dict(entry=entry, rv64=f"{entry}.rv64.o", native=f"{entry}.native.o")
             phases.append(phase)

@@ -399,8 +399,11 @@ def _route(name):
         audit.route(name)
 
 
-def _call(target, args, kwargs, target_rules=None):
+def _call(target, args, kwargs, target_rules=None, *, capture_order=None, require_capture_order=False):
     from . import host, device, placed_device
+    if capture_order is not None:
+        _route("host")
+        return host.call(target, args, kwargs, target_rules, capture_order=capture_order)
     if (target_rules or {}).get("numerical_stages") is not None:
         from . import stages
         _route("stages")
@@ -420,6 +423,8 @@ def _call(target, args, kwargs, target_rules=None):
     if (target_rules or {}).get("execution") == "device" and target not in _HOST_OPS:
         raise ValueError("no placed-device source adapter for " + target)
     if host.handles(target):
+        if require_capture_order and target in host.CAPTURE_ORDER_REQUIRED:
+            raise ValueError(f"no authenticated captured host order for {target}")
         _route("host")
         return host.call(target, args, kwargs, target_rules)
     _route("evaluator")
@@ -626,7 +631,8 @@ def _input(node, constants, inputs):
 
 
 def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
-             target_rules: Mapping | None = None, *, observer=None, decisions=None, audit=None) -> EvaluationResult:
+             target_rules: Mapping | None = None, *, observer=None, decisions=None, audit=None,
+             host_orders=None) -> EvaluationResult:
     """Evaluate in source list order, or raise at the first unsupported node.
 
     With ``audit`` (a coverage.Audit), every node is checked as usual, but a refusal is recorded and the node is bound
@@ -651,7 +657,7 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
     input_free, tainted = set(), set()
     token = _AUDIT.set(audit)
     try:
-        result = _walk(nodes, constants, inputs, target_rules, observer, decisions, audit, env, owners, completed,
+        result = _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisions, audit, env, owners, completed,
                        buffers, single_reader, producers, input_free, tainted)
     finally:
         _AUDIT.reset(token)
@@ -659,7 +665,7 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
     return EvaluationResult(None, {}, ()) if audit is not None else result
 
 
-def _walk(nodes, constants, inputs, target_rules, observer, decisions, audit, env, owners, completed,
+def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisions, audit, env, owners, completed,
           buffers, single_reader, producers, input_free, tainted):
     output, seen_output = None, False
     for node in nodes:
@@ -757,7 +763,9 @@ def _walk(nodes, constants, inputs, target_rules, observer, decisions, audit, en
                         if override is not None and str(override).lower() != capability:
                             raise ValueError("source_cpu_capability override conflicts with the authenticated capture")
                         rules = {**(rules or {}), "source_cpu_capability": capability}
-                    value = _call(node["target"], args, kwargs, rules)
+                    value = _call(node["target"], args, kwargs, rules,
+                                  capture_order=host_orders.get(node["id"]) if host_orders is not None else None,
+                                  require_capture_order=host_orders is not None)
             _bind(node, value, env, owners)
             completed.append(node["id"])
             if observer is not None:

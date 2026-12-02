@@ -56,16 +56,22 @@ class AuthoredStages:
         source, root, out = arguments
         program = open_bundle(root, dialects=(Atlas,)).program('forward')
         binding = root.parent / 'source.json'
-        record = json.loads(binding.read_text())
+        binding_bytes = safe_path(binding).read_bytes()
+        binding_sha = sha256(binding_bytes).hexdigest()
+        record = json.loads(binding_bytes)
         mixed, application = out / 'compiled/mixed/program.json', out / 'compiled/application/manifest.json'
         compiled = json.loads(application.read_text())
+        mixed_bytes = safe_path(mixed).read_bytes()
+        mixed_sha = sha256(mixed_bytes).hexdigest()
+        mixed_record = json.loads(mixed_bytes)
         capture_path = root / 'bundle.json'
         capture = safe_path(capture_path).read_bytes()
         if (record['source_files'] != source.inventory or record['bundle_sha256'] != sha256(capture).hexdigest()
-                or compiled['mixed_sha256'] != digest(mixed)):
+                or mixed_record['source_sha256'] != record['bundle_sha256']
+                or mixed_record['source_binding_sha256'] != binding_sha or compiled['mixed_sha256'] != mixed_sha):
             raise Refusal('authored capture drift between source and application')
-        hashes = {str(path): digest(path) for path in (binding, mixed, application)}
-        hashes[str(capture_path)] = record['bundle_sha256']
+        hashes = {str(binding): binding_sha, str(mixed): mixed_sha, str(application): digest(application),
+                  str(capture_path): record['bundle_sha256']}
         hashes.update({str(program.directory / name): entry['sha256']
                        for name, entry in program.record['files'].items()})
         check_hashes(hashes)
@@ -83,7 +89,11 @@ class AuthoredStages:
         root = out / 'reference'
         rules = out / 'target-rules.json'
         selected = dict(npu_model_revision=MODEL_REVISION, numerics='rtl', k_order='ascending-k32',
-                        selected_unit='mxu1', host_order={
+                        selected_unit='mxu1', execution='host',
+                        host_order={
+                            'default': 'lexicographic-f32',
+                            'aten.conv2d.default': 'lexicographic-f32',
+                            'aten.conv2d.padding': 'lexicographic-f32',
                             'aten.layer_norm.default': 'lexicographic-f32',
                             'aten.native_layer_norm.default': 'lexicographic-f32',
                         })

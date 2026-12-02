@@ -197,7 +197,7 @@ def test_export_evaluator_refuses_conflicting_capture_capability(tmp_path, monke
     (capture_dir / "bundle.json").write_bytes(manifest)
     binding = tmp_path / "source.json"
     binding.write_text(json.dumps(dict(schema="atlas.authored_capture.v1", source_files=source.inventory,
-                                       bundle_sha256=hashlib.sha256(manifest).hexdigest())))
+                                       bundle_sha256=hashlib.sha256(manifest).hexdigest(), host_orders={})))
     rules = tmp_path / "rules.json"
     rules.write_text(json.dumps({"source_cpu_capability": "avx512"}))
     monkeypatch.setattr(cli, "load_export", lambda _: source)
