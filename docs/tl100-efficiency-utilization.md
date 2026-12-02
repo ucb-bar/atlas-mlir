@@ -72,10 +72,21 @@ upload bytes from 228 to 704. These costs are outside the device-cycle table.
 The receipt retains both original and mutated executions. Full target timing
 must include this tradeoff before claiming an end-to-end improvement.
 
+The replay adapter subsequently gained an explicit DMA window check (`a147c34a`).
+Penguin's sparse DRAM can otherwise accept an access beyond the returned memory
+image, where sentinels cannot detect it. Both reads and writes must now fit the
+audited image, including its guards. **25 focused tests passed**, with positive
+and negative DMA boundary cases. All four published fixtures retained identical
+outputs, traffic, counters, and cycles for both original and mutated inputs.
+This adds admission checking; upstream Penguin timing and arithmetic remain
+unchanged. The earlier runner binary is retained alongside the new replay build.
+
 ## Full TinyLlama reproduction
 
-The user authorized downloading the pinned 2.2 GB checkpoint and regenerating
-the source locally. Use the migrated
+The pinned 2.2 GB checkpoint is downloaded and its full SHA-256 verified.
+The full model2MLIR capture, quantized export, and prefill capture/import have
+passed; decode capture and the independent oracle are still being regenerated.
+Use the migrated
 [source recipe](../examples/merlin_models/tiny_llama/README.md#replay), through
 `checkpoint_oracle.py`. Required directories are `model2mlir`, `export`, `prefill`,
 `decode`, and `reference`. This is all 22 layers, a 32-token prefill and one
