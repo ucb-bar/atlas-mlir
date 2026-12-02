@@ -34,6 +34,10 @@ def test_ecall_preserves_preloaded_memory_and_counts_no_dma(tmp_path, monkeypatc
     assert actual == memory
     assert stats["completed"] and stats["interlocks"] == "none"
     assert stats["dram_read_bytes"] == stats["dram_write_bytes"] == 0
+    assert stats["issued_macs"] == dict(mxu0=0, mxu1=0)
+    assert stats["dma_commands"] == dict(read=0, write=0)
+    assert sum(stats["engine_activity"]["cycles_by_mask"]) == stats["cycles"]
+    assert stats["engine_activity"]["cycles_by_mask"][0] == stats["cycles"]
 
 
 @pytest.mark.skipif(not RUNNER.is_file(), reason="build the Penguin observation adapter")

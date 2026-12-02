@@ -1,12 +1,12 @@
 // Observation adapter for the unmodified penguin-perfmodel library. Timing,
 // numerical execution, and hazard checking are all delegated to that library.
 use npu_model_rs::configs::{self, HardwareConfig, Selected};
-use npu_model_rs::hardware::core::{Core, Interlocks, Stop};
+use npu_model_rs::hardware::core::{Core, Interlocks, Run, Stop};
 use npu_model_rs::hardware::exu::FunctionalModel;
 use npu_model_rs::isa::arch_state::{Fault, HaltCause};
-use npu_model_rs::isa::{Instruction, XReg, numerics};
+use npu_model_rs::isa::{Exu, Instruction, XReg, numerics};
 use serde_json::json;
-use std::{env, fs, process::ExitCode};
+use std::{collections::BTreeMap, env, fs, process::ExitCode};
 
 type State = <Selected as HardwareConfig>::State;
 
@@ -34,6 +34,36 @@ impl FunctionalModel for Observed {
         }
         Ok(result)
     }
+}
+
+// Match upstream stats.rs: union of inclusive issue-to-done intervals for all
+// operations on each unit. These model events are not RTL computeBusy signals.
+fn activity_bins(run: &Run) -> [u64; 8] {
+    let mut edges: BTreeMap<u64, [i64; 3]> = BTreeMap::new();
+    for issued in &run.issued {
+        let unit = match issued.insn.spec().exu {
+            Exu::MatrixSystolic => 0,
+            Exu::MatrixInner => 1,
+            Exu::Vector => 2,
+            _ => continue,
+        };
+        edges.entry(issued.at).or_default()[unit] += 1;
+        edges.entry(issued.done + 1).or_default()[unit] -= 1;
+    }
+    let (mut bins, mut active, mut cursor) = ([0u64; 8], [0i64; 3], 0);
+    let mask = |state: &[i64; 3]| state.iter().enumerate()
+        .fold(0usize, |m, (i, &count)| m | (usize::from(count > 0) << i));
+    for (at, delta) in edges {
+        assert!(cursor <= at && at <= run.cycles);
+        bins[mask(&active)] += at - cursor;
+        for i in 0..3 {
+            active[i] += delta[i];
+            assert!(active[i] >= 0);
+        }
+        cursor = at;
+    }
+    bins[mask(&active)] += run.cycles - cursor;
+    bins
 }
 
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
@@ -65,6 +95,17 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let run = core.run();
     let stats = run.stats();
     let completed = matches!(run.stop, Stop::Halt(HaltCause::Ecall));
+    let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
+    for issued in &run.issued {
+        *counts.entry(issued.insn.spec().mnemonic).or_default() += 1;
+    }
+    let count = |name| *counts.get(name).unwrap_or(&0);
+    let tile_macs = (State::WIDTH as u64).pow(3);
+    let issued_macs = [
+        (count("vmatmul.mxu0") + count("vmatmul.acc.mxu0")) * tile_macs,
+        (count("vmatmul.mxu1") + count("vmatmul.acc.mxu1")) * tile_macs,
+    ];
+    let bins = activity_bins(&run);
     let output = core.state().arch.read_dram(base, memory.len())
         .map_err(|e| format!("output: {e:?}"))?;
     fs::write(&args[4], output)?;
@@ -80,6 +121,14 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         "completed": completed, "stop": format!("{:?}", run.stop),
         "cycles": stats.cycles, "total_instructions": stats.instructions,
         "dram_read_bytes": core.state().read_bytes, "dram_write_bytes": core.state().write_bytes,
+        "dma_commands": {"read": count("dma.load"), "write": count("dma.store")},
+        "issued_macs": {"mxu0": issued_macs[0], "mxu1": issued_macs[1]},
+        "instruction_counts": counts,
+        "engine_activity": {
+            "definition": "model all-operation inclusive issue-to-done union; not RTL computeBusy",
+            "bit_order": ["MXU0", "MXU1", "VPU"], "cycles_by_mask": bins,
+            "interval_cycles": run.cycles,
+        },
         "units": units,
     });
     fs::write(&args[5], serde_json::to_vec_pretty(&record)?)?;

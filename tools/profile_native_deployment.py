@@ -20,6 +20,7 @@ from atlas_mlir_native.model_executor import _compiler_inputs
 from atlas_mlir_native.tile_abi import TileABI
 from merlin.contracts import load_design
 from penguin_model import build_record, execute
+from penguin_utilization import summarize
 
 
 def main():
@@ -60,6 +61,7 @@ def main():
         reports[name] = measure(application, geometry, args.shape, keys, segments,
                                 images, ports, lhs, rhs, expected, out / name, execute, groups=plan.groups)
         reports[name]["selection"] = plan.record()
+        reports[name]["utilization"] = summarize(reports[name]["device_stats"], dict(mxu0=0, mxu1=m*n*k))
         rows = (m + geometry.tile_m - 1) // geometry.tile_m
         if (reports[name]["launches"] != rows * plan.launches
                 or reports[name]["device_dma_read_bytes"] != rows * plan.read_bytes
