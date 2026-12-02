@@ -63,6 +63,15 @@ aggregation, incompatible observations, full published-driver execution with
 linked native host regions, exact output bytes, observable input mutation,
 protected memory, authenticated artifacts, and development memory admission.
 
+The subsequent image-counter extension (`cf77e444`) passed all four published
+driver cases. In the two-head M3/N100/K803 fixture, grouping reduced launches
+from 8 to 4 but changed image uploads from 1 to 4 and instruction upload bytes
+from 2,124 to 11,616: the segmented group switches between distinct images.
+The M3/N100/K33 fixture reduced launches from 8 to 2 while increasing instruction
+upload bytes from 228 to 704. These costs are outside the device-cycle table.
+The receipt retains both original and mutated executions. Full target timing
+must include this tradeoff before claiming an end-to-end improvement.
+
 ## Full TinyLlama reproduction
 
 The user authorized downloading the pinned 2.2 GB checkpoint and regenerating
