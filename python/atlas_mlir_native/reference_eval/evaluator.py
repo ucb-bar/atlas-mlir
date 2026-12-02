@@ -578,7 +578,8 @@ def _bind(node, value, env, owners):
     if node_id in env:
         raise ValueError("duplicate source node id")
     results = node.get("results", [])
-    if len(results) > 1:
+    container = len(results) > 1 or node.get("result_container", False)
+    if container:
         if not isinstance(value, (tuple, list)) or len(value) != len(results):
             raise ValueError("multiple source results require a matching result container")
         for spec, item in zip(results, value):
@@ -598,7 +599,7 @@ def _bind(node, value, env, owners):
         if key in env:
             raise ValueError("duplicate source value id")
         owners[key] = node_id
-        env[key] = value[index] if len(results) > 1 else value
+        env[key] = value[index] if container else value
 
 
 def _input(node, constants, inputs):

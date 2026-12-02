@@ -278,10 +278,17 @@ def export_sources(bundle, case_index=0):
                         kwargs[item["name"]] = value
                     else:
                         raise ValueError("invalid serialized source argument kind/name")
-                append({"id": name, "op": "call_function",
-                        "target": source["target"].removeprefix("torch.ops."),
-                        "args": args, "kwargs": kwargs,
-                        "results": [_result(x, graph["tensor_values"]) for x in source["outputs"]]})
+                outputs = source["outputs"]
+                node = {"id": name, "op": "call_function", "target": source["target"].removeprefix("torch.ops."),
+                        "args": args, "kwargs": kwargs}
+                if len(outputs) == 1 and "as_tensors" in outputs[0]:
+                    _, items = _union(outputs[0])
+                    if not isinstance(items, list):
+                        raise ValueError("invalid serialized source tensor list")
+                    outputs = [{"as_tensor": item} for item in items]
+                    node["result_container"] = True
+                node["results"] = [_result(x, graph["tensor_values"]) for x in outputs]
+                append(node)
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(f"serialized source node {name} ({source['target']}): {exc}") from exc
         outputs = signature["output_specs"]

@@ -113,6 +113,24 @@ def test_binding_and_multiresult_translation(tmp_path):
         ("value:codes", "uint8", [2]), ("value:scale", "int32", [])]
 
 
+@pytest.mark.parametrize("chunks", [1, 2])
+def test_serialized_tensor_list_binds_each_result(tmp_path, chunks):
+    doc = document()
+    graph = doc["graph_module"]["graph"]
+    names = [f"piece_{index}" for index in range(chunks)]
+    graph["nodes"] = [dict(name="chunk", target="torch.ops.aten.chunk.default",
+                           inputs=[argument("x", tensor("x")), argument("chunks", {"as_int": chunks})],
+                           outputs=[{"as_tensors": [{"name": name} for name in names]}])]
+    graph["tensor_values"].update({name: meta(shape=(2 // chunks,)) for name in names})
+    graph["outputs"] = [tensor(name) for name in reversed(names)]
+    doc["graph_module"]["signature"]["output_specs"] = [
+        {"user_output": {"arg": item}} for item in graph["outputs"]]
+    nodes, constants, inputs = export_sources(bundle(tmp_path, doc))
+    result = evaluate(nodes, constants, inputs)
+    expected = [[0x3f80, 0x8000]] if chunks == 1 else [[0x8000], [0x3f80]]
+    assert [value.raw.tolist() for value in result.outputs] == expected
+
+
 def test_reauthenticate_before_source_storage_access(tmp_path):
     source = bundle(tmp_path)
     source.graph_path.write_bytes(b"changed")
