@@ -77,6 +77,32 @@ def cycles(fields: str) -> int:
 
 
 class DelayInsertionTest(unittest.TestCase):
+    def test_dma_issue_waits_for_lsu_in_same_bank(self) -> None:
+        # VMEM contents do not alias: the structural bank port still does.
+        for direction in ("load", "store"):
+            for bank in (0, 1):
+                with self.subTest(direction=direction, bank=bank):
+                    ops = [
+                        addi(5, 0, 0), ("dma_config", "channel = 0 : i32, base_reg = 5 : i32"),
+                        ("dma_wait", "channel = 0 : i32"), addi(6, 0, 0), addi(2, 0, 1024),
+                        ("upper", 'kind = "lui", dst = 1 : i32, immediate = 589824 : i32'),
+                        ("upper", f'kind = "lui", dst = 7 : i32, immediate = {bank * 16} : i32'),
+                        addi(7, 7, 1024),
+                        ("vload", 'dst = 0 : i32, base = 6 : i32, offset = 0 : i32, format = "raw"'),
+                        ("dma", f'direction = "{direction}", channel = 0 : i32, reg = 7 : i32, dram = 1 : i32, size = 2 : i32'),
+                        ("dma_wait", "channel = 0 : i32"),
+                        ("trap", 'kind = "ecall"'),
+                    ]
+                    result = run(OPT, program(ops), "--insert-atlas-delays")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    emitted = stream(result.stdout)
+                    dma = next(i for i, (op, _, _) in enumerate(emitted) if op == "dma")
+                    self.assertEqual(emitted[dma - 1][0], "delay" if bank == 0 else "vload")
+                    if bank == 0:
+                        self.assertIn("VMEM bank", emitted[dma - 1][2])
+                    checked = run(OPT, result.stdout, "--verify-atlas-timing")
+                    self.assertEqual(checked.returncode, 0, checked.stderr)
+
     def test_handoff_examples(self) -> None:
         for name in ("mlp", "attention"):
             with self.subTest(example=name):

@@ -49,6 +49,15 @@ class AtlasTileTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("error", result.stderr)
 
+    def test_deployment_entry_preserves_both_verified_pipeline_choices(self):
+        source = self.opt(EXAMPLE.read_text(), "--lower-atlas-tile-to-virtual").stdout
+        for scheduled, pipeline in ((False, "atlas-compile-unscheduled"), (True, "atlas-compile")):
+            actual = self.opt(source, f"--atlas-compile-deployment=schedule={str(scheduled).lower()}").stdout
+            expected = self.opt(source, f"--{pipeline}").stdout
+            self.assertEqual(actual, expected)
+            rejected = self.opt(source, f"--atlas-compile-deployment=schedule={str(scheduled).lower()} program-size-limit-bytes=4", check=False)
+            self.assertNotEqual(rejected.returncode, 0)
+
     @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
     def test_manifest_entry_preserves_abi_and_refuses_contract_changes(self):
         from merlin.compiler.interface.tiles import contract_digest, tile_program
@@ -81,6 +90,15 @@ class AtlasTileTests(unittest.TestCase):
                              record["device_image"]["word_count"])
             self.assertEqual(record["input_sha256"], hashlib.sha256(source.read_bytes()).hexdigest())
             self.assertEqual(record["device_image"]["sha256"], hashlib.sha256((out / "program.bin").read_bytes()).hexdigest())
+            self.assertIn("atlas-compile-deployment", record["passes"])
+            self.assertIsNone(record["atlas_image_policy"])
+            context.write_text(json.dumps({**cfg, "atlas_image_policy": "skip-verification"}))
+            refused_policy = temporary / "refused-policy"
+            bad_policy = subprocess.run([*command, refused_policy], capture_output=True, text=True)
+            self.assertNotEqual(bad_policy.returncode, 0)
+            self.assertIn("unsupported Atlas native image policy", bad_policy.stderr)
+            self.assertFalse(refused_policy.exists())
+            context.write_text(json.dumps(cfg))
 
             fake_bin = temporary / "bin"
             fake_bin.mkdir()

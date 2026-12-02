@@ -743,6 +743,10 @@ Footprint mlir::atlas::timing::footprintOf(const Instr &in,
     Access base{Res::DmaBase, false, 0, 1, 0, 1};
     b.f.accesses.push_back(base);
     b.vmem(addr, bytes, load, 0, 0, true);
+    // DMA reserves the starting VMEM bank at issue + 1. Disjoint addresses in
+    // that bank can still collide with an earlier LSU stream. Completion
+    // ownership remains separate and must be discharged by dma.wait.
+    b.bankHold(addr, 1, 1);
     if (addr && (*addr % 32 != 0))
       b.f.error = "DMA VMEM address must be 32-byte aligned";
     b.f.dmaCycles = dmaTransferCycles(bytes ? *bytes : kAtlasRegisterBytes, !load);

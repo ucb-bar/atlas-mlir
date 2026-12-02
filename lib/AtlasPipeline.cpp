@@ -19,6 +19,12 @@ using namespace mlir;
 using namespace mlir::atlas;
 
 namespace {
+struct AtlasDeploymentOptions : AtlasCompileOptions {
+  Option<bool> schedule{
+      *this, "schedule", llvm::cl::init(false),
+      llvm::cl::desc("Select verified virtual and machine scheduling for deployment")};
+};
+
 // Fresh mandatory lowering clears any previous provider, and scheduling or
 // delay insertion produces a timed built-in stream. The machine verifier already
 // includes all generated contracts and strict timing, plus LLVM target checks.
@@ -134,6 +140,15 @@ void mlir::atlas::buildAtlasCompileUnscheduledPipeline(
 }
 
 void mlir::atlas::registerAtlasCompilePipelines() {
+  PassPipelineRegistration<AtlasDeploymentOptions>(
+      "atlas-compile-deployment",
+      "Compile a deployment image with an explicit scheduling policy and all verifiers",
+      [](OpPassManager &pm, const AtlasDeploymentOptions &options) {
+        if (options.schedule)
+          buildAtlasCompilePipeline(pm, options);
+        else
+          buildAtlasCompileUnscheduledPipeline(pm, options);
+      });
   PassPipelineRegistration<AtlasCompileOptions>(
       "atlas-compile",
       "Compile one virtual Atlas function to timed, verified machine IR",
