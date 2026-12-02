@@ -179,6 +179,7 @@ def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onc
 
     def public(slot, index, role):
         dtype, shape = _dtype(adapter.slots[slot])
+        dtype = "bool" if dtype == "i1" else dtype
         row = allocate(f"{role}:{slot}", types[slot].nbytes, f"public_{role}")
         return dict(**row, id=slot, index=index, layout="dense", endianness="little", ownership="caller",
                     type=dict(dtype=dtype, shape=shape, numerical_policy="raw-bit-pattern"))
