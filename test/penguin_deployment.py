@@ -23,12 +23,13 @@ from atlas_mlir.exactness.model_runtime import (
     MEMORY, READ, WRITE, ModelRuntime, active_dram_prefix,
     check_immutable_memory, output_ranges,
 )
-from penguin_model import build_record, execute
+from penguin_model import PersistentRunner, build_record, execute
 from penguin_utilization import summarize
 
 
 class PenguinRuntime(ModelRuntime):
-    def __init__(self, deployment, images, plans, out):
+    def __init__(self, deployment, images, plans, out, launcher):
+        self.launcher = launcher
         self.before = build_record(Path(os.environ['ATLAS_RUST_NPU_MODEL']))
         if profile := deployment.get('development_memory'):
             if (profile['backend'] != 'penguin-perfmodel'
@@ -74,7 +75,7 @@ class PenguinRuntime(ModelRuntime):
                 raise ValueError('launched image differs from publication')
             initial = bytes(self.memory)
             physical = {'instructions': [{'word_u32': self.imem[i]} for i in range(len(self.imem))]}
-            actual, stats = execute(physical, initial, self.base, folder)
+            actual, stats = execute(physical, initial, self.base, folder, launcher=self.launcher)
             check_immutable_memory(initial, actual, output_ranges(self.plans[identity], self.base, len(initial)))
             self.memory[:] = actual
             record = dict(index=self.starts, image_sha256=identity,
@@ -203,14 +204,15 @@ def replay(application, inputs_path, expected_path, out, *, mutation_byte=0, mut
             del raw
             immutable = [*deployment['inputs'], parameters]
             before = [sha256(ct.string_at(r['address'], r['bytes'])).hexdigest() for r in immutable]
-            runtime = PenguinRuntime(deployment, images, plans, folder / 'execution')
-            library.model_bind.argtypes = [type(callback) for callback in runtime.callbacks]
-            status = library.model_bind(*runtime.callbacks)
-            if status == 0:
-                status = library.model_run()
-            counters = {name: library.model_counter(index) for index, name in
-                        enumerate(('image_loads', 'image_reuses', 'imem_words_written', 'launches'))}
-            execution = runtime.finish(counters)
+            with PersistentRunner(Path(os.environ['ATLAS_RUST_NPU_MODEL']), folder / 'model-server') as launcher:
+                runtime = PenguinRuntime(deployment, images, plans, folder / 'execution', launcher)
+                library.model_bind.argtypes = [type(callback) for callback in runtime.callbacks]
+                status = library.model_bind(*runtime.callbacks)
+                if status == 0:
+                    status = library.model_run()
+                counters = {name: library.model_counter(index) for index, name in
+                            enumerate(('image_loads', 'image_reuses', 'imem_words_written', 'launches'))}
+                execution = runtime.finish(counters)
             if status:
                 raise ValueError('native driver failed or launch counts disagree')
             planned = sum(c.get('launches_per_invocation', 0) for c in deployment['calls'])

@@ -7,6 +7,7 @@ use npu_model_rs::isa::arch_state::{Fault, HaltCause};
 use npu_model_rs::isa::{Exu, Instruction, XReg, numerics};
 use serde_json::json;
 use std::{collections::BTreeMap, env, fs, process::ExitCode};
+use std::io::{self, BufRead, Write};
 
 type State = <Selected as HardwareConfig>::State;
 
@@ -78,8 +79,7 @@ fn activity_bins(run: &Run) -> [u64; 8] {
     bins
 }
 
-fn run() -> Result<bool, Box<dyn std::error::Error>> {
-    let args: Vec<String> = env::args().collect();
+fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
     if args.len() != 8 {
         return Err("usage: atlas-penguin-runner PROGRAM INPUT BASE OUTPUT REPORT MAX_CYCLES TRACE".into());
     }
@@ -149,8 +149,29 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     Ok(completed)
 }
 
+fn serve() -> Result<bool, Box<dyn std::error::Error>> {
+    let mut output = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let request = line?;
+        let result = serde_json::from_str::<Vec<String>>(&request)
+            .map_err(|error| Box::<dyn std::error::Error>::from(error))
+            .and_then(|args| run(&args));
+        // run constructs a new State, Core, memory and counters for every
+        // request. Only library/process startup is shared between launches.
+        let reply = match result {
+            Ok(ok) => json!({"ok": ok, "error": if ok { "" } else { "device execution failed; inspect stats.json" }}),
+            Err(error) => json!({"ok": false, "error": error.to_string()}),
+        };
+        writeln!(output, "{reply}")?;
+        output.flush()?;
+    }
+    Ok(true)
+}
+
 fn main() -> ExitCode {
-    match run() {
+    let args: Vec<String> = env::args().collect();
+    let result = if args.len() == 2 && args[1] == "--server" { serve() } else { run(&args) };
+    match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => { eprintln!("{error}"); ExitCode::FAILURE }
