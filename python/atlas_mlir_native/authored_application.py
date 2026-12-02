@@ -332,19 +332,20 @@ def _attention_contract(op):
         raise ValueError("attention requires nonempty static operands")
     batch, m, k = lhs[:-2], *lhs[-2:]
     n = rhs[-2]
-    exponent = ("i32", batch + [1, 1])
-    if (rhs[:-2] != batch or rhs[-1] != k or _dtype(op.lhs_exp) != exponent
-            or _dtype(op.rhs_exp) != exponent or _dtype(op.result) != ("f32", batch + [m, n])):
-        raise ValueError("attention requires matching batches and one exponent per matrix")
+    exponents = (_dtype(op.lhs_exp), _dtype(op.rhs_exp))
+    if (rhs[:-2] != batch or rhs[-1] != k or _dtype(op.result) != ("f32", batch + [m, n])
+            or any(dtype != "i32" or shape not in ([], batch + [1, 1]) for dtype, shape in exponents)):
+        raise ValueError("attention requires matching batches and a scalar or per-matrix exponent")
     literals = _literals(op)
     shift = literals.get("pop_shift", 0)
     if type(shift) is not int or not -127 <= shift <= 127 or (shift and not isinstance(op, PVMatmulOp)):
         raise ValueError("unsupported attention readout shift")
-    return prod(batch), m, n, k, shift
+    return prod(batch), m, n, k, shift, tuple(not shape for _, shape in exponents)
 
 
 def _attention(geometry, shape, selected, panels, entry):
-    batch, m, n, k, shift = shape
+    batch, m, n, k, shift, shared = shape
+    lhs_index, rhs_index = ("0" if whole else "matrix" for whole in shared)
     rows, cols = geometry.tile_m, geometry.tile_n
     group = cols // geometry.result_registers
     calls = _tile_calls(geometry, k, selected, panels)
@@ -357,7 +358,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   for (size_t matrix = 0; matrix < {batch}u; ++matrix) {{
     const uint8_t *activation = lhs + matrix * {m * k}u;
     const uint8_t *weight = rhs + matrix * {n * k}u;
-    const int64_t exponent = (int64_t)lhs_exp[matrix] + rhs_exp[matrix] + ({shift});
+    const int64_t exponent = (int64_t)lhs_exp[{lhs_index}] + rhs_exp[{rhs_index}] + ({shift});
     if (exponent < -126 || exponent > 127) return -3;
     const float scale = atlas_float((uint32_t)(exponent + 127) << 23);
     for (size_t row = 0; row < {m}u; row += {rows}u) {{
@@ -455,7 +456,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             operation = ops[0]
             if isinstance(operation, (QKMatmulOp, PVMatmulOp)):
                 shape = _attention_contract(operation)
-                batch, m, n, k, _ = shape
+                batch, m, n, k = shape[:4]
                 selected = _tiles(design, geometry, k, out.parent / "oot", tiles, onchip=onchip)
                 sources.append(_attention(geometry, shape, selected, [key[0] for key in tiles], entry))
             elif isinstance(operation, (QLinearOp, QConv2DOp)):
