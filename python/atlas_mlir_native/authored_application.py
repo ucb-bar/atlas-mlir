@@ -23,7 +23,7 @@ from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
 from .mixed_authored import _literals
-from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
+from .soc import HOST_STACK_BYTES, SOC, deployment_ddr, development_ddr
 from .source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
 from .tile_abi import TileABI
 from .tile_groups import GroupReuseUnavailable, candidates as group_candidates, segments as group_segments
@@ -181,11 +181,17 @@ def _align(size, alignment=64):
     return -(-size // alignment) * alignment
 
 
-def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None):
+def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None,
+            development_memory=None):
     base = ports[0][0][0]["address"]
     if onchip and target_memory is not None:
         raise ValueError("external DDR profiles require a board deployment")
-    memory = SOC.memory_region("atlas_data") if onchip else deployment_ddr({"target_memory": target_memory})[0]
+    if development_memory is not None:
+        if onchip or target_memory is not None:
+            raise ValueError("development memory cannot select an onchip or FireSim placement")
+        memory = development_ddr(development_memory)
+    else:
+        memory = SOC.memory_region("atlas_data") if onchip else deployment_ddr({"target_memory": target_memory})[0]
     if base % DDR_ALIGNMENT or (base != memory.base if onchip else not memory.base < base < memory.end):
         raise ValueError("OOT tile ABI lies outside its selected device window")
     scratch = SOC.memory_region("host_scratch")
@@ -254,6 +260,9 @@ def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onc
                       window_required_bytes=cursor, window_image_reserve_bytes=image_bytes)
     if target_memory is not None:
         deployment["target_memory"] = target_memory
+    if development_memory is not None:
+        deployment["development_memory"] = dict(development_memory)
+        deployment["placement"] = "development"
     return deployment, plans, workspace, bytes(params), offsets
 
 
@@ -509,7 +518,8 @@ int merlin_deployment_run(void) {{
 """
 
 
-def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None):
+def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None,
+                        development_memory=None):
     adapter, manifest = mixed.adapter, mixed.manifest
     geometry = TileABI.selected(design, binaries)
     if onchip:
@@ -561,6 +571,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                 sources.append(_linear(geometry, shape, operation, selected, panels, entry, groups=plan.groups))
             calls[index]["tile_grouping"] = plan.record()
             calls[index]["launches_per_invocation"] = batch * -(-m // geometry.tile_m) * plan.launches
+            if isinstance(operation, (QLinearOp, QKMatmulOp, PVMatmulOp)):
+                calls[index]["source_contraction"] = dict(batch=batch, m=m, n=n, k=k,
+                                                          useful_macs=dict(mxu0=0, mxu1=batch * m * n * k))
             entries.append((entry, None))
         else:
             directory = out.parent / f"host-{index}"
@@ -592,7 +605,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                            host_temporaries=host_temporaries)
     placement, plans, workspace, params, offsets = _layout(adapter, types, images, ports, clock=clock,
                                                          workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
-                                                         target_memory=target_memory)
+                                                         target_memory=target_memory, development_memory=development_memory)
     mapped = {row["id"]: row["address"] for row in placement["inputs"]}
     mapped.update({key: placement["parameters"]["address"] + offset for key, offset in offsets.items()})
     header, binding = _driver(placement, workspace, [mapped[key] for key in inputs])
