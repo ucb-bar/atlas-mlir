@@ -50,7 +50,8 @@ def main():
     if config:
         binding = checked_path(config["binding_path"])
         supplier_paths = [binding, checked_path(config.get("policy_path", binding.parent / "host-unary-math-policy.json")),
-                          checked_path(Path(config["build_dir"]) / "build-receipt.json")]
+                          checked_path(Path(config["build_dir"]) / "build-receipt.json"),
+                          checked_path(Path(config["build_dir"]) / "libmerlin-host-math.so")]
         supplier_hashes = {str(path): digest(path) for path in supplier_paths}
         record["host_math_identity"] = supplier_hashes
     try:

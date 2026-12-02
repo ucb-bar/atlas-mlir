@@ -217,3 +217,13 @@ def test_merlin_host_math_shared_policy_real_bit_abi():
     np.testing.assert_array_equal(result.raw, [0, 0x80000000, 0x3f576aa4])
     exp = host.call("aten.exp.default", [f32([0])], {}, rules)
     np.testing.assert_array_equal(exp.raw, [0x3f800000])
+
+
+def test_silu_selects_exp_by_contract(monkeypatch):
+    monkeypatch.setattr(host, "_sleef_expf", lambda x: np.ones_like(x))
+    monkeypatch.setattr(host, "_host_math", lambda name, bits, rules: np.zeros_like(bits, dtype=np.float32))
+    rules = {"host_math": {"binding_path": "unused"}}
+    x = f32([2])
+    np.testing.assert_array_equal(values(host.call("aten.silu.default", [x], {}, rules)), [1])
+    np.testing.assert_array_equal(values(host.call("aten.silu.default", [x], {},
+                                                  {**rules, "silu": "merlin-host-math-v1"})), [2])

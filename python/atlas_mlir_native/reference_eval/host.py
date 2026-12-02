@@ -1200,9 +1200,16 @@ def _composite(target, args, kwargs, rules):
         value = _tensor(args[0]); x = _numbers(value)
         if value.dtype not in {"f32", "bf16"}: raise ValueError("activation requires floating input")
         if "silu" in target:
-            # The pinned wheel's kernel: SLEEF expf in binary32, x/(1+e), one rounding to a BF16 result.
             if not np.isfinite(x).all(): raise ValueError("source SiLU is qualified for finite inputs")
-            return _pack(np.divide(x, np.add(np.float32(1), _sleef_expf(np.negative(x)))), value.dtype)
+            neg = np.negative(x)
+            contract = (rules or {}).get("silu", "torch-cpu-sleef")
+            if contract == "merlin-host-math-v1":
+                exp = _host_math("expf", neg.view(np.uint32), rules)
+            elif contract == "torch-cpu-sleef":
+                exp = _sleef_expf(neg)
+            else:
+                raise ValueError("unsupported SiLU contract")
+            return _pack(np.divide(x, np.add(np.float32(1), exp)), value.dtype)
         approximate = args[1] if len(args) > 1 else kwargs.get("approximate", "none")
         if approximate == "none":
             erf = _host_math("erff", np.multiply(x, np.float32(0.7071067811865476)).view(np.uint32), rules)
