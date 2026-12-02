@@ -2,8 +2,10 @@
 
 Status: bounded grouping, scheduled image qualification, and authored application
 integration complete locally. See the [deployment checkpoint](tl100-efficiency-deployment.md).
-Owner: Jeremy Mills. Full-model replay awaits Nicolas's export files; the user
-is arranging FireSim validation.
+Owner: Jeremy Mills. Full-model source regeneration is underway from the pinned
+checkpoint; the user is arranging FireSim validation. The
+[utilization and session replay extension](tl100-efficiency-utilization.md)
+implements Agustin's reporting definitions for Penguin device intervals.
 
 ## Objective and deliverables
 
@@ -278,9 +280,11 @@ cycles omit host execution, launch overhead, and image loading.
    and attention fixtures execute the actual generated driver, host regions,
    and grouped device images with exact outputs and changed-input checks.
    All four fixtures compile to RV64 objects. This is not full checkpoint replay.
-4. **Replay the complete TinyLlama checkpoint once source artifacts arrive.**
-   Use identical prefill/decode captures and independent references for grouping
-   off/bounded. Preserve exactness, mutation rejection, ELF and kit gates.
+4. **Regenerate and replay the complete TinyLlama checkpoint.** The user approved
+   the 2.2 GB download. Use identical prefill/decode captures and independent
+   references for grouping off/bounded. The published-driver Penguin checker is
+   implemented and fixture-tested; full checkpoint replay remains pending.
+   Preserve the separate functional qualification, ELF and kit gates.
 5. **Measure on TL100 when available.** The user handles F2. Use the team's agreed
    workload, interval, and roofline/utilization definitions before promoting
    comparable numbers into the Apple performance table.
@@ -333,13 +337,16 @@ produce a Merlin code change if the first useful improvement is wholly in Atlas.
 - [x] Select bounded groups in the production application dispatch path.
 - [x] Qualify all 96 grouped image signatures and 11 deployment comparisons.
 - [x] Execute published linear/attention fixtures and compile their RV64 objects.
+- [x] Separate useful/issued work, engine activity, and device DMA under the agreed metric contract.
+- [x] Implement the fixed-address Penguin session checker and qualify it on published fixtures.
 - [ ] Replay the current full-model exactness and mutation gates on the candidate.
 - [ ] Obtain authenticated TL100 baseline/candidate runs and compare total cycles.
 - [ ] Share one consistent before/after table with Nicolas and the agreed slide owner.
 
-Hardware access and source artifacts are external prerequisites for the remaining
-items. No new F2 allocation or presentation performance claim is implied
-by local unit tests or a successful compiler build.
+Local source regeneration needs the verified checkpoint download. Hardware
+access remains an external prerequisite for TL100 measurements. No new F2
+allocation or presentation performance claim is implied by local unit tests or
+a successful compiler build.
 
 ## References
 
