@@ -233,6 +233,7 @@ def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onc
 
 def _tile_source(geometry, images, ports):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
+    group = cols // geometry.result_registers
     parts = [f"""
 typedef struct {{
   atlas_host *host;
@@ -278,13 +279,23 @@ static inline uint16_t atlas_bf16(float value) {{
             calls.append(f"  if (ctx->io.write(ctx->io.context, {seed['address']}u, (const uint8_t *)ctx->result, {seed['bytes']}u)) return -2;")
         parts.append(f"""
 static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activation, const uint8_t *weight,
-                             size_t stride, size_t offset, size_t activation_rows, size_t weight_rows) {{
+                             size_t stride, size_t offset, size_t activation_rows, size_t weight_rows,
+                             int final_segment) {{
 {chr(10).join(calls)}
   int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs)+1}u);
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
   if (status) return status;
-  return ctx->io.read(ctx->io.context, {output['address']}u, (uint8_t *)ctx->result, {output['bytes']}u) ? -2 : 0;
+  /* A continuation uploads the complete result as its seed. Only the final
+     segment may omit rows and column halves that the host epilogue never reads. */
+  if (!final_segment || (activation_rows == {rows}u && weight_rows > {cols - group}u))
+    return ctx->io.read(ctx->io.context, {output['address']}u, (uint8_t *)ctx->result, {output['bytes']}u) ? -2 : 0;
+  for (size_t half = 0; half * {group}u < weight_rows; ++half) {{
+    const size_t byte_offset = half * {geometry.register_bytes}u;
+    if (ctx->io.read(ctx->io.context, {output['address']}u + byte_offset,
+                     (uint8_t *)ctx->result + byte_offset, activation_rows * {group * 2}u)) return -2;
+  }}
+  return 0;
 }}
 """)
     return "\n".join(parts)
@@ -292,9 +303,9 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
 
 def _tile_calls(geometry, k, selected, panels):
     calls, offset = [], 0
-    for index in selected:
+    for position, index in enumerate(selected):
         calls.append(f"""      status = atlas_tile_{index}(ctx, activation + row * {k}u, weight + col * {k}u,
-                            {k}u, {offset}u, mr, nr);
+                            {k}u, {offset}u, mr, nr, {int(position == len(selected) - 1)});
       if (status) return status;""")
         offset += panels[index] * geometry.tile_k
     return "\n".join(calls)
