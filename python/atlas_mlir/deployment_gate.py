@@ -501,6 +501,7 @@ def exact(context):
                       output / 'negative-byte-flip.json']
     for path in checked_files:
         hashes[str(path)] = digest(path)
+    context['checker_qualification'] = qualification
     hashes[str(receipt)] = digest(receipt)
     gate = Gate(receipt=receipt, hashes=hashes)
     gate.verify()

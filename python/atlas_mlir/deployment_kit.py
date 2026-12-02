@@ -96,6 +96,9 @@ a 0 code does not mean the hashes match.
 `negative/negative-evidence/output_NNN.bin` are the bytes each must produce. `atlascc run OUT --simulate` loads
 and runs both on the simulated board. `atlascc run OUT` refuses until the board's SPI loader exists, and the kit has
 no bench runner.
+
+Packaged simulator qualification requires an atlascc runner that passes the verified kit manifest digest.
+Older DDR kits without packaged qualification use the legacy simulator arithmetic.
 '''
 
 
@@ -329,6 +332,18 @@ def package(context, *, runner_tools: Mapping[str, Path] | None = None):
                                  carriers=settings['carriers'])
     manifest['platform_assumptions'] = dict(timeout_cycles=BOARD_TIMEOUT_CYCLES,
                                             timeout_seconds=BOARD_TIMEOUT_CYCLES / settings['clock_hz'])
+    if not jtag:
+        qualification = json.loads(gate.receipt.read_bytes())['qualification_sha256']
+        for name in ('qualification.json', 'memory-qualification.json'):
+            source = context['checker_qualification'] / name
+            member = f'qualification/{name}'
+            destination = kit / member
+            destination.parent.mkdir(exist_ok=True)
+            shutil.copyfile(source, destination)
+            if digest(destination) != qualification[name] or qualification[name] != gate.hashes[str(source)]:
+                raise Refusal('packaged simulator qualification differs from the exactness checker')
+            copied.add(member)
+        manifest['simulation_qualification'] = qualification
     (kit / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     (kit / 'bench').mkdir(exist_ok=True)
     for name, source in tools.items():

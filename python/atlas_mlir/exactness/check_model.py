@@ -478,6 +478,8 @@ def main():
             raise AssertionError("functional model checkout changed during execution")
         receipt = dict(schema="atlas.model_check.v1", status="PASS", model_revision=model_identity["revision"],
             model_checkout=model_identity,
+            qualification_sha256={"qualification.json": options["execution_metadata"]["native_qualification_file_sha256"],
+                "memory-qualification.json": options["execution_metadata"]["memory_qualification_file_sha256"]},
             backend="qualified_native", scope=manifest["scope"], positive=positive, negative=negative,
             byte_flip=changed, same_application_library=True, same_instruction_images=True,
             independent_expected_unchanged=True, instruction_images=[dict(path=row["path"], sha256=row["sha256"],
