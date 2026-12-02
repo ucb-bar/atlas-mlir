@@ -370,6 +370,10 @@ def qualified_execution_options(native_qualification, memory_qualification, nati
     return dict(math_proxy=proxy, memory_factory=None, execution_metadata=metadata)
 
 
+def _default_flip_offset(data):
+    return next((i for i, value in enumerate(data) if value & 0x7f), 0)
+
+
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--bundle", type=Path, required=True)
@@ -380,7 +384,8 @@ def main():
     parser.add_argument("--qualification", type=Path, required=True,
                         help="directory with qualification.json and memory-qualification.json")
     parser.add_argument("--prepare-only", action="store_true")
-    parser.add_argument("--flip-offset", type=int, help="byte offset in input_0; default first nonzero byte")
+    parser.add_argument("--flip-offset", type=int,
+                        help="byte offset in the selected input; default first byte with nonzero low seven bits or zero")
     args = parser.parse_args()
     bundle, output, atlas_root = args.bundle.resolve(), args.out.resolve(), args.atlas_root.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -416,6 +421,12 @@ def main():
     if args.prepare_only:
         print("PREPARED", library_path, flush=True)
         return
+    selected = manifest.get("mutation_input")
+    rows = [row for row in deployment["inputs"]
+            if (row["id"] == selected if selected is not None else row["index"] == 0)]
+    if len(rows) != 1:
+        raise ValueError("negative requires exactly one bound mutation input")
+    mutation = rows[0]
     bind_sources(atlas_root, ("model_runtime", "qualified_native_dot"))
     model_identity = model_checkout_identity()
     options = qualified_execution_options(args.qualification / "qualification.json",
@@ -434,17 +445,17 @@ def main():
                             arena=arena, atlas_root=atlas_root)
         if positive["result"] != "EXACT":
             raise AssertionError("positive execution differs from frozen expected output")
-        row = next(row for row in deployment["inputs"] if row["index"] == 0)
+        row = mutation
         start = row["address"] - deployment["window"]["address"]
         input_before = payload[start:start + row["bytes"]]
-        offset = args.flip_offset if args.flip_offset is not None else next(i for i, value in enumerate(input_before) if value & 0x7f)
+        offset = args.flip_offset if args.flip_offset is not None else _default_flip_offset(input_before)
         if not 0 <= offset < row["bytes"]:
-            raise ValueError("flip offset outside input_0")
+            raise ValueError("flip offset outside the selected input")
         negative_payload = bytearray(payload)
         absolute_offset = start + offset
         old = negative_payload[absolute_offset]
         negative_payload[absolute_offset] ^= 0x80
-        changed = dict(input_index=0, input_name=row["id"], input_byte_offset=offset,
+        changed = dict(input_index=row["index"], input_name=row["id"], input_byte_offset=offset,
             window_byte_offset=absolute_offset, address=row["address"] + offset, xor_mask=128,
             before_byte=old, after_byte=negative_payload[absolute_offset],
             input_before_sha256=digest(input_before),

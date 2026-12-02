@@ -358,11 +358,18 @@ def _case(bundle, output, label, record, deployment):
     return checked_files
 
 
-def _sign_offset(bundle):
-    """Byte offset of the most significant byte of the first nonzero element of input zero, or None."""
+def mutation_input(manifest):
+    selected = manifest.get('mutation_input')
+    rows = [row for row in manifest['deployment']['inputs']
+            if (row['id'] == selected if selected is not None else row['index'] == 0)]
+    if len(rows) != 1:
+        raise Refusal('negative requires exactly one bound mutation input')
+    return rows[0]
+
+
+def _sign_offset(bundle, deployment, row):
+    """Byte offset of the most significant byte of the first nonzero input element, or None."""
     from math import prod
-    deployment = _json(bundle / 'manifest.json')['deployment']
-    row = next(row for row in deployment['inputs'] if row['index'] == 0)
     start = row['address'] - deployment['window']['address']
     data = (bundle / 'window.bin').read_bytes()[start:start + row['bytes']]
     size = row['bytes'] // max(1, prod(row['type']['shape']))
@@ -419,10 +426,12 @@ def exact(context):
     interpreter = safe_path(Path(interpreter_command).resolve(strict=True))
     hashes[str(interpreter)] = digest(interpreter)
     environment = checker_environment(os.environ)
-    # The checker's mutation flips bit 7 of the first byte of input zero with a nonzero low seven bits. When that
+    # The checker's mutation flips bit 7 of the first byte of the selected input with a nonzero low seven bits. When that
     # reaches no output (a low mantissa bit), the one retry flips the sign of the first nonzero element instead. The
     # checker writes no receipt when it refuses, so its log line is the only signal of that case.
-    sign = _sign_offset(context['bundle'])
+    manifest = _json(context['bundle'] / 'manifest.json')
+    deployment, input_row = manifest['deployment'], mutation_input(manifest)
+    sign = _sign_offset(context['bundle'], deployment, input_row)
     for retry in (False, True):
         output.mkdir()
         # Preserve the virtual environment selected by the executable path.
@@ -442,7 +451,6 @@ def exact(context):
     record = _json(receipt)
     if record.get('checker_sha256') != hashes[str(checker)] or record.get('bundle_manifest_sha256') != digest(context['bundle'] / 'manifest.json'):
         raise Refusal('checker or bundle identity differs from execution receipt')
-    deployment = _json(context['bundle'] / 'manifest.json')['deployment']
     checked_files = []
     for label in ('positive', 'negative'):
         checked_files += _case(context['bundle'], output, label, record[label], deployment)
@@ -479,13 +487,12 @@ def exact(context):
     flip = record['byte_flip']
     original = (context['bundle'] / 'window.bin').read_bytes()
     offset = flip['window_byte_offset']
-    input_row = next(row for row in deployment['inputs'] if row['index'] == 0)
     input_start = input_row['address'] - deployment['window']['address']
-    if (flip.get('input_index') != 0 or flip.get('input_name') != input_row['id']
+    if (flip.get('input_index') != input_row['index'] or flip.get('input_name') != input_row['id']
             or not input_start <= offset < input_start + input_row['bytes']
             or flip.get('input_byte_offset') != offset - input_start
             or flip.get('address') != deployment['window']['address'] + offset):
-        raise Refusal('executed mutation is outside bound input zero')
+        raise Refusal('executed mutation is outside the bound input')
     changed = bytearray(original)
     changed[offset] ^= flip['xor_mask']
     import hashlib
