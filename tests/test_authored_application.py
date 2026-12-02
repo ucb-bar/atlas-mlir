@@ -1,12 +1,16 @@
-"""Check the physical ports for a two-panel contraction."""
+"""Check native tile ports and execute the generated host transfer callbacks."""
 
+import ctypes
 from dataclasses import asdict
 from pathlib import Path
+import shutil
+import subprocess
 
+import numpy as np
 import pytest
 from xdsl.dialects import arith, builtin, math
 
-from atlas_mlir_native.authored_application import _native_object_flags, _tile_ports
+from atlas_mlir_native.authored_application import _native_object_flags, _tile_ports, _tile_source
 from atlas_mlir_native.tile_abi import TileABI
 
 
@@ -34,3 +38,138 @@ def test_reindexed_k64_operand_swap_is_refused():
     inputs[2]["address"], inputs[3]["address"] = inputs[3]["address"], inputs[2]["address"]
     with pytest.raises(ValueError, match="ordered operand"):
         _tile_ports(abi, geometry, 2, False)
+
+
+@pytest.fixture(scope="module")
+def tile_callback(tmp_path_factory):
+    """Real generated C, with a recording memory backend and a fixed device output."""
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("host C compiler is unavailable")
+    root = Path(__file__).resolve().parents[1]
+    work = tmp_path_factory.mktemp("native-tile-reads")
+    geometry = TileABI(32, 32, 32, 1024, 2, 128, 128, 131072, 0x90000000)
+    ports = [([dict(address=0, bytes=1024), dict(address=2048, bytes=1024),
+               dict(address=4096, bytes=2048)], dict(address=6144, bytes=2048))]
+    source = r'''
+#include "atlas_host.h"
+#include <string.h>
+static size_t read_count, read_bytes, starts, writes, error_stage;
+static uintptr_t addresses[2];
+static size_t lengths[2];
+static uint16_t device[1024], seed[1024];
+atlas_host_result atlas_host_ensure_loaded(atlas_host *h, const uint32_t *p, size_t n) {
+  return error_stage == 2 ? ATLAS_HOST_INVALID : ATLAS_HOST_OK;
+}
+atlas_host_result atlas_host_start(atlas_host *h, const atlas_host_buffer *p, size_t n) {
+  ++starts;
+  return error_stage == 3 ? ATLAS_HOST_BUSY : ATLAS_HOST_OK;
+}
+atlas_host_result atlas_host_wait(atlas_host *h, size_t n) {
+  return error_stage == 4 ? ATLAS_HOST_TIMEOUT : ATLAS_HOST_OK;
+}
+static int put(void *context, uintptr_t address, const uint8_t *src, size_t bytes) {
+  ++writes;
+  if (error_stage == 1) return -1;
+  if (address == 4096 && bytes == sizeof(seed)) memcpy(seed, src, bytes);
+  return 0;
+}
+static int get(void *context, uintptr_t address, uint8_t *dst, size_t bytes) {
+  if (read_count >= 2 || address < 6144 || address + bytes > 8192) return -1;
+  addresses[read_count] = address;
+  lengths[read_count++] = bytes;
+  read_bytes += bytes;
+  if (error_stage == 4 + read_count) return -1;
+  memcpy(dst, (const uint8_t *)device + address - 6144, bytes);
+  return 0;
+}
+'''
+    source += _tile_source(geometry, [b"\x73\x00\x00\x00"], ports)
+    source += r'''
+struct guarded_context { uint64_t before; atlas_authored_context ctx; uint64_t after; };
+static struct guarded_context storage;
+void reset(const uint16_t *result, size_t fail) {
+  memset(&storage, 0xa5, sizeof(storage));
+  storage.ctx.host = 0;
+  storage.ctx.io = (atlas_tile_memory_io){put, get, 0};
+  storage.ctx.polls = 100;
+  memcpy(device, result, sizeof(device));
+  error_stage = fail;
+  read_count = read_bytes = starts = writes = 0;
+}
+int invoke(size_t rows, size_t cols, int final_segment, uint16_t *result) {
+  uint8_t operands[1024] = {0};
+  read_count = read_bytes = 0;
+  int status = atlas_tile_0(&storage.ctx, operands, operands, 32, 0, rows, cols, final_segment);
+  memcpy(result, storage.ctx.result, sizeof(storage.ctx.result));
+  return status;
+}
+size_t counter(size_t key) {
+  return key == 0 ? read_count : key == 1 ? read_bytes : key == 2 ? starts : writes;
+}
+size_t span(size_t index, int length) { return length ? lengths[index] : addresses[index]; }
+void uploaded_seed(uint16_t *result) { memcpy(result, seed, sizeof(seed)); }
+int guards(void) { return storage.before == UINT64_C(0xa5a5a5a5a5a5a5a5)
+                      && storage.after == UINT64_C(0xa5a5a5a5a5a5a5a5); }
+'''
+    c, so = work / "callback.c", work / "callback.so"
+    c.write_text(source)
+    subprocess.run([cc, "-std=c11", "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+                    "-Wno-unused-parameter", "-Wno-unused-function", "-I", str(root / "runtime"),
+                    str(c), "-o", str(so)], check=True)
+    library = ctypes.CDLL(str(so))
+    pointer = ctypes.POINTER(ctypes.c_uint16)
+    library.reset.argtypes = [pointer, ctypes.c_size_t]
+    library.invoke.argtypes = [ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int, pointer]
+    library.counter.argtypes = [ctypes.c_size_t]
+    library.counter.restype = ctypes.c_size_t
+    library.span.argtypes = [ctypes.c_size_t, ctypes.c_int]
+    library.span.restype = ctypes.c_size_t
+    library.uploaded_seed.argtypes = [pointer]
+    return library
+
+
+@pytest.mark.parametrize("rows", [1, 2, 17, 31, 32])
+@pytest.mark.parametrize("cols", [1, 15, 16, 17, 31, 32])
+@pytest.mark.parametrize("final", [False, True])
+def test_native_tile_reads_only_live_final_rows(tile_callback, rows, cols, final):
+    lib = tile_callback
+    # Every physical word differs; a wrong contiguous read cannot mimic both halves.
+    device = np.arange(1024, dtype=np.uint16) + 1000
+    result = np.empty_like(device)
+    pointer = ctypes.POINTER(ctypes.c_uint16)
+    lib.reset(device.ctypes.data_as(pointer), 0)
+    assert lib.invoke(rows, cols, final, result.ctypes.data_as(pointer)) == 0
+    full = not final or rows == 32 and cols > 16
+    expected_spans = [(6144, 2048)] if full else [(6144 + h * 1024, rows * 32)
+                                                              for h in range((cols + 15) // 16)]
+    assert [(lib.span(i, 0), lib.span(i, 1)) for i in range(lib.counter(0))] == expected_spans
+    assert lib.counter(1) == sum(length for _, length in expected_spans)
+    assert lib.counter(2) == 1
+    assert lib.guards()
+    expected = np.full(1024, 0xa5a5, dtype=np.uint16)
+    for address, length in expected_spans:
+        start = (address - 6144) // 2
+        expected[start:start + length // 2] = device[start:start + length // 2]
+    np.testing.assert_array_equal(result, expected)
+    # A non-final result is used verbatim as the next invocation's full seed.
+    if not final:
+        assert lib.invoke(rows, cols, True, result.ctypes.data_as(pointer)) == 0
+        seed = np.empty_like(device)
+        lib.uploaded_seed(seed.ctypes.data_as(pointer))
+        np.testing.assert_array_equal(seed, device)
+
+
+@pytest.mark.parametrize(("stage", "status", "reads", "starts"), [
+    (1, -2, 0, 0), (2, 1, 0, 0), (3, 2, 0, 1), (4, 4, 0, 1),
+    (5, -2, 1, 1), (6, -2, 2, 1),
+])
+def test_native_tile_transfer_failure_stops_execution(tile_callback, stage, status, reads, starts):
+    pointer = ctypes.POINTER(ctypes.c_uint16)
+    device = np.zeros(1024, dtype=np.uint16)
+    result = np.empty_like(device)
+    tile_callback.reset(device.ctypes.data_as(pointer), stage)
+    assert tile_callback.invoke(1, 32, True, result.ctypes.data_as(pointer)) == status
+    assert tile_callback.counter(0) == reads
+    assert tile_callback.counter(2) == starts
+    assert tile_callback.guards()
