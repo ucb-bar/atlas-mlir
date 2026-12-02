@@ -161,7 +161,15 @@ class DMAContractVerificationTest(BoundaryChecks, unittest.TestCase):
                       "alu_imm": f'kind = "addi", dst = {register} : i32, src = 0 : i32, immediate = 1 : i32',
                       "upper": f'kind = "lui", dst = {register} : i32, immediate = 33 : i32'}[kind]
             with self.subTest(direction=direction, register=register, kind=kind):
-                self.accepted(insert_after(machine, launch(machine, direction), [(kind, fields)]))
+                # The lowerer reuses constants for the subsequent transfer.
+                # Exercise clobbering while DMA is pending, then restore the
+                # value before that later consumer (and before the wait).
+                restore = {4: STAGING_WORD, 7: 0x80000000, 9: 2048}[register]
+                self.accepted(insert_after(machine, launch(machine, direction),
+                                           [(kind, fields), *constant(register, restore)]))
+        clobber_size = ("alu_imm", 'kind = "addi", dst = 9 : i32, src = 0 : i32, immediate = 32 : i32')
+        self.rejected(insert_after(machine, launch(machine), [clobber_size]),
+                      "DMA contract captured byte length mismatch")
         for register, field, value in ((4, "staging word", 1), (7, "DRAM byte address", 1), (9, "byte length", 32)):
             with self.subTest(before=register):
                 clobber = ("alu_imm", f'kind = "addi", dst = {register} : i32, src = 0 : i32, immediate = {value} : i32')
