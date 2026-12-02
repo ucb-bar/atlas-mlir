@@ -1,5 +1,10 @@
 # Atlas device efficiency with Penguin — December 2
 
+Historical device checkpoint. The subsequent
+[deployment checkpoint](tl100-efficiency-deployment.md) implements bounded group
+selection, qualifies all admitted signatures, and integrates application dispatch.
+Results below remain the isolated microbenchmark evidence for each optimization.
+
 On `perf/tl100-efficiency`, commit `1e6fd8d3` adds opt-in immutable activation
 reuse, corrects DMA bank issue timing, and measures grouped native tile images
 using Penguin. Host optimization is deferred. These are deterministic device
@@ -122,14 +127,12 @@ contains the 11 compact reports, raw-report hashes, compiler/model/input identit
 and validation log hashes. Every final run used a clean code checkout at
 `1e6fd8d3` and the same tool binaries.
 
-## Next work
+## Follow-up status
 
-1. Add bounded subgroup/partial-reuse selection for pressure cases; retain legal
-   smaller groups and deterministic compiler work limits.
-2. Extend exact device comparisons to tails and seeded K continuations, then
-   qualify the scheduled pipeline over those shapes.
-3. Connect qualified multi-output images to the current model deployment path
-   when full-model artifacts and host integration return to scope.
-4. Reproduce the same workload on TL100 before using performance numbers for Apple.
+Bounded subgroup selection, tail/continuation qualification, scheduled grouped
+images, and application integration are implemented in `0f5b4051`. See the
+[deployment checkpoint](tl100-efficiency-deployment.md) for policy limits and
+evidence. Full TinyLlama replay awaits Nicolas's source/export directory. TL100
+validation is still required before using performance numbers for Apple.
 
 The [design document](tl100-efficiency-design.md) details legality and ownership.

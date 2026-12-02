@@ -1,0 +1,244 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="1152pt" height="648pt" viewBox="0 0 1152 648" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:date>2026-12-02T11:40:07.932485</dc:date>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 648
+L 1152 648
+L 1152 0
+L 0 0
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 64.8 219.6
+L 208.8 219.6
+Q 216 219.6 216 226.8
+L 216 406.8
+Q 216 414 208.8 414
+L 64.8 414
+Q 57.6 414 57.6 406.8
+L 57.6 226.8
+Q 57.6 219.6 64.8 219.6
+z
+" clip-path="url(#pce541ae445)" style="fill: #fafbfc; stroke: #d9dfe4; stroke-width: 1.15; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_3">
+    <path d="M 220.879687 316.8
+Q 224.638073 316.8 227.054817 316.8
+" clip-path="url(#pce541ae445)" style="fill: none; stroke: #8c98a1; stroke-width: 1.2; stroke-linecap: round"/>
+    <path d="M 223.054817 314.8
+L 227.054817 316.8
+L 223.054817 318.8
+z
+" clip-path="url(#pce541ae445)" style="fill: #8c98a1; stroke: #8c98a1; stroke-width: 1.2; stroke-linecap: round"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 240.48 219.6
+L 384.48 219.6
+Q 391.68 219.6 391.68 226.8
+L 391.68 406.8
+Q 391.68 414 384.48 414
+L 240.48 414
+Q 233.28 414 233.28 406.8
+L 233.28 226.8
+Q 233.28 219.6 240.48 219.6
+z
+" clip-path="url(#pce541ae445)" style="fill: #f0f6fa; stroke: #9dbad0; stroke-width: 1.15; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 396.559688 316.8
+Q 400.318073 316.8 402.734817 316.8
+" clip-path="url(#pce541ae445)" style="fill: none; stroke: #8c98a1; stroke-width: 1.2; stroke-linecap: round"/>
+    <path d="M 398.734817 314.8
+L 402.734817 316.8
+L 398.734817 318.8
+z
+" clip-path="url(#pce541ae445)" style="fill: #8c98a1; stroke: #8c98a1; stroke-width: 1.2; stroke-linecap: round"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 416.16 219.6
+L 560.16 219.6
+Q 567.36 219.6 567.36 226.8
+L 567.36 406.8
+Q 567.36 414 560.16 414
+L 416.16 414
+Q 408.96 414 408.96 406.8
+L 408.96 226.8
+Q 408.96 219.6 416.16 219.6
+z
+" clip-path="url(#pce541ae445)" style="fill: #f0f6fa; stroke: #9dbad0; stroke-width: 1.15; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_7">
+    <path d="M 572.239688 316.8
+Q 575.998073 316.8 578.414817 316.8
+" clip-path="url(#pce541ae445)" style="fill: none; stroke: #8c98a1; stroke-width: 1.2; stroke-linecap: round"/>
+    <path d="M 574.414817 314.8
+L 578.414817 316.8
+L 574.414817 318.8
+z
+" clip-path="url(#pce541ae445)" style="fill: #8c98a1; stroke: #8c98a1; stroke-width: 1.2; stroke-linecap: round"/>
+   </g>
+   <g id="patch_8">
+    <path d="M 591.84 219.6
+L 735.84 219.6
+Q 743.04 219.6 743.04 226.8
+L 743.04 406.8
+Q 743.04 414 735.84 414
+L 591.84 414
+Q 584.64 414 584.64 406.8
+L 584.64 226.8
+Q 584.64 219.6 591.84 219.6
+z
+" clip-path="url(#pce541ae445)" style="fill: #fafbfc; stroke: #d9dfe4; stroke-width: 1.15; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_9">
+    <path d="M 747.919688 316.8
+Q 751.678073 316.8 754.094817 316.8
+" clip-path="url(#pce541ae445)" style="fill: none; stroke: #8c98a1; stroke-width: 1.2; stroke-linecap: round"/>
+    <path d="M 750.094817 314.8
+L 754.094817 316.8
+L 750.094817 318.8
+z
+" clip-path="url(#pce541ae445)" style="fill: #8c98a1; stroke: #8c98a1; stroke-width: 1.2; stroke-linecap: round"/>
+   </g>
+   <g id="patch_10">
+    <path d="M 767.52 219.6
+L 911.52 219.6
+Q 918.72 219.6 918.72 226.8
+L 918.72 406.8
+Q 918.72 414 911.52 414
+L 767.52 414
+Q 760.32 414 760.32 406.8
+L 760.32 226.8
+Q 760.32 219.6 767.52 219.6
+z
+" clip-path="url(#pce541ae445)" style="fill: #fafbfc; stroke: #d9dfe4; stroke-width: 1.15; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_11">
+    <path d="M 923.599687 316.8
+Q 927.358073 316.8 929.774817 316.8
+" clip-path="url(#pce541ae445)" style="fill: none; stroke: #8c98a1; stroke-width: 1.2; stroke-linecap: round"/>
+    <path d="M 925.774817 314.8
+L 929.774817 316.8
+L 925.774817 318.8
+z
+" clip-path="url(#pce541ae445)" style="fill: #8c98a1; stroke: #8c98a1; stroke-width: 1.2; stroke-linecap: round"/>
+   </g>
+   <g id="patch_12">
+    <path d="M 943.2 219.6
+L 1087.2 219.6
+Q 1094.4 219.6 1094.4 226.8
+L 1094.4 406.8
+Q 1094.4 414 1087.2 414
+L 943.2 414
+Q 936 414 936 406.8
+L 936 226.8
+Q 936 219.6 943.2 219.6
+z
+" clip-path="url(#pce541ae445)" style="fill: #fafbfc; stroke: #d9dfe4; stroke-width: 1.15; stroke-linejoin: miter"/>
+   </g>
+   <g id="line2d_1">
+    <path d="M 57.6 478.08
+L 1094.4 478.08
+" clip-path="url(#pce541ae445)" style="fill: none; stroke: #e3e7eb; stroke-width: 0.8; stroke-linecap: square"/>
+   </g>
+   <g id="text_1">
+    <text style="font-weight: 700; font-size: 35px; font-family: 'Liberation Sans'; text-anchor: start; fill: #20252b" x="57.6" y="89.697617" transform="rotate(-0 57.6 89.697617)">Atlas-MLIR pass order</text>
+   </g>
+   <g id="text_2">
+    <text style="font-size: 19px; font-family: 'Liberation Sans'; text-anchor: start; fill: #65717b" x="59.04" y="122.276992" transform="rotate(-0 59.04 122.276992)">From typed tiles to verified device code</text>
+   </g>
+   <g id="text_3">
+    <text style="font-size: 12px; font-family: 'Liberation Sans'; text-anchor: middle; fill: #8a959e" x="136.8" y="248.625469" transform="rotate(-0 136.8 248.625469)">01</text>
+   </g>
+   <g id="text_4">
+    <text style="font-weight: 700; font-size: 23px; font-family: 'Liberation Sans'; fill: #20252b" transform="translate(102.936094 298.147837)">Lower</text>
+    <text style="font-weight: 700; font-size: 23px; font-family: 'Liberation Sans'; fill: #20252b" transform="translate(113.791016 325.551304)">tiles</text>
+   </g>
+   <g id="text_5">
+    <text style="font-size: 13.5px; font-family: 'Liberation Sans'; text-anchor: middle; fill: #65717b" x="136.8" y="382.213652" transform="rotate(-0 136.8 382.213652)">Tile → virtual IR</text>
+   </g>
+   <g id="text_6">
+    <text style="font-size: 12px; font-family: 'Liberation Sans'; text-anchor: middle; fill: #27628c" x="312.48" y="248.625469" transform="rotate(-0 312.48 248.625469)">02</text>
+   </g>
+   <g id="text_7">
+    <text style="font-weight: 700; font-size: 23px; font-family: 'Liberation Sans'; fill: #27628c" transform="translate(277.965625 298.147837)">Reuse</text>
+    <text style="font-weight: 700; font-size: 23px; font-family: 'Liberation Sans'; fill: #27628c" transform="translate(260.722812 323.278257)">operands</text>
+   </g>
+   <g id="text_8">
+    <text style="font-size: 13.5px; font-family: 'Liberation Sans'; text-anchor: middle; fill: #65717b" x="312.48" y="382.213652" transform="rotate(-0 312.48 382.213652)">Shared FP8 inputs</text>
+   </g>
+   <g id="text_9">
+    <text style="font-size: 12px; font-family: 'Liberation Sans'; text-anchor: middle; fill: #27628c" x="488.16" y="248.625469" transform="rotate(-0 488.16 248.625469)">03</text>
+   </g>
+   <g id="text_10">
+    <text style="font-weight: 700; font-size: 23px; font-family: 'Liberation Sans'; fill: #27628c" transform="translate(437.037109 298.570103)">Schedule</text>
+    <text style="font-weight: 700; font-size: 23px; font-family: 'Liberation Sans'; fill: #27628c" transform="translate(429.378828 323.278257)">operations</text>
+   </g>
+   <g id="text_11">
+    <text style="font-size: 13.5px; font-family: 'Liberation Sans'; text-anchor: middle; fill: #65717b" x="488.16" y="382.213652" transform="rotate(-0 488.16 382.213652)">DMA + compute</text>
+   </g>
+   <g id="text_12">
+    <text style="font-size: 12px; font-family: 'Liberation Sans'; text-anchor: middle; fill: #8a959e" x="663.84" y="248.625469" transform="rotate(-0 663.84 248.625469)">04</text>
+   </g>
+   <g id="text_13">
+    <text style="font-weight: 700; font-size: 23px; font-family: 'Liberation Sans'; fill: #20252b" transform="translate(619.106797 298.570103)">Allocate</text>
+    <text style="font-weight: 700; font-size: 23px; font-family: 'Liberation Sans'; fill: #20252b" transform="translate(608.864609 323.411226)">resources</text>
+   </g>
+   <g id="text_14">
+    <text style="font-size: 13.5px; font-family: 'Liberation Sans'; text-anchor: middle; fill: #65717b" x="663.84" y="382.213652" transform="rotate(-0 663.84 382.213652)">Registers + spills</text>
+   </g>
+   <g id="text_15">
+    <text style="font-size: 12px; font-family: 'Liberation Sans'; text-anchor: middle; fill: #8a959e" x="839.52" y="248.625469" transform="rotate(-0 839.52 248.625469)">05</text>
+   </g>
+   <g id="text_16">
+    <text style="font-weight: 700; font-size: 23px; font-family: 'Liberation Sans'; fill: #20252b" transform="translate(797.347344 298.570103)">Finalize</text>
+    <text style="font-weight: 700; font-size: 23px; font-family: 'Liberation Sans'; fill: #20252b" transform="translate(805.027187 323.227944)">timing</text>
+   </g>
+   <g id="text_17">
+    <text style="font-size: 13.5px; font-family: 'Liberation Sans'; text-anchor: middle; fill: #65717b" x="839.52" y="382.213652" transform="rotate(-0 839.52 382.213652)">Waits + issue delays</text>
+   </g>
+   <g id="text_18">
+    <text style="font-size: 12px; font-family: 'Liberation Sans'; text-anchor: middle; fill: #8a959e" x="1015.2" y="248.625469" transform="rotate(-0 1015.2 248.625469)">06</text>
+   </g>
+   <g id="text_19">
+    <text style="font-weight: 700; font-size: 23px; font-family: 'Liberation Sans'; fill: #20252b" transform="translate(983.873281 296.297056)">Verify</text>
+    <text style="font-weight: 700; font-size: 23px; font-family: 'Liberation Sans'; fill: #20252b" transform="translate(980.054922 325.551304)">&amp; emit</text>
+   </g>
+   <g id="text_20">
+    <text style="font-size: 13.5px; font-family: 'Liberation Sans'; text-anchor: middle; fill: #65717b" x="1015.2" y="382.213652" transform="rotate(-0 1015.2 382.213652)">Device image</text>
+   </g>
+   <g id="text_21">
+    <text style="font-size: 16px; font-family: 'Liberation Sans'; text-anchor: middle; fill: #65717b" x="576" y="513.900625" transform="rotate(-0 576 513.900625)">Ordered K32 accumulation   ·   Bounded resources   ·   Verified DMA and timing</text>
+   </g>
+   <g id="text_22">
+    <text style="font-size: 11px; font-family: 'Liberation Sans'; text-anchor: end; fill: #8a959e" x="1094.4" y="599.04" transform="rotate(-0 1094.4 599.04)">Scheduled native path</text>
+   </g>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="pce541ae445">
+   <rect x="0" y="0" width="1152" height="648"/>
+  </clipPath>
+ </defs>
+</svg>
