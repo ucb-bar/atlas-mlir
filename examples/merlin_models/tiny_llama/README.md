@@ -60,3 +60,15 @@ python "$model/compose_native.py" "$out" "$out/native-f2" --compile-f2
 ```
 
 Application publication precedes the native numerical check and ELF link.
+
+Use the same source directory to package the two-phase session with the shared
+deployment checker and linker. The source directory must also contain the
+independent checkpoint outputs from `checkpoint_oracle.py`.
+
+```sh
+python "$model/deploy_f2.py" "$out" "$out/tl100-kit"
+```
+
+The command publishes `tl100-kit/kit/chip.elf` after checking both the original
+invocation and a one-byte input mutation. `tl100-kit/check.json` records the
+functional replay and `tl100-kit/link.json` records the ELF validation.

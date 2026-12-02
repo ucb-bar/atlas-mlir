@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -21,6 +22,25 @@ CHECKER_FILES = ('check_model.py', 'functional_runtime.py', 'model_runtime.py', 
 # The checker's declared Atlas interfaces, under toolchain.data_root().
 CHECKER_INTERFACES = ('tools/check_program_decode.py', 'tools/check_variant_inventory.py', 'tools/model_instructions.py',
                       'docs/selected-variant-inventory.json')
+
+
+@dataclass(frozen=True)
+class SessionInvocation:
+    """The typed, authenticated inputs and independent evaluator of an assembled session."""
+
+    program: Path
+    inputs: tuple[tuple[str, tuple[int, ...], bytes], ...]
+    source_hashes: dict[str, str]
+    evaluator: Path
+
+    def verify(self, manifest):
+        check_hashes(self.source_hashes)
+        if (str(self.program) not in self.source_hashes
+                or manifest.get('mixed_sha256') != self.source_hashes[str(self.program)]
+                or str(self.evaluator) not in self.source_hashes):
+            raise Refusal('session identity differs from the compiled application')
+        if _json(self.program).get('inputs_sha256') != [hashlib.sha256(raw).hexdigest() for _, _, raw in self.inputs]:
+            raise Refusal('session input bytes differ from the compiled program')
 
 
 def _json(path):
@@ -60,7 +80,10 @@ def prepare_binding(context):
     deployment = _json(application / 'deployment.json')
     if deployment.get('schema') != 'merlin.onchip_deployment.v1' or deployment.get('paging'):
         raise Refusal('only a complete nonpaged onchip deployment is supported')
-    if source := context.get('authored_export'):
+    if session := context.get('session_invocation'):
+        session.verify(manifest)
+        inputs = session.inputs
+    elif source := context.get('authored_export'):
         source.verify_unchanged()
         inputs = [(row.dtype.lower(), row.shape, row.read_bytes()) for row in source.fixtures[0].inputs]
     else:
@@ -119,12 +142,16 @@ def _reference(context, deployment):
     root = context['reference']
     record = _json(root / 'reference.json')
     if (record.get('status') != 'EXPECTED'
-            or record.get('ordinary_framework_kernels_called') is not False
             or record.get('compiler_arithmetic_or_emitted_program_inputs') is not False
             or digest(root / 'expected.npz') != record.get('expected_sha256')):
         raise Refusal('independent source reference authentication missing')
-    source = context.get('authored_export')
-    if source:
+    if session := context.get('session_invocation'):
+        if (record.get('mode') != 'independent_checkpoint'
+                or record.get('implementation_sha256') != {session.evaluator.name: digest(session.evaluator)}):
+            raise Refusal('session requires its bound independent checkpoint evaluator')
+    elif record.get('ordinary_framework_kernels_called') is not False:
+        raise Refusal('independent source reference authentication missing')
+    elif source := context.get('authored_export'):
         if record.get('mode') != 'source_export' or record.get('inventory') != source.inventory:
             raise Refusal('reference authenticated export inventory differs')
     else:
@@ -214,7 +241,8 @@ def bind(context):
         hashes[str(source)] = digest(source)
         (reference / ('source-reference.json' if name == 'reference.json' else name)).write_bytes(source.read_bytes())
     from atlas_mlir_native import reference_eval
-    evaluator_root = Path(reference_eval.__file__).parent
+    session = context.get('session_invocation')
+    evaluator_root = session.evaluator.parent if session else Path(reference_eval.__file__).parent
     members = {'expected.npz': digest(reference / 'expected.npz'),
                'source-reference.json': digest(reference / 'source-reference.json')}
     if not record.get('implementation_sha256'):
@@ -233,8 +261,9 @@ def bind(context):
         source_application_manifest_sha256=digest(application / 'manifest.json'),
         original_deployment_sha256=digest(application / 'deployment.json'),
         platform_deployment=prepared['platform_deployment'], objects_receipt_sha256=digest(objects['receipt'])))
+    scope = ('authenticated checkpoint session' if session else 'unchanged authenticated source export fixture zero')
     _write(bundle / 'manifest.json', dict(deployment=deployment,
-        scope='unchanged authenticated source export fixture zero; no hardware claim',
+        scope=scope + '; no hardware claim',
         expected_hashes=expected_hashes, window_sha256=digest(bundle / 'window.bin'),
         binding_sha256=digest(bundle / 'binding.json')))
     selected_members += ['reference/reference.json', 'binding.json', 'manifest.json']
@@ -242,7 +271,10 @@ def bind(context):
     for name in selected_members:
         path = _member(bundle, name)
         hashes[str(path)] = digest(path)
-    if source := context.get('authored_export'):
+    if session:
+        session.verify(manifest)
+        hashes.update(session.source_hashes)
+    elif source := context.get('authored_export'):
         source.verify_unchanged()
         hashes.update({str(_member(source.root, name)): item['sha256'] for name, item in source.inventory.items()})
         hashes.update(context['authored_hashes'])

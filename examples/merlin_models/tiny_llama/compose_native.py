@@ -142,6 +142,45 @@ def load_tokens(root, bundle, phase):
         return data["input_ids"]
 
 
+def prepare_session(root, out):
+    out.mkdir(parents=True, exist_ok=True)
+    bundle_path = root / "model2mlir/bundle.json"
+    bundle = json.loads(bundle_path.read_text())
+    kw = {"bundle_sha": digest(bundle_path), "policy_sha": digest(root / "export/manifest.json")}
+    phases, tokens = {}, {}
+    for name in ("prefill", "decode"):
+        source = root / name
+        phase_manifest = json.loads((source / "fx_manifest.json").read_text())
+        if phase_manifest["provenance"]["phase"] != name:
+            raise ValueError(f"unexpected phase for {name}")
+        folder = out / name
+        folder.mkdir()
+        phases[name] = prepare(source, **kw, out=folder)
+        tokens[name] = load_tokens(root, bundle, name)
+        print("prepared", name, flush=True)
+    mixed = compose(**phases, prefill_token=tokens["prefill"], decode_token=tokens["decode"], out=out)
+    return mixed, tokens
+
+
+def publish_f2(mixed, out):
+    import os
+
+    from atlas_mlir.deploy import Refusal, board_settings, safe_path
+    from atlas_mlir.deployment_pmu import deploy_memory
+    from atlas_mlir.toolchain import bin_dir, data_root
+    from atlas_mlir_native.authored_application import publish_application
+    from merlin.contracts import load_design
+
+    spec = os.environ.get("MERLIN_OOT_DESIGN")
+    memory = deploy_memory()
+    if not spec or memory is None:
+        raise Refusal("F2 publication requires MERLIN_OOT_DESIGN and a staged F2 memory profile")
+    settings = board_settings("ddr", f2_pmu=True)
+    publish_application(mixed, load_design(safe_path(spec)), out / "compiled" / "application",
+                        clock=settings["clock_hz"], binaries=bin_dir(), runtime=data_root() / "runtime",
+                        target_memory=memory)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
@@ -150,21 +189,7 @@ def main():
                         help="publish native host objects and Atlas images for the selected F2 profile")
     args = parser.parse_args()
     args.out.mkdir(parents=True)
-    bundle_path = args.root / "model2mlir/bundle.json"
-    bundle = json.loads(bundle_path.read_text())
-    kw = {"bundle_sha": digest(bundle_path), "policy_sha": digest(args.root / "export/manifest.json")}
-    phases, tokens = {}, {}
-    for name in ("prefill", "decode"):
-        source = args.root / name
-        phase_manifest = json.loads((source / "fx_manifest.json").read_text())
-        if phase_manifest["provenance"]["phase"] != name:
-            raise ValueError(f"unexpected phase for {name}")
-        folder = args.out / name
-        folder.mkdir()
-        phases[name] = prepare(source, **kw, out=folder)
-        tokens[name] = load_tokens(args.root, bundle, name)
-        print("prepared", name, flush=True)
-    mixed = compose(**phases, prefill_token=tokens["prefill"], decode_token=tokens["decode"], out=args.out)
+    mixed, _ = prepare_session(args.root, args.out)
     print({
         "inputs": len(mixed.adapter.inputs),
         "constants": len(mixed.adapter.constants),
@@ -175,22 +200,7 @@ def main():
         "program": mixed.program_sha256,
     }, flush=True)
     if args.compile_f2:
-        import os
-
-        from atlas_mlir.deploy import board_settings
-        from atlas_mlir.deployment_pmu import deploy_memory
-        from atlas_mlir.toolchain import bin_dir, data_root
-        from atlas_mlir_native.authored_application import publish_application
-        from merlin.contracts import load_design
-
-        spec = os.environ.get("MERLIN_OOT_DESIGN")
-        memory = deploy_memory()
-        if not spec or memory is None:
-            parser.error("--compile-f2 requires MERLIN_OOT_DESIGN and a staged F2 memory profile")
-        settings = board_settings("ddr", f2_pmu=True)
-        publish_application(mixed, load_design(Path(spec)), args.out / "compiled" / "application",
-                            clock=settings["clock_hz"], binaries=bin_dir(), runtime=data_root() / "runtime",
-                            target_memory=memory)
+        publish_f2(mixed, args.out)
 
 
 if __name__ == "__main__":

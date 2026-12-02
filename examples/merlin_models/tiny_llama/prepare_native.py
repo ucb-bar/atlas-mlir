@@ -40,7 +40,12 @@ def prepare(phase, *, bundle_sha, policy_sha, out):
     if result.opaque_calls:
         raise ValueError(f"unlowered calls: {result.opaque_calls}")
     entry, = [f for f in result.module.ops if isinstance(f, FuncOp) and f.body.blocks]
-    arg_attrs = entry.properties.pop("arg_attrs").data
+    old_entry, = [f for f in old.ops if isinstance(f, FuncOp) and f.body.blocks]
+    arg_metadata = entry.properties.pop("arg_attrs")
+    old_metadata = old_entry.properties.pop("arg_attrs", None)
+    if old_metadata is not None and old_metadata != arg_metadata:
+        raise ValueError("import argument metadata differs from the fresh export")
+    arg_attrs = arg_metadata.data
     compiled_native = [op for op in result.module.walk() if op.name.startswith("atlas.")]
     for call, op in zip(plan, compiled_native, strict=True):
         original = op.attributes["prov.original_sites"]
@@ -50,7 +55,10 @@ def prepare(phase, *, bundle_sha, policy_sha, out):
         del op.attributes["prov.original_sites"]
     for op in old.walk():
         if op.name.startswith("atlas."):
-            del op.attributes["m2m.source_fx_node"]
+            original = op.attributes.pop("prov.original_sites", None)
+            source_node = op.attributes.pop("m2m.source_fx_node")
+            if original is not None and tuple(original.data) != (source_node,):
+                raise ValueError(f"import lineage differs for {source_node.data}")
     if module_to_text(old) != module_to_text(result.module):
         (out / "actual.mlir").write_text(module_to_text(result.module))
         (out / "expected.mlir").write_text(module_to_text(old))
