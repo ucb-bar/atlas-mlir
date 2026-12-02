@@ -1,0 +1,880 @@
+{
+  "schema": "atlas.efficiency.checkpoint.v1",
+  "recorded_on": "2026-12-02",
+  "scope": "Rust RTL-numerics development microbenchmarks, measured-curve DMA. Not silicon or TL100 F2. Device cycles exclude host transfers, IMEM upload and runtime dispatch overhead.",
+  "reports": [
+    {
+      "name": "decode-k2051",
+      "raw_report": "out/profiles-v2/decode-k2051/comparison.json",
+      "raw_report_sha256": "7f66b602a7b8030f0e2de9fe76200d5acea1dc55af6a95edd32f523290ab7d08",
+      "schema": "atlas.native-tile-read-profile.v1",
+      "shape": [
+        1,
+        32,
+        2051
+      ],
+      "pipeline": "atlas-compile-unscheduled",
+      "panels_per_launch_limit": null,
+      "segments": [
+        [
+          64,
+          false
+        ],
+        [
+          1,
+          true
+        ]
+      ],
+      "images": [
+        {
+          "panels": 64,
+          "seeded": false,
+          "sha256": "013bd05a4e41aa207197fa8372ac81b84ae507c5c9d41feddf0dfe97bc88d822",
+          "ports_sha256": "196429db5e12725db8ed293ac04fc13b93bf87b6a3c295c7a13d942e8e243679",
+          "input_ports": 128,
+          "output_bytes": 2048
+        },
+        {
+          "panels": 1,
+          "seeded": true,
+          "sha256": "2e2266d17fd3e4a6d5a7462a50ea9c0f85553db6f2a874e61c3ca20e9cae78ac",
+          "ports_sha256": "134f510666386914f0a109857addaed2005a3fffa643032e7410d5a4cba56a4a",
+          "input_ports": 3,
+          "output_bytes": 2048
+        }
+      ],
+      "scope": "Rust RTL-numerics native callback microbenchmark; device cycles exclude host work; not TL100",
+      "provenance": {
+        "atlas": {
+          "commit": "65c8d22c25accea50b544cc5eda6f07b86608149",
+          "tracked_diff_sha256": "6f5909e8a2a54ecc2035eeb7b6d87217a4cc8e0e2faf05e3eee9fbc5384c4146"
+        },
+        "merlin": {
+          "commit": "6e9bd5c098ed0d428b12c51e10ec51087917fc32",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "model2mlir": {
+          "commit": "a16e07f0e09c14606203f07dbc38e31a9b12cec7",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "baseline_ref": "65c8d22c25accea50b544cc5eda6f07b86608149",
+        "baseline_module_sha256": "d1b9cf55fa6fd0f392d531b071f2ea7f66225a3cf3c04b007b6477982fe0f9c1",
+        "candidate_module_sha256": "77a9e6c3ab6a66d312d8ce84e6bd578c9f508b8efad17f5504308a9e1eb1e843",
+        "rust": {
+          "commit": "a231973e36a1b202e767a9ed33b295f0bb1cafcd",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "rust_binary_sha256": "1d141164229004be150bd89c436b5edd15453089ef369edf1506201af29f890a",
+        "evaluator_sha256": "6495dd95f12642b9561b63c60699a8b4846a0eefa24305d3cdd989df7cb5b4c6",
+        "python": "3.14.4 (main, Apr 14 2026, 14:26:14) [Clang 22.1.3 ]",
+        "packages": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "numpy": "2.5.5"
+        },
+        "tools": {
+          "atlas-opt": "162a5278825b694eae03d8396195640510d6363194fa17538bc4d51724d2a10f",
+          "atlas-emit": "54b9f52a73ff2932dd239929e7b7cad02b1afa9f812d6b7bbc0a85cd8c7330b4"
+        },
+        "input_sha256": "ebed5d9a932dc9bc6a321213a7de37dbcb882758d3eb5ac77b618836bf537cae"
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "d90a7012db0450439613ed00370e66d23f2e729ba747d339709e06cc178ecc30",
+          "final_memory_sha256": "40806beaf3453dd32803d3ca17d30f2ae838f6a3e206c108de294638eea9e7f5",
+          "launches": 2,
+          "device_cycles": 114069,
+          "host_upload_bytes": 135168,
+          "host_download_bytes": 4096,
+          "host_upload_calls": 131,
+          "host_download_calls": 2,
+          "device_dma_read_bytes": 135168,
+          "device_dma_write_bytes": 4096
+        },
+        "candidate": {
+          "exact": true,
+          "output_sha256": "d90a7012db0450439613ed00370e66d23f2e729ba747d339709e06cc178ecc30",
+          "final_memory_sha256": "40806beaf3453dd32803d3ca17d30f2ae838f6a3e206c108de294638eea9e7f5",
+          "launches": 2,
+          "device_cycles": 114069,
+          "host_upload_bytes": 135168,
+          "host_download_bytes": 2112,
+          "host_upload_calls": 131,
+          "host_download_calls": 3,
+          "device_dma_read_bytes": 135168,
+          "device_dma_write_bytes": 4096
+        }
+      }
+    },
+    {
+      "name": "decode-k2051-scheduled",
+      "raw_report": "out/profiles-v2/decode-k2051-scheduled/comparison.json",
+      "raw_report_sha256": "c8a29b8b778a5337367c25fc4cf4e4d9f915838c6edbaedbabec5e7d6dc7b567",
+      "schema": "atlas.native-tile-read-profile.v1",
+      "shape": [
+        1,
+        32,
+        2051
+      ],
+      "pipeline": "atlas-compile",
+      "panels_per_launch_limit": null,
+      "segments": [
+        [
+          64,
+          false
+        ],
+        [
+          1,
+          true
+        ]
+      ],
+      "images": [
+        {
+          "panels": 64,
+          "seeded": false,
+          "sha256": "a54c1ecfa609f5ea1b7c79536be5d4cd47ea3f57e191a6f33124381f1d247c0a",
+          "ports_sha256": "196429db5e12725db8ed293ac04fc13b93bf87b6a3c295c7a13d942e8e243679",
+          "input_ports": 128,
+          "output_bytes": 2048
+        },
+        {
+          "panels": 1,
+          "seeded": true,
+          "sha256": "f2a9d4c0ce40184eea782f448ec253f74c9f1949de79ac2c12418c1a2ba67b51",
+          "ports_sha256": "134f510666386914f0a109857addaed2005a3fffa643032e7410d5a4cba56a4a",
+          "input_ports": 3,
+          "output_bytes": 2048
+        }
+      ],
+      "scope": "Rust RTL-numerics native callback microbenchmark; device cycles exclude host work; not TL100",
+      "provenance": {
+        "atlas": {
+          "commit": "65c8d22c25accea50b544cc5eda6f07b86608149",
+          "tracked_diff_sha256": "6f5909e8a2a54ecc2035eeb7b6d87217a4cc8e0e2faf05e3eee9fbc5384c4146"
+        },
+        "merlin": {
+          "commit": "6e9bd5c098ed0d428b12c51e10ec51087917fc32",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "model2mlir": {
+          "commit": "a16e07f0e09c14606203f07dbc38e31a9b12cec7",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "baseline_ref": "65c8d22c25accea50b544cc5eda6f07b86608149",
+        "baseline_module_sha256": "d1b9cf55fa6fd0f392d531b071f2ea7f66225a3cf3c04b007b6477982fe0f9c1",
+        "candidate_module_sha256": "77a9e6c3ab6a66d312d8ce84e6bd578c9f508b8efad17f5504308a9e1eb1e843",
+        "rust": {
+          "commit": "a231973e36a1b202e767a9ed33b295f0bb1cafcd",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "rust_binary_sha256": "1d141164229004be150bd89c436b5edd15453089ef369edf1506201af29f890a",
+        "evaluator_sha256": "6495dd95f12642b9561b63c60699a8b4846a0eefa24305d3cdd989df7cb5b4c6",
+        "python": "3.14.4 (main, Apr 14 2026, 14:26:14) [Clang 22.1.3 ]",
+        "packages": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "numpy": "2.5.5"
+        },
+        "tools": {
+          "atlas-opt": "162a5278825b694eae03d8396195640510d6363194fa17538bc4d51724d2a10f",
+          "atlas-emit": "54b9f52a73ff2932dd239929e7b7cad02b1afa9f812d6b7bbc0a85cd8c7330b4"
+        },
+        "input_sha256": "ebed5d9a932dc9bc6a321213a7de37dbcb882758d3eb5ac77b618836bf537cae"
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "d90a7012db0450439613ed00370e66d23f2e729ba747d339709e06cc178ecc30",
+          "final_memory_sha256": "40806beaf3453dd32803d3ca17d30f2ae838f6a3e206c108de294638eea9e7f5",
+          "launches": 2,
+          "device_cycles": 102506,
+          "host_upload_bytes": 135168,
+          "host_download_bytes": 4096,
+          "host_upload_calls": 131,
+          "host_download_calls": 2,
+          "device_dma_read_bytes": 135168,
+          "device_dma_write_bytes": 4096
+        },
+        "candidate": {
+          "exact": true,
+          "output_sha256": "d90a7012db0450439613ed00370e66d23f2e729ba747d339709e06cc178ecc30",
+          "final_memory_sha256": "40806beaf3453dd32803d3ca17d30f2ae838f6a3e206c108de294638eea9e7f5",
+          "launches": 2,
+          "device_cycles": 102506,
+          "host_upload_bytes": 135168,
+          "host_download_bytes": 2112,
+          "host_upload_calls": 131,
+          "host_download_calls": 3,
+          "device_dma_read_bytes": 135168,
+          "device_dma_write_bytes": 4096
+        }
+      }
+    },
+    {
+      "name": "decode-k64",
+      "raw_report": "out/profiles-v2/decode-k64/comparison.json",
+      "raw_report_sha256": "4772acdbc44179dc9a5098b2fa0c43813172d9cbc3a3c338e57559dccd69beb5",
+      "schema": "atlas.native-tile-read-profile.v1",
+      "shape": [
+        1,
+        32,
+        64
+      ],
+      "pipeline": "atlas-compile-unscheduled",
+      "panels_per_launch_limit": null,
+      "segments": [
+        [
+          2,
+          false
+        ]
+      ],
+      "images": [
+        {
+          "panels": 2,
+          "seeded": false,
+          "sha256": "f8496415ec00356be9b8754b82c0550d70daa3d254e6fb1851f8e59aac4d7b01",
+          "ports_sha256": "5f5053f199b50d0b3e611e40f36801cc131a219281f31ad319501531bd3f6776",
+          "input_ports": 4,
+          "output_bytes": 2048
+        }
+      ],
+      "scope": "Rust RTL-numerics native callback microbenchmark; device cycles exclude host work; not TL100",
+      "provenance": {
+        "atlas": {
+          "commit": "65c8d22c25accea50b544cc5eda6f07b86608149",
+          "tracked_diff_sha256": "6f5909e8a2a54ecc2035eeb7b6d87217a4cc8e0e2faf05e3eee9fbc5384c4146"
+        },
+        "merlin": {
+          "commit": "6e9bd5c098ed0d428b12c51e10ec51087917fc32",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "model2mlir": {
+          "commit": "a16e07f0e09c14606203f07dbc38e31a9b12cec7",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "baseline_ref": "65c8d22c25accea50b544cc5eda6f07b86608149",
+        "baseline_module_sha256": "d1b9cf55fa6fd0f392d531b071f2ea7f66225a3cf3c04b007b6477982fe0f9c1",
+        "candidate_module_sha256": "77a9e6c3ab6a66d312d8ce84e6bd578c9f508b8efad17f5504308a9e1eb1e843",
+        "rust": {
+          "commit": "a231973e36a1b202e767a9ed33b295f0bb1cafcd",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "rust_binary_sha256": "1d141164229004be150bd89c436b5edd15453089ef369edf1506201af29f890a",
+        "evaluator_sha256": "6495dd95f12642b9561b63c60699a8b4846a0eefa24305d3cdd989df7cb5b4c6",
+        "python": "3.14.4 (main, Apr 14 2026, 14:26:14) [Clang 22.1.3 ]",
+        "packages": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "numpy": "2.5.5"
+        },
+        "tools": {
+          "atlas-opt": "162a5278825b694eae03d8396195640510d6363194fa17538bc4d51724d2a10f",
+          "atlas-emit": "54b9f52a73ff2932dd239929e7b7cad02b1afa9f812d6b7bbc0a85cd8c7330b4"
+        },
+        "input_sha256": "ab88f2466db5f9414b4e0e0ecbdca5078ef9e430a15e32c37914aed512848816"
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "c74280f02327201ec40f26e84d17fcce87fe04e667e6fe8e7d371485df491a97",
+          "final_memory_sha256": "c994b547619d105f963e8d1c53c0caba7558bef31c9f6cd982989a7b8e394cda",
+          "launches": 1,
+          "device_cycles": 4951,
+          "host_upload_bytes": 4096,
+          "host_download_bytes": 2048,
+          "host_upload_calls": 4,
+          "host_download_calls": 1,
+          "device_dma_read_bytes": 4096,
+          "device_dma_write_bytes": 2048
+        },
+        "candidate": {
+          "exact": true,
+          "output_sha256": "c74280f02327201ec40f26e84d17fcce87fe04e667e6fe8e7d371485df491a97",
+          "final_memory_sha256": "c994b547619d105f963e8d1c53c0caba7558bef31c9f6cd982989a7b8e394cda",
+          "launches": 1,
+          "device_cycles": 4951,
+          "host_upload_bytes": 4096,
+          "host_download_bytes": 64,
+          "host_upload_calls": 4,
+          "host_download_calls": 2,
+          "device_dma_read_bytes": 4096,
+          "device_dma_write_bytes": 2048
+        }
+      }
+    },
+    {
+      "name": "decode-k64-scheduled",
+      "raw_report": "out/profiles-v2/decode-k64-scheduled/comparison.json",
+      "raw_report_sha256": "f49bbeff3d74a39dcc1f207065f398d066dd34cae5a7a6d04230eb0bbb97da7f",
+      "schema": "atlas.native-tile-read-profile.v1",
+      "shape": [
+        1,
+        32,
+        64
+      ],
+      "pipeline": "atlas-compile",
+      "panels_per_launch_limit": null,
+      "segments": [
+        [
+          2,
+          false
+        ]
+      ],
+      "images": [
+        {
+          "panels": 2,
+          "seeded": false,
+          "sha256": "6cc0ea9f7deb7aa722be44caabc52baccd3def720c341f76f7eb57c61bd45a19",
+          "ports_sha256": "5f5053f199b50d0b3e611e40f36801cc131a219281f31ad319501531bd3f6776",
+          "input_ports": 4,
+          "output_bytes": 2048
+        }
+      ],
+      "scope": "Rust RTL-numerics native callback microbenchmark; device cycles exclude host work; not TL100",
+      "provenance": {
+        "atlas": {
+          "commit": "65c8d22c25accea50b544cc5eda6f07b86608149",
+          "tracked_diff_sha256": "6f5909e8a2a54ecc2035eeb7b6d87217a4cc8e0e2faf05e3eee9fbc5384c4146"
+        },
+        "merlin": {
+          "commit": "6e9bd5c098ed0d428b12c51e10ec51087917fc32",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "model2mlir": {
+          "commit": "a16e07f0e09c14606203f07dbc38e31a9b12cec7",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "baseline_ref": "65c8d22c25accea50b544cc5eda6f07b86608149",
+        "baseline_module_sha256": "d1b9cf55fa6fd0f392d531b071f2ea7f66225a3cf3c04b007b6477982fe0f9c1",
+        "candidate_module_sha256": "77a9e6c3ab6a66d312d8ce84e6bd578c9f508b8efad17f5504308a9e1eb1e843",
+        "rust": {
+          "commit": "a231973e36a1b202e767a9ed33b295f0bb1cafcd",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "rust_binary_sha256": "1d141164229004be150bd89c436b5edd15453089ef369edf1506201af29f890a",
+        "evaluator_sha256": "6495dd95f12642b9561b63c60699a8b4846a0eefa24305d3cdd989df7cb5b4c6",
+        "python": "3.14.4 (main, Apr 14 2026, 14:26:14) [Clang 22.1.3 ]",
+        "packages": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "numpy": "2.5.5"
+        },
+        "tools": {
+          "atlas-opt": "162a5278825b694eae03d8396195640510d6363194fa17538bc4d51724d2a10f",
+          "atlas-emit": "54b9f52a73ff2932dd239929e7b7cad02b1afa9f812d6b7bbc0a85cd8c7330b4"
+        },
+        "input_sha256": "ab88f2466db5f9414b4e0e0ecbdca5078ef9e430a15e32c37914aed512848816"
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "c74280f02327201ec40f26e84d17fcce87fe04e667e6fe8e7d371485df491a97",
+          "final_memory_sha256": "c994b547619d105f963e8d1c53c0caba7558bef31c9f6cd982989a7b8e394cda",
+          "launches": 1,
+          "device_cycles": 4681,
+          "host_upload_bytes": 4096,
+          "host_download_bytes": 2048,
+          "host_upload_calls": 4,
+          "host_download_calls": 1,
+          "device_dma_read_bytes": 4096,
+          "device_dma_write_bytes": 2048
+        },
+        "candidate": {
+          "exact": true,
+          "output_sha256": "c74280f02327201ec40f26e84d17fcce87fe04e667e6fe8e7d371485df491a97",
+          "final_memory_sha256": "c994b547619d105f963e8d1c53c0caba7558bef31c9f6cd982989a7b8e394cda",
+          "launches": 1,
+          "device_cycles": 4681,
+          "host_upload_bytes": 4096,
+          "host_download_bytes": 64,
+          "host_upload_calls": 4,
+          "host_download_calls": 2,
+          "device_dma_read_bytes": 4096,
+          "device_dma_write_bytes": 2048
+        }
+      }
+    },
+    {
+      "name": "decode-k64-split",
+      "raw_report": "out/profiles-v2/decode-k64-split/comparison.json",
+      "raw_report_sha256": "daaacf40c3ce2a963caa859f1bfcd9f7a64307f55eb661ded23ca3d5dfa33cf5",
+      "schema": "atlas.native-tile-read-profile.v1",
+      "shape": [
+        1,
+        32,
+        64
+      ],
+      "pipeline": "atlas-compile-unscheduled",
+      "panels_per_launch_limit": 1,
+      "segments": [
+        [
+          1,
+          false
+        ],
+        [
+          1,
+          true
+        ]
+      ],
+      "images": [
+        {
+          "panels": 1,
+          "seeded": false,
+          "sha256": "68096b8962c845b360eeefd229048e160894210fd99e4025344cc2c2bd3fae91",
+          "ports_sha256": "3f6d4879d912c8c243c3691e83b3ea81b79b47fd24768234f0c276d02f146f96",
+          "input_ports": 2,
+          "output_bytes": 2048
+        },
+        {
+          "panels": 1,
+          "seeded": true,
+          "sha256": "2e2266d17fd3e4a6d5a7462a50ea9c0f85553db6f2a874e61c3ca20e9cae78ac",
+          "ports_sha256": "134f510666386914f0a109857addaed2005a3fffa643032e7410d5a4cba56a4a",
+          "input_ports": 3,
+          "output_bytes": 2048
+        }
+      ],
+      "scope": "Rust RTL-numerics native callback microbenchmark; device cycles exclude host work; not TL100",
+      "provenance": {
+        "atlas": {
+          "commit": "65c8d22c25accea50b544cc5eda6f07b86608149",
+          "tracked_diff_sha256": "6f5909e8a2a54ecc2035eeb7b6d87217a4cc8e0e2faf05e3eee9fbc5384c4146"
+        },
+        "merlin": {
+          "commit": "6e9bd5c098ed0d428b12c51e10ec51087917fc32",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "model2mlir": {
+          "commit": "a16e07f0e09c14606203f07dbc38e31a9b12cec7",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "baseline_ref": "65c8d22c25accea50b544cc5eda6f07b86608149",
+        "baseline_module_sha256": "d1b9cf55fa6fd0f392d531b071f2ea7f66225a3cf3c04b007b6477982fe0f9c1",
+        "candidate_module_sha256": "77a9e6c3ab6a66d312d8ce84e6bd578c9f508b8efad17f5504308a9e1eb1e843",
+        "rust": {
+          "commit": "a231973e36a1b202e767a9ed33b295f0bb1cafcd",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "rust_binary_sha256": "1d141164229004be150bd89c436b5edd15453089ef369edf1506201af29f890a",
+        "evaluator_sha256": "6495dd95f12642b9561b63c60699a8b4846a0eefa24305d3cdd989df7cb5b4c6",
+        "python": "3.14.4 (main, Apr 14 2026, 14:26:14) [Clang 22.1.3 ]",
+        "packages": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "numpy": "2.5.5"
+        },
+        "tools": {
+          "atlas-opt": "162a5278825b694eae03d8396195640510d6363194fa17538bc4d51724d2a10f",
+          "atlas-emit": "54b9f52a73ff2932dd239929e7b7cad02b1afa9f812d6b7bbc0a85cd8c7330b4"
+        },
+        "input_sha256": "ab88f2466db5f9414b4e0e0ecbdca5078ef9e430a15e32c37914aed512848816"
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "c74280f02327201ec40f26e84d17fcce87fe04e667e6fe8e7d371485df491a97",
+          "final_memory_sha256": "9f471015378f98ba323ce932725ebec65af4c973451aa26c1d13d3fb9beb111b",
+          "launches": 2,
+          "device_cycles": 8138,
+          "host_upload_bytes": 6144,
+          "host_download_bytes": 4096,
+          "host_upload_calls": 5,
+          "host_download_calls": 2,
+          "device_dma_read_bytes": 6144,
+          "device_dma_write_bytes": 4096
+        },
+        "candidate": {
+          "exact": true,
+          "output_sha256": "c74280f02327201ec40f26e84d17fcce87fe04e667e6fe8e7d371485df491a97",
+          "final_memory_sha256": "9f471015378f98ba323ce932725ebec65af4c973451aa26c1d13d3fb9beb111b",
+          "launches": 2,
+          "device_cycles": 8138,
+          "host_upload_bytes": 6144,
+          "host_download_bytes": 2112,
+          "host_upload_calls": 5,
+          "host_download_calls": 3,
+          "device_dma_read_bytes": 6144,
+          "device_dma_write_bytes": 4096
+        }
+      }
+    },
+    {
+      "name": "full-k64",
+      "raw_report": "out/profiles-v2/full-k64/comparison.json",
+      "raw_report_sha256": "012ba410222c8e69b424bcd4a3b8d2beb6230f79e852e078d8f311dc68ddf855",
+      "schema": "atlas.native-tile-read-profile.v1",
+      "shape": [
+        32,
+        32,
+        64
+      ],
+      "pipeline": "atlas-compile-unscheduled",
+      "panels_per_launch_limit": null,
+      "segments": [
+        [
+          2,
+          false
+        ]
+      ],
+      "images": [
+        {
+          "panels": 2,
+          "seeded": false,
+          "sha256": "f8496415ec00356be9b8754b82c0550d70daa3d254e6fb1851f8e59aac4d7b01",
+          "ports_sha256": "5f5053f199b50d0b3e611e40f36801cc131a219281f31ad319501531bd3f6776",
+          "input_ports": 4,
+          "output_bytes": 2048
+        }
+      ],
+      "scope": "Rust RTL-numerics native callback microbenchmark; device cycles exclude host work; not TL100",
+      "provenance": {
+        "atlas": {
+          "commit": "65c8d22c25accea50b544cc5eda6f07b86608149",
+          "tracked_diff_sha256": "6f5909e8a2a54ecc2035eeb7b6d87217a4cc8e0e2faf05e3eee9fbc5384c4146"
+        },
+        "merlin": {
+          "commit": "6e9bd5c098ed0d428b12c51e10ec51087917fc32",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "model2mlir": {
+          "commit": "a16e07f0e09c14606203f07dbc38e31a9b12cec7",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "baseline_ref": "65c8d22c25accea50b544cc5eda6f07b86608149",
+        "baseline_module_sha256": "d1b9cf55fa6fd0f392d531b071f2ea7f66225a3cf3c04b007b6477982fe0f9c1",
+        "candidate_module_sha256": "77a9e6c3ab6a66d312d8ce84e6bd578c9f508b8efad17f5504308a9e1eb1e843",
+        "rust": {
+          "commit": "a231973e36a1b202e767a9ed33b295f0bb1cafcd",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "rust_binary_sha256": "1d141164229004be150bd89c436b5edd15453089ef369edf1506201af29f890a",
+        "evaluator_sha256": "6495dd95f12642b9561b63c60699a8b4846a0eefa24305d3cdd989df7cb5b4c6",
+        "python": "3.14.4 (main, Apr 14 2026, 14:26:14) [Clang 22.1.3 ]",
+        "packages": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "numpy": "2.5.5"
+        },
+        "tools": {
+          "atlas-opt": "162a5278825b694eae03d8396195640510d6363194fa17538bc4d51724d2a10f",
+          "atlas-emit": "54b9f52a73ff2932dd239929e7b7cad02b1afa9f812d6b7bbc0a85cd8c7330b4"
+        },
+        "input_sha256": "9459be371a0118a7095111e8d314764845a23a8925f475b95c50c8e4e472c6a7"
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "90c23fb94b2d870267d7c6a5d3052c4c6e50f1ffaa440d5cfe410407931604dc",
+          "final_memory_sha256": "1a45e4d921c9d37c783fca35e558b1520f53562512d0a8ef95bebc111f55b3f1",
+          "launches": 1,
+          "device_cycles": 4951,
+          "host_upload_bytes": 4096,
+          "host_download_bytes": 2048,
+          "host_upload_calls": 4,
+          "host_download_calls": 1,
+          "device_dma_read_bytes": 4096,
+          "device_dma_write_bytes": 2048
+        },
+        "candidate": {
+          "exact": true,
+          "output_sha256": "90c23fb94b2d870267d7c6a5d3052c4c6e50f1ffaa440d5cfe410407931604dc",
+          "final_memory_sha256": "1a45e4d921c9d37c783fca35e558b1520f53562512d0a8ef95bebc111f55b3f1",
+          "launches": 1,
+          "device_cycles": 4951,
+          "host_upload_bytes": 4096,
+          "host_download_bytes": 2048,
+          "host_upload_calls": 4,
+          "host_download_calls": 1,
+          "device_dma_read_bytes": 4096,
+          "device_dma_write_bytes": 2048
+        }
+      }
+    },
+    {
+      "name": "narrow-k32",
+      "raw_report": "out/profiles-v2/narrow-k32/comparison.json",
+      "raw_report_sha256": "6c9875976edd1cd7af3c7e5fd2e440f3552836bc34d75231f1283d07df77934f",
+      "schema": "atlas.native-tile-read-profile.v1",
+      "shape": [
+        1,
+        16,
+        32
+      ],
+      "pipeline": "atlas-compile-unscheduled",
+      "panels_per_launch_limit": null,
+      "segments": [
+        [
+          1,
+          false
+        ]
+      ],
+      "images": [
+        {
+          "panels": 1,
+          "seeded": false,
+          "sha256": "68096b8962c845b360eeefd229048e160894210fd99e4025344cc2c2bd3fae91",
+          "ports_sha256": "3f6d4879d912c8c243c3691e83b3ea81b79b47fd24768234f0c276d02f146f96",
+          "input_ports": 2,
+          "output_bytes": 2048
+        }
+      ],
+      "scope": "Rust RTL-numerics native callback microbenchmark; device cycles exclude host work; not TL100",
+      "provenance": {
+        "atlas": {
+          "commit": "65c8d22c25accea50b544cc5eda6f07b86608149",
+          "tracked_diff_sha256": "6f5909e8a2a54ecc2035eeb7b6d87217a4cc8e0e2faf05e3eee9fbc5384c4146"
+        },
+        "merlin": {
+          "commit": "6e9bd5c098ed0d428b12c51e10ec51087917fc32",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "model2mlir": {
+          "commit": "a16e07f0e09c14606203f07dbc38e31a9b12cec7",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "baseline_ref": "65c8d22c25accea50b544cc5eda6f07b86608149",
+        "baseline_module_sha256": "d1b9cf55fa6fd0f392d531b071f2ea7f66225a3cf3c04b007b6477982fe0f9c1",
+        "candidate_module_sha256": "77a9e6c3ab6a66d312d8ce84e6bd578c9f508b8efad17f5504308a9e1eb1e843",
+        "rust": {
+          "commit": "a231973e36a1b202e767a9ed33b295f0bb1cafcd",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "rust_binary_sha256": "1d141164229004be150bd89c436b5edd15453089ef369edf1506201af29f890a",
+        "evaluator_sha256": "6495dd95f12642b9561b63c60699a8b4846a0eefa24305d3cdd989df7cb5b4c6",
+        "python": "3.14.4 (main, Apr 14 2026, 14:26:14) [Clang 22.1.3 ]",
+        "packages": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "numpy": "2.5.5"
+        },
+        "tools": {
+          "atlas-opt": "162a5278825b694eae03d8396195640510d6363194fa17538bc4d51724d2a10f",
+          "atlas-emit": "54b9f52a73ff2932dd239929e7b7cad02b1afa9f812d6b7bbc0a85cd8c7330b4"
+        },
+        "input_sha256": "8d40b38bf18e4de6536cf45a4f8325b0cf62faac34fc09260b37a8fd43d288c4"
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "7f67e01a29e50e27b86e96a69b7386a345b9a3ae33b95c4a16ed6b50aa0c2eec",
+          "final_memory_sha256": "c9de3b323380f171fe08ba2f89c2ebc4bd8c236555679ca92cbf03b224b409fd",
+          "launches": 1,
+          "device_cycles": 3242,
+          "host_upload_bytes": 2048,
+          "host_download_bytes": 2048,
+          "host_upload_calls": 2,
+          "host_download_calls": 1,
+          "device_dma_read_bytes": 2048,
+          "device_dma_write_bytes": 2048
+        },
+        "candidate": {
+          "exact": true,
+          "output_sha256": "7f67e01a29e50e27b86e96a69b7386a345b9a3ae33b95c4a16ed6b50aa0c2eec",
+          "final_memory_sha256": "c9de3b323380f171fe08ba2f89c2ebc4bd8c236555679ca92cbf03b224b409fd",
+          "launches": 1,
+          "device_cycles": 3242,
+          "host_upload_bytes": 2048,
+          "host_download_bytes": 32,
+          "host_upload_calls": 2,
+          "host_download_calls": 1,
+          "device_dma_read_bytes": 2048,
+          "device_dma_write_bytes": 2048
+        }
+      }
+    },
+    {
+      "name": "tails-k65",
+      "raw_report": "out/profiles-v2/tails-k65/comparison.json",
+      "raw_report_sha256": "068f8460aff7eb71e2d6b7a78583dde8b8b414ef0e40495642a4e0f7d5b23f29",
+      "schema": "atlas.native-tile-read-profile.v1",
+      "shape": [
+        33,
+        35,
+        65
+      ],
+      "pipeline": "atlas-compile-unscheduled",
+      "panels_per_launch_limit": null,
+      "segments": [
+        [
+          3,
+          false
+        ]
+      ],
+      "images": [
+        {
+          "panels": 3,
+          "seeded": false,
+          "sha256": "7e26201db3c0d10f66266e94b0665383083d8cd57e280c198579d629a9b037dd",
+          "ports_sha256": "5b0b54e2df411451f1ea7b7e7436492f2109c6d16441314a26082bac74c1fcad",
+          "input_ports": 6,
+          "output_bytes": 2048
+        }
+      ],
+      "scope": "Rust RTL-numerics native callback microbenchmark; device cycles exclude host work; not TL100",
+      "provenance": {
+        "atlas": {
+          "commit": "65c8d22c25accea50b544cc5eda6f07b86608149",
+          "tracked_diff_sha256": "6f5909e8a2a54ecc2035eeb7b6d87217a4cc8e0e2faf05e3eee9fbc5384c4146"
+        },
+        "merlin": {
+          "commit": "6e9bd5c098ed0d428b12c51e10ec51087917fc32",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "model2mlir": {
+          "commit": "a16e07f0e09c14606203f07dbc38e31a9b12cec7",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "baseline_ref": "65c8d22c25accea50b544cc5eda6f07b86608149",
+        "baseline_module_sha256": "d1b9cf55fa6fd0f392d531b071f2ea7f66225a3cf3c04b007b6477982fe0f9c1",
+        "candidate_module_sha256": "77a9e6c3ab6a66d312d8ce84e6bd578c9f508b8efad17f5504308a9e1eb1e843",
+        "rust": {
+          "commit": "a231973e36a1b202e767a9ed33b295f0bb1cafcd",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "rust_binary_sha256": "1d141164229004be150bd89c436b5edd15453089ef369edf1506201af29f890a",
+        "evaluator_sha256": "6495dd95f12642b9561b63c60699a8b4846a0eefa24305d3cdd989df7cb5b4c6",
+        "python": "3.14.4 (main, Apr 14 2026, 14:26:14) [Clang 22.1.3 ]",
+        "packages": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "numpy": "2.5.5"
+        },
+        "tools": {
+          "atlas-opt": "162a5278825b694eae03d8396195640510d6363194fa17538bc4d51724d2a10f",
+          "atlas-emit": "54b9f52a73ff2932dd239929e7b7cad02b1afa9f812d6b7bbc0a85cd8c7330b4"
+        },
+        "input_sha256": "e663ad8ba43149ddd41854354e68161b501836d5c5b98eabbceac0c5d07acead"
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "509893a548a8d80284d50b722dab0641bc83455c63611fa5ee6fd2de3572bc65",
+          "final_memory_sha256": "546aa0dd9fb51f3e124eaaba8129963e2068b441708f474f7d0fe86afed8e943",
+          "launches": 4,
+          "device_cycles": 26528,
+          "host_upload_bytes": 24576,
+          "host_download_bytes": 8192,
+          "host_upload_calls": 24,
+          "host_download_calls": 4,
+          "device_dma_read_bytes": 24576,
+          "device_dma_write_bytes": 8192
+        },
+        "candidate": {
+          "exact": true,
+          "output_sha256": "509893a548a8d80284d50b722dab0641bc83455c63611fa5ee6fd2de3572bc65",
+          "final_memory_sha256": "546aa0dd9fb51f3e124eaaba8129963e2068b441708f474f7d0fe86afed8e943",
+          "launches": 4,
+          "device_cycles": 26528,
+          "host_upload_bytes": 24576,
+          "host_download_bytes": 3168,
+          "host_upload_calls": 24,
+          "host_download_calls": 5,
+          "device_dma_read_bytes": 24576,
+          "device_dma_write_bytes": 8192
+        }
+      }
+    },
+    {
+      "name": "tails-k65-scheduled",
+      "raw_report": "out/profiles-v2/tails-k65-scheduled/comparison.json",
+      "raw_report_sha256": "add1711e854f1f153a752f9ab09c71437b7b69c04aa6463bf0e2da312c480582",
+      "schema": "atlas.native-tile-read-profile.v1",
+      "shape": [
+        33,
+        35,
+        65
+      ],
+      "pipeline": "atlas-compile",
+      "panels_per_launch_limit": null,
+      "segments": [
+        [
+          3,
+          false
+        ]
+      ],
+      "images": [
+        {
+          "panels": 3,
+          "seeded": false,
+          "sha256": "960fda8a9cd02da8c41a17cde1c1daa20f288a838c5daf96cbcef9b0399c9dca",
+          "ports_sha256": "5b0b54e2df411451f1ea7b7e7436492f2109c6d16441314a26082bac74c1fcad",
+          "input_ports": 6,
+          "output_bytes": 2048
+        }
+      ],
+      "scope": "Rust RTL-numerics native callback microbenchmark; device cycles exclude host work; not TL100",
+      "provenance": {
+        "atlas": {
+          "commit": "65c8d22c25accea50b544cc5eda6f07b86608149",
+          "tracked_diff_sha256": "6f5909e8a2a54ecc2035eeb7b6d87217a4cc8e0e2faf05e3eee9fbc5384c4146"
+        },
+        "merlin": {
+          "commit": "6e9bd5c098ed0d428b12c51e10ec51087917fc32",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "model2mlir": {
+          "commit": "a16e07f0e09c14606203f07dbc38e31a9b12cec7",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "baseline_ref": "65c8d22c25accea50b544cc5eda6f07b86608149",
+        "baseline_module_sha256": "d1b9cf55fa6fd0f392d531b071f2ea7f66225a3cf3c04b007b6477982fe0f9c1",
+        "candidate_module_sha256": "77a9e6c3ab6a66d312d8ce84e6bd578c9f508b8efad17f5504308a9e1eb1e843",
+        "rust": {
+          "commit": "a231973e36a1b202e767a9ed33b295f0bb1cafcd",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "rust_binary_sha256": "1d141164229004be150bd89c436b5edd15453089ef369edf1506201af29f890a",
+        "evaluator_sha256": "6495dd95f12642b9561b63c60699a8b4846a0eefa24305d3cdd989df7cb5b4c6",
+        "python": "3.14.4 (main, Apr 14 2026, 14:26:14) [Clang 22.1.3 ]",
+        "packages": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "numpy": "2.5.5"
+        },
+        "tools": {
+          "atlas-opt": "162a5278825b694eae03d8396195640510d6363194fa17538bc4d51724d2a10f",
+          "atlas-emit": "54b9f52a73ff2932dd239929e7b7cad02b1afa9f812d6b7bbc0a85cd8c7330b4"
+        },
+        "input_sha256": "e663ad8ba43149ddd41854354e68161b501836d5c5b98eabbceac0c5d07acead"
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "509893a548a8d80284d50b722dab0641bc83455c63611fa5ee6fd2de3572bc65",
+          "final_memory_sha256": "546aa0dd9fb51f3e124eaaba8129963e2068b441708f474f7d0fe86afed8e943",
+          "launches": 4,
+          "device_cycles": 24732,
+          "host_upload_bytes": 24576,
+          "host_download_bytes": 8192,
+          "host_upload_calls": 24,
+          "host_download_calls": 4,
+          "device_dma_read_bytes": 24576,
+          "device_dma_write_bytes": 8192
+        },
+        "candidate": {
+          "exact": true,
+          "output_sha256": "509893a548a8d80284d50b722dab0641bc83455c63611fa5ee6fd2de3572bc65",
+          "final_memory_sha256": "546aa0dd9fb51f3e124eaaba8129963e2068b441708f474f7d0fe86afed8e943",
+          "launches": 4,
+          "device_cycles": 24732,
+          "host_upload_bytes": 24576,
+          "host_download_bytes": 3168,
+          "host_upload_calls": 24,
+          "host_download_calls": 5,
+          "device_dma_read_bytes": 24576,
+          "device_dma_write_bytes": 8192
+        }
+      }
+    }
+  ]
+}
