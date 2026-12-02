@@ -4,6 +4,12 @@ The new host-read optimization is implemented on `perf/tl100-efficiency`.
 Nine Rust-backed microbenchmarks passed exact numerical and memory checks.
 These are development results, not silicon or TL100 F2 measurements.
 
+This is the historical `npu_model_rs` checkpoint. New Atlas device work uses
+the [Penguin checkpoint](tl100-efficiency-penguin.md). Penguin exposed a DMA/LSU
+bank conflict in the old unscheduled images; the compiler now includes the
+missing issue reservation. Do not treat old simulator acceptance as Penguin
+hazard qualification or compare differently compiled images as a paired run.
+
 ## New change: final-result host reads
 
 The generated native callback now reads only the live rows of the final result's
@@ -106,6 +112,8 @@ On this task's machine, from the Atlas worktree:
 ```sh
 source out/env.sh
 "$ATLAS_TL100_PYTHON" tools/profile_native_tile_reads.py \
+  --simulator legacy \
+  --rust-model /home/jeremymills/projects/npu_model_rs/target/release/npu-model \
   --baseline-ref 65c8d22c25accea50b544cc5eda6f07b86608149 \
   --shape 1 32 64 --out out/reproduce-decode-k64
 ```
@@ -116,6 +124,8 @@ directories, Merlin's `src`, and model2MLIR's source root. Supply
 `--native-bin /path/to/atlas/build/bin`, and
 `--rust-model /path/to/npu_model_rs/target/release/npu-model` explicitly.
 Keep generated temporary files under a task-owned `TMPDIR`.
+To reproduce historical instruction images and cycles, also use the native
+compiler from `cd2be239`; newer compiler timing rules may change the images.
 
 Use `--pipeline atlas-compile` for the scheduling experiment and
 `--panels-per-launch 1` for the diagnostic batching control. Choose a new output
