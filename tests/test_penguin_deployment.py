@@ -70,6 +70,12 @@ def test_fixed_address_driver_host_object_and_mutation(tmp_path, monkeypatch, gr
     assert not report['cases']['mutated']['outputs'][0]['exact']
     assert report['host_build']['host_phases']
     execution = report['cases']['original']['execution']
+    counters = execution['host_counters']
+    assert counters['image_loads'] > 0
+    assert counters['image_loads'] + counters['image_reuses'] == execution['launches']
+    assert execution['observed_imem_write_bytes'] == 4 * counters['imem_words_written'] > 0
+    if grouping == 'off':
+        assert counters['image_reuses'] > 0, 'singleton fixture must reuse its installed image'
     metrics = execution['utilization']
     assert metrics['mxu']['mxu1']['useful_macs'] == 2 * 3 * 100 * k
     assert metrics['mxu']['mxu1']['issued_macs'] == 2 * 4 * ((k + 31) // 32) * 32 ** 3

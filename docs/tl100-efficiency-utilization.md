@@ -101,6 +101,9 @@ generated `merlin_deployment_run`, links its native host objects, and uses
 separate device memory through the actual I/O callbacks. It checks all 90
 published outputs, exact launch counts, immutable buffers, memory guards, and
 rejection of a one-byte input mutation. Reference outputs never enter Penguin.
+It also records the generated host's image loads, image reuses and instruction
+words written, checking those counters against observed starts and MMIO writes.
+Instruction upload bytes stay separate from tensor transfers and device DMA.
 Successful repeated launches retain counters and hashes; the first execution
 of every image and every failed launch retain full raw model artifacts.
 
