@@ -2923,5 +2923,49 @@
     "result": "4 passed",
     "log_sha256": "1330c9e4b4948eef3a676a2e7fc164ed8619b363bcf6de7bdd346b128bedb9b8",
     "implementation_commit": "cf77e444"
+  },
+  "bounded_memory_validation": {
+    "implementation_commit": "a147c34a",
+    "result": "25 passed",
+    "log_sha256": "2380171d99577b3260862118f2969ecc560546235699325444d58cf43bd0efd2",
+    "runner": {
+      "schema": "atlas.penguin-runner-build.v1",
+      "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+      "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+      "hardware": "atlas",
+      "numerics": "rtl",
+      "interlocks": "none",
+      "adapter_sha256": "2214a7a3958d570007726603fd2f60874fe1be4bfab1a1b3608421f1ddeccec6",
+      "binary_sha256": "fd240d592aa56acb47a370f6718f0cb4eb82340273fd4fe70e41a3219f6200e6",
+      "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+      "libtorch_version": "2.15.0+cpu",
+      "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+      "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+    },
+    "published_fixtures": [
+      {
+        "replay_sha256": "31a0f31023de903a823e8db947b4c7f57e9945a5b0070d72891eef35f123163f",
+        "original_and_mutant_outputs_counts_and_cycles_unchanged": true
+      },
+      {
+        "replay_sha256": "1a5cbab115d34a9ffa3cd3961e01d4acf4959d9ee80561d73399b1fe0ac82dd1",
+        "original_and_mutant_outputs_counts_and_cycles_unchanged": true
+      },
+      {
+        "replay_sha256": "05bd6380374a8c2d95f84f98e7ca7e5b7cc2a2d9fc4a9518d821ae7fbe8c302b",
+        "original_and_mutant_outputs_counts_and_cycles_unchanged": true
+      },
+      {
+        "replay_sha256": "c4f67fd3e440a6a3aa31021e55debb5b6aa1c4abd5855cb8b036fd2014c8c79a",
+        "original_and_mutant_outputs_counts_and_cycles_unchanged": true
+      }
+    ]
+  },
+  "checkpoint_download": {
+    "repository": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+    "revision": "fe8a4ea1ffedaf415f4da2f062534de366a451e6",
+    "bytes": 2200119864,
+    "sha256": "6e6001da2106d4757498752a021df6c2bdc332c650aae4bae6b0c004dcf14933",
+    "source": "https://huggingface.co/TinyLlama/TinyLlama-1.1B-Chat-v1.0/resolve/fe8a4ea1ffedaf415f4da2f062534de366a451e6/model.safetensors"
   }
 }
