@@ -262,10 +262,20 @@ def bind(context):
         original_deployment_sha256=digest(application / 'deployment.json'),
         platform_deployment=prepared['platform_deployment'], objects_receipt_sha256=digest(objects['receipt'])))
     scope = ('authenticated checkpoint session' if session else 'unchanged authenticated source export fixture zero')
-    _write(bundle / 'manifest.json', dict(deployment=deployment,
-        scope=scope + '; no hardware claim',
+    bundle_manifest = dict(deployment=deployment, scope=scope + '; no hardware claim',
         expected_hashes=expected_hashes, window_sha256=digest(bundle / 'window.bin'),
-        binding_sha256=digest(bundle / 'binding.json')))
+        binding_sha256=digest(bundle / 'binding.json'))
+    if math := context.get('authored_host_math'):
+        archive = math['archives']['x86']
+        path = safe_path(archive['path'])
+        (bundle / 'host-math.a').write_bytes(path.read_bytes())
+        if digest(bundle / 'host-math.a') != archive['sha256']:
+            raise Refusal('native host-math archive changed before binding')
+        bundle_manifest['host_math'] = dict(functions=math['functions'], archive_sha256=archive['sha256'],
+                                     policy_sha256=math['policy_sha256'])
+        hashes[str(path)] = archive['sha256']
+        selected_members.append('host-math.a')
+    _write(bundle / 'manifest.json', bundle_manifest)
     selected_members += ['reference/reference.json', 'binding.json', 'manifest.json']
     selected_members += ['reference/' + name for name in members]
     for name in selected_members:
@@ -455,6 +465,9 @@ def exact(context):
     phases = _json(handoff / 'abi.json').get('host_phases', [])
     if {row['native']: digest(_member(handoff, row['native'])) for row in phases} != build.get('host_phases', {}):
         raise Refusal('executed merlin.c host phase identity differs')
+    if math := context.get('authored_host_math'):
+        if build.get('host_math_archive_sha256') != math['archives']['x86']['sha256']:
+            raise Refusal('executed native host-math archive identity differs')
     if digest(output / 'model-shim.c') != build.get('shim_sha256'):
         raise Refusal('executed model shim identity differs')
     library = output / 'application.so'

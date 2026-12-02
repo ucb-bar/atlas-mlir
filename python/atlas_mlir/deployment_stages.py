@@ -23,6 +23,45 @@ def _host_math(out):
     return dict(binding_path=str(root / '__init__.py'), build_dir=str(out / 'host-math' / 'x86'))
 
 
+_QUALIFIED_POLICY = 'e44cf94a3f8683d98645db1c7990afedb8b05b4fee6c5d5950150bf0c5674b8f'
+_QUALIFIED_ARCHIVES = {
+    'rv64': '073f9f92e99ab7c9b2258796be4c17ad9cd9e89ab47400b61b61485c16511e45',
+    'x86': '798bbdb4309e2a4a1c12c2c033454e3500f7dd993783adb1b93e00dd7fc96be1',
+}
+
+
+def authored_host_math(out, application):
+    from merlin.runtime.host_math_supplier import POLICY_PATH, ROOT
+    from merlin.runtime.host_math_supplier.qualification import qualify_supplier
+    from .deploy import safe_path
+
+    handoff = application / 'handoff'
+    phases = json.loads(safe_path(handoff / 'abi.json').read_text())['host_phases']
+    objects = []
+    for row in phases:
+        for target in ('rv64', 'native'):
+            name = row[target]
+            if name != f"{row['entry']}.{target}.o" or Path(name).name != name:
+                raise Refusal('invalid authored host phase member')
+            objects.append(safe_path(handoff / name))
+    try:
+        functions, archives = qualify_supplier(objects, out / 'host-math', out / 'host-math.log',
+                                               policy_sha256=_QUALIFIED_POLICY,
+                                               archive_sha256=_QUALIFIED_ARCHIVES)
+    except ValueError as error:
+        raise Refusal(str(error)) from error
+    if not functions:
+        return None
+    x86 = out / 'host-math/x86'
+    library = x86 / 'libmerlin-host-math.so'
+    binding = ROOT / '__init__.py'
+    reference = dict(binding_path=str(binding), build_dir=str(x86))
+    reference_hashes = {str(path): digest(path) for path in (
+        binding, POLICY_PATH, x86 / 'build-receipt.json', library)}
+    return dict(functions=functions, reference=reference, reference_hashes=reference_hashes,
+                policy_sha256=_QUALIFIED_POLICY, archives=archives)
+
+
 def _evaluate(out, destination, log, inputs=None):
     """Run the source evaluator on the deployment's capture and selected placement; refuse unless EXPECTED and nonzero."""
     capture = out / 'capture'

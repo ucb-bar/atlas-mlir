@@ -2,7 +2,7 @@
 
 import pytest
 
-from atlas_mlir.deployment_link import _phase_library_calls
+from merlin.runtime.phase_object import phase_library_calls
 
 
 REFERENCE = """
@@ -15,16 +15,25 @@ REFERENCE = """
 
 
 def test_native_phase_direct_libm_call():
-    assert _phase_library_calls(REFERENCE) == {"expf"}
-    assert _phase_library_calls("2e0: ret\n") == set()
+    assert phase_library_calls(REFERENCE, admitted=("expf",)) == {"expf"}
+    assert phase_library_calls("2e0: ret\n", admitted=("expf",)) == set()
+
+
+def test_native_phase_call_offsets_are_section_local():
+    code = ("Disassembly of section .text.first:\n" + REFERENCE
+            + "Disassembly of section .text.second:\n" + REFERENCE.replace("expf", "erff"))
+    assert phase_library_calls(code, admitted=("expf", "erff")) == {"expf", "erff"}
+    with pytest.raises(ValueError, match="unverified call"):
+        phase_library_calls(code, admitted=("erff",))
 
 
 @pytest.mark.parametrize("code", [
     REFERENCE.replace("expf", "dlsym"),
+    REFERENCE.replace("expf", "expf + 0x4"),
     REFERENCE.replace("jalr   ra", "jalr   a0"),
     REFERENCE.replace("R_RISCV_CALL_PLT expf", "R_RISCV_RELAX *ABS*"),
     REFERENCE + "2f4: jr a0\n",
 ])
 def test_native_phase_rejects_unverified_call(code):
     with pytest.raises(ValueError, match="unverified call"):
-        _phase_library_calls(code)
+        phase_library_calls(code, admitted=("expf",))

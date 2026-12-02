@@ -61,7 +61,7 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
-def build_library(bundle, output):
+def build_library(bundle, output, host_math=None):
     handoff = bundle / "application/handoff"
     source = output / "model-shim.c"
     source.write_text('''#include "deployment_adapter.h"
@@ -97,8 +97,19 @@ uint64_t model_counter(unsigned which) {
         if Path(name).name != name or name != f"{row['entry']}.native.o":
             raise ValueError("invalid native host phase member")
         native.append(handoff / name)
+    math_args, math_evidence = [], {}
+    if host_math:
+        from merlin.runtime.host_math_supplier import link_flags
+
+        archive = bundle / 'host-math.a'
+        archive_sha = digest(archive.read_bytes())
+        if archive_sha != host_math['archive_sha256']:
+            raise ValueError('native host-math archive differs from the bound manifest')
+        math_args = ['-Wl,--no-undefined', *link_flags(host_math['functions']), str(archive)]
+        math_evidence = {'host_math_archive_sha256': archive_sha}
     command = [compiler, "-O2", "-std=c11", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
-               "-I", str(handoff), str(handoff / "capsule_combined.c"), str(source), *map(str, native), "-lm", "-o", str(library)]
+               "-I", str(handoff), str(handoff / "capsule_combined.c"), str(source), *map(str, native),
+               *math_args, "-lm", "-o", str(library)]
     completed = subprocess.run(command, capture_output=True, text=True)
     (output / "host-build.log").write_text(completed.stdout + completed.stderr)
     if completed.returncode:
@@ -109,6 +120,7 @@ uint64_t model_counter(unsigned which) {
         generated_header_sha256=digest((handoff / "capsule_combined.h").read_bytes()),
         adapter_header_sha256=digest((handoff / "deployment_adapter.h").read_bytes()),
         **({"host_phases": {path.name: digest(path.read_bytes()) for path in native}} if native else {}),
+        **math_evidence,
         library_sha256=digest(library.read_bytes()))
 
 
@@ -398,7 +410,8 @@ def main():
             raise AssertionError("instruction image changed")
         images.append(raw)
         plans[digest(raw)] = json.loads((application / Path(row["path"]).parent / "execution_plan.json").read_text())
-    library_path, build = build_library(bundle, output)
+    host_math = manifest.get("host_math")
+    library_path, build = build_library(bundle, output, host_math)
     write_json(output / "host-build.json", build)
     if args.prepare_only:
         print("PREPARED", library_path, flush=True)
@@ -414,6 +427,8 @@ def main():
     window = FixedWindow(deployment["window"]["address"], deployment["window"]["bytes"] + len(arena))
     try:
         library = ct.CDLL(str(library_path))
+        if host_math and library.merlin_host_check_fp_env() != 1:
+            raise ValueError("native host-math supplier requires round-to-nearest and gradual underflow")
         print("RUN positive", flush=True)
         positive = run_case("positive", payload, library, deployment, options, images, plans, expected, output / "positive",
                             arena=arena, atlas_root=atlas_root)
