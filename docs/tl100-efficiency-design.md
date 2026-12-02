@@ -1,8 +1,9 @@
 # TL100 deployment efficiency
 
-Status: Atlas operand reuse, DMA timing correction, and Penguin measurements
-complete, 2026-12-02. Current focus is Atlas device work; host work is deferred.
-Owner: Jeremy Mills. Full-model and FireSim validation remain follow-up work.
+Status: bounded grouping, scheduled image qualification, and authored application
+integration complete locally. See the [deployment checkpoint](tl100-efficiency-deployment.md).
+Owner: Jeremy Mills. Full-model replay awaits Nicolas's export files; the user
+is arranging FireSim validation.
 
 ## Objective and deliverables
 
@@ -11,9 +12,12 @@ numerical contract and deployment checks. Prioritize a reproducible improvement
 for the December 4 Apple review over porting every historical experiment.
 
 Current user direction: use `ucb-ee194-tapeout/penguin-perfmodel`, focus on Atlas,
-and leave host optimization for later. The [Penguin checkpoint](tl100-efficiency-penguin.md)
-supersedes the original simulator for new development measurements. All new code
-in this iteration is in Atlas; the Merlin worktree remains at its migration base.
+finish bounded qualification, and integrate it into deployment. This authorizes
+the Atlas application callback changes needed to execute grouped images;
+unrelated host optimization remains deferred. The
+[Penguin checkpoint](tl100-efficiency-penguin.md) supersedes the original simulator
+for development measurements. All new code in this iteration is in Atlas; the
+Merlin worktree remains at its migration base.
 
 The first deliverable is a baseline and one isolated improvement, with exact
 output checks, physical launch counts, and separate traffic counters. The user
@@ -81,8 +85,9 @@ Atlas TorchAO export -> model2MLIR typed source -> Merlin region assembly
 ```
 
 `authored_application.py` generates both linear and attention callbacks. They
-partition M/N into physical tiles and K into ABI-sized segments. Each segment
-starts a device image. The current native quantizer is a host pack supporting
+partition M/N into physical tiles and K into bounded segments. Qualified N groups
+share one launch per segment; singleton fallback preserves the original ABI-sized
+segments. The current native quantizer is a host pack supporting
 tensor and head reductions; legacy token-device batching is therefore not an
 immediate launch reduction on this path.
 
@@ -191,8 +196,9 @@ arithmetic or hardware performance.
 shared; across M, weights are shared. The existing native tile lowering already
 supports multiple returned outputs. The harness executes the resulting images
 directly with Penguin and counts actual simulator invocations as device launches.
-This demonstrates legal group formation; application dispatch does not yet
-select these multi-output images.
+This initial harness demonstrates legal group formation. The subsequent
+[deployment integration](tl100-efficiency-deployment.md) now selects bounded
+two- and four-output N groups in the actual application callbacks.
 
 Three controls isolate the decisions: separate single-output images, a grouped
 image using the existing weight-only pass, and that same grouped source with
@@ -257,26 +263,27 @@ ABI, oracle, and inputs by hash. No expected outputs are passed into Penguin.
 Its default measured-curve DRAM model is not the TL100 serial bus, and device
 cycles omit host execution, launch overhead, and image loading.
 
-## Follow-on work, in priority order
+## Implementation checkpoint and remaining work
 
-1. **Bound Atlas group selection.** Prefer groups whose shared operands fit and
-   reduce measured cycles/bytes. Add deterministic subgroup or partial-reuse
-   selection for pressure cases before increasing maximum group size. Preserve
-   legal smaller groups as the fallback and fail on work-budget exhaustion.
-2. **Extend device qualification.** Cover padded M/N/K tails, seeded K
-   continuations, multiple data seeds, and other admitted MXU operations with
-   the same exact memory checks. Current grouping results cover full tiles.
-3. **Qualify scheduler selection.** The grouped N4/K256 image falls from 39,861
-   to 35,713 modeled cycles with scheduling. Broaden this check before making
-   the scheduled pipeline the deployment default. Retain DMA/bank checks.
-4. **Connect checked groups to the migrated full-model path.** The native
-   compiler supports these graphs, but current application dispatch still
-   selects individual output tiles. Replaying that integration needs the
-   current model export and exactness/mutation receipts. Host changes are
-   deferred under the user's current scope.
-5. **Measure on TL100 when available.** Use the team's agreed workload, interval,
-   and roofline/utilization definitions. Only then promote comparable numbers
-   into the Apple performance table.
+1. **Bounded selection implemented.** Groups of two/four N tiles require lower
+   combined device DMA bytes and no launch increase. Grouped images cap K32
+   panels at 24, authenticate achieved reuse, and retain smaller eligible groups
+   and singleton fallback. Work-budget exhaustion remains an error.
+2. **Device and scheduler qualification complete for this policy.** All 96
+   admitted grouped signatures passed strict Penguin execution, covering both
+   group sizes, every panel count, and seeded/reset entry. Eleven deployment
+   comparisons additionally cover M/N/K tails and long K continuations.
+   Qualified groups select scheduling; singleton fallback retains source order.
+3. **Application integration implemented and locally tested.** Published linear
+   and attention fixtures execute the actual generated driver, host regions,
+   and grouped device images with exact outputs and changed-input checks.
+   All four fixtures compile to RV64 objects. This is not full checkpoint replay.
+4. **Replay the complete TinyLlama checkpoint once source artifacts arrive.**
+   Use identical prefill/decode captures and independent references for grouping
+   off/bounded. Preserve exactness, mutation rejection, ELF and kit gates.
+5. **Measure on TL100 when available.** The user handles F2. Use the team's agreed
+   workload, interval, and roofline/utilization definitions before promoting
+   comparable numbers into the Apple performance table.
 
 ### Earlier full-system worklist (deferred)
 
@@ -323,7 +330,9 @@ produce a Merlin code change if the first useful improvement is wholly in Atlas.
 - [x] Replace the development backend with pinned Penguin and strict hazards.
 - [x] Implement checked activation reuse and correct DMA issue bank timing.
 - [x] Measure 11 grouped-output comparisons, including pressure fallback.
-- [ ] Select checked groups in the production full-model dispatch path.
+- [x] Select bounded groups in the production application dispatch path.
+- [x] Qualify all 96 grouped image signatures and 11 deployment comparisons.
+- [x] Execute published linear/attention fixtures and compile their RV64 objects.
 - [ ] Replay the current full-model exactness and mutation gates on the candidate.
 - [ ] Obtain authenticated TL100 baseline/candidate runs and compare total cycles.
 - [ ] Share one consistent before/after table with Nicolas and the agreed slide owner.

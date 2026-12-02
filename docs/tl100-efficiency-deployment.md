@@ -1,0 +1,152 @@
+# Bounded Atlas grouping in native deployment
+
+Implementation: `0f5b4051`, branch `perf/tl100-efficiency`, based on
+`refactor/incremental-migration`. This checkpoint completes local group
+qualification and connects the optimization to authored application publication.
+Full TinyLlama checkpoint replay is pending Nicolas's source/export directory.
+The user is arranging TL100 F2 validation separately.
+
+## What changed
+
+The authored application's linear/convolution and QK/PV attention callbacks now
+select groups of two or four adjacent N tiles when they reduce total device DMA
+traffic without increasing launches. This exposes activation reuse across output
+tiles. Each image preserves ascending K32 accumulation and the existing BF16
+continuation semantics.
+
+`bounded-n-v1` limits grouped images to 24 K32 panels. It derives input and output
+capacity from the selected tile ABI, includes seed reads and partial-result writes
+in traffic accounting, and only groups when the physical N tile count divides
+evenly. A partial last physical tile is allowed; extra dummy output tiles are
+not added. Eligible plans are ordered by total DMA traffic, then launches, then
+group size. Single-output compilation remains the final fallback.
+
+The real compile path is Torch export → model2MLIR → Merlin placement → Atlas.
+Grouped images select the closed `grouped-n-v1` policy, immutable operand reuse,
+and verified scheduling. The new registered `atlas-compile-deployment` entry
+selects the existing scheduled or source-ordered pipeline explicitly. Merlin's
+compile receipt names the pipeline actually executed. All allocation, work,
+program-size, timing, and DMA checks remain mandatory.
+
+After compilation, publication checks that the expected shared FP8 loads were
+retained. If a successfully compiled candidate did not achieve that reuse, it
+tries a smaller eligible group. Compilation errors and exhausted work budgets
+propagate. Rejected trial images are not published.
+
+Generated callbacks upload the shared activation once per group, preserve one
+seed/result per output, and read all intermediate results before a K continuation.
+They retain the prior live-row reads on final segments. Memory layout reserves
+every output before placing workspace. Call metadata records the selected plan.
+This does not introduce device residency across launches.
+
+`ATLAS_NATIVE_GROUPING=bounded` is the application default on this feature branch.
+Use `ATLAS_NATIVE_GROUPING=off` for the singleton baseline. Merlin and model2MLIR
+source code and dependency pins are unchanged.
+
+## Qualification
+
+- **96/96 grouped signatures passed:** groups 2 and 4, panel counts 1 through
+  24, both reset and seeded entry. Each signature used the real compiler entry,
+  checked reuse and the port ABI, and executed with strict Penguin hazards.
+  Full device memory matched the independent ordered-K32 oracle, including
+  protected bytes, padded tails, and nonzero continuation seeds. This covers
+  every admitted signature, not every possible input value.
+- **106 focused tests passed.** Coverage includes bounded selection, pressure
+  fallback, compiler-budget failures, all output/seed ports, tails, repeated
+  calls, continuation, callback errors, and the native receipt chain.
+- **Four published application fixtures passed on Penguin:** linear with host
+  quantization, per-channel scales and bias, plus two-head QK attention; each
+  at K33 and K803. These exercise `publish_application`, generated
+  `merlin_forward`, region C, placement, and device images. A second invocation
+  changes inputs and checks changed exact outputs; parameter files remain
+  unchanged. They are synthetic fixtures, not checkpoint accuracy replay.
+- **All four generated applications compiled to RV64 objects** using
+  `rv64imafdc/lp64d` and the normal floating-point flags. This is object
+  compilation, not platform ELF linking or hardware execution.
+- **11 baseline/candidate deployment comparisons passed** with exact logical
+  outputs and memory guards. Executed launch and DMA counts equal the selected
+  plans. The final comparisons bind the clean implementation commit and source,
+  compiler, simulator, oracle, and input hashes.
+
+Penguin remains pinned to `8781c5940ef08d3f6243208c319c60042227e69b`, with
+`NPU_CONFIG=atlas`, `rtl-numerics`, LibTorch 2.15.0+cpu, and no interlocks.
+Hazards, cycle exhaustion, and non-ecall termination fail execution. Neither
+expected outputs nor a modified numerical implementation are supplied to it.
+
+## Development measurements
+
+These compare the actual deployment baseline (singleton, source order) against
+the integrated grouping/reuse/scheduling policy. They measure the combined
+change. The [earlier device checkpoint](tl100-efficiency-penguin.md) isolates
+grouping, reuse, and scheduling separately.
+
+| Synthetic M × N × K | Group | Launches | Device cycles | DMA reads (bytes) | DMA writes (bytes) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 × 35 × 1 | 2 | 2 → 1 | 6,484 → 5,091 | 4,096 → 3,072 | 4,096 → 4,096 |
+| 1 × 63 × 33 | 2 | 2 → 1 | 9,902 → 7,344 | 8,192 → 6,144 | 4,096 → 4,096 |
+| 1 × 65 × 33 | 1 | 3 → 3 | 14,853 → 14,853 | 12,288 → 12,288 | 6,144 → 6,144 |
+| 1 × 100 × 65 | 4 | 4 → 1 | 26,528 → 16,888 | 24,576 → 15,360 | 8,192 → 8,192 |
+| 33 × 100 × 65 | 4 | 8 → 2 | 53,056 → 33,776 | 49,152 → 30,720 | 16,384 → 16,384 |
+| 1 × 100 × 769 | 4 | 4 → 2 | 174,456 → 111,381 | 204,800 → 136,192 | 8,192 → 16,384 |
+| 3 × 100 × 803 | 4 | 4 → 2 | 181,180 → 115,135 | 212,992 → 141,312 | 8,192 → 16,384 |
+| 3 × 63 × 803 | 2 | 2 → 2 | 90,590 → 67,504 | 106,496 → 83,968 | 4,096 → 8,192 |
+| 1 × 128 × 2051 | 4 | 8 → 3 | 456,276 → 273,712 | 540,672 → 349,184 | 16,384 → 24,576 |
+| 1 × 128 × 5633 | 4 | 12 → 8 | 1,222,232 → 753,686 | 1,466,368 → 963,584 | 24,576 → 65,536 |
+| 1 × 2048 × 2048 | 4 | 64 → 48 | 6,987,072 → 4,319,296 | 8,388,608 → 5,505,024 | 131,072 → 393,216 |
+
+The last shape uses a representative TinyLlama hidden dimension with synthetic
+data. It has **25% fewer launches, 30.77% less total device DMA traffic, and
+38.18% fewer modeled device cycles**. Writes increase because the bounded group
+uses three K segments instead of one; accounting for them is necessary. The
+three-N-tile case deliberately falls back unchanged.
+
+For segmented profiles, one row has a nonzero prefix followed by zero activation
+panels to check seed retention. The M3 cases additionally have a row with nonzero
+continuation contributions and a zero row. M33 checks the next physical M tile.
+The signature sweep uses additional independent fixed seeds.
+
+Runs are deterministic single executions per variant. The model's default
+unloaded Mess DRAM curves do not represent TL100's serial-TL bus. Device cycles
+exclude host work, host launch overhead, and image uploads. These numbers are
+development evidence; only the agreed silicon or TL100 F2 measurements belong
+in the Apple performance table.
+
+## Reproduce and hand off
+
+On the prepared worktree:
+
+```sh
+source out/env.sh
+"$ATLAS_TL100_PYTHON" tools/qualify_native_groups.py \
+  --out out/reproduce-group-signatures
+"$ATLAS_TL100_PYTHON" tools/profile_native_deployment.py \
+  --shape 1 2048 2048 --seed 53 --out out/reproduce-hidden-decode
+"$ATLAS_TL100_PYTHON" -m pytest -q \
+  tests/test_tile_groups.py tests/test_authored_application.py \
+  tests/test_authored_attention.py tests/test_merlin_oot_compiler.py \
+  tests/test_grouped_publication.py tests/test_tinyllama_composition.py \
+  tests/test_tinyllama_native_source.py tests/test_penguin_model.py
+```
+
+Use fresh output directories. `out/env.sh` is machine-local setup, not a portable
+dependency lock; the tracked receipt records the actual inputs. See the
+[Penguin setup](tl100-efficiency-penguin.md#reproduce) for the pinned runner build.
+
+The [measurement receipt](measurements/tl100-efficiency-deployment.json) includes
+the 96-signature result, compact comparison records, and validation hashes.
+Raw local artifacts are in `out/group-signature-qualification`,
+`out/deployment-final`, and `out/group-rv64-objects`. Input arrays, intermediate
+IR, images, traces, memory, and counters remain there for inspection.
+
+Once Nicolas supplies the source directory, run baseline and candidate from
+the **same** prefill/decode captures and independent checkpoint outputs. Use
+`ATLAS_NATIVE_GROUPING=off` and `bounded` respectively. Follow the existing
+[TinyLlama deployment procedure](../examples/merlin_models/tiny_llama/README.md)
+for full exactness, input-mutation rejection, ELF validation, and kit receipts.
+Do not substitute the synthetic fixtures for those gates. Then the user can run
+both kits under `FireSimTetheredPenguin26TL100Config` with the agreed interval and
+roofline/utilization definitions. This feature branch has not been merged into
+the shared migration branch.
+
+The presentation's [pass-order figure](figures/README.md) explains the technical
+flow without making a performance claim.

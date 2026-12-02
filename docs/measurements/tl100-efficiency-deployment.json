@@ -1,0 +1,3506 @@
+{
+  "schema": "atlas.native-group-deployment-checkpoint.v1",
+  "created_utc": "2026-12-02T19:43:24.022053+00:00",
+  "implementation_commit": "0f5b4051e5b869b5b366a49a224ef953d6cf2417",
+  "branch": "perf/tl100-efficiency",
+  "scope": "Synthetic deployment and bounded image qualification; not full checkpoint, silicon, or TL100 F2 performance",
+  "qualification": {
+    "raw_report": {
+      "path": "out/group-signature-qualification/qualification.json",
+      "sha256": "18d2ea97de56601ff45bdbd0a7f0ea43edbdd03c8b0de9324a7ff5120b0431a5"
+    },
+    "schema": "atlas.native-group-qualification.v1",
+    "image_policy": "grouped-n-v1",
+    "geometry": {
+      "tile_m": 32,
+      "tile_n": 32,
+      "tile_k": 32,
+      "register_bytes": 1024,
+      "result_registers": 2,
+      "input_slots": 128,
+      "output_slots": 128,
+      "imem_bytes": 131072,
+      "input_base": 2415919104
+    },
+    "compiler": {
+      "torch": "2.10.0+cpu",
+      "xdsl": "0.72.0",
+      "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+      "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+      "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+      "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd",
+      "python/atlas_mlir_native/model_executor.py": "a76e357b1427007d6ed24c16f79e021c6f78a6518042e7eeb288294f701420cf",
+      "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+      "python/atlas_mlir_native/tile_abi.py": "ef4fbc5c8bbc3c5099ba03eb6e9dd61f3a6789e24f2f3356122178d158e74717",
+      "python/atlas_mlir_native/tile_groups.py": "7157a9ec795b6a6f682c3a7772e4a2d596e6933020b9480095fd8a3421ed6cea",
+      "tools/compile.py": "15267447b7d1175eb0cbecee98f98f91fefc080d0b011a54db2e4e6c0eb3bb9d",
+      "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+      "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+      "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+      "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+      "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+    },
+    "penguin": {
+      "schema": "atlas.penguin-runner-build.v1",
+      "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+      "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+      "hardware": "atlas",
+      "numerics": "rtl",
+      "interlocks": "none",
+      "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+      "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+      "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+      "libtorch_version": "2.15.0+cpu",
+      "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+      "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+    },
+    "evaluator_sha256": "728b28f23da394715821c6ed06156a81a2f24df180c60a6d00669fddf56a23dc",
+    "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+    "cases": [
+      {
+        "name": "g2-p1-seed0",
+        "groups": 2,
+        "panels": 1,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "f84f93838f86fb7ef530534d1179eecbf637930a843bab4e4a002a1f7a522f57",
+        "abi_sha256": "9aa49c0213643a806dec84134e89ea9b9eb0b5dd6d7575e7743b4b7c32d9df53",
+        "input_sha256": "424c6cc73a1b8ea368e4b036cc995a239452078ced6654d75cd807f19071fc41",
+        "output_sha256": "136bde08fb5ac7ec3f90787d767a6219787c207898f83cf7f4a73df8b40ef5c1",
+        "compile_sha256": "2f4247ada809d222fc5bae291a31c8660c5a32e7b87df6d4665d993dc086604c",
+        "cycles": 5091,
+        "dma_read_bytes": 3072,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p1-seed1",
+        "groups": 2,
+        "panels": 1,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "5192ec3685264cba967bae028bcf6c11d4a03f9ac9efb0d46f13b80e617e2561",
+        "abi_sha256": "e4874c17e72a405a015635eeb624d91f7c5ac8ebe2b4dd1e822041ee031c17c0",
+        "input_sha256": "ee030e3d113a734ad0d730631400fe17ee8a23f0f0ee3d164a51bc02d792dcef",
+        "output_sha256": "25f9c208a4b46ce96742d52f9388471864a3d51a6c39dadf3412238677968c84",
+        "compile_sha256": "8470c93242a2fd1841a7a26bc2bf4e0da0db0d5e7a6917c827cf00159cd2d7f4",
+        "cycles": 8097,
+        "dma_read_bytes": 7168,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p2-seed0",
+        "groups": 2,
+        "panels": 2,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "6ceedf4e951b14a8071612ef00b6911c9c38d4dfdb1a112df9db3b2e8f00d87a",
+        "abi_sha256": "8e82fc4732fd1331c51a9c371f61688059ebb9aa8e105d9948cae00412d44c9a",
+        "input_sha256": "9c6ec151ff66f89def31f96e71f346b7493878999ef1ab231905b84d09df9bfd",
+        "output_sha256": "8a3376ceb1ce766ec0c6f7a6f128f58377fb24c8286d63b1c629f365df1628a4",
+        "compile_sha256": "68e9fe131ee2b2ce10ddbd6a07edbc1fef8c0cd7cf594d32575cb50d5630d457",
+        "cycles": 7344,
+        "dma_read_bytes": 6144,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p2-seed1",
+        "groups": 2,
+        "panels": 2,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "97ac429a540bd488b245ef26e1c906345d69bee7eab32b6fa81ed18b0ab4f6c6",
+        "abi_sha256": "113557b7e393285cd2507aede023b75de9e7f8bb3ffb48ce0f68f141c3d893a3",
+        "input_sha256": "a6147b252ade7aa58e9b33d1c7d0b7c6623d0bf62c5e49d6cd4a0fbee22dd5ab",
+        "output_sha256": "ba3153ce3d09de17aee0d2672ab8dae515074056b4c3a79c88bf4bc1cc324bde",
+        "compile_sha256": "e8a23bfba05795ad53d64b1a987efaf21c2c274dd167f81c7cf0e251317f50b1",
+        "cycles": 10349,
+        "dma_read_bytes": 10240,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p3-seed0",
+        "groups": 2,
+        "panels": 3,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "cee09f0aa55cdd130adae04e8ef63bc39c735cf416e228bd25f16d4b13b8a5cb",
+        "abi_sha256": "7a867ee2421a96bf5e5ef0072c0d9983ca7894a8a69397813472d0e42aac48a7",
+        "input_sha256": "80aaceef9e7ab962472b0866d3c5cf726a1cc0dc49be1f872f9b701eebe5b592",
+        "output_sha256": "559a0c8d5746255e8a6563577fd008867959edbd971da9a2243f00ca842d0054",
+        "compile_sha256": "57d4e5cb73d9e3292bada56300ddb47af3ca52d6d3bf9202db8b2d92cb9e5899",
+        "cycles": 9598,
+        "dma_read_bytes": 9216,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p3-seed1",
+        "groups": 2,
+        "panels": 3,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "40b3953d8afdf4732e175aac14d15ae25175dca582819217de1f54885b669d12",
+        "abi_sha256": "e401cb0db503a88f32e705296f097a7ec2d7ee4f16cd8a5e9aed2396bda56f9a",
+        "input_sha256": "08a1004ee300b2c85edb5e4b017fdadd6ae93d59135fbb6b3049b87564969803",
+        "output_sha256": "c04b6c747f6e42efe93582d8240048f4f363d836769b61cef4f9c9680b369eae",
+        "compile_sha256": "88fb64c6e4f601a47b99da3872ffb252526bd2f23a5beb40a0dbcaff2e6969d9",
+        "cycles": 12604,
+        "dma_read_bytes": 13312,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p4-seed0",
+        "groups": 2,
+        "panels": 4,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "afddd15b381846178afca124d6045e686d20bacf5bba09aecf8717f61ef835ab",
+        "abi_sha256": "2106ade10f04a9983fd4214b25eb7e25efeaae047e137133f6b560bc4fb910d2",
+        "input_sha256": "cf46447dc2ff59ec3b6374ba237554cdc4d66c239f91a8e2a552ce8853bbdb14",
+        "output_sha256": "0125d9761456ec1f77e4b3e02bacefb4220a8ee541d324a480f32ae72137882c",
+        "compile_sha256": "7bcb15e69ffe14e33a87cd484472af01c820d061a5d8f131b46b0dfcc822bfd2",
+        "cycles": 11851,
+        "dma_read_bytes": 12288,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p4-seed1",
+        "groups": 2,
+        "panels": 4,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "774cdb8d3f41e8c679921d9685dc75c279c2354309db51d7f48ae78de2c8ed0b",
+        "abi_sha256": "9609dd1a324fa0a0087ef72830f0b7a4d02fe108286705a8f9dcc99082a4c3d9",
+        "input_sha256": "1cd5bf9a8d82b5496296bd8293abfc8e1f39b79c8054cae3b08e568134400076",
+        "output_sha256": "c13f2fee6fa03417077945c6a323b232d0e622dea41e15ac73b1368f7cd59b81",
+        "compile_sha256": "b205b2bb841ccb6d01e80502f89112fadbe63d3de1f4e89e772e00b6b2413668",
+        "cycles": 14856,
+        "dma_read_bytes": 16384,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p5-seed0",
+        "groups": 2,
+        "panels": 5,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "cf6bd1e0c701a3697253b67948f1796636bdaf6729a8dcfc4bd79672f95034a4",
+        "abi_sha256": "c27b6d3319785252c7c2586bdcab73847076ba5e24f65a3445ce1b0e1499f3e8",
+        "input_sha256": "ef3e76b39a6249821137d03bbb07154a0ef5c0e977ef7d367c7d0455ae89f4cb",
+        "output_sha256": "c5727246c140250bf868b694a55048379c54d36d6839c556fd514c5092e3510e",
+        "compile_sha256": "dae9460d8b13b325b81d8e44cb8fd19d74c71ce5f27d02a62a89c2be0cee1a9f",
+        "cycles": 14105,
+        "dma_read_bytes": 15360,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p5-seed1",
+        "groups": 2,
+        "panels": 5,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "a6787063f15ae0414cfeec7643bb86540337d37cb26f26f4d2e7270dc77e02cb",
+        "abi_sha256": "3ca99e8c6b745bb84f74dac1641794237116b311eeb10759aabe619c196337d6",
+        "input_sha256": "09d7e488d1b51a4845544ef526cbbb06d3b7b762192f5e7bda5e357e08b1bdbe",
+        "output_sha256": "ccc6949c07f33618e1656bec133fdd2376b0b9bcfafe692b91c5e2bfb2acba0d",
+        "compile_sha256": "62aec241e443bd1acc55412ddbd630ac4042d625a9aa9ef11f6f47ea263dba20",
+        "cycles": 17111,
+        "dma_read_bytes": 19456,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p6-seed0",
+        "groups": 2,
+        "panels": 6,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "c48ab11c1d5dc47db023d64ea77cfdbb7a29bf414e5c5f1c211f2733989dae59",
+        "abi_sha256": "8b1824b62cb6e283b1b48dfd5669c044c56b3f481f8f9c52746229d98fce13b2",
+        "input_sha256": "a74054d9e5b7c730a24650b3beb1fd4c1415a5970814bb52dc57436fc44100d1",
+        "output_sha256": "f0460498ed480741be775b16a3829a0a55a87913c9e1c782503613385f951f2a",
+        "compile_sha256": "dd717270698ff2e3c074f4c9ff489fa360d02fa7bd2f3f16a8eedaa7ab9f2ffb",
+        "cycles": 16358,
+        "dma_read_bytes": 18432,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p6-seed1",
+        "groups": 2,
+        "panels": 6,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "f27eef248dc05931c6964314b4c555b9d2d5d5e3f9043d7ee13bf599c0f0a238",
+        "abi_sha256": "4906be49cfe454c571bea7c76e3d44611d1bdfbeffb8d9b13e1143818a4360c7",
+        "input_sha256": "cd61732b19d25f87a8092bb267b6d8583e9facd739d57dc560041c0ee421269d",
+        "output_sha256": "8aad2d92e07b01fd8ecdf03dbf9bb35ab6cf2fb50c8cb22683b788accdf690e1",
+        "compile_sha256": "ff1feccb1a6e051932a285eb3e0d75c5833b4a98a9c65ba58ee5bfb5c6a1fb9d",
+        "cycles": 19363,
+        "dma_read_bytes": 22528,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p7-seed0",
+        "groups": 2,
+        "panels": 7,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "7fdb7e3c0574637441c30fb5f554827196a0a834dd3505063f5670f78b17f44b",
+        "abi_sha256": "89c70558e37471dcc384f0e13cd4956b1ee97500c406a2426975ab1c36879355",
+        "input_sha256": "902c173d77910bd9a59915f8980a4eb489861a24830f70805d31ddad19bc6178",
+        "output_sha256": "e0342eef371d1f27d751c7999d199ea898227089b8e12faffb9531b9fc70ab52",
+        "compile_sha256": "33373bb43633999d9daa2748e3b512c1269ca3d794c74b05397a5c525c9c5abd",
+        "cycles": 18612,
+        "dma_read_bytes": 21504,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p7-seed1",
+        "groups": 2,
+        "panels": 7,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "c6cfe0a6c84b90587fc21751186ac7b0c3f4037b9d0910fff1aab3879887fec2",
+        "abi_sha256": "a56f0b7e220871cd0b4a200217e68af1a540ea14c57e49a7631ae5d2319fe7dc",
+        "input_sha256": "53a3e5a687a4b4a815a1197dac2cf052f2d60e050fc29ff72fca2e74663a3dc4",
+        "output_sha256": "736692de4a45a29f55e58878892404bb2d00c0da4fee80d443c84a74a4f88e3d",
+        "compile_sha256": "b2833f02ebd18d3e0bf02d198b1edbe0ca525eac71f53a99e24ed9d771a005ab",
+        "cycles": 21618,
+        "dma_read_bytes": 25600,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p8-seed0",
+        "groups": 2,
+        "panels": 8,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "7185c43a83d13ed486ebdff4d62f8a3954914ee3e04e3642682dd480db666d5e",
+        "abi_sha256": "53e41147532203f7bf42e61931e1d2235dc573d5f18d70863363a56718de2062",
+        "input_sha256": "e4b13f9a8191fa376da78e081005111537ad6d5ad2f6e23aafa9a0902a39023c",
+        "output_sha256": "a006efb863f99073dbb2b97199bde78f9dd673ae4c1ec318105f8f180d0d78ec",
+        "compile_sha256": "15ff80e02035ad5059c90423775137f3169b2d37785d3c1397fc5854e05bff7d",
+        "cycles": 20865,
+        "dma_read_bytes": 24576,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p8-seed1",
+        "groups": 2,
+        "panels": 8,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "921835e86732d0643df094b841aa93e1d3ef098749729bf57b974c0e0f367d0d",
+        "abi_sha256": "369e1ae76594c4da19d369020bda122f283bf0f5967c1011ce29e88c242def56",
+        "input_sha256": "60e4d80658d759d0f8bf48d431126f0f16daa552b541cfe542b9cb72a585210a",
+        "output_sha256": "7ec0674e62d19cae41ee0d76c9e401cc9dd095f021e74fe6b8c0d1053073ec2b",
+        "compile_sha256": "33955d6cd95f4ddb6bd6e16117f4d7d192ef26029e5535588c0184eb0a4556c6",
+        "cycles": 24105,
+        "dma_read_bytes": 28672,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p9-seed0",
+        "groups": 2,
+        "panels": 9,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "c907c6d1812a6e409b861f7be22d0e0192bb78e156bea7da95471ec4876f185f",
+        "abi_sha256": "152bd174293f3371328319ab7725d61f1941c315907ed85257d20dcde2ff5ec7",
+        "input_sha256": "5e4f587dfa501df4544e2e147e522caecc8857cc7f624c1c899b51b71536396e",
+        "output_sha256": "d722dffcb914eb9dd36aacfb1895d788ea03f9dcdfdef8f2d59dc2f3a899a8b8",
+        "compile_sha256": "7a7aebc216ecfecacf162fd28e66e8005e47d40627958d5f3c0fe22c3a79d1c9",
+        "cycles": 23354,
+        "dma_read_bytes": 27648,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p9-seed1",
+        "groups": 2,
+        "panels": 9,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "bf6bdb6223521225f90cd7db76d7b280b6f9599c9b2a13ec80d600008d6d67fd",
+        "abi_sha256": "e08eeeb33bcca8b858851d018df5fc72390d008c22e15ba0dc3b5dd51c5df414",
+        "input_sha256": "8239eba089a45df932d34aaea55170fdbac7a3238f9db89d991a30d32a0d9890",
+        "output_sha256": "a6740909dadb225fe99578a29b9daf6be51283533c06d84a6b779f2457b4aff5",
+        "compile_sha256": "7a8fe76eba8a9294a6857700e23f5896a8bbce05d13144b564eacf9e34e5685a",
+        "cycles": 26359,
+        "dma_read_bytes": 31744,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p10-seed0",
+        "groups": 2,
+        "panels": 10,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "5183b12cfefac5a6ad666516fd723300493a045dd4e424ef50851d4ca84aac41",
+        "abi_sha256": "d2f67363ca682788924213b3b019060073f79add8388adcd8fdf4faf1662829b",
+        "input_sha256": "b242e25e8eba535d1e43ab1f9506018e09dd6248cc8462ecee82d3b35b311ccb",
+        "output_sha256": "64451f951902fa40c5d2b2a648e8eec6d0e719b58a8d0776595526b7ca021eb4",
+        "compile_sha256": "b11ae43e3db22ba480e814e71c9fe976a42b86a6b5d64e6a8efa8f0434826b5c",
+        "cycles": 25606,
+        "dma_read_bytes": 30720,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p10-seed1",
+        "groups": 2,
+        "panels": 10,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "010ef8ec8ab44854ab2bcbc0e102c261d968e1d47799efdb8695ef5717c1b768",
+        "abi_sha256": "bce41d69d79f2003660815c1e43a4cc12e2f9894cd043fcb9800881b2f51f031",
+        "input_sha256": "0378dbe70ec4b1f40ed64e58d5ec88c39fa3fac525139b7179c4e438038b1bd7",
+        "output_sha256": "4392518a1e4a56a87b1b3a95a3b0a8e8875d20b45426be45221488a3796c460c",
+        "compile_sha256": "56af1487695f52df5859f654570afd48bb028808412969c4e22c4a6db8af0175",
+        "cycles": 28612,
+        "dma_read_bytes": 34816,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p11-seed0",
+        "groups": 2,
+        "panels": 11,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "7dca6770df071882eb1e8dee171a439d0b2c17dde71bf33c068a921f5db88b5d",
+        "abi_sha256": "29b15948db70a8ee9c184dc200178f151a90bf16d6eccb96c51423cb6579ba41",
+        "input_sha256": "ce1f6d354236937f437f7bca3aefa74a36afa6a66fbd585001572447b7a59b63",
+        "output_sha256": "3a05a94863307fdf524f662456cc803fec1a83939c7915d3803f278a265444c2",
+        "compile_sha256": "f4bbffbf73d292ed959167bdd097b1644eb42cea190d60a166b6cc08e8c47db9",
+        "cycles": 27861,
+        "dma_read_bytes": 33792,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p11-seed1",
+        "groups": 2,
+        "panels": 11,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "af9898663f166cd70d2426a93fa8f822220154ab2d34779edc830cc9f3e68095",
+        "abi_sha256": "cab818d0d36a59de22c54ca1e97e2664f38e70df48ea162591654168893116ac",
+        "input_sha256": "730d8710c998df3385e998a5ffb89730589b1ad4636216ca9da88304db61e868",
+        "output_sha256": "6a37cab5b19adac6a8ff19e08d35117dbf76ebce90f84c283c8d6e3605f9311a",
+        "compile_sha256": "2f05509fe665ec4ffb9d424e916a66a8ffb2a3d6ec485459b52e7a09e3ea3888",
+        "cycles": 30866,
+        "dma_read_bytes": 37888,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p12-seed0",
+        "groups": 2,
+        "panels": 12,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "cfe0e5fb52a24f02a3f3aa2723222a1abb3c3e09d6ce34eb2210fc870d40d3a1",
+        "abi_sha256": "d2f3b8da6833809616fb18e276ff73a71f621af127c0ecb06a35adedf018ebac",
+        "input_sha256": "b6cdb31d02b7120ff95e95e02a6c4532adfc3853a468b246611b900442679741",
+        "output_sha256": "b27c987c6d8e3860301916de331be6a7ee7ef755ec8e1b0c570d4bf4eab72265",
+        "compile_sha256": "4de9fdb5fcb0e4a306e16981a4ef6b0bd9c04656afbd16d99898f4288aa6693c",
+        "cycles": 30113,
+        "dma_read_bytes": 36864,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p12-seed1",
+        "groups": 2,
+        "panels": 12,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "25fdb2bce0d841ad45f71a1b3b1093ec5bef47e31997bb5d1eece4e44e0f39fb",
+        "abi_sha256": "60b6f48ee802ac1f20be6359b8e5708e7328aa20e822b7133e33e29cf869113b",
+        "input_sha256": "455ec73d32fd9c41e3d537a85ca22c4aff33dbfa391bda82a08bef78c56e2cd3",
+        "output_sha256": "b12e9631ca1e50e20aea6e915d44c94216131a23f1a56122700f8403810cd136",
+        "compile_sha256": "cf8355c76876fcc369f0c4a69f60e1e98566b04f6c6ddf9c24dbcc38e168f681",
+        "cycles": 33119,
+        "dma_read_bytes": 40960,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p13-seed0",
+        "groups": 2,
+        "panels": 13,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "96eb73ed79b36a26bc8e5214e5e7ccd2f2cb3bbf60ac90f1b40c5cc8fbd72773",
+        "abi_sha256": "605f1c174bd0b887606ac9739309e457ddce75446908c19949b6e7d50c8f5506",
+        "input_sha256": "bca3e315a3e39a1864e76c546bf84450b911a5dcddb054abc0c05405248a2e8d",
+        "output_sha256": "db39149617bc11d6488ad5d4fb9effbd4ec5b5822f40329f5bf19e75441251c6",
+        "compile_sha256": "2d381715928e66819525f98de268bcb39f74ac3b025119054799fe85bdc4436f",
+        "cycles": 32368,
+        "dma_read_bytes": 39936,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p13-seed1",
+        "groups": 2,
+        "panels": 13,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "17d8476e6ca91e20992cac85d946ae30dffc7357ecccbdc7ae46486ef7921a33",
+        "abi_sha256": "78384fb6e83aaa773d4d94a041b4d9fa301ab391117b2624b28bba8d50f2dd3c",
+        "input_sha256": "d328c8d73e11b9f6cc68d8ffaad2f1dc1f1aaae151500d80c30aa12765748124",
+        "output_sha256": "ee6f9813e7147181e8a788ae8a941324da1c2d3fbf5318047333e9c3aa9f2deb",
+        "compile_sha256": "ed7064f4b2e1754d4173e809ab9f4bc3dcedb94298a8b3243f2dac2f62be2bd8",
+        "cycles": 35373,
+        "dma_read_bytes": 44032,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p14-seed0",
+        "groups": 2,
+        "panels": 14,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "9ac471f032aa46ec456ee01e93f03e14b2d28b71f63ecb9d584cb29d4b68e8d7",
+        "abi_sha256": "11efc262b4dd2bfa20ce0a3aec8e732f2be455f46427f9a1b38a76a6a4f934fd",
+        "input_sha256": "0b9c386137ec3289e2a8931f2acbb967f9572d071426d51c82caf28997920a74",
+        "output_sha256": "c2947bc9d40993daec8c91290f2ab45c7839ef4a31ee5ba898c42a1a31c5029b",
+        "compile_sha256": "8b7087ace0bf0f55097a4c9874b2abec78661346636dc8ac1fa276bdc000a231",
+        "cycles": 34620,
+        "dma_read_bytes": 43008,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p14-seed1",
+        "groups": 2,
+        "panels": 14,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "369e374814bf4992f70fabc249fbd0c16704d3cf59cb96a0eab3694101f41d63",
+        "abi_sha256": "e2b76860c28655cc190a1fc5fd5b89af6068f0fb8744fdf1da75c4c92b2336f3",
+        "input_sha256": "0b2a0bc887cee833b84bf7451315b9a7cccacb46298281af80263f21229e9eaf",
+        "output_sha256": "943d5ca901bcdb75ffb491c06448ac843a783d4dcc46104610ba1b05912047dd",
+        "compile_sha256": "3569810e2f656f3a4a888fdee9f75b501d970def9580d1e1378939f3ebccec4b",
+        "cycles": 37626,
+        "dma_read_bytes": 47104,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p15-seed0",
+        "groups": 2,
+        "panels": 15,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "a1bfc33d6ae775f1b8deb3e489a5880c9ec852b16475fcdf1020a1cb5eeb8ada",
+        "abi_sha256": "1b01c9ace87e23fb81a7e503d2bea00bde3c46029feb6f82b268e5bdab5b97f9",
+        "input_sha256": "3f639f28df77233bb275076776c98c94d2b48e3361a5d49e2583b1771dded89c",
+        "output_sha256": "198530db4ec4b2f642800f6a4c3f694a41161dff7f9d789f6f79b0d93c87c9f6",
+        "compile_sha256": "50d524ad35ab9c8a5756f5453188bc6f2fd5104da2afa8c26e7f9d47f6e08aeb",
+        "cycles": 36875,
+        "dma_read_bytes": 46080,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p15-seed1",
+        "groups": 2,
+        "panels": 15,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "1cc9dde66e93591f9c0f2853f83dca5bd333ae357caa7dcb646f2c855d0f6128",
+        "abi_sha256": "4fb2ee5d3e026b0df8707c267d60528bb3b5c3b2ef1f8165a912dddf92cf0f19",
+        "input_sha256": "eee676f4272e4fbfddd933b896412c4db27591bf4c346e9202c21860fea113b3",
+        "output_sha256": "7acbd8399556e145c8d86b93c533641770caa836b0c1da7d00d4c9d49c7a17e6",
+        "compile_sha256": "ef7859d0a6784c247e36920630b318ec9d8d475ded1c2174b84b28711089d934",
+        "cycles": 39880,
+        "dma_read_bytes": 50176,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p16-seed0",
+        "groups": 2,
+        "panels": 16,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "8cb6afe2706d95874fab14ec7eddca8017dfbd118b8d0c45140961dbc2984c9c",
+        "abi_sha256": "bb1a48950132af7604fcffa30455dd9dba2d85ca5bfe42b2f833c8fdddfd85df",
+        "input_sha256": "ad4339ab27d75648b4d5d5490c4068d3a1ff5fe3a592a50efd792e268b92411f",
+        "output_sha256": "9f5105afa22ba73a0b31eaa337b0a2a60c2abe2939f079575f2a213615db6c98",
+        "compile_sha256": "295f1b12dc17df5766045a3d58e974ef90d63bba67e2e63ad268a482607da66c",
+        "cycles": 39127,
+        "dma_read_bytes": 49152,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p16-seed1",
+        "groups": 2,
+        "panels": 16,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "5f402744120dd71eecd396c840240962fa0d728c411b90af88ac30e2f6079196",
+        "abi_sha256": "a99dd9797566c92ce6943bba52e9dd11121e94a9f883f375736a96b8bc8f3656",
+        "input_sha256": "473ef3816276e05485bc5d88608372f8ddf480fb25637a48fcc5f352095068b1",
+        "output_sha256": "3da3feb60f00362dae8d4e1929b1c70feb1c516f7ce7dac2b3845f9577741794",
+        "compile_sha256": "7325866a0d427aadbf0bbf9b8678b7bc144fe99c1978ecd374704dcd2840daad",
+        "cycles": 42133,
+        "dma_read_bytes": 53248,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p17-seed0",
+        "groups": 2,
+        "panels": 17,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "ba51c1ae099c16bc81bcb3282c71d9353e5d6452cf8e84b572b1826dad044500",
+        "abi_sha256": "e6b31b91a9fa7ec9eaee96615edb6e86c3c1be0b60998339bef62912f47c2b30",
+        "input_sha256": "d01034f051e1b3bb3f031a0fc015e86e3b270349befa44273034ff0826f01734",
+        "output_sha256": "f41c5e0708f32ae789eef5b4d006cf2ba0c3b5358d20dd6361f3b3ec80de0305",
+        "compile_sha256": "edbeb3caa85031b769f35088ffd9eeced633844609e22f96500fab0b9080d10f",
+        "cycles": 41382,
+        "dma_read_bytes": 52224,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p17-seed1",
+        "groups": 2,
+        "panels": 17,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "9cf351f6bc8056ba35a10174b897e7508b53abe2ecb0d14109601bcc1efac38b",
+        "abi_sha256": "78254a13c19823c47ec204a667632c1a8e77c683798212e69adcb7206050f4f6",
+        "input_sha256": "fdc914e52c8c35d69a0038f6814c71099a57ef276d8910ff2e835c77c76b30bd",
+        "output_sha256": "7b1145f7a8a22ae57a9cc2fe569d63445126c6536e8cbb694573e6265b3eef69",
+        "compile_sha256": "45bf247fd313e4fdce3c9b758ad59de5f1d2bc6e6ce730f6d28d6d6d32c8314f",
+        "cycles": 44387,
+        "dma_read_bytes": 56320,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p18-seed0",
+        "groups": 2,
+        "panels": 18,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "9a4d8305be71d7edda9e2c7a7eae7787a0d074bc084a4a5ddf2cfb233415a256",
+        "abi_sha256": "6b2076b93ea0ec9d64fb8853dfb45087dec25fe1996d0cfce311bf20bc287b6a",
+        "input_sha256": "afd732d8cf10865480ddf5c38efb07ca8b8898d5250d42af7fb3e3a8a88868a5",
+        "output_sha256": "19c8279c923314a3eb49726fa975e470ec4aed53d2230a7a8fffa5b2537f9262",
+        "compile_sha256": "6ef593d3fc9bdb450fb8961f472ba0a0b7a16226f5ef8f95cdb21193929d1c5d",
+        "cycles": 43634,
+        "dma_read_bytes": 55296,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p18-seed1",
+        "groups": 2,
+        "panels": 18,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "8b07c10f5b0232c0b4651fc6339857b10622f26adce649c78932d30456332a5f",
+        "abi_sha256": "40a42eb154b7451a2ac77c26f0bb9c16c538e75bd5abaf07b79c34b0c8cb17f6",
+        "input_sha256": "a487219e2af7b62415a26132791eb6d213609e74c52ad6fa934fd689a74cb7c6",
+        "output_sha256": "c1790201dcbb27e7b4f560a7b1e342539f3e3607dcd2593c7b6c5dc94d07de5e",
+        "compile_sha256": "58276946c15235e31ba1177f0a6ff781ebd894bf0e12022fdc9f0018aee5358f",
+        "cycles": 46640,
+        "dma_read_bytes": 59392,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p19-seed0",
+        "groups": 2,
+        "panels": 19,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "017a7125112ea88ae5127e3d1c8161df7f93d1b49b9faa1ab7f6f56df1b76db7",
+        "abi_sha256": "0350858c1ea2d63a5618a02152a4f4a849863ddb83bd82a4172fde950c1eb1f8",
+        "input_sha256": "50c9b01abdd4b6ce3d90ad2e3c14d6571d43c7ecde7969a713e1b14e6a077c31",
+        "output_sha256": "feefb0a1241c157aea30f760cdf5493cefd7ff1d8482cc5476660124ad9efe93",
+        "compile_sha256": "d370104df5fffa966ad7f332d6a2681a2ba9c9520645225c8c59b481aeda2246",
+        "cycles": 45889,
+        "dma_read_bytes": 58368,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p19-seed1",
+        "groups": 2,
+        "panels": 19,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "0c7651b5e86cf88da3b73dd8a4d2a4b6331a0cf68ecee309817357b6b6c2bc6d",
+        "abi_sha256": "8beb59945941a1d68c80134ffeb77827cec9788a4b257db2fbe6eb7b3e02fd9e",
+        "input_sha256": "d7081b32e32206d92a07cc80e77f73caed0a5f064951ce41d59d8228893d18eb",
+        "output_sha256": "fa2b82ae2b6b46bf7f7cd9284369f483207a96392c4b1f88ed6b093b19a0bdc4",
+        "compile_sha256": "d05fa2f30e431a09b3c36a448ed0e8f3beee79ee27c4f1c36828667a39f14af7",
+        "cycles": 48894,
+        "dma_read_bytes": 62464,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p20-seed0",
+        "groups": 2,
+        "panels": 20,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "c387e97c2e12dc4f1386c68452ef8e1d76554c1d49cbde232c10363f5ac994ef",
+        "abi_sha256": "448319eaa63609a5990243c9cc4f13148573678e0384e0374bcf0b44f4e017a6",
+        "input_sha256": "9c0a71edaaae9eb27d6236a92eb09cfa91ebc65bb648a0f5b7315c764bc8bc5f",
+        "output_sha256": "d986ff53c7927a55ffabaeec8e72215231ce0205006e84cf666f939c153da858",
+        "compile_sha256": "d49b87cdbe3120f40f89e5959680c9c636721c91b10ba1605f0f58f614bec5de",
+        "cycles": 48141,
+        "dma_read_bytes": 61440,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p20-seed1",
+        "groups": 2,
+        "panels": 20,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "6cee150945c8fc3dbb8b6dd2e6221cfb7d580034b6d2a9f3e401241cf3f25f20",
+        "abi_sha256": "283e60ad09df9f57ddaa364d33da95b55286a003f93e851b910dbda0e04c13c8",
+        "input_sha256": "1bd6fb1e98563e2c51c3e61ab3c62a50a3513c8f45be56e84acffe65dbca199e",
+        "output_sha256": "c60a092c3626bb0e11caef0f94ab980f7f2475819ea9cf03dc91db72f6e9aeac",
+        "compile_sha256": "a1c63cb25bafa7a0b28bc348946336a029d29b118bb8b2701c7b864d797896f8",
+        "cycles": 51147,
+        "dma_read_bytes": 65536,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p21-seed0",
+        "groups": 2,
+        "panels": 21,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "bd9a2681735c9170bcd67d0149789ade8ee081aa721ee63634a028ebbc75758f",
+        "abi_sha256": "e7d457f94073e6a020abd22c7e2ed47099c9f6cc6ba05a85b0fd319b7791d6c7",
+        "input_sha256": "c19789d66f00c813623e5c574128d0ea921a6ef9fde8c381b626abe9f13caed0",
+        "output_sha256": "7c1ebd46740cbd04210a500fe10d4483aae99328f7e61b7ef889b8378b28db0a",
+        "compile_sha256": "28a82b4d300d09a3382e9d95826a65287d9f8249e87286860fc471ebd7b95f28",
+        "cycles": 50396,
+        "dma_read_bytes": 64512,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p21-seed1",
+        "groups": 2,
+        "panels": 21,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "2c6cbd67bce9d504f472a375dcdfde2eacfd944107b39bfdd3ef79bff3c30bd8",
+        "abi_sha256": "fc819528e3144799a4336b37b618403dd355decc83f47df5fff193217abe116c",
+        "input_sha256": "b1d3d89f6e2cf7ca273c0da093ae79d14f3ee9048db70b446b338c598b86a86b",
+        "output_sha256": "3f85a68acdcc4ba9bafe3f9bfc18d856ec57ab573ba969d74b6caba6bc2314b2",
+        "compile_sha256": "41ba2c8848389c61a435e3caa90ccbf7efe7c2ccfbe329a7add1fab807665d4e",
+        "cycles": 53401,
+        "dma_read_bytes": 68608,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p22-seed0",
+        "groups": 2,
+        "panels": 22,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "7c7ef0ac78257b31cec18d692dbaf33938b69151556ba8dc39fa1a7ce331bb0d",
+        "abi_sha256": "bc9dce23078a15011b300ce9a95054eb9357e96c7bb6b9516e89cfae591c1d23",
+        "input_sha256": "0e5e2d933d404e2e27594f0898f5e41509bfc62581cfedbfd10fd9dea61c25ce",
+        "output_sha256": "bd3d1ea0cad68bf3fb50ca4729db14835cc00bb5226ecba597ced93c3eb2cb70",
+        "compile_sha256": "a41c556eba88806555f04d872c423d85d8963a58400d564d75f856adf5157fce",
+        "cycles": 52648,
+        "dma_read_bytes": 67584,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p22-seed1",
+        "groups": 2,
+        "panels": 22,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "4f89e33f61c7a27dfd29c125a701155619ec8d99e0c50d045f1dafdb511e1666",
+        "abi_sha256": "fd26233efb13df29bc4a92112d37a65c183e7bdf254a88727adfb8f7f1080ebf",
+        "input_sha256": "528211a42a306e3b4ab1ecb99e8ae3bb1d64994a9ba9a27d50d2c6a01e252318",
+        "output_sha256": "b6daa7fdc79bf9045593b8c311aacbeb6003ac7fb5b12a5e141d84f9259f9c35",
+        "compile_sha256": "6feb955f2e7d7b17643ed3cae5e890af469ad0f203d42e7f4228e1af1620ad86",
+        "cycles": 55654,
+        "dma_read_bytes": 71680,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p23-seed0",
+        "groups": 2,
+        "panels": 23,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "046157e3e25f5f44e3650e9e08f72ed84baf28ecaec0c39a1ecc1d76786553b1",
+        "abi_sha256": "479af548853eac75acb8761b6a85475eec2e08410285e6cfa4a8e36ba44ddc03",
+        "input_sha256": "7fdbf21057f7b94ec5fb2e76b36dea525e27e81eb4b983c366ceb6b1e03fa76c",
+        "output_sha256": "a82490928b77126ff4d6a5c78212ca262e789de049d4a836e1d2ebcc1a581c62",
+        "compile_sha256": "1fcdf18c93e4fe435ba92effc5c2fbdaa265f33ddc11e202dcfbaca72e41e0c4",
+        "cycles": 54903,
+        "dma_read_bytes": 70656,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p23-seed1",
+        "groups": 2,
+        "panels": 23,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "200d63f2e0f93165451508613afe6e0f3ccad50c03ae7a714c764161ec7f0e59",
+        "abi_sha256": "e4019bae85d32f265a72148ad080675d10f3331dfbc307bdeca3fcfe48a1a85f",
+        "input_sha256": "739cd1e7d0d0a00540da3d76c6f9e66f8fa12d7f94203ae78b82958637f48b49",
+        "output_sha256": "f564bd70af0547ca0db6bc64c437e76c3c8498ed0e5b6eaca390b2c4b6830620",
+        "compile_sha256": "bdceb6eaf004d6a162a5a87c47d833d97ebae4a3e62d91e3b0affe70799cce0e",
+        "cycles": 57908,
+        "dma_read_bytes": 74752,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p24-seed0",
+        "groups": 2,
+        "panels": 24,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "060bedbc5bff4d4f5e7e959cc72a980ae5c0f92746f0b64bf4ad3fcd03d68469",
+        "abi_sha256": "9860881ca4b7e283e52e06f6820c73c048f0bf1e95a754ea51c4b00a3600afcf",
+        "input_sha256": "34c62d40b6ab2ae45a11b6de4c2905a7ac3973924a212bd930ac60e1d3fc49a2",
+        "output_sha256": "d67c82f433898c7141a914693f4e5bb8bed55ea09fa73e76f47c7d9b02677c74",
+        "compile_sha256": "d6558dd007908c2595e4625da5361a892612b01e8e54a20f19486beb830e7aba",
+        "cycles": 57155,
+        "dma_read_bytes": 73728,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g2-p24-seed1",
+        "groups": 2,
+        "panels": 24,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "bd3e7a0739fee34a28d717cfc49cf8f46bf8d275bbbf677df9562d429bce25e7",
+        "abi_sha256": "33dab73c1cfe002f13d74e84157ff39fa3dc9cba16acf44f0922175139f96522",
+        "input_sha256": "26502f2b360c269f09d660c05ad95f8b43ba65a2eafbd6ff4319976eb876ccd8",
+        "output_sha256": "92f636fbd6a63572c2e79eaaf040d24c96f4241d50c786d5f307b4bcd1c3397e",
+        "compile_sha256": "2caf60a1bc82bd822eff507ba942075049abd6f063e0618e2bf053d664a8727c",
+        "cycles": 60161,
+        "dma_read_bytes": 77824,
+        "dma_write_bytes": 4096
+      },
+      {
+        "name": "g4-p1-seed0",
+        "groups": 4,
+        "panels": 1,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "b20b9c70cf3238bb34a4fcd4b38d7fc791dd2f8eaa4800f0964299ef24302ab3",
+        "abi_sha256": "8868e2e013c2ad891682a45953369b5052b3da71340b796d595d7d2f8f2b3a8d",
+        "input_sha256": "d157e0537c8a286db2b9a5bfa967456b2211d356497d788943b9ca2fa925eef1",
+        "output_sha256": "fa7ac03d4faec5ebf9f750c788aed1fb263fc187ede6839972580fa7df467114",
+        "compile_sha256": "6f01fce516c3eb29600db5260b7ea026af65619c882c5ca6720a4d6e962f11f9",
+        "cycles": 9372,
+        "dma_read_bytes": 5120,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p1-seed1",
+        "groups": 4,
+        "panels": 1,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "ebe0e6910a0666529dd6e84d32516dde316e9a7358bad25052067503a0f8d867",
+        "abi_sha256": "db046b68c3a146904331c355067287fd1e8f373867c6aee972e7feb07907f80e",
+        "input_sha256": "abdf984753b1854178ffa591439819af107c206beda81100eeeba084315f6392",
+        "output_sha256": "54bd620851356c3edc10f863c8e9da75a0356dcc46d391455d28901e97d14f22",
+        "compile_sha256": "67b8df80e00bea5e15cb1b1b0d4eb87345738cf0ccd2d765a4d0f3b914e21fd3",
+        "cycles": 15387,
+        "dma_read_bytes": 13312,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p2-seed0",
+        "groups": 4,
+        "panels": 2,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "ed3c3c751296d6c5381ce75fabbf11cb0606bb691f59102693a75f5200782c93",
+        "abi_sha256": "c2121d8c09184916eb5ef3b36259d83ea5c0f52538e445e2a7f4fd60c52e3af4",
+        "input_sha256": "c6174b502e1eb3dfac85bdb697f21ede47b1445b71b7dc56b15b01d175d3eedb",
+        "output_sha256": "247b040fd5eece3db00055987790b77c93f25e9116943d7177738203f20b4c82",
+        "compile_sha256": "47e56ca752111d026dd339aca4d00832bda1943a2da648ea0a6e24d3fb1703a0",
+        "cycles": 13131,
+        "dma_read_bytes": 10240,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p2-seed1",
+        "groups": 4,
+        "panels": 2,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "66281daf6e30095a7aa5f5164041adff09492574c640c6eb7c22c5a114da69f0",
+        "abi_sha256": "2cd613c97194960a31c8471c161eba99cd6f80f7e10c53dc4cca37853187e31a",
+        "input_sha256": "e621926db612546cf267d95f48ae050a04c853588b57c682d2eb24ce274e2197",
+        "output_sha256": "7cef930386363fc86b7d94a776b7b7af072be5de78ccf6d29ce13ccf79a065d1",
+        "compile_sha256": "1282b88449333979208d12e88c41b53314e6010000bc836dc24fb84b8c4ce957",
+        "cycles": 19141,
+        "dma_read_bytes": 18432,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p3-seed0",
+        "groups": 4,
+        "panels": 3,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "1912c5381093b5a40c0b890b297431061c61f0fd59f28795aec7aa682e45bf13",
+        "abi_sha256": "82c5aa7e284342aa1149bf102076bcd194b61944e7de3ff150841961bc2816e5",
+        "input_sha256": "d0b94fb0cb99c5bd0f60ef43c067ca55f64cf099f545ba05375a106f3d3be384",
+        "output_sha256": "255f1e0509255215b9ea7ad6d818093827feb3ecf5afbae94e16159c00175d87",
+        "compile_sha256": "f02df885c82c072c3ac0cd743d25d49560304fbe5411c43a383193137baf75b3",
+        "cycles": 16888,
+        "dma_read_bytes": 15360,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p3-seed1",
+        "groups": 4,
+        "panels": 3,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "dc7fc364086a7a64cdfeabd67aaca405f44ff41727de9d956205ac860b1f1500",
+        "abi_sha256": "4a7ac9bb3096ef4583222ee2781f20ef9f7b232124dad29e065f5ebfd43d6db8",
+        "input_sha256": "fd63725600987283ee7a2c0d0f5def01f924e22b5b5f1a26f954b95aad08ce59",
+        "output_sha256": "429db74efe9f4553d4e4ee78ec3849f3793a4a40c4eaac9cd9a0f91a56ae6d14",
+        "compile_sha256": "6871114d0676544d1f203be034e634083d69e8092206191fc1624ca3a1fc68c3",
+        "cycles": 22898,
+        "dma_read_bytes": 23552,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p4-seed0",
+        "groups": 4,
+        "panels": 4,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "0444e4c1ee925cabea9fc2ab438d143e0d52d89c33ed8cc0a387b769e68f1fe4",
+        "abi_sha256": "83b8caa192ed991c3f1e78f53959f467f3416d1504d24f89c5d7d0b4c7730d03",
+        "input_sha256": "7fd3484ec4a82bc15f1b52cb668342f59b8472977f29e324b6460d21461d7b50",
+        "output_sha256": "3c8b1ada1f77ef25426c0a170391cb816169ed93f0a35916e7877c54e3bff998",
+        "compile_sha256": "7df4104c8dfa48b7d1f8b3dd1661453345f8effb9bbc1c1dfc2198356130b5fe",
+        "cycles": 20643,
+        "dma_read_bytes": 20480,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p4-seed1",
+        "groups": 4,
+        "panels": 4,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "78d2632fc006fb4c5fe29ed3291fc460a57f69cf4a9816975b0e3235e9fb30a7",
+        "abi_sha256": "3d4912f49caaea49f8428861141b566cb9596b9134fe4fcdf0795634dda5fa08",
+        "input_sha256": "3fa648a53cc49359a87cf11b4d2e29f20f22bb1c34a483e3ad091f2287cea27a",
+        "output_sha256": "c93f57efabe29473e8d3e07ddfd664664885c4360f16d4e2dc3633aef30d12d1",
+        "compile_sha256": "067a478f6e0395a600f58faf51f17b356ef4ea307298154bf9600e551e988fbb",
+        "cycles": 26677,
+        "dma_read_bytes": 28672,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p5-seed0",
+        "groups": 4,
+        "panels": 5,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "cd1062286fbeccbb75d8ec6a196a224ad67c43fee6e1cdc78aa29bdf3974276e",
+        "abi_sha256": "5f77a767007e5ae088b825ae8f862d63c1a51fa5f87790d0e89651c9c248d768",
+        "input_sha256": "da47881a3ebaeca13747229015ffd4602d2b3d418779608e405a727863987a2c",
+        "output_sha256": "fa2743a08c39aece9ea8ef40ecb6dffff3f472bc8d4854ab56779a9b43354b34",
+        "compile_sha256": "e5c383fa6d2360cab3050f31d8dbc208430ea7852b0597d4cb0cef7ca042b5c4",
+        "cycles": 24423,
+        "dma_read_bytes": 25600,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p5-seed1",
+        "groups": 4,
+        "panels": 5,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "f4a789f1757d98cfe588dbdce2e6a1040718689216b4360f93ce9ba8e7ef4c52",
+        "abi_sha256": "fe641f831fd8ac92a2579f718f2775718d3a2d3db25d95fcb0a39f8b4fc62a2f",
+        "input_sha256": "d90daf5fbbd561c08b883100e454bebfc24ea71e81614a7d9519f397efa2ffa6",
+        "output_sha256": "5bae32f2cbb5adf170045293bb42221db7f3c1133d94c2eb422e94be7fa68e7f",
+        "compile_sha256": "61681366d39f80bf910ded76b158f91f645816ef4227bb47422c28784ae56f23",
+        "cycles": 30434,
+        "dma_read_bytes": 33792,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p6-seed0",
+        "groups": 4,
+        "panels": 6,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "0b13ac06429ab978126e3b75669f32761b0fa377b705663b5738f94fd8cf52fd",
+        "abi_sha256": "5f86fc288e4beebb222977c4bf4cc7a53a17f42ee23a0edb459c23fc2a30d491",
+        "input_sha256": "b78486cdf293ba6404c70534fee898db9175634d0b6835550b8e9be1d7359a22",
+        "output_sha256": "4c007e1c83b4bf1765f702c364c1a70ffa48642a3b7f6b74e511d0986f335da4",
+        "compile_sha256": "a8a9e08724cc83559560a2239c62651bcb2be78afea01cc02308fd7b54b545d4",
+        "cycles": 28178,
+        "dma_read_bytes": 30720,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p6-seed1",
+        "groups": 4,
+        "panels": 6,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "727591fa8fbf4645f272e21e150928f03cab226cdf89153763cb79b49a8a1c70",
+        "abi_sha256": "65049996a1594d93f0f213b21a58f854ffe32b4cea31cda7aab2d2a06af5b682",
+        "input_sha256": "aa8cf129abb948db9b4a35fe942a59e54bb237d7866cab3a7d4797150ad14c30",
+        "output_sha256": "c30d0f0b6acbb61b694b0bf01ebbb4b4a126b91d0a469004f4d9e196acf68252",
+        "compile_sha256": "f29f2eeb15cac6ffc3a8efeb744146ee2a4a6ac1565f6e658a71a253d8d43945",
+        "cycles": 34189,
+        "dma_read_bytes": 38912,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p7-seed0",
+        "groups": 4,
+        "panels": 7,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "150c491c497aece83c96e3cb80e2239d210723db9d69647f105487354957d3f3",
+        "abi_sha256": "e649c2ba287901273240355301a6eb3baeb4a8605ba3c8c9fefc54eab34f970a",
+        "input_sha256": "093f0d2400573e91a583c113083db222c664b37fdd5e6033e76ddaa2dc37b038",
+        "output_sha256": "bf79aadba7a28a4b15f3fa3022296fbaf0cacfd4422cecb39204fca6dc2bfe0f",
+        "compile_sha256": "bd0cc81941bcfd5c6dfed77e1cb60a2a7ae0518a06da40b61666a9470c0103a4",
+        "cycles": 31935,
+        "dma_read_bytes": 35840,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p7-seed1",
+        "groups": 4,
+        "panels": 7,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "fedbf9fce404d91388b47c4827ffbe6007b09a3c95bc3da3735e01592af2b6a3",
+        "abi_sha256": "f921be163c0f777c6cb1dcc7f4d8d71584017da4780249d6743c4ad38d6f603d",
+        "input_sha256": "382c3f015caa3e180a8fa306a8fd41fd4732023c41cb8c2fac9b3bcd3bdf10ff",
+        "output_sha256": "84ecd10397430b25e88ad3bc3b3077d2e8e0f29284c39718d7daf5d34d0329cc",
+        "compile_sha256": "8b6fa651890b97f5cf3444a7d676a46fed2794599131080463f814666048fb2a",
+        "cycles": 37969,
+        "dma_read_bytes": 44032,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p8-seed0",
+        "groups": 4,
+        "panels": 8,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "6e7a839dbff1f4edfc6731bd626cd8f0b8b903047b7b734b8029fb039731c02d",
+        "abi_sha256": "f681e95afd8f32c53b64d42d19a0c4f88fbacaad9c4c8ee0a22a7a970d6c64f3",
+        "input_sha256": "a8d9aeff3c3d0e0ccdb599a1851f3a7c378c37f6a1c496e3786fdbb360590ed9",
+        "output_sha256": "051cc8591a5291c17990b9ec85df41051001cc4a27ba5b6b726c01bd277b336f",
+        "compile_sha256": "9c27fdc6cf7a1d9c07697c4ca10ae52f473877d159aeca34c844f7106f74fb01",
+        "cycles": 35713,
+        "dma_read_bytes": 40960,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p8-seed1",
+        "groups": 4,
+        "panels": 8,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "1fdef82980ae99f17d154e4ead1fd29f8232d72cb33f7967ec93dcfcd1f6216f",
+        "abi_sha256": "1dbe44b4c0f989c1cc44cc7efb9f13ec68f011575f9a668960fc69923d708d61",
+        "input_sha256": "01f90f6f48bbc6b882de9af115cb84db9fd3f53782612f7526ec309266e46523",
+        "output_sha256": "60006e6ef571824d1a9df695da72a0e317dd54073a395cf2afcf7b77dd93ac40",
+        "compile_sha256": "0515ced456d433cd1ef1b2407b0da4b5b05f8101d08d81d314f19feedeb2cda3",
+        "cycles": 41911,
+        "dma_read_bytes": 49152,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p9-seed0",
+        "groups": 4,
+        "panels": 9,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "997edb9ba2959510e5921bd3e200829ba72c7cf0c8fdcfd430ad92fb501b3daf",
+        "abi_sha256": "43fa11a6a261fd9fa2f420e273aeff9be921dff2f2883f5f950a5eec90f0894a",
+        "input_sha256": "bfb1dee861b51d5f00abdd0561817466249ace42a679c3d8ecd00530674ada9a",
+        "output_sha256": "cf0f60ebaf493630e09cc036fa8b3c917e5f6922c13ad2f91657e4ecaea31d6c",
+        "compile_sha256": "e64a0fe52470541cefca49acf4b041a2f5f466d99250fe2acfde4486983f1cbe",
+        "cycles": 39658,
+        "dma_read_bytes": 46080,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p9-seed1",
+        "groups": 4,
+        "panels": 9,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "4d22e6362cf682039c7e162b43439b52345da2a58f869d9d32d5f5e7a78d9dfb",
+        "abi_sha256": "3710900277a2c69b61c1ae8f5f2dd0d66eb1a9b8ad2fea5ca50a999d070a6619",
+        "input_sha256": "36e6b3c82943193042f0e0f7015f561eedd7a7cec04dd7b6a47b718cf35eebb8",
+        "output_sha256": "4ede0222df0e60f7c1a01935bc6e02c66dd6a9d393598fa72dd72409790fcf8d",
+        "compile_sha256": "035c213c179e96a6534cf21576d67403b6552648b63e3700e7ed107e24f357d1",
+        "cycles": 45668,
+        "dma_read_bytes": 54272,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p10-seed0",
+        "groups": 4,
+        "panels": 10,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "10f239b224fa0427e30c27d9c88b8dfb40af52ff79f8ab5cf2b9305d79a9f460",
+        "abi_sha256": "c3df2f3c4faa22c5b39922402725792baa0577954911f112f1126a448d436e83",
+        "input_sha256": "6a12c000afd8d47cd793fb4fa3fa354ea90d12fafcc99eed2154eda4f2f3a95e",
+        "output_sha256": "5f003587bfa594806fe33627c16e8c97b94e170f6c7ad085ca71e443016cc351",
+        "compile_sha256": "cee67428c6d50f106996df4af1412cb040b9e2d9e5805fa7ef16bbdb8b2e9928",
+        "cycles": 43412,
+        "dma_read_bytes": 51200,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p10-seed1",
+        "groups": 4,
+        "panels": 10,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "835cde9fdc109ee6af1e593e084070299561d2bf204eb17142a120cebef9cc9a",
+        "abi_sha256": "337d0fc626ba55966037aab9361211863fc072bcabd3bb2085aede99b17fa7cf",
+        "input_sha256": "2616b34a52c2e4c15d2f751ea4e437183ff0653375056cb7ab7db2c3e3acf103",
+        "output_sha256": "a4de08c66b787f6d4d06b4ae5731a9d2f46c2196786423b687c8059f2d2911a0",
+        "compile_sha256": "4e4d5ef485262f65c2f481253e35df0955780661e826a1df015d1f0090b2e4f1",
+        "cycles": 49423,
+        "dma_read_bytes": 59392,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p11-seed0",
+        "groups": 4,
+        "panels": 11,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "38e8324f6eadb173f32b3f6708b3ae8b9ef9f4840840e7db2091560f04594b90",
+        "abi_sha256": "75f5bf37df3d20dbf3a0534935c292ffd17b9782399b00d4f8e0fc16a20367a3",
+        "input_sha256": "b620d44f9be76580174148693fbd3f4614cc7f09fc7086bffaaf51df184562e9",
+        "output_sha256": "2d6200d94615c9ce4a579170ae55056a1c18b96e8b8d2ab6b58a1f2baae3154b",
+        "compile_sha256": "aa05432f929834d183726b05f8fbc559e86b8cf3eb35a6f1f8fa154ed7ceef1e",
+        "cycles": 47169,
+        "dma_read_bytes": 56320,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p11-seed1",
+        "groups": 4,
+        "panels": 11,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "48542ea86ee18c769aff57899b7782bc1de83aa0bb34de8586a1025eb72f3c58",
+        "abi_sha256": "9cc9b80dd7fd342e147ee48e7c51b5433a22900c15212d85ca61ba87fffa7213",
+        "input_sha256": "8578325d27683217848981bfa82c912aab299257d48d7ea85ca793c95dd1d535",
+        "output_sha256": "267cbc836ab4e0bc4bcb2d556d879866a6ab66b6eb4096657284e8b1bd89ef72",
+        "compile_sha256": "449f8d66895ea1b8cfa48578c198fc475374a7d3e7e411d57b71748b34ba5dc2",
+        "cycles": 53180,
+        "dma_read_bytes": 64512,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p12-seed0",
+        "groups": 4,
+        "panels": 12,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "c4277aa63a1c4955f1070c7ec6d9ae45cee38f8df16c2070579e2da2b17cc59e",
+        "abi_sha256": "80685c02abc26502c96fe3a915058889815945905ab4768cee3af97112d29784",
+        "input_sha256": "13aadcaefba2b92ae14b4c954d7d2ebf9c73724220e7795cf69eca13bc3ac80e",
+        "output_sha256": "454a8971c63e8bee0aedc1adaefc1758b69458bbca7f7e7952fd2dc7d2129916",
+        "compile_sha256": "8db773432f61b15959cb7388c3f0faa4cff14a78f3113af113f81b785de04012",
+        "cycles": 50924,
+        "dma_read_bytes": 61440,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p12-seed1",
+        "groups": 4,
+        "panels": 12,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "f5ec63c3e872acfc96e20104979da55244fbc869cdb18a0726b59e13c10b4fb3",
+        "abi_sha256": "5d00621607ad913aa0d77abfcea16c1642415159e28fee2eadd94ca897980259",
+        "input_sha256": "95b200d7a3d94977da4cf5906bdb81104e62fc0ff056ab79981575a111a0b77c",
+        "output_sha256": "7b167ecc58fbeac344f0b4cdb57b9ddab2bdee6b8f014b8880e05e287f38a41f",
+        "compile_sha256": "1456ddbad1f64e19f1589fb0ba8644bcf33f42f4b8638e46a7e976c69462f68b",
+        "cycles": 56934,
+        "dma_read_bytes": 69632,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p13-seed0",
+        "groups": 4,
+        "panels": 13,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "80a49fe5cc49daf64dee2e0f45ccc1f147633a8e2dcad35e12b749afda13657f",
+        "abi_sha256": "de720146f046f958e892bc44e4c8993f9df166e0de0cbb55ab5d179b9f2d49f4",
+        "input_sha256": "6310f8aba334abe6e86339c7e56ef3013fe85f7029f105399891403eebeaebdd",
+        "output_sha256": "a396dcdda548c9431b46ef5aa932ccf67b7e6eca854f4f29bfc7b238e564ffc0",
+        "compile_sha256": "1ac385e85a438279e51040f2118f64115e7d8af6adcfc87803764afd634985ac",
+        "cycles": 54681,
+        "dma_read_bytes": 66560,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p13-seed1",
+        "groups": 4,
+        "panels": 13,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "49bf1dcbaf46a1d15a0a86f1918d3b0e5f3df848590fd16708b59e665297f042",
+        "abi_sha256": "e3d7c8354a267a527f3994137bd66291acac0b9a68f8761921f67dfad460f5d7",
+        "input_sha256": "5f4abc1ac95cda58881cdaa5d83d4c5c5427ce189cc5513d6451e7706aaa9ee9",
+        "output_sha256": "9ab8f5153036314b1fd6f4eed77ca0b2ffeecc233da7e6319197952f1087024e",
+        "compile_sha256": "f9e5f73076f8e15d93885e79c8e2d9ab1a9858efa73346465694c780a983543f",
+        "cycles": 60691,
+        "dma_read_bytes": 74752,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p14-seed0",
+        "groups": 4,
+        "panels": 14,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "ca1a1f2bef691651cd171448529bda40d0f34532a60ad3feae8c401bad901dde",
+        "abi_sha256": "053e53616791073119b8e268157d300d0b4f7353c33057146c3dbe9ab0b34d35",
+        "input_sha256": "a44b1d295076e27c73511bef9c6200a535ebaa6b883e22a97ecd2a39f24fe60d",
+        "output_sha256": "15efc735672c2456678d6c63d1aeedf1d7c891e8fa6dd49bfdd5c32af59acffe",
+        "compile_sha256": "933032132f8716ea1fdb74a2eb4fe21336a2b76c44d405ee9ebe738d0e97eba2",
+        "cycles": 58436,
+        "dma_read_bytes": 71680,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p14-seed1",
+        "groups": 4,
+        "panels": 14,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "f8e108b2db2f97172cbc7add9e7be583f436c79e43042852dc0714be0b4ae9f2",
+        "abi_sha256": "e85c51b07adb036800f28ed73c0923ac1298a7bf0d8b37593de983faf53c74bd",
+        "input_sha256": "11346c80c27215b6c81fec046abef000a98b6685833a6b1deb7157d9297ca897",
+        "output_sha256": "4107a5cea1f375059f55625116d5713602f28220576a05337f7f835a34bf69d3",
+        "compile_sha256": "9c9d6776596dc4127064e0cdc591225f27a534e24c65070d2ef674f2de8b107a",
+        "cycles": 64446,
+        "dma_read_bytes": 79872,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p15-seed0",
+        "groups": 4,
+        "panels": 15,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "5025e8e9c7a530a48bd84a0d9f220ea7c48944382186bd7da54888289bd58803",
+        "abi_sha256": "5e0b85efbfee9e0d661b02847963bdd74734666af37323629fbe5ca64b1fc17b",
+        "input_sha256": "a41328c85c8de31be4fa766c635a2f17e1b0a1496d70b885a8208edea3c562c4",
+        "output_sha256": "f08764d9fc0e3e49fe1727b50c07cd23c5fbff363df00c4d3378877dd83e6c0d",
+        "compile_sha256": "d65faae902b40545155a5aac98727e7d664e7d10d92a0eb12d1876c54b3d8c2e",
+        "cycles": 62192,
+        "dma_read_bytes": 76800,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p15-seed1",
+        "groups": 4,
+        "panels": 15,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "c233a70d1a08eb16d612a4a310406491ffaeb0f2183791a7432ddefd421ccb81",
+        "abi_sha256": "502366f18a461984ecbec95b664b0c1e3d1fe072022371a6a22ecb3df1dccc61",
+        "input_sha256": "0c6ec5e0d0fa34be3cd20f3ac64825465b091925213d879e1a9c091491e6c5ab",
+        "output_sha256": "f25295a4476c333a1cacf0a3401335206c0461e3da5d05ba35d4cc1ba4c2c847",
+        "compile_sha256": "d66b3a22845537ba6df217e3bf013f0871a9d35bf012c1d95d37e6892d0ab423",
+        "cycles": 68203,
+        "dma_read_bytes": 84992,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p16-seed0",
+        "groups": 4,
+        "panels": 16,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "a4f0f6eb3245ab6c83baab07a922e878e3b77a8c741bf7101719843789b934a5",
+        "abi_sha256": "4a04eb13b9ecb57939803dcfc2a769ced451eda803fc6d674e673de981395cb7",
+        "input_sha256": "42942fdc6b02254d337d3917cb1af4126a98237b17a86726c910fc863e8f0c57",
+        "output_sha256": "e6088cd282ec24f29fb3d2d10c1cb02fb8461437cc81938f38a252160dd2346e",
+        "compile_sha256": "7497092bf5a65f3857ca75d1df9158e4c3e370f5778d5e660782a74b33a9404b",
+        "cycles": 65947,
+        "dma_read_bytes": 81920,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p16-seed1",
+        "groups": 4,
+        "panels": 16,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "4c87743c104eb582fb19b328d578fa39f2dfcbaae99f967ffa308046fb797c82",
+        "abi_sha256": "3205bdcdf55614a652fc204860e4e035374548615ae33f3bb93d66c0ea7be320",
+        "input_sha256": "74fe5cfde905b4f59b808bebacfb0aed0ff6f47b4592dbe4a72138c08aaf7280",
+        "output_sha256": "cf255ec37fb4b262d0eeca9f11ded11adbeb7f1b0851b73ac3840c9413c9d6f6",
+        "compile_sha256": "14d7a24a656277b4586e4a07ea6584649f034a0953f2c549b1c05e4ae7536b9a",
+        "cycles": 71958,
+        "dma_read_bytes": 90112,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p17-seed0",
+        "groups": 4,
+        "panels": 17,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "8aa15f42f82051c28a4e72458cf1a980ac2e1ee3c36af2f2fb7dedf7b2e1cb9b",
+        "abi_sha256": "7157ce9b1548b194586bf7fc77acb4053bb91cf1a2ecfd2a49c43f07e4c181c8",
+        "input_sha256": "1eb37cd14c93d6644443a129a02482e9d4f85b99585521d7198a51ea26d077c4",
+        "output_sha256": "44cd2b82a21361b69e64932dac748e37b84d4a6162e66fca253ede7cc395f40e",
+        "compile_sha256": "f4fc07e1221a3195adcb066c27bb1add2411684c31a37671f5045c632babee8a",
+        "cycles": 69704,
+        "dma_read_bytes": 87040,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p17-seed1",
+        "groups": 4,
+        "panels": 17,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "0cdfda0465f8990e489b82fcf763c37b970e05310a6b38b0474df1a0bc89c20a",
+        "abi_sha256": "02cca083e4dc50cd790b34b6e76dad8392022069cf94e6075fadd2e0f2b929ec",
+        "input_sha256": "6d8d44d059d941aa535255fe2c937dd361c3e3220c94b7c499b7506af0856d45",
+        "output_sha256": "22feb6291097d978e863633cf2b9f282e611cb37d8cbe5ecf6e464cacc24fc7d",
+        "compile_sha256": "837b305cc81d470b49b0e9492fcaa7a8e23e86b0330719f0af1527f873594827",
+        "cycles": 75714,
+        "dma_read_bytes": 95232,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p18-seed0",
+        "groups": 4,
+        "panels": 18,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "06eebd25af24fbf26c656b23ab4debc9fbbf9613eca9d506240a64c2f58ecabc",
+        "abi_sha256": "2ce93b211f0f45c3f6ed45a72761ac8aff13c8534c0aa7a446bda5120abd6fe2",
+        "input_sha256": "2b3369081fb591dbbb3be6cbfa1af685e02658d0c3f20ee0d29527ebd1729378",
+        "output_sha256": "1058598bf1dc4ac4e84059584c4995d277932cdb6f200d46791ad358c48d2b10",
+        "compile_sha256": "5553f47c5208d901b8c210b4767bef1bc22b7d405a31238cbde8daa1449f8ee2",
+        "cycles": 73459,
+        "dma_read_bytes": 92160,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p18-seed1",
+        "groups": 4,
+        "panels": 18,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "2bf24a04dd3686d7f69adba5f97aed1662a53f05dc74048abee9cbdd79bf659d",
+        "abi_sha256": "c2f0f4243140751dfc258d7cb2a7cfea70c11c9d5e844dc23fd3e62a1417918e",
+        "input_sha256": "b42146057dea8954cca140148164a2d9fcc962ed1291a9dfd31210da3e919279",
+        "output_sha256": "76186943990045c9633eb51876261cb3a1a2fccff75e3c626d3c521ff4f0dad6",
+        "compile_sha256": "95f0dca93c6bccc10c93708640d6827db5d07112529f798f85c22f760db32642",
+        "cycles": 79469,
+        "dma_read_bytes": 100352,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p19-seed0",
+        "groups": 4,
+        "panels": 19,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "8f243aeb74d54439f79f99c76e464bf104bf720bf6d42f7845ba7bd30292eeac",
+        "abi_sha256": "3739f8a37da205bb9c8b09c4ed1af8ea448e0365829875d21ba9ab0e14e00304",
+        "input_sha256": "791bfaecd57da26aecd431d389f44ab05bb548dd90eb4274a5b54cf2191ed1b0",
+        "output_sha256": "f3dd0db8e5f49681db54560357f66b3422e271c2e8d83900fa9a14e986837d84",
+        "compile_sha256": "33fa7c47ce3773609c430951524d7b5a582973c356c648d43f74f2b5e0ae3c9b",
+        "cycles": 77216,
+        "dma_read_bytes": 97280,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p19-seed1",
+        "groups": 4,
+        "panels": 19,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "0433c438333ec883c50823797e8700198b9a8ec5042fd90d29daf87ac669ccd4",
+        "abi_sha256": "5fc6a14a2f83b61ff86a70b649383fbff4f5b630b4f5b2768f3a9609930fcfb5",
+        "input_sha256": "fa42b07700dcca2a5e757df73fcd2e8622ef6466e0435e993d81e4760a453d1f",
+        "output_sha256": "391dde87750628f1b3e088594ce30f04f426f55626c3417942edfb938148c5bb",
+        "compile_sha256": "90722b616799d54591ce52733f8924a87b8287e504ba348371b670fe62cf3ded",
+        "cycles": 83226,
+        "dma_read_bytes": 105472,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p20-seed0",
+        "groups": 4,
+        "panels": 20,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "a13da21a346272399da297f13cdba2f280d04f45cb233b70c4c729d960b5f5c9",
+        "abi_sha256": "8a33ad1708327664468734d3eb7948f194a5b58a2a59242c4bcf700e7a457fd4",
+        "input_sha256": "57c882e300e5d37c93742e286d9101b13892cda26608e8fdfeab6de8db44e4ff",
+        "output_sha256": "65fd85dc1e1d6cdb53ed1ff3701910443f969b1a21cf3d84b732240aff99a666",
+        "compile_sha256": "6def005431b3ee9fb378fbb5bbbec6792a763635e5e187560126b2903d4ee3bf",
+        "cycles": 80971,
+        "dma_read_bytes": 102400,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p20-seed1",
+        "groups": 4,
+        "panels": 20,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "9a98e0533f2c174d63f3b0f6d9e72dd03503a730b21ec149a2a068435ffe1450",
+        "abi_sha256": "c0be2ff7b8bed0a9cdf778720986fbf576ce82619ab1b008d19bfeb50c7ad115",
+        "input_sha256": "5bb2b8f644a6dbb036b080136b485010fd35745d1a6301e469c8a08c471e849b",
+        "output_sha256": "8729c01d470691d36ebc07501043ee4686771af396277264e0e7c31144c60d05",
+        "compile_sha256": "1133aefcc3f987d4dc48ef467d7a9946f3e7310aace9e0616fef5ece1aed1c46",
+        "cycles": 86981,
+        "dma_read_bytes": 110592,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p21-seed0",
+        "groups": 4,
+        "panels": 21,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "824c2dab8cc242f951fb2fc8b320e8a12bc6c691bba55717f8e1264abbd9f745",
+        "abi_sha256": "c3bead67f098ca5b8dcff2ebcbfccdf9e0e506802329f3cd39db671fac15b50f",
+        "input_sha256": "ac58f17e6e224c080e40892c5ce618ae86cc7879d504b438dca0a77da196bcc7",
+        "output_sha256": "a0b324d14c3d3d05403a23726692b98c94e13146981209a1033a09b36f1a705a",
+        "compile_sha256": "58ed0acbfed06dc01a3c8591535fe4b03a3080f677ab494a61cf434e7ff6f5d0",
+        "cycles": 84727,
+        "dma_read_bytes": 107520,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p21-seed1",
+        "groups": 4,
+        "panels": 21,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "d4c86d031bd664d22575bd2956b919792cc5de3f9bbc360a72688c9a6bd7a98b",
+        "abi_sha256": "0564062c777dc61c01dac661d54146e1340df05dc9f2724e5946283ac0db2184",
+        "input_sha256": "f81216991330168655e2ee1a2f4251ff5d7760dc34b6f816dd4b59fc0c2516bc",
+        "output_sha256": "d6f343f41cf0f2740130ee859abe2d9a5274f903ed972c641df4b90a6abfd284",
+        "compile_sha256": "f9a8f602eb4fa050a1abeca3a374b235c0cc01cc31a9cd2870ae4ff4d4cfc0fa",
+        "cycles": 90738,
+        "dma_read_bytes": 115712,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p22-seed0",
+        "groups": 4,
+        "panels": 22,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "ee641fd15690cf30dc8c095b51a61e071e9f1cc4a007ef6932dd95b1bbe035e8",
+        "abi_sha256": "12525af2b20d3d9f7a1f3eb14da7417a91d630bfe70732c539eb04af42c0d47f",
+        "input_sha256": "d93978e0bc05362cf09a62b6229efab1fbb783a32af9d09c8d50544f8977aa10",
+        "output_sha256": "e15ab63ceceb35b60e5e210615ec256328ef24cd7a44599862504308aa525539",
+        "compile_sha256": "0e46a50751beacd5ddb44d2869919c1203ce2553830b92e8c7fb92024ef9ab44",
+        "cycles": 88482,
+        "dma_read_bytes": 112640,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p22-seed1",
+        "groups": 4,
+        "panels": 22,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "e5b97251903deec9e1bf5a8414df746ef9bb607a643b4b825135f0cdc548bbd1",
+        "abi_sha256": "64312427d9ed020bfc1cde1f5648f347b7051b9c7cda5beb55e10f41c8645df8",
+        "input_sha256": "45254b7b00ca2454439d200ba75846a55b18c66338d8a36c5982c03803f13e9d",
+        "output_sha256": "c09e2460e5674b3a7728d09cc219a43945f153ff49c9dd19a512cfc75b2b6e9c",
+        "compile_sha256": "678af63ccc251bcb3204420be235477e4dba838271f4355e3544b6191950797b",
+        "cycles": 94492,
+        "dma_read_bytes": 120832,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p23-seed0",
+        "groups": 4,
+        "panels": 23,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "398760f4312a1cb9c12c67226354d2db077a372b509470228f9e0d22a38bfb78",
+        "abi_sha256": "de97363fc41612d8011bb252b9751c2f6d337fbadbf6c4e1c3ddcc33b6b861ea",
+        "input_sha256": "0d514f5b17154a137a6a624260d7073cbaae644d71e3f3cf3a8669a8d2368efb",
+        "output_sha256": "79b62d427ae1a4479103022d757af80f1f5c68a013e610f5a2c4074ab887a78a",
+        "compile_sha256": "84cbefafbf2247257a99d7832caab7078409217fb41426cb9211855bcd1586ed",
+        "cycles": 92239,
+        "dma_read_bytes": 117760,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p23-seed1",
+        "groups": 4,
+        "panels": 23,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "5a04f14fb5cf4d60fde45229113451d6e2831fb1810194a89af8d250b0bb43d4",
+        "abi_sha256": "d83ca51e89e29cc46cddb7c7120de0c5bb34f04e739fd20bfbefd32b6231b83c",
+        "input_sha256": "408c0b68abba598eb618552bff329cc7fb67f575f7a2d2815c3a000741218628",
+        "output_sha256": "59cf90e99cc9456d5979ade7ee24c0a906f63205b28a7e1a15efd85342db38d8",
+        "compile_sha256": "4954e215b214db914d5ec0ca11c8d131e1ded968ebbfea79d5ef046b67912396",
+        "cycles": 98249,
+        "dma_read_bytes": 125952,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p24-seed0",
+        "groups": 4,
+        "panels": 24,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "9b0986fe992523f3980378aaf093a8b14d29da7bd624d454993072f308e4862d",
+        "abi_sha256": "60ba3795e8c15e61699664339d7093718fe80f5e4a2e3d962859b612c69a4efc",
+        "input_sha256": "d426df258e8db38a4b8f2e611d7b96bbb3c313dc0d4c4f4367b8d3a4eb5aaa71",
+        "output_sha256": "a9f282c3839ac2723537fa0bf829f7ae1f09cb7d24100fc7130f8b8305e51a72",
+        "compile_sha256": "391eb7f8a29c589f01f73aec77ce796903ea28482d7ce5ecd557e326ca2ccb2e",
+        "cycles": 95994,
+        "dma_read_bytes": 122880,
+        "dma_write_bytes": 8192
+      },
+      {
+        "name": "g4-p24-seed1",
+        "groups": 4,
+        "panels": 24,
+        "seeded": true,
+        "exact": true,
+        "program_sha256": "da77400c0cdd0a1a90a3d2ae2c31cb56c4b5a2f1787f1bb27a71b9a973dfc869",
+        "abi_sha256": "3f73efab0bca86db04b86fed94b37c8ec95f7b8ed4bb62b5540bd87d56f64fbe",
+        "input_sha256": "024d382b591df3b63784bc999d65a66d1ad6c9d639c9d43cd4670ec491fe6c8c",
+        "output_sha256": "3c8cf46713073f47e7cb594fb092e607b04625f615f85cbb471e156bd583905f",
+        "compile_sha256": "c9169da302083a82c5af06da653ecf20877826acf6cad15b812157bf4e0d7d09",
+        "cycles": 102004,
+        "dma_read_bytes": 131072,
+        "dma_write_bytes": 8192
+      }
+    ],
+    "complete_policy_coverage": true
+  },
+  "comparisons": [
+    {
+      "name": "m3-n100-k803",
+      "raw_report": {
+        "path": "out/deployment-final/m3-n100-k803/comparison.json",
+        "sha256": "735a05313a962016b605387ee0a1aafc6fa768d3ea2dc2fafccb776ef6e7fa92"
+      },
+      "schema": "atlas.penguin-deployment-profile.v1",
+      "shape": [
+        3,
+        100,
+        803
+      ],
+      "seed": 991,
+      "scope": "Actual deployment selector, compiler and C callbacks; synthetic contraction inputs",
+      "provenance": {
+        "atlas": {
+          "commit": "0f5b4051e5b869b5b366a49a224ef953d6cf2417",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "compiler_inputs": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+          "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd",
+          "python/atlas_mlir_native/model_executor.py": "a76e357b1427007d6ed24c16f79e021c6f78a6518042e7eeb288294f701420cf",
+          "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+          "python/atlas_mlir_native/tile_abi.py": "ef4fbc5c8bbc3c5099ba03eb6e9dd61f3a6789e24f2f3356122178d158e74717",
+          "python/atlas_mlir_native/tile_groups.py": "7157a9ec795b6a6f682c3a7772e4a2d596e6933020b9480095fd8a3421ed6cea",
+          "tools/compile.py": "15267447b7d1175eb0cbecee98f98f91fefc080d0b011a54db2e4e6c0eb3bb9d",
+          "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+          "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+          "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+          "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+          "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+        },
+        "authored_application_sha256": "f3dcdd75b74237957b1580bf3543a16d53ae7871973f5c79fd28c655bdf66c3d",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "inputs_sha256": "1be8d6b52942cb994ecbcafc30ea6ba53ab555360f287c441848036417460f89",
+        "evaluator_sha256": "a1811ae5f3363da7bf3186d6d56b280b7d905add91575fba57ba093f4f629ef5",
+        "tools": {
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        }
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "250c36873bc8869e696a5ba57774d5c027b18f46036fb91133f516159fdcab70",
+          "final_memory_sha256": "cfcc7cebe3447d3e5d2f00d1ee1970b9e5c3f1776d657abfe988ca5151e92414",
+          "launches": 4,
+          "device_cycles": 181180,
+          "host_upload_bytes": 212992,
+          "host_download_bytes": 672,
+          "host_upload_calls": 208,
+          "host_download_calls": 7,
+          "device_dma_read_bytes": 212992,
+          "device_dma_write_bytes": 8192,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 1,
+            "segments": [
+              {
+                "panels": 26,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 4,
+            "dma_read_bytes_per_m_tile": 212992,
+            "dma_write_bytes_per_m_tile": 8192
+          },
+          "images": [
+            {
+              "key": [
+                26,
+                false,
+                1
+              ],
+              "program_sha256": "fdcccb1ddb8ae089f368d63ea7aca4be81904a87ff340426a4f2ea52a053f863",
+              "ports_sha256": "9b86824e8d656c2e636c15a0b4f99ec73e4c6c9daa48046b1df2a6257610f51c"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 4
+          }
+        },
+        "grouped": {
+          "exact": true,
+          "output_sha256": "250c36873bc8869e696a5ba57774d5c027b18f46036fb91133f516159fdcab70",
+          "final_memory_sha256": "47815c9cda9d6f39ccfb0cc05904ef799d9132809b2c7c9ea68f156feaa5e7f3",
+          "launches": 2,
+          "device_cycles": 115135,
+          "host_upload_bytes": 141312,
+          "host_download_bytes": 8864,
+          "host_upload_calls": 134,
+          "host_download_calls": 11,
+          "device_dma_read_bytes": 141312,
+          "device_dma_write_bytes": 16384,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 4,
+            "segments": [
+              {
+                "panels": 24,
+                "seeded": false
+              },
+              {
+                "panels": 2,
+                "seeded": true
+              }
+            ],
+            "launches_per_m_tile": 2,
+            "dma_read_bytes_per_m_tile": 141312,
+            "dma_write_bytes_per_m_tile": 16384
+          },
+          "images": [
+            {
+              "key": [
+                24,
+                false,
+                4
+              ],
+              "program_sha256": "9b0986fe992523f3980378aaf093a8b14d29da7bd624d454993072f308e4862d",
+              "ports_sha256": "53cb9b13001951bd8a370d0f0797e32b065a161d6c426b47b98e821a256eb8c0"
+            },
+            {
+              "key": [
+                2,
+                true,
+                4
+              ],
+              "program_sha256": "66281daf6e30095a7aa5f5164041adff09492574c640c6eb7c22c5a114da69f0",
+              "ports_sha256": "7e3ff139ce4d6c29ab5c507a7d26dc9ba73903dd6e53115c1466c04f0ca5bae9"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 2
+          }
+        }
+      }
+    },
+    {
+      "name": "m3-n63-k803",
+      "raw_report": {
+        "path": "out/deployment-final/m3-n63-k803/comparison.json",
+        "sha256": "c494ac56dc554b5f69f2fb34c4413bcc3557de1e7330b501fb223a5ef8424fc4"
+      },
+      "schema": "atlas.penguin-deployment-profile.v1",
+      "shape": [
+        3,
+        63,
+        803
+      ],
+      "seed": 177,
+      "scope": "Actual deployment selector, compiler and C callbacks; synthetic contraction inputs",
+      "provenance": {
+        "atlas": {
+          "commit": "0f5b4051e5b869b5b366a49a224ef953d6cf2417",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "compiler_inputs": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+          "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd",
+          "python/atlas_mlir_native/model_executor.py": "a76e357b1427007d6ed24c16f79e021c6f78a6518042e7eeb288294f701420cf",
+          "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+          "python/atlas_mlir_native/tile_abi.py": "ef4fbc5c8bbc3c5099ba03eb6e9dd61f3a6789e24f2f3356122178d158e74717",
+          "python/atlas_mlir_native/tile_groups.py": "7157a9ec795b6a6f682c3a7772e4a2d596e6933020b9480095fd8a3421ed6cea",
+          "tools/compile.py": "15267447b7d1175eb0cbecee98f98f91fefc080d0b011a54db2e4e6c0eb3bb9d",
+          "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+          "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+          "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+          "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+          "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+        },
+        "authored_application_sha256": "f3dcdd75b74237957b1580bf3543a16d53ae7871973f5c79fd28c655bdf66c3d",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "inputs_sha256": "d3d2f382adeb7c386228bb2ae71c5d656d070aa2ef6c30e1389fa7246ee411d5",
+        "evaluator_sha256": "a1811ae5f3363da7bf3186d6d56b280b7d905add91575fba57ba093f4f629ef5",
+        "tools": {
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        }
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "dc08fa78b047ae5af435aab2ef5307f3c74778efd95eb5a436f107718a464303",
+          "final_memory_sha256": "706e857bf0f61758eb11a5048df798b29cc95f13b691fdad798266ad7683dafa",
+          "launches": 2,
+          "device_cycles": 90590,
+          "host_upload_bytes": 106496,
+          "host_download_bytes": 384,
+          "host_upload_calls": 104,
+          "host_download_calls": 4,
+          "device_dma_read_bytes": 106496,
+          "device_dma_write_bytes": 4096,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 1,
+            "segments": [
+              {
+                "panels": 26,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 2,
+            "dma_read_bytes_per_m_tile": 106496,
+            "dma_write_bytes_per_m_tile": 4096
+          },
+          "images": [
+            {
+              "key": [
+                26,
+                false,
+                1
+              ],
+              "program_sha256": "fdcccb1ddb8ae089f368d63ea7aca4be81904a87ff340426a4f2ea52a053f863",
+              "ports_sha256": "9b86824e8d656c2e636c15a0b4f99ec73e4c6c9daa48046b1df2a6257610f51c"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 2
+          }
+        },
+        "grouped": {
+          "exact": true,
+          "output_sha256": "dc08fa78b047ae5af435aab2ef5307f3c74778efd95eb5a436f107718a464303",
+          "final_memory_sha256": "6e522f8cbc5991ceab0cdc6898b2736ccec550975b6d31232931fe304dede5ad",
+          "launches": 2,
+          "device_cycles": 67504,
+          "host_upload_bytes": 83968,
+          "host_download_bytes": 4480,
+          "host_upload_calls": 80,
+          "host_download_calls": 6,
+          "device_dma_read_bytes": 83968,
+          "device_dma_write_bytes": 8192,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 2,
+            "segments": [
+              {
+                "panels": 24,
+                "seeded": false
+              },
+              {
+                "panels": 2,
+                "seeded": true
+              }
+            ],
+            "launches_per_m_tile": 2,
+            "dma_read_bytes_per_m_tile": 83968,
+            "dma_write_bytes_per_m_tile": 8192
+          },
+          "images": [
+            {
+              "key": [
+                24,
+                false,
+                2
+              ],
+              "program_sha256": "060bedbc5bff4d4f5e7e959cc72a980ae5c0f92746f0b64bf4ad3fcd03d68469",
+              "ports_sha256": "365be5f29d01aac86444270b55f076c860c98650cb775ed9eb81bc6ee8864414"
+            },
+            {
+              "key": [
+                2,
+                true,
+                2
+              ],
+              "program_sha256": "97ac429a540bd488b245ef26e1c906345d69bee7eab32b6fa81ed18b0ab4f6c6",
+              "ports_sha256": "68d36f11e3ab85cfebd0b51cbc4c3f15f85cc2029027e68ab8659904081aacd0"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 2
+          }
+        }
+      }
+    },
+    {
+      "name": "m33-n100-k65",
+      "raw_report": {
+        "path": "out/deployment-final/m33-n100-k65/comparison.json",
+        "sha256": "417cb200db3ee2d4abc8bfbb20285df25e22b8669d0f77b27fd4be77c85841ba"
+      },
+      "schema": "atlas.penguin-deployment-profile.v1",
+      "shape": [
+        33,
+        100,
+        65
+      ],
+      "seed": 83,
+      "scope": "Actual deployment selector, compiler and C callbacks; synthetic contraction inputs",
+      "provenance": {
+        "atlas": {
+          "commit": "0f5b4051e5b869b5b366a49a224ef953d6cf2417",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "compiler_inputs": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+          "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd",
+          "python/atlas_mlir_native/model_executor.py": "a76e357b1427007d6ed24c16f79e021c6f78a6518042e7eeb288294f701420cf",
+          "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+          "python/atlas_mlir_native/tile_abi.py": "ef4fbc5c8bbc3c5099ba03eb6e9dd61f3a6789e24f2f3356122178d158e74717",
+          "python/atlas_mlir_native/tile_groups.py": "7157a9ec795b6a6f682c3a7772e4a2d596e6933020b9480095fd8a3421ed6cea",
+          "tools/compile.py": "15267447b7d1175eb0cbecee98f98f91fefc080d0b011a54db2e4e6c0eb3bb9d",
+          "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+          "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+          "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+          "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+          "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+        },
+        "authored_application_sha256": "f3dcdd75b74237957b1580bf3543a16d53ae7871973f5c79fd28c655bdf66c3d",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "inputs_sha256": "5479c2b1b279ab09a33fbc21d76de2ede8d42a2305a5d0004fb59c94172673b3",
+        "evaluator_sha256": "a1811ae5f3363da7bf3186d6d56b280b7d905add91575fba57ba093f4f629ef5",
+        "tools": {
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        }
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "47d7a37d0fb5545f939dd7f58a91fa6837ae3b2c8039fda5a3f0d97a6f6c7e0d",
+          "final_memory_sha256": "9bfd6c85c14a92717576465d510f2936d5deb02bf2428454d52437c7971f3f5e",
+          "launches": 8,
+          "device_cycles": 53056,
+          "host_upload_bytes": 49152,
+          "host_download_bytes": 7392,
+          "host_upload_calls": 48,
+          "host_download_calls": 11,
+          "device_dma_read_bytes": 49152,
+          "device_dma_write_bytes": 16384,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 1,
+            "segments": [
+              {
+                "panels": 3,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 4,
+            "dma_read_bytes_per_m_tile": 24576,
+            "dma_write_bytes_per_m_tile": 8192
+          },
+          "images": [
+            {
+              "key": [
+                3,
+                false,
+                1
+              ],
+              "program_sha256": "cf8bccf4df28d2a0f38d92115a12f449b889953b2e0aab6fbe349537b9148b7b",
+              "ports_sha256": "5b0b54e2df411451f1ea7b7e7436492f2109c6d16441314a26082bac74c1fcad"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 8
+          }
+        },
+        "grouped": {
+          "exact": true,
+          "output_sha256": "47d7a37d0fb5545f939dd7f58a91fa6837ae3b2c8039fda5a3f0d97a6f6c7e0d",
+          "final_memory_sha256": "2e670d82aa94a2f0144b1c213eb77cbb9467d1e874298da87f96d33409428f73",
+          "launches": 2,
+          "device_cycles": 33776,
+          "host_upload_bytes": 30720,
+          "host_download_bytes": 7392,
+          "host_upload_calls": 30,
+          "host_download_calls": 11,
+          "device_dma_read_bytes": 30720,
+          "device_dma_write_bytes": 16384,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 4,
+            "segments": [
+              {
+                "panels": 3,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 1,
+            "dma_read_bytes_per_m_tile": 15360,
+            "dma_write_bytes_per_m_tile": 8192
+          },
+          "images": [
+            {
+              "key": [
+                3,
+                false,
+                4
+              ],
+              "program_sha256": "1912c5381093b5a40c0b890b297431061c61f0fd59f28795aec7aa682e45bf13",
+              "ports_sha256": "0519519030fd2d01b5148df393e763490509e9d426186f6ab8dc5e6d3c8285b4"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 2
+          }
+        }
+      }
+    },
+    {
+      "name": "n100-k65",
+      "raw_report": {
+        "path": "out/deployment-final/n100-k65/comparison.json",
+        "sha256": "3950e30bbaa035790b2722a9ff80aaf72d2f1eef22f1faf7e12d359f44838322"
+      },
+      "schema": "atlas.penguin-deployment-profile.v1",
+      "shape": [
+        1,
+        100,
+        65
+      ],
+      "seed": 20261203,
+      "scope": "Actual deployment selector, compiler and C callbacks; synthetic contraction inputs",
+      "provenance": {
+        "atlas": {
+          "commit": "0f5b4051e5b869b5b366a49a224ef953d6cf2417",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "compiler_inputs": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+          "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd",
+          "python/atlas_mlir_native/model_executor.py": "a76e357b1427007d6ed24c16f79e021c6f78a6518042e7eeb288294f701420cf",
+          "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+          "python/atlas_mlir_native/tile_abi.py": "ef4fbc5c8bbc3c5099ba03eb6e9dd61f3a6789e24f2f3356122178d158e74717",
+          "python/atlas_mlir_native/tile_groups.py": "7157a9ec795b6a6f682c3a7772e4a2d596e6933020b9480095fd8a3421ed6cea",
+          "tools/compile.py": "15267447b7d1175eb0cbecee98f98f91fefc080d0b011a54db2e4e6c0eb3bb9d",
+          "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+          "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+          "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+          "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+          "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+        },
+        "authored_application_sha256": "f3dcdd75b74237957b1580bf3543a16d53ae7871973f5c79fd28c655bdf66c3d",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "inputs_sha256": "9b9654fb2820ec3318020ef06dab9030cc66e88516827dd181f87bc1b7d709f5",
+        "evaluator_sha256": "a1811ae5f3363da7bf3186d6d56b280b7d905add91575fba57ba093f4f629ef5",
+        "tools": {
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        }
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "247b0f9940881047505615f415abcf5d04734bbe26b58424a40643589fead508",
+          "final_memory_sha256": "bc542e138d54557bafed61b5e1af3bbe3de5ddbc7bb197ce8b57ee50ed28db18",
+          "launches": 4,
+          "device_cycles": 26528,
+          "host_upload_bytes": 24576,
+          "host_download_bytes": 224,
+          "host_upload_calls": 24,
+          "host_download_calls": 7,
+          "device_dma_read_bytes": 24576,
+          "device_dma_write_bytes": 8192,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 1,
+            "segments": [
+              {
+                "panels": 3,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 4,
+            "dma_read_bytes_per_m_tile": 24576,
+            "dma_write_bytes_per_m_tile": 8192
+          },
+          "images": [
+            {
+              "key": [
+                3,
+                false,
+                1
+              ],
+              "program_sha256": "cf8bccf4df28d2a0f38d92115a12f449b889953b2e0aab6fbe349537b9148b7b",
+              "ports_sha256": "5b0b54e2df411451f1ea7b7e7436492f2109c6d16441314a26082bac74c1fcad"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 4
+          }
+        },
+        "grouped": {
+          "exact": true,
+          "output_sha256": "247b0f9940881047505615f415abcf5d04734bbe26b58424a40643589fead508",
+          "final_memory_sha256": "c9b9eedc2835739a41620ff24592bb0fa9d1cf795261491b485e855da96ececf",
+          "launches": 1,
+          "device_cycles": 16888,
+          "host_upload_bytes": 15360,
+          "host_download_bytes": 224,
+          "host_upload_calls": 15,
+          "host_download_calls": 7,
+          "device_dma_read_bytes": 15360,
+          "device_dma_write_bytes": 8192,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 4,
+            "segments": [
+              {
+                "panels": 3,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 1,
+            "dma_read_bytes_per_m_tile": 15360,
+            "dma_write_bytes_per_m_tile": 8192
+          },
+          "images": [
+            {
+              "key": [
+                3,
+                false,
+                4
+              ],
+              "program_sha256": "1912c5381093b5a40c0b890b297431061c61f0fd59f28795aec7aa682e45bf13",
+              "ports_sha256": "0519519030fd2d01b5148df393e763490509e9d426186f6ab8dc5e6d3c8285b4"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "n100-k769",
+      "raw_report": {
+        "path": "out/deployment-final/n100-k769/comparison.json",
+        "sha256": "12848010400bd0619e32638d6371f248639d9e886a8da59829039394860cdd50"
+      },
+      "schema": "atlas.penguin-deployment-profile.v1",
+      "shape": [
+        1,
+        100,
+        769
+      ],
+      "seed": 19,
+      "scope": "Actual deployment selector, compiler and C callbacks; synthetic contraction inputs",
+      "provenance": {
+        "atlas": {
+          "commit": "0f5b4051e5b869b5b366a49a224ef953d6cf2417",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "compiler_inputs": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+          "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd",
+          "python/atlas_mlir_native/model_executor.py": "a76e357b1427007d6ed24c16f79e021c6f78a6518042e7eeb288294f701420cf",
+          "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+          "python/atlas_mlir_native/tile_abi.py": "ef4fbc5c8bbc3c5099ba03eb6e9dd61f3a6789e24f2f3356122178d158e74717",
+          "python/atlas_mlir_native/tile_groups.py": "7157a9ec795b6a6f682c3a7772e4a2d596e6933020b9480095fd8a3421ed6cea",
+          "tools/compile.py": "15267447b7d1175eb0cbecee98f98f91fefc080d0b011a54db2e4e6c0eb3bb9d",
+          "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+          "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+          "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+          "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+          "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+        },
+        "authored_application_sha256": "f3dcdd75b74237957b1580bf3543a16d53ae7871973f5c79fd28c655bdf66c3d",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "inputs_sha256": "92e64689809a53f8dccdaabd3c2b2e4cdd7b320f350301e794a30e72d7331780",
+        "evaluator_sha256": "a1811ae5f3363da7bf3186d6d56b280b7d905add91575fba57ba093f4f629ef5",
+        "tools": {
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        }
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "56433d0fc9e25bb9a22e967f436f23aa36f4a15ae390065abd551d31595163f8",
+          "final_memory_sha256": "aa03d00e95eec17efbce382f41c4447ea4d3458add8017951b4b7a40762f1bf4",
+          "launches": 4,
+          "device_cycles": 174456,
+          "host_upload_bytes": 204800,
+          "host_download_bytes": 224,
+          "host_upload_calls": 200,
+          "host_download_calls": 7,
+          "device_dma_read_bytes": 204800,
+          "device_dma_write_bytes": 8192,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 1,
+            "segments": [
+              {
+                "panels": 25,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 4,
+            "dma_read_bytes_per_m_tile": 204800,
+            "dma_write_bytes_per_m_tile": 8192
+          },
+          "images": [
+            {
+              "key": [
+                25,
+                false,
+                1
+              ],
+              "program_sha256": "1accd03060aaa742174f3958de082850e97de76a1c58773670fbf407253904ad",
+              "ports_sha256": "9e5f9ce48224ab0905af6cf368afca98e718abee9c86e163927c04e7e09ac583"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 4
+          }
+        },
+        "grouped": {
+          "exact": true,
+          "output_sha256": "56433d0fc9e25bb9a22e967f436f23aa36f4a15ae390065abd551d31595163f8",
+          "final_memory_sha256": "1f0696dae5c5906c7b55459b70bcf113687f8236b475e9c7b5c0d4288e5b841a",
+          "launches": 2,
+          "device_cycles": 111381,
+          "host_upload_bytes": 136192,
+          "host_download_bytes": 8416,
+          "host_upload_calls": 129,
+          "host_download_calls": 11,
+          "device_dma_read_bytes": 136192,
+          "device_dma_write_bytes": 16384,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 4,
+            "segments": [
+              {
+                "panels": 24,
+                "seeded": false
+              },
+              {
+                "panels": 1,
+                "seeded": true
+              }
+            ],
+            "launches_per_m_tile": 2,
+            "dma_read_bytes_per_m_tile": 136192,
+            "dma_write_bytes_per_m_tile": 16384
+          },
+          "images": [
+            {
+              "key": [
+                24,
+                false,
+                4
+              ],
+              "program_sha256": "9b0986fe992523f3980378aaf093a8b14d29da7bd624d454993072f308e4862d",
+              "ports_sha256": "53cb9b13001951bd8a370d0f0797e32b065a161d6c426b47b98e821a256eb8c0"
+            },
+            {
+              "key": [
+                1,
+                true,
+                4
+              ],
+              "program_sha256": "ebe0e6910a0666529dd6e84d32516dde316e9a7358bad25052067503a0f8d867",
+              "ports_sha256": "6c6d330485ff87ac6b28e3830e4aaa8ff93e4d134305495c6e192eb3850bba9f"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 2
+          }
+        }
+      }
+    },
+    {
+      "name": "n128-k2051",
+      "raw_report": {
+        "path": "out/deployment-final/n128-k2051/comparison.json",
+        "sha256": "55578827d68245d99b4c71d0adef9ab937d1bddbc6e8fa32d6e19bf8aebc7496"
+      },
+      "schema": "atlas.penguin-deployment-profile.v1",
+      "shape": [
+        1,
+        128,
+        2051
+      ],
+      "seed": 37,
+      "scope": "Actual deployment selector, compiler and C callbacks; synthetic contraction inputs",
+      "provenance": {
+        "atlas": {
+          "commit": "0f5b4051e5b869b5b366a49a224ef953d6cf2417",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "compiler_inputs": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+          "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd",
+          "python/atlas_mlir_native/model_executor.py": "a76e357b1427007d6ed24c16f79e021c6f78a6518042e7eeb288294f701420cf",
+          "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+          "python/atlas_mlir_native/tile_abi.py": "ef4fbc5c8bbc3c5099ba03eb6e9dd61f3a6789e24f2f3356122178d158e74717",
+          "python/atlas_mlir_native/tile_groups.py": "7157a9ec795b6a6f682c3a7772e4a2d596e6933020b9480095fd8a3421ed6cea",
+          "tools/compile.py": "15267447b7d1175eb0cbecee98f98f91fefc080d0b011a54db2e4e6c0eb3bb9d",
+          "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+          "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+          "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+          "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+          "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+        },
+        "authored_application_sha256": "f3dcdd75b74237957b1580bf3543a16d53ae7871973f5c79fd28c655bdf66c3d",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "inputs_sha256": "e5cfb501fe8bc01d1cad061948f8a4a36556e900dab1e98ecb37817443d86445",
+        "evaluator_sha256": "a1811ae5f3363da7bf3186d6d56b280b7d905add91575fba57ba093f4f629ef5",
+        "tools": {
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        }
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "c4cf3fc05b9ab1329685583a596aa58e9790f242c2f9ed3ff3ed683c1b9e9e2f",
+          "final_memory_sha256": "2ec343e006e3909f0993b752a969dbf5d45ccbe6b26f7babbaf136e1ec526926",
+          "launches": 8,
+          "device_cycles": 456276,
+          "host_upload_bytes": 540672,
+          "host_download_bytes": 8448,
+          "host_upload_calls": 524,
+          "host_download_calls": 12,
+          "device_dma_read_bytes": 540672,
+          "device_dma_write_bytes": 16384,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 1,
+            "segments": [
+              {
+                "panels": 64,
+                "seeded": false
+              },
+              {
+                "panels": 1,
+                "seeded": true
+              }
+            ],
+            "launches_per_m_tile": 8,
+            "dma_read_bytes_per_m_tile": 540672,
+            "dma_write_bytes_per_m_tile": 16384
+          },
+          "images": [
+            {
+              "key": [
+                64,
+                false,
+                1
+              ],
+              "program_sha256": "9959f44a07af77517dd0fe92e7331c7c2af64c6f6eaa0cd6d9f5343fc671f15b",
+              "ports_sha256": "196429db5e12725db8ed293ac04fc13b93bf87b6a3c295c7a13d942e8e243679"
+            },
+            {
+              "key": [
+                1,
+                true,
+                1
+              ],
+              "program_sha256": "f1364bfb70f56fc019665b801de904be8d3bb25bca97a7be236ece0ed996cd32",
+              "ports_sha256": "134f510666386914f0a109857addaed2005a3fffa643032e7410d5a4cba56a4a"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 8
+          }
+        },
+        "grouped": {
+          "exact": true,
+          "output_sha256": "c4cf3fc05b9ab1329685583a596aa58e9790f242c2f9ed3ff3ed683c1b9e9e2f",
+          "final_memory_sha256": "eea3e24122b4a9c6fe800eb6d85638d2a576abc0ca29b7f9a04b27156f241af9",
+          "launches": 3,
+          "device_cycles": 273712,
+          "host_upload_bytes": 349184,
+          "host_download_bytes": 16640,
+          "host_upload_calls": 333,
+          "host_download_calls": 16,
+          "device_dma_read_bytes": 349184,
+          "device_dma_write_bytes": 24576,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 4,
+            "segments": [
+              {
+                "panels": 24,
+                "seeded": false
+              },
+              {
+                "panels": 24,
+                "seeded": true
+              },
+              {
+                "panels": 17,
+                "seeded": true
+              }
+            ],
+            "launches_per_m_tile": 3,
+            "dma_read_bytes_per_m_tile": 349184,
+            "dma_write_bytes_per_m_tile": 24576
+          },
+          "images": [
+            {
+              "key": [
+                24,
+                false,
+                4
+              ],
+              "program_sha256": "9b0986fe992523f3980378aaf093a8b14d29da7bd624d454993072f308e4862d",
+              "ports_sha256": "53cb9b13001951bd8a370d0f0797e32b065a161d6c426b47b98e821a256eb8c0"
+            },
+            {
+              "key": [
+                24,
+                true,
+                4
+              ],
+              "program_sha256": "da77400c0cdd0a1a90a3d2ae2c31cb56c4b5a2f1787f1bb27a71b9a973dfc869",
+              "ports_sha256": "699dff2add0c73f55b8bd165049e608b611d9bcc9fc26f51fbcc13fd8cecf4cf"
+            },
+            {
+              "key": [
+                17,
+                true,
+                4
+              ],
+              "program_sha256": "0cdfda0465f8990e489b82fcf763c37b970e05310a6b38b0474df1a0bc89c20a",
+              "ports_sha256": "e28c493a9d5c80d9e03d8439e6e696ad21d38e5b98cff3c39176b93b31fd2f48"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 3
+          }
+        }
+      }
+    },
+    {
+      "name": "n128-k5633",
+      "raw_report": {
+        "path": "out/deployment-final/n128-k5633/comparison.json",
+        "sha256": "9d9591f41529e927f96fe84349f1b185df36cfa901c4edcd5e287b2982d7d464"
+      },
+      "schema": "atlas.penguin-deployment-profile.v1",
+      "shape": [
+        1,
+        128,
+        5633
+      ],
+      "seed": 314,
+      "scope": "Actual deployment selector, compiler and C callbacks; synthetic contraction inputs",
+      "provenance": {
+        "atlas": {
+          "commit": "0f5b4051e5b869b5b366a49a224ef953d6cf2417",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "compiler_inputs": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+          "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd",
+          "python/atlas_mlir_native/model_executor.py": "a76e357b1427007d6ed24c16f79e021c6f78a6518042e7eeb288294f701420cf",
+          "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+          "python/atlas_mlir_native/tile_abi.py": "ef4fbc5c8bbc3c5099ba03eb6e9dd61f3a6789e24f2f3356122178d158e74717",
+          "python/atlas_mlir_native/tile_groups.py": "7157a9ec795b6a6f682c3a7772e4a2d596e6933020b9480095fd8a3421ed6cea",
+          "tools/compile.py": "15267447b7d1175eb0cbecee98f98f91fefc080d0b011a54db2e4e6c0eb3bb9d",
+          "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+          "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+          "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+          "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+          "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+        },
+        "authored_application_sha256": "f3dcdd75b74237957b1580bf3543a16d53ae7871973f5c79fd28c655bdf66c3d",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "inputs_sha256": "c0338d5a1fcd7650292985caf5f178c9d73638160b62a911e65571ab4b3bd80c",
+        "evaluator_sha256": "a1811ae5f3363da7bf3186d6d56b280b7d905add91575fba57ba093f4f629ef5",
+        "tools": {
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        }
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "6a31df7011ee59382c628af9ce51cf3c43b799daadd4256533aa693c2b7433ca",
+          "final_memory_sha256": "1482645b5edace7835da24df575b104dc7a9ec64a40e3cb638247c76f6fba604",
+          "launches": 12,
+          "device_cycles": 1222232,
+          "host_upload_bytes": 1466368,
+          "host_download_bytes": 16640,
+          "host_upload_calls": 1424,
+          "host_download_calls": 16,
+          "device_dma_read_bytes": 1466368,
+          "device_dma_write_bytes": 24576,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 1,
+            "segments": [
+              {
+                "panels": 64,
+                "seeded": false
+              },
+              {
+                "panels": 63,
+                "seeded": true
+              },
+              {
+                "panels": 50,
+                "seeded": true
+              }
+            ],
+            "launches_per_m_tile": 12,
+            "dma_read_bytes_per_m_tile": 1466368,
+            "dma_write_bytes_per_m_tile": 24576
+          },
+          "images": [
+            {
+              "key": [
+                64,
+                false,
+                1
+              ],
+              "program_sha256": "9959f44a07af77517dd0fe92e7331c7c2af64c6f6eaa0cd6d9f5343fc671f15b",
+              "ports_sha256": "196429db5e12725db8ed293ac04fc13b93bf87b6a3c295c7a13d942e8e243679"
+            },
+            {
+              "key": [
+                63,
+                true,
+                1
+              ],
+              "program_sha256": "bb1692ec28907fd00e8bd49910397c9d01dbb565890147afd6bfe37b6e56ae8c",
+              "ports_sha256": "491e21ad8660485f1a29a2eb9c32b6683d8ce9166198d8a14097b89dc34cfde5"
+            },
+            {
+              "key": [
+                50,
+                true,
+                1
+              ],
+              "program_sha256": "7100b2417e24dfa3dce9cd354719a2b991ceb475d0257755bd0e5cbdcec1b39f",
+              "ports_sha256": "5d5990a6cd75181405d20c785bcfa47412628bfff72c4d1e879a068b0b4b5f12"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 12
+          }
+        },
+        "grouped": {
+          "exact": true,
+          "output_sha256": "6a31df7011ee59382c628af9ce51cf3c43b799daadd4256533aa693c2b7433ca",
+          "final_memory_sha256": "715dafae72b4b16924a85098bd0b2a19341945e42631eb2948be1226ca7c3e56",
+          "launches": 8,
+          "device_cycles": 753686,
+          "host_upload_bytes": 963584,
+          "host_download_bytes": 57600,
+          "host_upload_calls": 913,
+          "host_download_calls": 36,
+          "device_dma_read_bytes": 963584,
+          "device_dma_write_bytes": 65536,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 4,
+            "segments": [
+              {
+                "panels": 24,
+                "seeded": false
+              },
+              {
+                "panels": 24,
+                "seeded": true
+              },
+              {
+                "panels": 24,
+                "seeded": true
+              },
+              {
+                "panels": 24,
+                "seeded": true
+              },
+              {
+                "panels": 24,
+                "seeded": true
+              },
+              {
+                "panels": 24,
+                "seeded": true
+              },
+              {
+                "panels": 24,
+                "seeded": true
+              },
+              {
+                "panels": 9,
+                "seeded": true
+              }
+            ],
+            "launches_per_m_tile": 8,
+            "dma_read_bytes_per_m_tile": 963584,
+            "dma_write_bytes_per_m_tile": 65536
+          },
+          "images": [
+            {
+              "key": [
+                24,
+                false,
+                4
+              ],
+              "program_sha256": "9b0986fe992523f3980378aaf093a8b14d29da7bd624d454993072f308e4862d",
+              "ports_sha256": "53cb9b13001951bd8a370d0f0797e32b065a161d6c426b47b98e821a256eb8c0"
+            },
+            {
+              "key": [
+                24,
+                true,
+                4
+              ],
+              "program_sha256": "da77400c0cdd0a1a90a3d2ae2c31cb56c4b5a2f1787f1bb27a71b9a973dfc869",
+              "ports_sha256": "699dff2add0c73f55b8bd165049e608b611d9bcc9fc26f51fbcc13fd8cecf4cf"
+            },
+            {
+              "key": [
+                9,
+                true,
+                4
+              ],
+              "program_sha256": "4d22e6362cf682039c7e162b43439b52345da2a58f869d9d32d5f5e7a78d9dfb",
+              "ports_sha256": "a0c42045e032d471b72e9c96b63d26aad91c433838606248e3fbe480325b79cf"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 8
+          }
+        }
+      }
+    },
+    {
+      "name": "n35-k1",
+      "raw_report": {
+        "path": "out/deployment-final/n35-k1/comparison.json",
+        "sha256": "0a67e7d04069905cd5f101b04da4fd3d92e794fbd211e85c3c9db45502483fad"
+      },
+      "schema": "atlas.penguin-deployment-profile.v1",
+      "shape": [
+        1,
+        35,
+        1
+      ],
+      "seed": 7,
+      "scope": "Actual deployment selector, compiler and C callbacks; synthetic contraction inputs",
+      "provenance": {
+        "atlas": {
+          "commit": "0f5b4051e5b869b5b366a49a224ef953d6cf2417",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "compiler_inputs": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+          "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd",
+          "python/atlas_mlir_native/model_executor.py": "a76e357b1427007d6ed24c16f79e021c6f78a6518042e7eeb288294f701420cf",
+          "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+          "python/atlas_mlir_native/tile_abi.py": "ef4fbc5c8bbc3c5099ba03eb6e9dd61f3a6789e24f2f3356122178d158e74717",
+          "python/atlas_mlir_native/tile_groups.py": "7157a9ec795b6a6f682c3a7772e4a2d596e6933020b9480095fd8a3421ed6cea",
+          "tools/compile.py": "15267447b7d1175eb0cbecee98f98f91fefc080d0b011a54db2e4e6c0eb3bb9d",
+          "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+          "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+          "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+          "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+          "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+        },
+        "authored_application_sha256": "f3dcdd75b74237957b1580bf3543a16d53ae7871973f5c79fd28c655bdf66c3d",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "inputs_sha256": "cc5cd1f4fae923749e466324fd556e29ad5a9209f8e00412eec779fafdcc81a5",
+        "evaluator_sha256": "a1811ae5f3363da7bf3186d6d56b280b7d905add91575fba57ba093f4f629ef5",
+        "tools": {
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        }
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "6c3df56e9a781f16085c158024d75716ba1d240f79059f61047c2efba159d51b",
+          "final_memory_sha256": "ad31afe6168cc47ceb280c9a6a571624a9766e951dcd5cbb59c9adb129000a9f",
+          "launches": 2,
+          "device_cycles": 6484,
+          "host_upload_bytes": 4096,
+          "host_download_bytes": 96,
+          "host_upload_calls": 4,
+          "host_download_calls": 3,
+          "device_dma_read_bytes": 4096,
+          "device_dma_write_bytes": 4096,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 1,
+            "segments": [
+              {
+                "panels": 1,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 2,
+            "dma_read_bytes_per_m_tile": 4096,
+            "dma_write_bytes_per_m_tile": 4096
+          },
+          "images": [
+            {
+              "key": [
+                1,
+                false,
+                1
+              ],
+              "program_sha256": "7a81bb18a29d1c3fe2630b92a718c8e584d11d528a075822149b87b39742e556",
+              "ports_sha256": "3f6d4879d912c8c243c3691e83b3ea81b79b47fd24768234f0c276d02f146f96"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 2
+          }
+        },
+        "grouped": {
+          "exact": true,
+          "output_sha256": "6c3df56e9a781f16085c158024d75716ba1d240f79059f61047c2efba159d51b",
+          "final_memory_sha256": "d9145d46c8433b5db2760cd61a466bf3bb43004fd495d9636810fc8bd0aab230",
+          "launches": 1,
+          "device_cycles": 5091,
+          "host_upload_bytes": 3072,
+          "host_download_bytes": 96,
+          "host_upload_calls": 3,
+          "host_download_calls": 3,
+          "device_dma_read_bytes": 3072,
+          "device_dma_write_bytes": 4096,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 2,
+            "segments": [
+              {
+                "panels": 1,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 1,
+            "dma_read_bytes_per_m_tile": 3072,
+            "dma_write_bytes_per_m_tile": 4096
+          },
+          "images": [
+            {
+              "key": [
+                1,
+                false,
+                2
+              ],
+              "program_sha256": "f84f93838f86fb7ef530534d1179eecbf637930a843bab4e4a002a1f7a522f57",
+              "ports_sha256": "c140f773ca997d63118f20a131f1997674c16cff9244fa961b88eb7bf065cc18"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "n63-k33",
+      "raw_report": {
+        "path": "out/deployment-final/n63-k33/comparison.json",
+        "sha256": "286c134b3d4a31b402fdd15090208ecc4e6ccd5cdf210833aafe7278a30999cc"
+      },
+      "schema": "atlas.penguin-deployment-profile.v1",
+      "shape": [
+        1,
+        63,
+        33
+      ],
+      "seed": 11,
+      "scope": "Actual deployment selector, compiler and C callbacks; synthetic contraction inputs",
+      "provenance": {
+        "atlas": {
+          "commit": "0f5b4051e5b869b5b366a49a224ef953d6cf2417",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "compiler_inputs": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+          "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd",
+          "python/atlas_mlir_native/model_executor.py": "a76e357b1427007d6ed24c16f79e021c6f78a6518042e7eeb288294f701420cf",
+          "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+          "python/atlas_mlir_native/tile_abi.py": "ef4fbc5c8bbc3c5099ba03eb6e9dd61f3a6789e24f2f3356122178d158e74717",
+          "python/atlas_mlir_native/tile_groups.py": "7157a9ec795b6a6f682c3a7772e4a2d596e6933020b9480095fd8a3421ed6cea",
+          "tools/compile.py": "15267447b7d1175eb0cbecee98f98f91fefc080d0b011a54db2e4e6c0eb3bb9d",
+          "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+          "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+          "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+          "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+          "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+        },
+        "authored_application_sha256": "f3dcdd75b74237957b1580bf3543a16d53ae7871973f5c79fd28c655bdf66c3d",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "inputs_sha256": "409fc9a2154a9e2c5c8fb25132f55ca5e019a54c03511c748a988492bdf87dd1",
+        "evaluator_sha256": "a1811ae5f3363da7bf3186d6d56b280b7d905add91575fba57ba093f4f629ef5",
+        "tools": {
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        }
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "0deba90c2f25739ec56206a88dcc44e71c7ef31ff0f5fcab3b710cf26ae6fa98",
+          "final_memory_sha256": "b6d2f48b95dec293b43c97f89bab132f133261782905b4fdd673c0a625bed336",
+          "launches": 2,
+          "device_cycles": 9902,
+          "host_upload_bytes": 8192,
+          "host_download_bytes": 128,
+          "host_upload_calls": 8,
+          "host_download_calls": 4,
+          "device_dma_read_bytes": 8192,
+          "device_dma_write_bytes": 4096,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 1,
+            "segments": [
+              {
+                "panels": 2,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 2,
+            "dma_read_bytes_per_m_tile": 8192,
+            "dma_write_bytes_per_m_tile": 4096
+          },
+          "images": [
+            {
+              "key": [
+                2,
+                false,
+                1
+              ],
+              "program_sha256": "db6f461c9e815caab5220cfe248c91c77e61c01eb5518be49931557f87e921c8",
+              "ports_sha256": "5f5053f199b50d0b3e611e40f36801cc131a219281f31ad319501531bd3f6776"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 2
+          }
+        },
+        "grouped": {
+          "exact": true,
+          "output_sha256": "0deba90c2f25739ec56206a88dcc44e71c7ef31ff0f5fcab3b710cf26ae6fa98",
+          "final_memory_sha256": "33264fc33523497bdd94780e19d5b212e989a58e1047b2a00c62437078a0c1f6",
+          "launches": 1,
+          "device_cycles": 7344,
+          "host_upload_bytes": 6144,
+          "host_download_bytes": 128,
+          "host_upload_calls": 6,
+          "host_download_calls": 4,
+          "device_dma_read_bytes": 6144,
+          "device_dma_write_bytes": 4096,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 2,
+            "segments": [
+              {
+                "panels": 2,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 1,
+            "dma_read_bytes_per_m_tile": 6144,
+            "dma_write_bytes_per_m_tile": 4096
+          },
+          "images": [
+            {
+              "key": [
+                2,
+                false,
+                2
+              ],
+              "program_sha256": "6ceedf4e951b14a8071612ef00b6911c9c38d4dfdb1a112df9db3b2e8f00d87a",
+              "ports_sha256": "e3e226482840b63c0e5a24c66a35f384968604775b2d6afa00ecd8aab309aa80"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "n65-fallback",
+      "raw_report": {
+        "path": "out/deployment-final/n65-fallback/comparison.json",
+        "sha256": "e450d89433009275a7a5b9c6434a735aa0749d1ed19f3c27dd4c809ef1c1c633"
+      },
+      "schema": "atlas.penguin-deployment-profile.v1",
+      "shape": [
+        1,
+        65,
+        33
+      ],
+      "seed": 23,
+      "scope": "Actual deployment selector, compiler and C callbacks; synthetic contraction inputs",
+      "provenance": {
+        "atlas": {
+          "commit": "0f5b4051e5b869b5b366a49a224ef953d6cf2417",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "compiler_inputs": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+          "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd",
+          "python/atlas_mlir_native/model_executor.py": "a76e357b1427007d6ed24c16f79e021c6f78a6518042e7eeb288294f701420cf",
+          "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+          "python/atlas_mlir_native/tile_abi.py": "ef4fbc5c8bbc3c5099ba03eb6e9dd61f3a6789e24f2f3356122178d158e74717",
+          "python/atlas_mlir_native/tile_groups.py": "7157a9ec795b6a6f682c3a7772e4a2d596e6933020b9480095fd8a3421ed6cea",
+          "tools/compile.py": "15267447b7d1175eb0cbecee98f98f91fefc080d0b011a54db2e4e6c0eb3bb9d",
+          "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+          "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+          "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+          "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+          "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+        },
+        "authored_application_sha256": "f3dcdd75b74237957b1580bf3543a16d53ae7871973f5c79fd28c655bdf66c3d",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "inputs_sha256": "bea4e6b55fd24ce711c6919df954094e5e315bb3de359990d3cdbfe07ba96f87",
+        "evaluator_sha256": "a1811ae5f3363da7bf3186d6d56b280b7d905add91575fba57ba093f4f629ef5",
+        "tools": {
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        }
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "529cfdd0a56459925b5da05867714a63c1f4916b72d4485fa6028a980961985f",
+          "final_memory_sha256": "5983e3f1dda1a1884e4bbbb4c9ea1e430a533c8dc0fd1b1d46b3110443406888",
+          "launches": 3,
+          "device_cycles": 14853,
+          "host_upload_bytes": 12288,
+          "host_download_bytes": 160,
+          "host_upload_calls": 12,
+          "host_download_calls": 5,
+          "device_dma_read_bytes": 12288,
+          "device_dma_write_bytes": 6144,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 1,
+            "segments": [
+              {
+                "panels": 2,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 3,
+            "dma_read_bytes_per_m_tile": 12288,
+            "dma_write_bytes_per_m_tile": 6144
+          },
+          "images": [
+            {
+              "key": [
+                2,
+                false,
+                1
+              ],
+              "program_sha256": "db6f461c9e815caab5220cfe248c91c77e61c01eb5518be49931557f87e921c8",
+              "ports_sha256": "5f5053f199b50d0b3e611e40f36801cc131a219281f31ad319501531bd3f6776"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 3
+          }
+        },
+        "grouped": {
+          "exact": true,
+          "output_sha256": "529cfdd0a56459925b5da05867714a63c1f4916b72d4485fa6028a980961985f",
+          "final_memory_sha256": "5983e3f1dda1a1884e4bbbb4c9ea1e430a533c8dc0fd1b1d46b3110443406888",
+          "launches": 3,
+          "device_cycles": 14853,
+          "host_upload_bytes": 12288,
+          "host_download_bytes": 160,
+          "host_upload_calls": 12,
+          "host_download_calls": 5,
+          "device_dma_read_bytes": 12288,
+          "device_dma_write_bytes": 6144,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 1,
+            "segments": [
+              {
+                "panels": 2,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 3,
+            "dma_read_bytes_per_m_tile": 12288,
+            "dma_write_bytes_per_m_tile": 6144
+          },
+          "images": [
+            {
+              "key": [
+                2,
+                false,
+                1
+              ],
+              "program_sha256": "db6f461c9e815caab5220cfe248c91c77e61c01eb5518be49931557f87e921c8",
+              "ports_sha256": "5f5053f199b50d0b3e611e40f36801cc131a219281f31ad319501531bd3f6776"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 3
+          }
+        }
+      }
+    },
+    {
+      "name": "tinyllama-hidden-decode",
+      "raw_report": {
+        "path": "out/deployment-final/tinyllama-hidden-decode/comparison.json",
+        "sha256": "c2d544f6a151e967674544b3f24b972b83141bd17ff946e2c3efa1c4c1947cd4"
+      },
+      "schema": "atlas.penguin-deployment-profile.v1",
+      "shape": [
+        1,
+        2048,
+        2048
+      ],
+      "seed": 53,
+      "scope": "Actual deployment selector, compiler and C callbacks; synthetic contraction inputs",
+      "provenance": {
+        "atlas": {
+          "commit": "0f5b4051e5b869b5b366a49a224ef953d6cf2417",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "compiler_inputs": {
+          "torch": "2.10.0+cpu",
+          "xdsl": "0.72.0",
+          "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+          "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd",
+          "python/atlas_mlir_native/model_executor.py": "a76e357b1427007d6ed24c16f79e021c6f78a6518042e7eeb288294f701420cf",
+          "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+          "python/atlas_mlir_native/tile_abi.py": "ef4fbc5c8bbc3c5099ba03eb6e9dd61f3a6789e24f2f3356122178d158e74717",
+          "python/atlas_mlir_native/tile_groups.py": "7157a9ec795b6a6f682c3a7772e4a2d596e6933020b9480095fd8a3421ed6cea",
+          "tools/compile.py": "15267447b7d1175eb0cbecee98f98f91fefc080d0b011a54db2e4e6c0eb3bb9d",
+          "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+          "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+          "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+          "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+          "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+        },
+        "authored_application_sha256": "f3dcdd75b74237957b1580bf3543a16d53ae7871973f5c79fd28c655bdf66c3d",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "inputs_sha256": "ee1b3e47563e0422230f66fe5cc3e02f58e694a0b99550b430ac3e4fcf194aed",
+        "evaluator_sha256": "a1811ae5f3363da7bf3186d6d56b280b7d905add91575fba57ba093f4f629ef5",
+        "tools": {
+          "atlas-opt": "2bb667fcbe43bec1fd2cd6eeacae24b98e04f9338d4cd09f62979adac6cafd02",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        }
+      },
+      "measurements": {
+        "baseline": {
+          "exact": true,
+          "output_sha256": "24c129aed7f404f8a91c7169a780b9f47d44e58b76d2bb269dc90ac183c4b17d",
+          "final_memory_sha256": "19539e6d920f1d84abc2385201477d330f2d6550c490109233322a7a846b6ef3",
+          "launches": 64,
+          "device_cycles": 6987072,
+          "host_upload_bytes": 8388608,
+          "host_download_bytes": 4096,
+          "host_upload_calls": 8192,
+          "host_download_calls": 128,
+          "device_dma_read_bytes": 8388608,
+          "device_dma_write_bytes": 131072,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 1,
+            "segments": [
+              {
+                "panels": 64,
+                "seeded": false
+              }
+            ],
+            "launches_per_m_tile": 64,
+            "dma_read_bytes_per_m_tile": 8388608,
+            "dma_write_bytes_per_m_tile": 131072
+          },
+          "images": [
+            {
+              "key": [
+                64,
+                false,
+                1
+              ],
+              "program_sha256": "9959f44a07af77517dd0fe92e7331c7c2af64c6f6eaa0cd6d9f5343fc671f15b",
+              "ports_sha256": "196429db5e12725db8ed293ac04fc13b93bf87b6a3c295c7a13d942e8e243679"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 64
+          }
+        },
+        "grouped": {
+          "exact": true,
+          "output_sha256": "24c129aed7f404f8a91c7169a780b9f47d44e58b76d2bb269dc90ac183c4b17d",
+          "final_memory_sha256": "ba8cac1d99399b5f585c94eaab1dfacd581bca28f07364ec1288dcfea6b89ca1",
+          "launches": 48,
+          "device_cycles": 4319296,
+          "host_upload_bytes": 5505024,
+          "host_download_bytes": 266240,
+          "host_upload_calls": 5248,
+          "host_download_calls": 256,
+          "device_dma_read_bytes": 5505024,
+          "device_dma_write_bytes": 393216,
+          "selection": {
+            "policy": "bounded-n-v1",
+            "axis": "n",
+            "groups": 4,
+            "segments": [
+              {
+                "panels": 24,
+                "seeded": false
+              },
+              {
+                "panels": 24,
+                "seeded": true
+              },
+              {
+                "panels": 16,
+                "seeded": true
+              }
+            ],
+            "launches_per_m_tile": 48,
+            "dma_read_bytes_per_m_tile": 5505024,
+            "dma_write_bytes_per_m_tile": 393216
+          },
+          "images": [
+            {
+              "key": [
+                24,
+                false,
+                4
+              ],
+              "program_sha256": "9b0986fe992523f3980378aaf093a8b14d29da7bd624d454993072f308e4862d",
+              "ports_sha256": "53cb9b13001951bd8a370d0f0797e32b065a161d6c426b47b98e821a256eb8c0"
+            },
+            {
+              "key": [
+                24,
+                true,
+                4
+              ],
+              "program_sha256": "da77400c0cdd0a1a90a3d2ae2c31cb56c4b5a2f1787f1bb27a71b9a973dfc869",
+              "ports_sha256": "699dff2add0c73f55b8bd165049e608b611d9bcc9fc26f51fbcc13fd8cecf4cf"
+            },
+            {
+              "key": [
+                16,
+                true,
+                4
+              ],
+              "program_sha256": "4c87743c104eb582fb19b328d578fa39f2dfcbaae99f967ffa308046fb797c82",
+              "ports_sha256": "67d6ea35652afc63ce883965d063b70c902f51ff5aeeded7aea055e79419a2f0"
+            }
+          ],
+          "execution_contract": {
+            "all_ecall": true,
+            "interlocks": "none",
+            "numerics": "rtl",
+            "launches": 48
+          }
+        }
+      }
+    }
+  ],
+  "validation": {
+    "pytest": {
+      "passed": 106,
+      "log": {
+        "path": "out/group-deployment-final-tests.log",
+        "sha256": "91f03ec9e40d9a25a6c9c7d47f0152f3aee7a7d2f8d9f8e11e64039b6188ca22"
+      },
+      "command": "python -m pytest -q tests/test_tile_groups.py tests/test_authored_application.py tests/test_authored_attention.py tests/test_merlin_oot_compiler.py tests/test_grouped_publication.py tests/test_tinyllama_composition.py tests/test_tinyllama_native_source.py tests/test_penguin_model.py"
+    },
+    "rv64": {
+      "raw_report": {
+        "path": "out/group-rv64-objects/report.json",
+        "sha256": "b19641a19a51f3f38da660f184c1211c69c003f35f656025de4100899418357c"
+      },
+      "scope": "RV64 object compilation only; no platform link or hardware execution",
+      "cases": [
+        {
+          "source": "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/out/tmp/pytest-of-jeremymills/pytest-13/test_published_grouped_driver_0/application/handoff/capsule_combined.c",
+          "source_sha256": "3bae109340905cfffee7ba4e6592fd19972b91439030361d0cbef83ddce09251",
+          "object": "out/group-rv64-objects/case-0.o",
+          "returncode": 0,
+          "command": [
+            "riscv64-unknown-elf-gcc",
+            "-std=c11",
+            "-march=rv64imafdc",
+            "-mabi=lp64d",
+            "-Os",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-fstack-usage",
+            "-fcallgraph-info=su",
+            "-fno-fast-math",
+            "-ffp-contract=off",
+            "-frounding-math",
+            "-DATLAS_IMAGE_SECTIONS",
+            "-isystem",
+            "out/group-rv64-headers/sysroot/usr/include/newlib",
+            "-I",
+            "out/tmp/pytest-of-jeremymills/pytest-current/test_published_grouped_driver_0/application/handoff",
+            "-c",
+            "out/tmp/pytest-of-jeremymills/pytest-current/test_published_grouped_driver_0/application/handoff/capsule_combined.c",
+            "-o",
+            "out/group-rv64-objects/case-0.o"
+          ],
+          "object_sha256": "58a8a4502e083e7080924e6d55d4ea2c534cb5ae8695adf84a4b50ca0d6399a5"
+        },
+        {
+          "source": "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/out/tmp/pytest-of-jeremymills/pytest-13/test_published_grouped_driver_1/application/handoff/capsule_combined.c",
+          "source_sha256": "7f1d9fbb7be4a5ba941293a0c06b37c07a781f8f2b9e6b0ded19ed6f0ae121a7",
+          "object": "out/group-rv64-objects/case-1.o",
+          "returncode": 0,
+          "command": [
+            "riscv64-unknown-elf-gcc",
+            "-std=c11",
+            "-march=rv64imafdc",
+            "-mabi=lp64d",
+            "-Os",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-fstack-usage",
+            "-fcallgraph-info=su",
+            "-fno-fast-math",
+            "-ffp-contract=off",
+            "-frounding-math",
+            "-DATLAS_IMAGE_SECTIONS",
+            "-isystem",
+            "out/group-rv64-headers/sysroot/usr/include/newlib",
+            "-I",
+            "out/tmp/pytest-of-jeremymills/pytest-current/test_published_grouped_driver_1/application/handoff",
+            "-c",
+            "out/tmp/pytest-of-jeremymills/pytest-current/test_published_grouped_driver_1/application/handoff/capsule_combined.c",
+            "-o",
+            "out/group-rv64-objects/case-1.o"
+          ],
+          "object_sha256": "5137c1a519402b98ed2875c2b1ee90090df90408003d539c38ae43924bd8dd41"
+        },
+        {
+          "source": "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/out/tmp/pytest-of-jeremymills/pytest-13/test_published_grouped_driver_2/application/handoff/capsule_combined.c",
+          "source_sha256": "3d5442298d2f08a13bb24a4c6532fab0027ea1fdf4f42e7cd97f5fc2db117087",
+          "object": "out/group-rv64-objects/case-2.o",
+          "returncode": 0,
+          "command": [
+            "riscv64-unknown-elf-gcc",
+            "-std=c11",
+            "-march=rv64imafdc",
+            "-mabi=lp64d",
+            "-Os",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-fstack-usage",
+            "-fcallgraph-info=su",
+            "-fno-fast-math",
+            "-ffp-contract=off",
+            "-frounding-math",
+            "-DATLAS_IMAGE_SECTIONS",
+            "-isystem",
+            "out/group-rv64-headers/sysroot/usr/include/newlib",
+            "-I",
+            "out/tmp/pytest-of-jeremymills/pytest-current/test_published_grouped_driver_2/application/handoff",
+            "-c",
+            "out/tmp/pytest-of-jeremymills/pytest-current/test_published_grouped_driver_2/application/handoff/capsule_combined.c",
+            "-o",
+            "out/group-rv64-objects/case-2.o"
+          ],
+          "object_sha256": "379eed2b3176a59b7eeb84eda3f07711b3dc5d6a0b04e8c42831bda25ba530b0"
+        },
+        {
+          "source": "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/out/tmp/pytest-of-jeremymills/pytest-13/test_published_grouped_driver_3/application/handoff/capsule_combined.c",
+          "source_sha256": "22b6071a761cf5031162fa70b91237de8b8ded673b05e89bb62197c4ed2ef01a",
+          "object": "out/group-rv64-objects/case-3.o",
+          "returncode": 0,
+          "command": [
+            "riscv64-unknown-elf-gcc",
+            "-std=c11",
+            "-march=rv64imafdc",
+            "-mabi=lp64d",
+            "-Os",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-fstack-usage",
+            "-fcallgraph-info=su",
+            "-fno-fast-math",
+            "-ffp-contract=off",
+            "-frounding-math",
+            "-DATLAS_IMAGE_SECTIONS",
+            "-isystem",
+            "out/group-rv64-headers/sysroot/usr/include/newlib",
+            "-I",
+            "out/tmp/pytest-of-jeremymills/pytest-current/test_published_grouped_driver_3/application/handoff",
+            "-c",
+            "out/tmp/pytest-of-jeremymills/pytest-current/test_published_grouped_driver_3/application/handoff/capsule_combined.c",
+            "-o",
+            "out/group-rv64-objects/case-3.o"
+          ],
+          "object_sha256": "504f573e0bb4a05f0d0117e0394c90365731018a7fe71856ecd1487c1689dd36"
+        }
+      ],
+      "compiler": "riscv64-unknown-elf-gcc (13.2.0-11ubuntu1+12) 13.2.0",
+      "header_archive": {
+        "path": "out/group-rv64-headers/libnewlib-dev_4.4.0.20231231-2_all.deb",
+        "sha256": "f945b12c3abc844e76eebc28cf7d99e9aefd7caec39583116ef29556b3c52414"
+      }
+    },
+    "native_build": {
+      "path": "out/group-deployment-build.log",
+      "sha256": "01cf99acc73aff12f1de47daca018c512d939ff20831c5cfe03075651e741141"
+    }
+  },
+  "pending": [
+    "Full TinyLlama prefill/decode checkpoint exactness and mutation gates using Nicolas source/export directory",
+    "Platform ELF link and kit receipts",
+    "User-provided TL100 F2 measurement"
+  ]
+}
