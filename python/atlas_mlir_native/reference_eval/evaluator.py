@@ -126,6 +126,8 @@ _BUFFER_OPS = frozenset({"aten.empty_like.default", "aten.copy_.default"})
 _VIEW_OPS = frozenset({"aten.slice.Tensor", "aten.select.int", "aten.view.default", "aten.reshape.default",
                        "aten.unsqueeze.default", "aten.transpose.int", "aten.permute.default", "aten.expand.default",
                        "aten.alias.default", "aten.detach.default", "aten._assert_tensor_metadata.default"})
+_FRESH_RESULT_OPS = frozenset({"aten.add.Tensor", "aten.clone.default", "aten.lift_fresh_copy.default",
+                               "atlas.qlinear.default"})
 
 
 def _out_of_place(target):
@@ -204,21 +206,11 @@ class _Buffers:
 
 def _single_reader(nodes):
     """Node ids whose value exactly one node reads."""
+    owners = {result["id"]: node["id"] for node in nodes for result in node.get("results", [])}
     readers = Counter()
-
-    def visit(value, seen):
-        if isinstance(value, Mapping):
-            if "node_id" in value and value["node_id"] not in seen:
-                seen.add(value["node_id"])
-                readers[value["node_id"]] += 1
-            for item in value.values():
-                visit(item, seen)
-        elif isinstance(value, (tuple, list)):
-            for item in value:
-                visit(item, seen)
-
     for node in nodes:
-        visit([node.get("args", []), node.get("kwargs", {})], set())
+        refs = _references([node.get("args", []), node.get("kwargs", {})])
+        readers.update({owners.get(ref, ref) for ref in refs})
     return {key for key, count in readers.items() if count == 1}
 
 
@@ -650,7 +642,6 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
         raise TypeError("an audit compares no values, so it takes no observer")
     env, owners, completed = {}, {}, []
     buffers, single_reader = _Buffers(), _single_reader(nodes)
-    producers = {node.get("id"): node for node in nodes}
     # Nodes whose value every run shares: lifted constant tensors, and deterministic calls that read only such nodes
     # and literals. A write into storage (copy_, or an in-place op that changes values) is never input-free, and it
     # taints the written storage, so every alias of it and every later reader of it is not input-free either.
@@ -658,7 +649,7 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
     token = _AUDIT.set(audit)
     try:
         result = _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisions, audit, env, owners, completed,
-                       buffers, single_reader, producers, input_free, tainted)
+                       buffers, single_reader, input_free, tainted)
     finally:
         _AUDIT.reset(token)
     # No stand-in value leaves an audit.
@@ -666,8 +657,9 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
 
 
 def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisions, audit, env, owners, completed,
-          buffers, single_reader, producers, input_free, tainted):
+          buffers, single_reader, input_free, tainted):
     output, seen_output = None, False
+    fresh = set()
     for node in nodes:
         if audit is not None:
             audit.begin(node)
@@ -718,10 +710,10 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                 elif _out_of_place(node["target"]):
                     # In place on a value nothing else reads equals out of place under this node's own placement.
                     self_ref = node.get("args", [None])[0]
-                    producer = producers.get(self_ref.get("node_id")) if isinstance(self_ref, Mapping) else None
-                    if (producer is None or producer.get("op") != "call_function" or self_ref["node_id"] not in single_reader
-                            or producer.get("target") in _HOST_OPS | _VIEW_OPS | _BUFFER_OPS):
-                        raise ValueError("in-place source op is admitted only on a computed value that no other node reads")
+                    key = self_ref.get("node_id", self_ref.get("value_id")) if isinstance(self_ref, Mapping) else None
+                    source = owners.get(key, key)
+                    if source not in single_reader or key not in fresh:
+                        raise ValueError("in-place source op is admitted only on a computed value with fresh storage that no other node reads")
                     rules = (decisions.node_rules(node, target_rules or {}, input_free=node["id"] in input_free)
                              if decisions else target_rules)
                     value = _call(_out_of_place(node["target"]), args, kwargs, rules)
@@ -767,6 +759,11 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                                   capture_order=host_orders.get(node["id"]) if host_orders is not None else None,
                                   require_capture_order=host_orders is not None)
             _bind(node, value, env, owners)
+            if (op == "call_function" and node["target"] in _FRESH_RESULT_OPS and isinstance(value, Tensor)
+                    and not any(_root(value.raw) is _root(operand.raw)
+                                or np.may_share_memory(value.raw, operand.raw)
+                                for operand in _tensors((args, kwargs)))):
+                fresh.update([node["id"], *(result["id"] for result in node.get("results", ()))])
             completed.append(node["id"])
             if observer is not None:
                 observer(node, value)

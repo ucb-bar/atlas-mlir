@@ -11,6 +11,7 @@ import pytest
 
 from atlas_mlir_native.export_loader import ExportBundle, FixtureCase, TensorRecord
 from atlas_mlir_native.reference_eval import evaluate
+from atlas_mlir_native.reference_eval import device
 from atlas_mlir_native.reference_eval.export_io import dead_forward_values, export_sources
 
 
@@ -130,6 +131,142 @@ def test_serialized_tensor_list_binds_each_result(tmp_path, chunks):
     result = evaluate(nodes, constants, inputs)
     expected = [[0x3f80, 0x8000]] if chunks == 1 else [[0x8000], [0x3f80]]
     assert [value.raw.tolist() for value in result.outputs] == expected
+
+
+@pytest.mark.parametrize(("target", "args", "expected"), [
+    ("detach_.default", [], [0x3f80, 0x8000]),
+    ("add_.Tensor", [argument("other", tensor("x"))], [0x4000, 0x8000]),
+])
+def test_in_place_op_finds_serialized_source_value(tmp_path, target, args, expected):
+    doc = document()
+    graph = doc["graph_module"]["graph"]
+    graph["nodes"] = [
+        dict(name="fresh", target="torch.ops.aten.lift_fresh_copy.default",
+             inputs=[argument("self", tensor("x"))], outputs=[tensor("fresh")]),
+        dict(name="alias", target="torch.ops.aten." + target,
+             inputs=[argument("self", tensor("fresh")), *args], outputs=[tensor("alias")]),
+    ]
+    graph["tensor_values"]["fresh"] = meta()
+    nodes, constants, inputs = export_sources(bundle(tmp_path, doc))
+    result = evaluate(nodes, constants, inputs)
+    assert result.outputs[0].raw.tolist() == expected
+
+    nodes[-1]["args"][0].append({"value_id": "value:fresh"})
+    with pytest.raises(ValueError, match="in-place source op is admitted only"):
+        evaluate(nodes, constants, inputs)
+
+
+@pytest.mark.parametrize("reference", ["node_id", "value_id"])
+def test_in_place_add_accepts_fresh_add_result(reference):
+    def ref(name):
+        return {reference: name if reference == "node_id" else f"value:{name}"}
+
+    nodes = [
+        dict(id="x", op="placeholder", input_kind="USER_INPUT",
+             results=[dict(id="value:x", dtype="f32", shape=[2])]),
+        dict(id="sum", op="call_function", target="aten.add.Tensor", args=[ref("x"), ref("x")],
+             results=[dict(id="value:sum", dtype="f32", shape=[2])]),
+        dict(id="updated", op="call_function", target="aten.add_.Tensor", args=[ref("sum"), ref("x")],
+             results=[dict(id="value:updated", dtype="f32", shape=[2])]),
+        dict(id="out", op="output", args=[[ref("updated"), ref("x")]]),
+    ]
+    result = evaluate(nodes, {}, {"x": np.array([1, 2], dtype=np.float32)})
+    expected = np.array([[3, 6], [1, 2]], dtype=np.float32).view(np.uint32)
+    np.testing.assert_array_equal([value.raw for value in result.outputs], expected)
+
+
+def test_in_place_add_on_qlinear_requires_a_single_reader(monkeypatch):
+    monkeypatch.setattr(device, "_rules", lambda *args, **kwargs: "mxu1")
+    inputs = {
+        "codes": np.array([0x38, 0x40], dtype=np.uint8),
+        "exp": np.array(0, dtype=np.int32),
+        "weights": np.array([[0x38, 0], [0, 0x38]], dtype=np.uint8),
+        "residual": np.array([0x3f80, 0x3f80], dtype=np.uint16),
+    }
+    dtypes = {"codes": "u8", "exp": "i32", "weights": "u8", "residual": "bf16"}
+
+    def ref(name):
+        return {"value_id": f"value:{name}"}
+
+    nodes = [
+        dict(id=name, op="placeholder", input_kind="USER_INPUT",
+             results=[dict(id=f"value:{name}", dtype=dtypes[name], shape=list(value.shape))])
+        for name, value in inputs.items()
+    ]
+    nodes.extend([
+        dict(id="qlinear", op="call_function", target="atlas.qlinear.default",
+             args=[ref("codes"), ref("exp"), ref("weights"), ref("exp"), None, "bfloat16", "atlas_e4m3"],
+             results=[dict(id="value:qlinear", dtype="bf16", shape=[2])]),
+        dict(id="updated", op="call_function", target="aten.add_.Tensor",
+             args=[ref("qlinear"), ref("residual")],
+             results=[dict(id="value:updated", dtype="bf16", shape=[2])]),
+        dict(id="out", op="output", args=[[ref("updated"), ref("residual")]]),
+    ])
+    result = evaluate(nodes, {}, inputs)
+    assert [value.raw.tolist() for value in result.outputs] == [[0x4000, 0x4040], [0x3f80, 0x3f80]]
+
+    nodes[-1]["args"][0].append(ref("qlinear"))
+    with pytest.raises(ValueError, match="aten.add_.Tensor.*fresh storage"):
+        evaluate(nodes, {}, inputs)
+
+
+def test_in_place_op_refuses_aliased_broadcast_result(tmp_path):
+    doc = document()
+    graph = doc["graph_module"]["graph"]
+    graph["nodes"] = [
+        dict(name="broadcast", target="torch.ops.aten.broadcast_tensors.default",
+             inputs=[argument("tensors", {"as_tensors": [{"name": "x"}]})],
+             outputs=[{"as_tensors": [{"name": "expanded"}]}]),
+        dict(name="alias", target="torch.ops.aten.add_.Tensor",
+             inputs=[argument("self", tensor("expanded")), argument("other", tensor("p"))],
+             outputs=[tensor("alias")]),
+    ]
+    graph["tensor_values"]["expanded"] = meta()
+    graph["outputs"].append(tensor("x"))
+    doc["graph_module"]["signature"]["output_specs"].append({"user_output": {"arg": tensor("x")}})
+    nodes, constants, inputs = export_sources(bundle(tmp_path, doc))
+    with pytest.raises(ValueError, match="fresh storage"):
+        evaluate(nodes, constants, inputs)
+
+
+def test_in_place_op_refuses_same_device_conversion_with_later_input_read(tmp_path):
+    doc = document()
+    graph = doc["graph_module"]["graph"]
+    graph["nodes"] = [
+        dict(name="converted", target="torch.ops.aten.to.device",
+             inputs=[argument("self", tensor("x")),
+                     argument("device", {"as_device": {"type": "cpu", "index": None}}),
+                     argument("dtype", {"as_scalar_type": 13})], outputs=[tensor("converted")]),
+        dict(name="alias", target="torch.ops.aten.add_.Tensor",
+             inputs=[argument("self", tensor("converted")), argument("other", tensor("converted"))],
+             outputs=[tensor("alias")]),
+    ]
+    graph["tensor_values"]["converted"] = meta()
+    graph["outputs"].append(tensor("x"))
+    doc["graph_module"]["signature"]["output_specs"].append({"user_output": {"arg": tensor("x")}})
+    nodes, constants, inputs = export_sources(bundle(tmp_path, doc))
+    with pytest.raises(ValueError, match="aten.add_.Tensor.*fresh storage"):
+        evaluate(nodes, constants, inputs)
+
+
+def test_in_place_op_refuses_getitem_with_later_tuple_result_read():
+    target = "aten.native_layer_norm.default"
+    nodes = [
+        dict(id="x", op="placeholder", input_kind="USER_INPUT",
+             results=[dict(id="value:x", dtype="f32", shape=[1, 2])]),
+        dict(id="norm", op="call_function", target=target, args=[{"node_id": "x"}, [2]],
+             results=[dict(id="value:output", dtype="f32", shape=[1, 2]),
+                      dict(id="value:mean", dtype="f32", shape=[1, 1]),
+                      dict(id="value:rstd", dtype="f32", shape=[1, 1])]),
+        dict(id="mean", op="call_function", target="<built-in function getitem>",
+             args=[{"node_id": "norm"}, 1]),
+        dict(id="mutate", op="call_function", target="aten.add_.Tensor",
+             args=[{"node_id": "mean"}, {"node_id": "mean"}]),
+        dict(id="out", op="output", args=[[{"node_id": "mutate"}, {"value_id": "value:mean"}]]),
+    ]
+    with pytest.raises(ValueError, match="aten.add_.Tensor.*fresh storage"):
+        evaluate(nodes, {}, {"x": np.array([[1, 2]], dtype=np.float32)},
+                 {"host_order": {target: "lexicographic-f32"}})
 
 
 def test_reauthenticate_before_source_storage_access(tmp_path):
