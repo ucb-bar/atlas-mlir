@@ -60,3 +60,26 @@ def test_cycle_limit_is_an_execution_failure(tmp_path):
     assert result.returncode != 0
     record = json.loads((tmp_path / "stats.json").read_text())
     assert not record["completed"] and record["stop"] == "MaxCycles"
+
+
+@pytest.mark.skipif(not RUNNER.is_file(), reason="build the Penguin observation adapter")
+@pytest.mark.parametrize('store', [False, True])
+@pytest.mark.parametrize('page', [0x8ffff000, 0x90000000, 0x90001000])
+def test_dma_must_stay_inside_the_returned_memory_image(tmp_path, monkeypatch, store, page):
+    monkeypatch.setenv('ATLAS_RUST_NPU_MODEL', str(RUNNER))
+    # x1=DRAM page, x2=32 bytes; VMEM address x0. Wait/drain before ecall.
+    dma = ((1 << 25) | (1 << 7) if store else 1 << 15) | (2 << 20) | 0x7b
+    words = [page | (1 << 7) | 0x37, (32 << 20) | (2 << 7) | 0x13,
+             dma, (1 << 25) | 0x7f, 0x73]
+    physical = {'instructions': [{'word_u32': w} for w in words]}
+    memory = bytes(range(256)) * 16
+    out = tmp_path / 'run'
+    if page == 0x90000000:
+        actual, stats = execute(physical, memory, page, out)
+        assert actual == (bytes(32) + memory[32:] if store else memory)
+        assert stats['dram_write_bytes' if store else 'dram_read_bytes'] == 32
+    else:
+        with pytest.raises(RuntimeError, match='Penguin execution failed'):
+            execute(physical, memory, 0x90000000, out)
+        stats = json.loads((out / 'stats.json').read_text())
+        assert not stats['completed'] and 'Dram' in stats['stop']

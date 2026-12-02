@@ -14,6 +14,8 @@ struct Observed {
     arch: State,
     read_bytes: u64,
     write_bytes: u64,
+    memory_start: u64,
+    memory_end: u64,
 }
 
 impl FunctionalModel for Observed {
@@ -24,12 +26,22 @@ impl FunctionalModel for Observed {
     fn set_pc(&mut self, pc: u32) { self.arch.set_pc(pc); }
     fn execute(&mut self, insn: &Instruction, pc: u32) -> Result<Option<u32>, Fault> {
         let transfer = match *insn {
-            Instruction::DmaLoad { rs2, .. } => Some((true, u64::from(self.arch.xreg(rs2)))),
-            Instruction::DmaStore { rs2, .. } => Some((false, u64::from(self.arch.xreg(rs2)))),
+            Instruction::DmaLoad { rs1, rs2, .. } => Some((true, rs1, u64::from(self.arch.xreg(rs2)))),
+            Instruction::DmaStore { rd, rs2, .. } => Some((false, rd, u64::from(self.arch.xreg(rs2)))),
             _ => None,
         };
+        // Upstream sparse DRAM also admits bytes outside the returned image.
+        // Refuse those accesses so a write beyond our sentinels cannot disappear
+        // from the audit, and an undeclared read cannot silently supply zeros.
+        if let Some((_, register, len)) = transfer {
+            let address = (u64::from(self.arch.dma_base()) << 32) | u64::from(self.arch.xreg(register));
+            if address < self.memory_start
+                || address.checked_add(len).is_none_or(|end| end > self.memory_end) {
+                return Err(Fault::Dram { address, len });
+            }
+        }
         let result = self.arch.execute(insn, pc)?;
-        if let Some((load, bytes)) = transfer {
+        if let Some((load, _, bytes)) = transfer {
             if load { self.read_bytes += bytes; } else { self.write_bytes += bytes; }
         }
         Ok(result)
@@ -84,7 +96,8 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let mut state = Selected::state();
     state.write_imem(0, &program).map_err(|e| format!("program: {e:?}"))?;
     state.write_dram(base, &memory).map_err(|e| format!("input: {e:?}"))?;
-    let observed = Observed { arch: state, read_bytes: 0, write_bytes: 0 };
+    let observed = Observed { arch: state, read_bytes: 0, write_bytes: 0,
+        memory_start: base, memory_end: base.checked_add(memory.len() as u64).ok_or("memory range overflow")? };
     let mut cfg = Selected::core();
     cfg.interlocks = Interlocks::NONE;
     cfg.max_cycles = Some(max_cycles);
