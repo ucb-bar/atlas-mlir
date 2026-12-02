@@ -1,8 +1,10 @@
 # Compiler pipeline
 
-The compiler takes one fixed-shape virtual Atlas function (SSA tiles, no
-registers, no timing) and produces checked Atlas machine IR, encoded
-instruction words, and an LLVM module that `llc` and `ld.lld` turn into an ELF.
+The compiler takes fixed-shape virtual Atlas IR (SSA tiles, no physical
+registers or timing) and produces checked machine IR and encoded Atlas
+instruction words. The [C/H exporter](baremetal-c-integration.md) embeds those
+words and constants for the platform application to link. The LLVM route is
+also available for assembly inspection; Baremetal-IDE builds the final host ELF.
 Op and pass details are in the [dialect reference](dialect-reference.md).
 Hardware facts refer to the pinned RTL (`ucb-bar/atlas-npu`
 `0079c0541111197741a231c002e3843fa6f545b2`).
@@ -18,6 +20,7 @@ passes. It takes one function with explicit `atlas.input_dram_base` and
 
 | Step | Result | Passes in `--atlas-compile` |
 | --- | --- | --- |
+| Optional composition | one virtual function for explicitly ordered regions | `--compose-atlas-program` |
 | 1. Verify | virtual IR, live MXU handles saved as tiles | `--spill-atlas-mxu-state`, `--verify-atlas-virtual-stream` |
 | 2. Schedule | boundary tiles as explicit DMA, each block reordered | `--lower-atlas-virtual-boundary-to-dma`, `--schedule-atlas-virtual`, `--verify-atlas-virtual-stream` |
 | 3. Spill | register pressure recovered through VMEM | `--spill-atlas-virtual`, `--verify-atlas-virtual-stream` |
@@ -25,6 +28,33 @@ passes. It takes one function with explicit `atlas.input_dram_base` and
 | 5. Time | adds `atlas.dma_wait`, reorders each block, fills delay slots, adds `atlas.delay` | `--insert-atlas-dma-waits`, `--verify-atlas-machine-stream`, `--verify-atlas-generated-schedule`, `--schedule-atlas-stream`, then `--verify-atlas-machine-stream`, `--verify-atlas-timing`, `--verify-atlas-generated-schedule` |
 | 6. Emit | words, word map, program JSON | `atlas-emit`, `--map-json`, `--program-json` |
 | 7. LLVM | one inline-asm word block | `--convert-atlas-to-llvm-calls`, `--finalize-atlas-llvm-calls`, `mlir-translate`, `llc`, `ld.lld` |
+
+Composition runs before scheduling and allocation. Its output ranges must be
+contiguous, indexed local I/O must first be lowered to explicit DMA, and target
+attributes must agree. See [single-program profiling](single-program-profiling.md)
+for the supported interface and tests.
+
+Native Python compilation records the actual single registered pipeline invocation in
+`compilation-pipeline.json`. Set `ATLAS_CAPTURE_POSTSPILL=1` for audit runs that
+also need `mandatory-spilled-virtual.mlir`. Only that opt-in enables
+`--mlir-disable-threading` and the before-lowering IR dump; ordinary publication
+does not scrape diagnostic IR. Capture uses the same bounded compilation, with
+no compiler replay or extra spill budget.
+
+### Device temporaries
+
+An allocated DRAM buffer is not initialized storage. Explicit DMA may read a
+previously written intermediate when the verifier can establish that all
+requested bytes have been written. The source check follows static scalar
+control flow and records initialized byte intervals. A separate generated-code
+check replays retained scalar CFG records bound to the emitted DMA operations.
+Both have fixed work limits and reject unknown runtime paths. Existing wait and
+memory-effect checks still establish transfer completion and ordering.
+
+The resident graph path uses this mechanism to connect selected tile DAGs,
+matrix loops, scaling and pack operations before the normal scheduling and
+allocation passes. The [profiling guide](single-program-profiling.md) describes
+the current layout limits and execution tests.
 
 ### Exposing boundary DMA
 
@@ -39,6 +69,71 @@ transfers and overlap them with PACK, including the next tile's loads with this
 one's work; allocation and wait insertion assign staging windows, channels, and
 waits.
 The captured Linalg shell build enables this pass by default.
+
+### Resident VMEM bringup boundary
+
+A virtual function may select `atlas.resident_vmem` as a unit attribute.
+In this mode, inputs and outputs are pinned `atlas.virtual_slot` values with
+`purpose = "input"` or `purpose = "output"`. `atlas.virtual_restore` reads an
+input that the caller preloaded into VMEM; `atlas.virtual_save` writes an
+output slot. `slot_word` is a **4-byte VMEM word address**, not a byte address.
+FP8 slots occupy 256 words (1,024 bytes), BF16 slots occupy 512 words
+(2,048 bytes), and both must start on a 256-word boundary. BF16 input and
+output tiles use the physical two-half layout: logical `[32,32]` words are
+stored as `reshape(32,2,16).transpose(1,0,2)`.
+
+The current compiler allocation admits these external slots only inside
+its pinned bank-2 spill frame, words `135168..196607` (VMEM bytes
+`0x84000..0xbffff`, 245,760 bytes). It rejects overlaps among pinned slots
+and compiler spill allocations. The fixed PACK scratch is in bank 0 at
+`0x20000..0x207ff`; DMA staging occupies the bank-2 prefix before the
+resident frame. VMEM remains bounded by the selected 1 MiB memory. This
+initial mode does not admit an external layout spanning the whole VMEM,
+such as a full gate fixture at `0x1000..0xf9000`; making scratch and external
+placements relocatable is separate allocator work.
+
+Resident mode is explicit and fail closed: it rejects DRAM boundary attrs,
+virtual DMA or ordinary virtual input/output ops, scalar mailbox arguments,
+unpinned or wrong-direction resident slots, and reads of uninitialized
+ordinary slots. The registered `--atlas-compile` pipeline still runs all
+19 passes. Its boundary-DMA conversion skips resident functions, and the
+lowerer emits only VLOAD/VSTORE for resident slots. The generated artifact
+carries `atlas.resident_vmem`, records external input provenance in its
+buffer contract, and omits DRAM base attrs and all DMA instructions. The
+source-derived gate32 check in `test/profile_resident_gate32.py` compiles
+through this pipeline and compares two pinned core-model runs against an
+independent exact BF16 target oracle.
+
+The current generated-stream policy limits code to 2,048 words (8,192
+bytes), even though the bringup IMEM capacity is 64 KiB. The gate32 image
+is 164 bytes. Raising the compiler policy requires revisiting branch and
+contract bounds before attempting a full layer; the physical capacity alone
+does not authorize a larger compiled program.
+
+Resident virtual PACK accepts raw E8M0 byte codes 0..255 under the
+[PACK scale domain](pack-scale-domain.md). Codes 117 and 121 are exercised
+by the pinned SmolVLA attention Q and probability tiles; they follow the
+bounded scalar relayout path. The
+source-derived K32 masked attention slice is compiled and checked against
+two pinned RTL-numerics model runs in Merlin; its BF16 probability tile is
+checked with an independent E4M3 pack oracle and its PV result with an
+independent BF16 scale oracle. It is a partial 32-key, 32-reduction test,
+not a full 163-key or 64-reduction attention head.
+
+Resident mode can also expose a pinned `kind = "raw", purpose = "input"`
+slot for device-side scalar gathers. Raw resident slots remain within the
+same bank-2 frame, occupy a positive multiple of 256 VMEM words, and start
+on a 256-word boundary. `atlas.virtual_slot_load` is their only permitted
+access; `virtual_slot_store`, `virtual_save`, `virtual_restore` and slot
+copy cannot write or read a raw input through another path. `lbu`, `lhu`
+and `lw` use byte offsets and may carry an element index only when a
+verified unsigned range proves every accessed byte lies inside the slot.
+The generated buffer contract records the raw span as an external input,
+seeds its byte initialization and word provenance, and checks that the
+physical load address follows the virtual slot and index. Raw output slots
+remain disallowed. The 56-byte indexed-gather example under
+`examples/handoff/resident_raw_input/` passed two pinned RTL-numerics
+model runs and has zero DMA; it is an ABI proof, not a full Conv2d gather.
 
 ### Reusing immutable weights
 
@@ -76,7 +171,9 @@ The driver stops at the first failure and keeps what it has. The allocation
 report is written even on failure (`used: null` means coloring failed); it
 counts BF16 registers in pairs and VMEM in 4-byte words. Its `fits` and
 `untimed_words` are measured before DMA waits and delays, so use the final
-count in `5-program.json` (limit 2,048 words). Other inputs:
+count in `5-program.json`. Final layout checks the selected 128 KiB physical
+IMEM capacity and any smaller requested code budget after spills, waits, delays
+and branch relaxation; see [instruction memory](instruction-memory.md). Other inputs:
 `virtual_attention_tile_transposed_key.mlir` (Kᵀ on the XLU),
 `virtual_softmax_tile.mlir`, and the
 [captured attention and MLP example](../examples/handoff/captured_attention_mlp/README.md).
@@ -158,7 +255,11 @@ matmul computes `A[M,K] @ W[N,K].T`.
 | `dma_*`, `input_*`, `output_bf16` | Sequential memory effects (next section) |
 
 Lowering accepts every VPU kind the dialect defines; the evaluator runs only
-the kinds above. Tests: `test_virtual_evaluator_arithmetic.py`,
+the kinds above. Native lowering also admits `vpu_reduce` kind `col_sum`,
+used with the physical 64-by-16 column geometry for exact sparse power-of-two
+broadcasts in exponent restoration. The virtual evaluator reports that kind as
+unsupported; its independent arithmetic model is covered by
+`test/power2_restoration_model.py`. Tests: `test_virtual_evaluator_arithmetic.py`,
 `test_virtual_evaluator_attention.py`, and `test_virtual_evaluator_core.py`
 (compares with the RTL core model; setup in [hardware status](hardware-status.md)).
 
@@ -289,7 +390,10 @@ Editing words inside the final inline-assembly string skips every check.
 
 ## Limits
 
-- One fixed-shape function per module, 32×32 tiles, no general tiling.
+- Machine operations describe physical 32×32 tiles. The native source bridge
+  also generates compact M/N/K loops. Resident graph edges currently require
+  tile-aligned matrices and fit one diagnostic DRAM window; general internal
+  tail repacking and DRAM reuse remain unsupported.
   `--spill-atlas-virtual` handles FP8/BF16 and scalar values, block arguments and
   entry controls through shared VMEM temporaries. Mutable slots remain reserved
   for the invocation. Completed MXU state can be saved through raw tiles before
