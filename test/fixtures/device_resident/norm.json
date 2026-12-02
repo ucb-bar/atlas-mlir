@@ -1,0 +1,853 @@
+{
+ "flow_request_digest": "ccb138e80e02f48fcf20816a7ffe13f79c98299564cfb135fb8e620faec974a3",
+ "name": "norm",
+ "precision_policy": {
+  "already_quantized": "atlas-already-quantized-e4m3-signed-exponents-mxu1-model47-v1",
+  "already_quantized_mask": "bf16-minfinite-zero-rowspan80-nonempty-v1",
+  "bf16_pointwise": "bf16-bounded-pointwise-rne-v1",
+  "contraction": {
+   "operand_scale_exponents": [
+    0,
+    0
+   ],
+   "policy": "f32-scaled-e4m3-rne-positive-zero-ordered-bf16-mxu0-v1"
+  },
+  "epilogues": [
+   "relu"
+  ],
+  "gelu": "f32-to-bf16-bounded-tanh-gelu-cube-chop-v1",
+  "guarded_masked_softmax": "bf16-tiled-masked-row-softmax-empty-zero-v1",
+  "host_float_arithmetic": [
+   "f32_neg",
+   "bf16_neg",
+   "bf16_add",
+   "bf16_sub"
+  ],
+  "host_float_casts": [
+   "f32_to_bf16",
+   "bf16_to_f32"
+  ],
+  "host_integer_ops": [
+   "i64_add"
+  ],
+  "host_predicates": [
+   "mask",
+   "select"
+  ],
+  "host_support": [
+   "transpose",
+   "reshape",
+   "copy",
+   "gather",
+   "concat"
+  ],
+  "masked_softmax": "bf16-tiled-masked-row-softmax-zero-neginf-v1",
+  "pointwise": "f32-to-bf16-bounded-pointwise-rne-chop-v1",
+  "pointwise_math": "f32-to-bf16-positive-denominator-lut-div-rsqrt-v1",
+  "reduction": "bf16-adjacent-fp32-tree-rne-seeded-tile-sum-ltr-chop-v1",
+  "row_softmax": "bf16-tiled-row-softmax-ltr-fp32-rne-chop-rcp-lut-v1",
+  "schema": "atlas.diagnostic_application_precision.v19",
+  "select_keep_masked_softmax": "i1-true-keeps-finite-sentinel-nonempty-to-bf16-mask-v1",
+  "sigmoid": "f32-to-bf16-bounded-sigmoid-exp-recip-v1",
+  "source_constant_math": {
+   "dependencies": [
+    {
+     "name": "mpfr",
+     "sha256": "2156351fa3dedd04a7381c6ac7a8a26efa2d6fb08b80f8a2d644ccdd653710ae",
+     "version": "4.2.1"
+    },
+    {
+     "name": "gmp",
+     "sha256": "0ccdfb6d6f5c039465f6d002cf7e4c072d48ac6a2cffc8dd6c748dec31592804",
+     "version": "6.3.0"
+    }
+   ],
+   "element_budget": 131072,
+   "helper_sha256": "3bd1c034e95ecaf408d4746338c7fdae5c50f008c3477ca26743ad8f79f35a02",
+   "max_precision_bits": 1024,
+   "max_rounds": 8,
+   "policy": "positive-power-and-constant-unary-correct-rne-mpfr-v1",
+   "schema": "merlin.constant_math_precision.v1"
+  },
+  "source_exp": "f32-to-bf16-bounded32-exp-lut-v1",
+  "source_sha256": "de398afb198f11048c242053d45d655af4b3425f6ff3005f0ba91c5a22b8ccee",
+  "target_identity": "atlas-rtl-0079c0541111197741a231c002e3843fa6f545b2:movement-mxu01-vpu-pack-tile-v24"
+ },
+ "regions": [
+  "region_213",
+  "region_214",
+  "region_215",
+  "region_216",
+  "region_217",
+  "region_218",
+  "region_219",
+  "region_220",
+  "region_221"
+ ],
+ "schema": "atlas.device_resident_fixture.v1",
+ "source": {
+  "constants": [
+   {
+    "data_hex": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "encoding": "f32-le-raw",
+    "node_id": "op337r0"
+   },
+   {
+    "data_hex": "0000344400003444000034440000344400003444000034440000344400003444000034440000344400003444000034440000344400003444000034440000344400003444000034440000344400003444000034440000344400003444000034440000344400003444000034440000344400003444000034440000344400003444000034440000344400003444000034440000344400003444000034440000344400003444000034440000344400003444000034440000344400003444000034440000344400003444",
+    "encoding": "f32-le-raw",
+    "node_id": "op340r0"
+   },
+   {
+    "data_hex": "acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737acc52737",
+    "encoding": "f32-le-raw",
+    "node_id": "op346r0"
+   }
+  ],
+  "input_storages": {
+   "arg88": "external",
+   "op281r0": "external"
+  },
+  "lowering_policy": "diagnostic",
+  "nodes": [
+   {
+    "attrs": {},
+    "effect": "input",
+    "id": "arg88",
+    "index_maps": [],
+    "inputs": [],
+    "op": "input",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      720
+     ]
+    }
+   },
+   {
+    "attrs": {},
+    "effect": "input",
+    "id": "op281r0",
+    "index_maps": [],
+    "inputs": [],
+    "op": "input",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50,
+      720
+     ]
+    }
+   },
+   {
+    "attrs": {
+     "numeric_semantics": "ieee754-f32-mul-rne-v1"
+    },
+    "effect": "pure",
+    "id": "op335r0",
+    "index_maps": [
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     }
+    ],
+    "inputs": [
+     "op281r0",
+     "op281r0"
+    ],
+    "op": "f32_mul",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50,
+      720
+     ]
+    }
+   },
+   {
+    "attrs": {},
+    "effect": "constant",
+    "id": "op337r0",
+    "index_maps": [],
+    "inputs": [],
+    "op": "constant",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50
+     ]
+    }
+   },
+   {
+    "attrs": {
+     "axis": 2,
+     "numeric_semantics": "source-f32-add-unqualified-v1",
+     "reduction_order": "unresolved",
+     "scalar_add_order": "input-accumulator"
+    },
+    "effect": "pure",
+    "id": "op338r0",
+    "index_maps": [
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0
+      ]
+     }
+    ],
+    "inputs": [
+     "op335r0",
+     "op337r0"
+    ],
+    "op": "source_f32_reduce_add_unqualified",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50
+     ]
+    }
+   },
+   {
+    "attrs": {},
+    "effect": "constant",
+    "id": "op340r0",
+    "index_maps": [],
+    "inputs": [],
+    "op": "constant",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50
+     ]
+    }
+   },
+   {
+    "attrs": {
+     "numeric_semantics": "ieee754-f32-div-rne-v1"
+    },
+    "effect": "pure",
+    "id": "op342r0",
+    "index_maps": [
+     {
+      "coefficients": [
+       [
+        1,
+        0
+       ],
+       [
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 2,
+      "offsets": [
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0
+       ],
+       [
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 2,
+      "offsets": [
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0
+       ],
+       [
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 2,
+      "offsets": [
+       0,
+       0
+      ]
+     }
+    ],
+    "inputs": [
+     "op338r0",
+     "op340r0"
+    ],
+    "op": "f32_div",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50
+     ]
+    }
+   },
+   {
+    "attrs": {},
+    "effect": "pure",
+    "id": "op343r0",
+    "index_maps": [],
+    "inputs": [
+     "op342r0"
+    ],
+    "op": "reshape",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      50
+     ]
+    }
+   },
+   {
+    "attrs": {},
+    "effect": "pure",
+    "id": "op344r0",
+    "index_maps": [],
+    "inputs": [
+     "op343r0"
+    ],
+    "op": "reshape",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50,
+      1
+     ]
+    }
+   },
+   {
+    "attrs": {},
+    "effect": "constant",
+    "id": "op346r0",
+    "index_maps": [],
+    "inputs": [],
+    "op": "constant",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50,
+      1
+     ]
+    }
+   },
+   {
+    "attrs": {
+     "numeric_semantics": "ieee754-f32-add-rne-v1"
+    },
+    "effect": "pure",
+    "id": "op348r0",
+    "index_maps": [
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     }
+    ],
+    "inputs": [
+     "op344r0",
+     "op346r0"
+    ],
+    "op": "f32_add",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50,
+      1
+     ]
+    }
+   },
+   {
+    "attrs": {
+     "numeric_semantics": "source-f32-rsqrt-unqualified-v1"
+    },
+    "effect": "pure",
+    "id": "op350r0",
+    "index_maps": [
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     }
+    ],
+    "inputs": [
+     "op348r0"
+    ],
+    "op": "source_f32_rsqrt_unqualified",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50,
+      1
+     ]
+    }
+   },
+   {
+    "attrs": {
+     "numeric_semantics": "ieee754-f32-mul-rne-v1"
+    },
+    "effect": "pure",
+    "id": "op352r0",
+    "index_maps": [
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        0
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     }
+    ],
+    "inputs": [
+     "op281r0",
+     "op350r0"
+    ],
+    "op": "f32_mul",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50,
+      720
+     ]
+    }
+   },
+   {
+    "attrs": {
+     "numeric_semantics": "ieee754-f32-mul-rne-v1"
+    },
+    "effect": "pure",
+    "id": "op354r0",
+    "index_maps": [
+     {
+      "coefficients": [
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "coefficients": [
+       [
+        1,
+        0,
+        0
+       ],
+       [
+        0,
+        1,
+        0
+       ],
+       [
+        0,
+        0,
+        1
+       ]
+      ],
+      "loop_rank": 3,
+      "offsets": [
+       0,
+       0,
+       0
+      ]
+     }
+    ],
+    "inputs": [
+     "arg88",
+     "op352r0"
+    ],
+    "op": "f32_mul",
+    "type": {
+     "dtype": "f32",
+     "numerical_policy": "raw-bit-pattern",
+     "shape": [
+      1,
+      50,
+      720
+     ]
+    }
+   }
+  ],
+  "output_storages": [
+   "external"
+  ],
+  "outputs": [
+   "op354r0"
+  ],
+  "schema": "merlin.semantic_kernel.v2",
+  "source_identity": "f82f98ebc42f6c1b1602f9216250df46b6cb227f59986c248e63793f07649893",
+  "target_identity": "atlas-rtl-0079c0541111197741a231c002e3843fa6f545b2:movement-mxu01-vpu-pack-tile-v24"
+ }
+}

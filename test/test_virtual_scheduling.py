@@ -406,13 +406,13 @@ class VirtualSchedulingTest(unittest.TestCase):
 
     def test_unverified_input_is_rejected(self) -> None:
         source = function("bad", [
-            start(), const("addr", -1879048192), const("size", 1024), const("short", 32),
+            start(), const("addr", -1879048192), const("size", 1024), const("short", 33),
             dma_load("io0", "io1", "x", "addr", "size", "fp8"),
             dma_load("io1", "io2", "y", "addr", "short", "fp8"),
             f"return %io2 : {S}"])
         result = schedule(source)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("byte length must equal the complete tile size", result.stderr)
+        self.assertIn("byte length must be a positive 32-byte multiple", result.stderr)
 
     def test_random_legal_orders_always_verify(self) -> None:
         sources = {p.name: p.read_text() for p in EXAMPLES.glob("virtual_*.mlir")}
@@ -694,6 +694,18 @@ class VirtualSchedulingTest(unittest.TestCase):
         for source in (OVERLAP.read_text(), cfg_cases()["C14 explicit DMA in a loop body"],
                        (EXAMPLES / "virtual_fp8_two_layer_mlp_bias.mlir").read_text()):
             self.assertEqual(self.scheduled(source), self.scheduled(source))
+
+    def test_counted_dma_addresses_do_not_exceed_unspillable_scalar_registers(self) -> None:
+        # Native qlinear's counted K loop is recoverable in source order. A
+        # naive list schedule hoisted its protected address increments to 19
+        # live scalar registers, above the target's 17-register capacity.
+        source = (EXAMPLES / "counted_address_pressure.mlir").read_text()
+        mandatory = run("atlas-opt", source, "--atlas-compile-unscheduled")
+        self.assertEqual(mandatory.returncode, 0, mandatory.stderr)
+        optimized = run("atlas-opt", source, "--atlas-compile")
+        self.assertEqual(optimized.returncode, 0, optimized.stderr)
+        self.assertIn('atlas.timing_state = "timed"', optimized.stdout)
+        self.assertIn("atlas.spill_report", optimized.stdout)
 
 
 if __name__ == "__main__":
