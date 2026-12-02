@@ -1,6 +1,7 @@
 # TL100 deployment efficiency
 
-Status: first implementation and Rust measurements complete, 2026-12-02.
+Status: Atlas operand reuse, DMA timing correction, and Penguin measurements
+complete, 2026-12-02. Current focus is Atlas device work; host work is deferred.
 Owner: Jeremy Mills. Full-model and FireSim validation remain follow-up work.
 
 ## Objective and deliverables
@@ -8,6 +9,11 @@ Owner: Jeremy Mills. Full-model and FireSim validation remain follow-up work.
 Reduce the cost of the current native Atlas deployment path, preserving its
 numerical contract and deployment checks. Prioritize a reproducible improvement
 for the December 4 Apple review over porting every historical experiment.
+
+Current user direction: use `ucb-ee194-tapeout/penguin-perfmodel`, focus on Atlas,
+and leave host optimization for later. The [Penguin checkpoint](tl100-efficiency-penguin.md)
+supersedes the original simulator for new development measurements. All new code
+in this iteration is in Atlas; the Merlin worktree remains at its migration base.
 
 The first deliverable is a baseline and one isolated improvement, with exact
 output checks, physical launch counts, and separate traffic counters. The user
@@ -176,7 +182,103 @@ counts. Then replay the actual native deployment and mutation before packaging a
 candidate kit. A synthetic memory backend proves transfer behavior, not NPU
 arithmetic or hardware performance.
 
+## Atlas device implementation: grouped outputs and operand reuse
+
+### Independent outputs in one image
+
+`tools/profile_native_groups.py` forms typed native graphs with G independent
+32x32 results and P ordered K32 panels per result. Across N, activations are
+shared; across M, weights are shared. The existing native tile lowering already
+supports multiple returned outputs. The harness executes the resulting images
+directly with Penguin and counts actual simulator invocations as device launches.
+This demonstrates legal group formation; application dispatch does not yet
+select these multi-output images.
+
+Three controls isolate the decisions: separate single-output images, a grouped
+image using the existing weight-only pass, and that same grouped source with
+the new operand pass. All use identical logical inputs and K order. Grouping
+alone need not reduce input DMA bytes; reusing a shared operand does.
+
+Admission derives from the selected native ABI: `(G + 1) * P` input slots,
+G output slots, exact port addresses/layouts, and encoded IMEM size. Compilation
+retains allocation, generated-schedule, timing, and DMA-ring checks. Group size
+does not bypass deterministic compiler budgets. No cross-launch residency is
+introduced.
+
+### Opt-in activation reuse
+
+`--reuse-atlas-immutable-operands` extends the existing weight reuse mechanism
+to FP8 activations consumed by typed MXU reset/accumulate or legacy matmul.
+Both uses of an input in matmul are eligible, provided every use is admitted.
+The selected production pipeline remains weight-only until broader validation.
+
+Legality is deliberately narrow:
+
+1. One verified virtual block; no CFG movement or arithmetic rewrite.
+2. Boundary inputs match the same slot, or explicit constant-address loads
+   match the same full 1024-byte span. These two classes remain separate.
+3. A scan of every admitted DRAM writer proves the span is unwritten anywhere
+   in the block. Unknown or overlapping writes prevent reuse.
+4. Replace duplicate value uses and repair the state chain on a cloned function.
+5. Run the actual allocator and its independent verification before accepting
+   longer lifetimes. Allocation failure preserves the original function;
+   work-budget exhaustion remains a compilation error.
+
+The K1024 experiment exercises the fallback: keeping all 32 shared panels live
+does not fit alongside other FP8 operands. Grouping still lowers launches, but
+the pass preserves all loads and gains only 0.28% modeled device cycles. This is
+evidence against choosing groups by launch count alone.
+
+### DMA issue reservation
+
+Penguin's strict hazard mode rejected an unscheduled image accepted by the
+previous simulator: a DMA to a different address issued while an LSU stream
+still occupied the same VMEM bank. `AtlasTiming.cpp` now reserves that bank at
+DMA issue + 1, matching pinned Penguin's `dma::transfer` and
+`scoreboard::hw_bookings`. Unknown VMEM addresses conservatively reserve all
+banks. Completion ownership still requires the existing `dma.wait` rules.
+
+Tests cover load/store DMA, same/different banks, and verified inserted delays.
+The rejected K64 image now executes exactly under strict Penguin checks. This
+aligns the compiler with the selected development model; it does not independently
+qualify RTL timing or justify disabling hazards through simulator interlocks.
+
+### Measurement boundary
+
+Penguin is pinned to `8781c5940ef08d3f6243208c319c60042227e69b`, built with
+`NPU_CONFIG=atlas`, `rtl-numerics`, and exact LibTorch 2.15. The Atlas adapter
+delegates timing and execution unchanged, observes DMA byte counts, and exports
+memory/traces. It fails on hazards, illegal termination, or cycle exhaustion.
+
+Every image is compared against the independent ordered-K32 scalar oracle.
+Checks include every returned BF16 byte and the complete input/guard memory
+span. Reports bind source revisions, compiler and adapter binaries, images,
+ABI, oracle, and inputs by hash. No expected outputs are passed into Penguin.
+Its default measured-curve DRAM model is not the TL100 serial bus, and device
+cycles omit host execution, launch overhead, and image loading.
+
 ## Follow-on work, in priority order
+
+1. **Bound Atlas group selection.** Prefer groups whose shared operands fit and
+   reduce measured cycles/bytes. Add deterministic subgroup or partial-reuse
+   selection for pressure cases before increasing maximum group size. Preserve
+   legal smaller groups as the fallback and fail on work-budget exhaustion.
+2. **Extend device qualification.** Cover padded M/N/K tails, seeded K
+   continuations, multiple data seeds, and other admitted MXU operations with
+   the same exact memory checks. Current grouping results cover full tiles.
+3. **Qualify scheduler selection.** The grouped N4/K256 image falls from 39,861
+   to 35,713 modeled cycles with scheduling. Broaden this check before making
+   the scheduled pipeline the deployment default. Retain DMA/bank checks.
+4. **Connect checked groups to the migrated full-model path.** The native
+   compiler supports these graphs, but current application dispatch still
+   selects individual output tiles. Replaying that integration needs the
+   current model export and exactness/mutation receipts. Host changes are
+   deferred under the user's current scope.
+5. **Measure on TL100 when available.** Use the team's agreed workload, interval,
+   and roofline/utilization definitions. Only then promote comparable numbers
+   into the Apple performance table.
+
+### Earlier full-system worklist (deferred)
 
 1. **Use the Rust development baseline now; validate on TL100 later.** The
    [December 2 checkpoint](tl100-efficiency-results.md) includes exact callback
@@ -218,6 +320,10 @@ produce a Merlin code change if the first useful improvement is wholly in Atlas.
 - [x] Implement final-result host read reduction and execute behavior tests.
 - [x] Record reproducible Rust baseline/candidate traffic evidence.
 - [x] Measure existing K batching and scheduling on exact Rust microbenchmarks.
+- [x] Replace the development backend with pinned Penguin and strict hazards.
+- [x] Implement checked activation reuse and correct DMA issue bank timing.
+- [x] Measure 11 grouped-output comparisons, including pressure fallback.
+- [ ] Select checked groups in the production full-model dispatch path.
 - [ ] Replay the current full-model exactness and mutation gates on the candidate.
 - [ ] Obtain authenticated TL100 baseline/candidate runs and compare total cycles.
 - [ ] Share one consistent before/after table with Nicolas and the agreed slide owner.

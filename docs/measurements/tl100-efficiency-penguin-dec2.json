@@ -1,0 +1,1673 @@
+{
+  "schema": "atlas.penguin-efficiency-checkpoint.v1",
+  "date": "2026-12-02",
+  "scope": "Atlas device-only microbenchmarks; no host, full-model, silicon, or TL100 performance claim",
+  "reports": [
+    {
+      "schema": "atlas.penguin-group-profile.v1",
+      "axis": "m",
+      "groups": 2,
+      "panels": 32,
+      "pipeline": "atlas-compile",
+      "scope": "Atlas device-only microbenchmark; Penguin RTL numerics, static hazards, no host or TL100 claims",
+      "provenance": {
+        "atlas": {
+          "commit": "1e6fd8d3d3675535245bbc3bfe0697e7b366cdd0",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "evaluator_sha256": "2e1545ee42c602216daa7277d83329b220bbb5c42f8404400e04bb7a897cb45a",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "tools": {
+          "atlas-opt": "4604ba97c2453f16836aa12ee2c76cfcee6b9fe1b2b85cad3da41479b2aaf8ac",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        },
+        "input_sha256": "0a7dd857168f9b40b5b9f76a664c816b8e8ef24d0edb9bbfac8b49b8975c5ffa"
+      },
+      "measurements": {
+        "separate": {
+          "exact": true,
+          "output_sha256": "b5c0308ddf33b351b50b42d41f3e14c752f27a467a97ad57fc143a8386702477",
+          "launches": 2,
+          "device_cycles": 99498,
+          "dma_read_bytes": 131072,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "3131edf9b96d1ad2e6b226c3825a7fd717222f1cefa8e8ef701a70a8a721fcae",
+            "abi_sha256": "927870300aa624371f770d2cf5da6dd8a4fe5cfae19ba6e34e36f26efde07804",
+            "encoded_bytes": 2400,
+            "fp8_loads_before": 64,
+            "fp8_loads_after": 64
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 49749,
+              "total_instructions": 599,
+              "dram_read_bytes": 65536,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 49749,
+              "total_instructions": 599,
+              "dram_read_bytes": 65536,
+              "dram_write_bytes": 2048
+            }
+          ]
+        },
+        "grouped_weights": {
+          "exact": true,
+          "output_sha256": "b5c0308ddf33b351b50b42d41f3e14c752f27a467a97ad57fc143a8386702477",
+          "launches": 1,
+          "device_cycles": 99215,
+          "dma_read_bytes": 131072,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "fe84bc89c5bc7d9c37ef21d1fe6b6dcac9c810a257ef28394bfaff1be45ee3f6",
+            "abi_sha256": "861c5748ff074eb3d1d7601769143ace880c13defce741ba4eb199461ae0aec9",
+            "encoded_bytes": 4780,
+            "fp8_loads_before": 128,
+            "fp8_loads_after": 128
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 99215,
+              "total_instructions": 1194,
+              "dram_read_bytes": 131072,
+              "dram_write_bytes": 4096
+            }
+          ]
+        },
+        "grouped_operands": {
+          "exact": true,
+          "output_sha256": "b5c0308ddf33b351b50b42d41f3e14c752f27a467a97ad57fc143a8386702477",
+          "launches": 1,
+          "device_cycles": 99215,
+          "dma_read_bytes": 131072,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "fe84bc89c5bc7d9c37ef21d1fe6b6dcac9c810a257ef28394bfaff1be45ee3f6",
+            "abi_sha256": "861c5748ff074eb3d1d7601769143ace880c13defce741ba4eb199461ae0aec9",
+            "encoded_bytes": 4780,
+            "fp8_loads_before": 128,
+            "fp8_loads_after": 128
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 99215,
+              "total_instructions": 1194,
+              "dram_read_bytes": 131072,
+              "dram_write_bytes": 4096
+            }
+          ]
+        }
+      },
+      "name": "m2-k1024-scheduled",
+      "raw_report_path": "out/penguin-final/m2-k1024-scheduled/comparison.json",
+      "raw_report_sha256": "c559b2730665b137a783d779e5df780a258783f05d2063622e7d987f8dfc3761",
+      "model": {
+        "schema": "atlas.penguin-run.v1",
+        "hardware": "atlas",
+        "numerics": "rtl",
+        "tile": 32,
+        "clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "interlocks": "none",
+        "max_cycles": 100000000
+      }
+    },
+    {
+      "schema": "atlas.penguin-group-profile.v1",
+      "axis": "m",
+      "groups": 4,
+      "panels": 8,
+      "pipeline": "atlas-compile",
+      "scope": "Atlas device-only microbenchmark; Penguin RTL numerics, static hazards, no host or TL100 claims",
+      "provenance": {
+        "atlas": {
+          "commit": "1e6fd8d3d3675535245bbc3bfe0697e7b366cdd0",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "evaluator_sha256": "2e1545ee42c602216daa7277d83329b220bbb5c42f8404400e04bb7a897cb45a",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "tools": {
+          "atlas-opt": "4604ba97c2453f16836aa12ee2c76cfcee6b9fe1b2b85cad3da41479b2aaf8ac",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        },
+        "input_sha256": "e006c0775ab5c91652629335ed89d9bf254b8f7787a86bf8862ddd5488ee2b12"
+      },
+      "measurements": {
+        "separate": {
+          "exact": true,
+          "output_sha256": "3e611ecf116c588025d20f10475c1a359cac81712e45f7f7b4f0e157753a1f88",
+          "launches": 4,
+          "device_cycles": 54776,
+          "dma_read_bytes": 65536,
+          "dma_write_bytes": 8192,
+          "image": {
+            "program_sha256": "740deab18e758e769d9718fb0541023246aefdca4a881951977766c398eac1af",
+            "abi_sha256": "41f60ba715d56d1a3f3ba6edb15c5b9250d83d16681025bdb8ad8cad1d24c267",
+            "encoded_bytes": 672,
+            "fp8_loads_before": 16,
+            "fp8_loads_after": 16
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 13694,
+              "total_instructions": 167,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 13694,
+              "total_instructions": 167,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 13694,
+              "total_instructions": 167,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 13694,
+              "total_instructions": 167,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            }
+          ]
+        },
+        "grouped_weights": {
+          "exact": true,
+          "output_sha256": "3e611ecf116c588025d20f10475c1a359cac81712e45f7f7b4f0e157753a1f88",
+          "launches": 1,
+          "device_cycles": 35713,
+          "dma_read_bytes": 40960,
+          "dma_write_bytes": 8192,
+          "image": {
+            "program_sha256": "1c3d9a6b5070bb1411689d437ca0eb799ce12f064f52e7c0973057f498e02925",
+            "abi_sha256": "db1bdff10e37a67c16380660441976ecf7555da66286499024b5f1ff1e70d13e",
+            "encoded_bytes": 1900,
+            "fp8_loads_before": 64,
+            "fp8_loads_after": 40
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 35713,
+              "total_instructions": 474,
+              "dram_read_bytes": 40960,
+              "dram_write_bytes": 8192
+            }
+          ]
+        },
+        "grouped_operands": {
+          "exact": true,
+          "output_sha256": "3e611ecf116c588025d20f10475c1a359cac81712e45f7f7b4f0e157753a1f88",
+          "launches": 1,
+          "device_cycles": 35713,
+          "dma_read_bytes": 40960,
+          "dma_write_bytes": 8192,
+          "image": {
+            "program_sha256": "1c3d9a6b5070bb1411689d437ca0eb799ce12f064f52e7c0973057f498e02925",
+            "abi_sha256": "db1bdff10e37a67c16380660441976ecf7555da66286499024b5f1ff1e70d13e",
+            "encoded_bytes": 1900,
+            "fp8_loads_before": 64,
+            "fp8_loads_after": 40
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 35713,
+              "total_instructions": 474,
+              "dram_read_bytes": 40960,
+              "dram_write_bytes": 8192
+            }
+          ]
+        }
+      },
+      "name": "m4-k256-scheduled",
+      "raw_report_path": "out/penguin-final/m4-k256-scheduled/comparison.json",
+      "raw_report_sha256": "7b186655ced5003272ea4c300fa914d493a9713a110c82696894bc7343665488",
+      "model": {
+        "schema": "atlas.penguin-run.v1",
+        "hardware": "atlas",
+        "numerics": "rtl",
+        "tile": 32,
+        "clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "interlocks": "none",
+        "max_cycles": 100000000
+      }
+    },
+    {
+      "schema": "atlas.penguin-group-profile.v1",
+      "axis": "m",
+      "groups": 4,
+      "panels": 8,
+      "pipeline": "atlas-compile-unscheduled",
+      "scope": "Atlas device-only microbenchmark; Penguin RTL numerics, static hazards, no host or TL100 claims",
+      "provenance": {
+        "atlas": {
+          "commit": "1e6fd8d3d3675535245bbc3bfe0697e7b366cdd0",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "evaluator_sha256": "2e1545ee42c602216daa7277d83329b220bbb5c42f8404400e04bb7a897cb45a",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "tools": {
+          "atlas-opt": "4604ba97c2453f16836aa12ee2c76cfcee6b9fe1b2b85cad3da41479b2aaf8ac",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        },
+        "input_sha256": "e006c0775ab5c91652629335ed89d9bf254b8f7787a86bf8862ddd5488ee2b12"
+      },
+      "measurements": {
+        "separate": {
+          "exact": true,
+          "output_sha256": "3e611ecf116c588025d20f10475c1a359cac81712e45f7f7b4f0e157753a1f88",
+          "launches": 4,
+          "device_cycles": 60148,
+          "dma_read_bytes": 65536,
+          "dma_write_bytes": 8192,
+          "image": {
+            "program_sha256": "dee55a07336b01a48adb96429e753e1ab76c8f0c5a733081fdd9825f0373a570",
+            "abi_sha256": "41f60ba715d56d1a3f3ba6edb15c5b9250d83d16681025bdb8ad8cad1d24c267",
+            "encoded_bytes": 704,
+            "fp8_loads_before": 16,
+            "fp8_loads_after": 16
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 15037,
+              "total_instructions": 175,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 15037,
+              "total_instructions": 175,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 15037,
+              "total_instructions": 175,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 15037,
+              "total_instructions": 175,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            }
+          ]
+        },
+        "grouped_weights": {
+          "exact": true,
+          "output_sha256": "3e611ecf116c588025d20f10475c1a359cac81712e45f7f7b4f0e157753a1f88",
+          "launches": 1,
+          "device_cycles": 39570,
+          "dma_read_bytes": 40960,
+          "dma_write_bytes": 8192,
+          "image": {
+            "program_sha256": "a6843fad15b21677ca2258d2875c9294fa929641862fff58e0d0b1665008b4a4",
+            "abi_sha256": "db1bdff10e37a67c16380660441976ecf7555da66286499024b5f1ff1e70d13e",
+            "encoded_bytes": 1952,
+            "fp8_loads_before": 64,
+            "fp8_loads_after": 40
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 39570,
+              "total_instructions": 487,
+              "dram_read_bytes": 40960,
+              "dram_write_bytes": 8192
+            }
+          ]
+        },
+        "grouped_operands": {
+          "exact": true,
+          "output_sha256": "3e611ecf116c588025d20f10475c1a359cac81712e45f7f7b4f0e157753a1f88",
+          "launches": 1,
+          "device_cycles": 39570,
+          "dma_read_bytes": 40960,
+          "dma_write_bytes": 8192,
+          "image": {
+            "program_sha256": "a6843fad15b21677ca2258d2875c9294fa929641862fff58e0d0b1665008b4a4",
+            "abi_sha256": "db1bdff10e37a67c16380660441976ecf7555da66286499024b5f1ff1e70d13e",
+            "encoded_bytes": 1952,
+            "fp8_loads_before": 64,
+            "fp8_loads_after": 40
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 39570,
+              "total_instructions": 487,
+              "dram_read_bytes": 40960,
+              "dram_write_bytes": 8192
+            }
+          ]
+        }
+      },
+      "name": "m4-k256-unscheduled",
+      "raw_report_path": "out/penguin-final/m4-k256-unscheduled/comparison.json",
+      "raw_report_sha256": "2bc758470a2f16ce37f3c0144e9be27b3f8917bf3258b7526d588008ca350895",
+      "model": {
+        "schema": "atlas.penguin-run.v1",
+        "hardware": "atlas",
+        "numerics": "rtl",
+        "tile": 32,
+        "clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "interlocks": "none",
+        "max_cycles": 100000000
+      }
+    },
+    {
+      "schema": "atlas.penguin-group-profile.v1",
+      "axis": "n",
+      "groups": 2,
+      "panels": 32,
+      "pipeline": "atlas-compile",
+      "scope": "Atlas device-only microbenchmark; Penguin RTL numerics, static hazards, no host or TL100 claims",
+      "provenance": {
+        "atlas": {
+          "commit": "1e6fd8d3d3675535245bbc3bfe0697e7b366cdd0",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "evaluator_sha256": "2e1545ee42c602216daa7277d83329b220bbb5c42f8404400e04bb7a897cb45a",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "tools": {
+          "atlas-opt": "4604ba97c2453f16836aa12ee2c76cfcee6b9fe1b2b85cad3da41479b2aaf8ac",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        },
+        "input_sha256": "0a7dd857168f9b40b5b9f76a664c816b8e8ef24d0edb9bbfac8b49b8975c5ffa"
+      },
+      "measurements": {
+        "separate": {
+          "exact": true,
+          "output_sha256": "31bbaf2c612e3e8f911e01311ed08254d3b8c6466beaa2e50bf10df3e39a77bf",
+          "launches": 2,
+          "device_cycles": 99498,
+          "dma_read_bytes": 131072,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "f55f25ae11854cab4733f2cf58860001277cd283e8186951f869b57174bb9b92",
+            "abi_sha256": "927870300aa624371f770d2cf5da6dd8a4fe5cfae19ba6e34e36f26efde07804",
+            "encoded_bytes": 2400,
+            "fp8_loads_before": 64,
+            "fp8_loads_after": 64
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 49749,
+              "total_instructions": 599,
+              "dram_read_bytes": 65536,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 49749,
+              "total_instructions": 599,
+              "dram_read_bytes": 65536,
+              "dram_write_bytes": 2048
+            }
+          ]
+        },
+        "grouped_weights": {
+          "exact": true,
+          "output_sha256": "31bbaf2c612e3e8f911e01311ed08254d3b8c6466beaa2e50bf10df3e39a77bf",
+          "launches": 1,
+          "device_cycles": 99215,
+          "dma_read_bytes": 131072,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "5f52d694fc61927e3a367f87dee0e5e128bf7fb0b2bfde035a868f91ba5bea24",
+            "abi_sha256": "861c5748ff074eb3d1d7601769143ace880c13defce741ba4eb199461ae0aec9",
+            "encoded_bytes": 4780,
+            "fp8_loads_before": 128,
+            "fp8_loads_after": 128
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 99215,
+              "total_instructions": 1194,
+              "dram_read_bytes": 131072,
+              "dram_write_bytes": 4096
+            }
+          ]
+        },
+        "grouped_operands": {
+          "exact": true,
+          "output_sha256": "31bbaf2c612e3e8f911e01311ed08254d3b8c6466beaa2e50bf10df3e39a77bf",
+          "launches": 1,
+          "device_cycles": 99215,
+          "dma_read_bytes": 131072,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "5f52d694fc61927e3a367f87dee0e5e128bf7fb0b2bfde035a868f91ba5bea24",
+            "abi_sha256": "861c5748ff074eb3d1d7601769143ace880c13defce741ba4eb199461ae0aec9",
+            "encoded_bytes": 4780,
+            "fp8_loads_before": 128,
+            "fp8_loads_after": 128
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 99215,
+              "total_instructions": 1194,
+              "dram_read_bytes": 131072,
+              "dram_write_bytes": 4096
+            }
+          ]
+        }
+      },
+      "name": "n2-k1024-scheduled",
+      "raw_report_path": "out/penguin-final/n2-k1024-scheduled/comparison.json",
+      "raw_report_sha256": "5b1079dd5865f71894ed874618eb22445d0bdd82a8582b263e8aae9bd3712df8",
+      "model": {
+        "schema": "atlas.penguin-run.v1",
+        "hardware": "atlas",
+        "numerics": "rtl",
+        "tile": 32,
+        "clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "interlocks": "none",
+        "max_cycles": 100000000
+      }
+    },
+    {
+      "schema": "atlas.penguin-group-profile.v1",
+      "axis": "n",
+      "groups": 2,
+      "panels": 1,
+      "pipeline": "atlas-compile",
+      "scope": "Atlas device-only microbenchmark; Penguin RTL numerics, static hazards, no host or TL100 claims",
+      "provenance": {
+        "atlas": {
+          "commit": "1e6fd8d3d3675535245bbc3bfe0697e7b366cdd0",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "evaluator_sha256": "2e1545ee42c602216daa7277d83329b220bbb5c42f8404400e04bb7a897cb45a",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "tools": {
+          "atlas-opt": "4604ba97c2453f16836aa12ee2c76cfcee6b9fe1b2b85cad3da41479b2aaf8ac",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        },
+        "input_sha256": "a78e4b5162c21862ff194e5b60283e7ed0d5bf48bcf63f2eb82c1487c423fb16"
+      },
+      "measurements": {
+        "separate": {
+          "exact": true,
+          "output_sha256": "4d46e32f74691d3042266d70ab4c7068620c44513885c37a69d08e05be735d96",
+          "launches": 2,
+          "device_cycles": 6300,
+          "dma_read_bytes": 4096,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "212ad3d24eceee8644a05b417454d257480058a82e2620352e09da8917d84a31",
+            "abi_sha256": "b4ba796ccaa10a0e3d72e50f5a6bfda143757b2557b4b08cb09ce8f3f11ed7bb",
+            "encoded_bytes": 168,
+            "fp8_loads_before": 2,
+            "fp8_loads_after": 2
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 3150,
+              "total_instructions": 41,
+              "dram_read_bytes": 2048,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 3150,
+              "total_instructions": 41,
+              "dram_read_bytes": 2048,
+              "dram_write_bytes": 2048
+            }
+          ]
+        },
+        "grouped_weights": {
+          "exact": true,
+          "output_sha256": "4d46e32f74691d3042266d70ab4c7068620c44513885c37a69d08e05be735d96",
+          "launches": 1,
+          "device_cycles": 5842,
+          "dma_read_bytes": 4096,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "a2ceba31fe65671fe22eb34e3106515a365dc25a057b3a52083a4e4e9cc27b4b",
+            "abi_sha256": "31173951c64284ecca8091520945896264d68e676a8f318a4045273ce526ce58",
+            "encoded_bytes": 296,
+            "fp8_loads_before": 4,
+            "fp8_loads_after": 4
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 5842,
+              "total_instructions": 73,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 4096
+            }
+          ]
+        },
+        "grouped_operands": {
+          "exact": true,
+          "output_sha256": "4d46e32f74691d3042266d70ab4c7068620c44513885c37a69d08e05be735d96",
+          "launches": 1,
+          "device_cycles": 5091,
+          "dma_read_bytes": 3072,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "f84f93838f86fb7ef530534d1179eecbf637930a843bab4e4a002a1f7a522f57",
+            "abi_sha256": "31173951c64284ecca8091520945896264d68e676a8f318a4045273ce526ce58",
+            "encoded_bytes": 260,
+            "fp8_loads_before": 4,
+            "fp8_loads_after": 3
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 5091,
+              "total_instructions": 64,
+              "dram_read_bytes": 3072,
+              "dram_write_bytes": 4096
+            }
+          ]
+        }
+      },
+      "name": "n2-k32-scheduled",
+      "raw_report_path": "out/penguin-final/n2-k32-scheduled/comparison.json",
+      "raw_report_sha256": "840c202930dc5f8503f43350b7459353751bc870e4dcedcac8357a6c711c603f",
+      "model": {
+        "schema": "atlas.penguin-run.v1",
+        "hardware": "atlas",
+        "numerics": "rtl",
+        "tile": 32,
+        "clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "interlocks": "none",
+        "max_cycles": 100000000
+      }
+    },
+    {
+      "schema": "atlas.penguin-group-profile.v1",
+      "axis": "n",
+      "groups": 2,
+      "panels": 1,
+      "pipeline": "atlas-compile-unscheduled",
+      "scope": "Atlas device-only microbenchmark; Penguin RTL numerics, static hazards, no host or TL100 claims",
+      "provenance": {
+        "atlas": {
+          "commit": "1e6fd8d3d3675535245bbc3bfe0697e7b366cdd0",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "evaluator_sha256": "2e1545ee42c602216daa7277d83329b220bbb5c42f8404400e04bb7a897cb45a",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "tools": {
+          "atlas-opt": "4604ba97c2453f16836aa12ee2c76cfcee6b9fe1b2b85cad3da41479b2aaf8ac",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        },
+        "input_sha256": "a78e4b5162c21862ff194e5b60283e7ed0d5bf48bcf63f2eb82c1487c423fb16"
+      },
+      "measurements": {
+        "separate": {
+          "exact": true,
+          "output_sha256": "4d46e32f74691d3042266d70ab4c7068620c44513885c37a69d08e05be735d96",
+          "launches": 2,
+          "device_cycles": 6484,
+          "dma_read_bytes": 4096,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "7a81bb18a29d1c3fe2630b92a718c8e584d11d528a075822149b87b39742e556",
+            "abi_sha256": "b4ba796ccaa10a0e3d72e50f5a6bfda143757b2557b4b08cb09ce8f3f11ed7bb",
+            "encoded_bytes": 156,
+            "fp8_loads_before": 2,
+            "fp8_loads_after": 2
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 3242,
+              "total_instructions": 38,
+              "dram_read_bytes": 2048,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 3242,
+              "total_instructions": 38,
+              "dram_read_bytes": 2048,
+              "dram_write_bytes": 2048
+            }
+          ]
+        },
+        "grouped_weights": {
+          "exact": true,
+          "output_sha256": "4d46e32f74691d3042266d70ab4c7068620c44513885c37a69d08e05be735d96",
+          "launches": 1,
+          "device_cycles": 6434,
+          "dma_read_bytes": 4096,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "1e05861dd5b0fb9b302c9371553f2014f8ec497e2cfaace24ed7111526f376da",
+            "abi_sha256": "31173951c64284ecca8091520945896264d68e676a8f318a4045273ce526ce58",
+            "encoded_bytes": 296,
+            "fp8_loads_before": 4,
+            "fp8_loads_after": 4
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 6434,
+              "total_instructions": 73,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 4096
+            }
+          ]
+        },
+        "grouped_operands": {
+          "exact": true,
+          "output_sha256": "4d46e32f74691d3042266d70ab4c7068620c44513885c37a69d08e05be735d96",
+          "launches": 1,
+          "device_cycles": 5624,
+          "dma_read_bytes": 3072,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "d336fb2f53a14b668d1a557bc7f59570fe714eda82d77af8f1eb2375a4ec1860",
+            "abi_sha256": "31173951c64284ecca8091520945896264d68e676a8f318a4045273ce526ce58",
+            "encoded_bytes": 268,
+            "fp8_loads_before": 4,
+            "fp8_loads_after": 3
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 5624,
+              "total_instructions": 66,
+              "dram_read_bytes": 3072,
+              "dram_write_bytes": 4096
+            }
+          ]
+        }
+      },
+      "name": "n2-k32-unscheduled",
+      "raw_report_path": "out/penguin-final/n2-k32-unscheduled/comparison.json",
+      "raw_report_sha256": "019f101506c04586827c5c89c04fc2e7c1e8827328eaa2fdf1c46d8c45081f29",
+      "model": {
+        "schema": "atlas.penguin-run.v1",
+        "hardware": "atlas",
+        "numerics": "rtl",
+        "tile": 32,
+        "clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "interlocks": "none",
+        "max_cycles": 100000000
+      }
+    },
+    {
+      "schema": "atlas.penguin-group-profile.v1",
+      "axis": "n",
+      "groups": 2,
+      "panels": 2,
+      "pipeline": "atlas-compile",
+      "scope": "Atlas device-only microbenchmark; Penguin RTL numerics, static hazards, no host or TL100 claims",
+      "provenance": {
+        "atlas": {
+          "commit": "1e6fd8d3d3675535245bbc3bfe0697e7b366cdd0",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "evaluator_sha256": "2e1545ee42c602216daa7277d83329b220bbb5c42f8404400e04bb7a897cb45a",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "tools": {
+          "atlas-opt": "4604ba97c2453f16836aa12ee2c76cfcee6b9fe1b2b85cad3da41479b2aaf8ac",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        },
+        "input_sha256": "86834d792f34e590d01ce38bb0d60e45a836e94d307e7473ff9dc5d2e18ddd3b"
+      },
+      "measurements": {
+        "separate": {
+          "exact": true,
+          "output_sha256": "071568b78814073c994f4318b145dd6b14aa3d366ac70a151110957a448696ba",
+          "launches": 2,
+          "device_cycles": 9360,
+          "dma_read_bytes": 8192,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "8ce93f843a78bcfa8f4241cdb2663dc7e5d899a2e511be44ee9a2a2b1023a1e1",
+            "abi_sha256": "d051a22f2a485d45da8d9e0b9a532e94b47c9cc23e5f81def0bfb1298c59f70f",
+            "encoded_bytes": 240,
+            "fp8_loads_before": 4,
+            "fp8_loads_after": 4
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 4680,
+              "total_instructions": 59,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 4680,
+              "total_instructions": 59,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 2048
+            }
+          ]
+        },
+        "grouped_weights": {
+          "exact": true,
+          "output_sha256": "071568b78814073c994f4318b145dd6b14aa3d366ac70a151110957a448696ba",
+          "launches": 1,
+          "device_cycles": 8846,
+          "dma_read_bytes": 8192,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "e4cb8751bb876756c6e45c8c4b2f5ec489c46de78bfa3d2d8d1c11f727283325",
+            "abi_sha256": "da388e0e0a358ba5548374a0a555e5daf396e863576e7073e6be7d377bd8e36b",
+            "encoded_bytes": 472,
+            "fp8_loads_before": 8,
+            "fp8_loads_after": 8
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 8846,
+              "total_instructions": 117,
+              "dram_read_bytes": 8192,
+              "dram_write_bytes": 4096
+            }
+          ]
+        },
+        "grouped_operands": {
+          "exact": true,
+          "output_sha256": "071568b78814073c994f4318b145dd6b14aa3d366ac70a151110957a448696ba",
+          "launches": 1,
+          "device_cycles": 7344,
+          "dma_read_bytes": 6144,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "6ceedf4e951b14a8071612ef00b6911c9c38d4dfdb1a112df9db3b2e8f00d87a",
+            "abi_sha256": "da388e0e0a358ba5548374a0a555e5daf396e863576e7073e6be7d377bd8e36b",
+            "encoded_bytes": 388,
+            "fp8_loads_before": 8,
+            "fp8_loads_after": 6
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 7344,
+              "total_instructions": 96,
+              "dram_read_bytes": 6144,
+              "dram_write_bytes": 4096
+            }
+          ]
+        }
+      },
+      "name": "n2-k64-scheduled",
+      "raw_report_path": "out/penguin-final/n2-k64-scheduled/comparison.json",
+      "raw_report_sha256": "07392eb5f2e84c9b9fdbcd0639489010f60d33fd9c823d165c78bd23b29f816c",
+      "model": {
+        "schema": "atlas.penguin-run.v1",
+        "hardware": "atlas",
+        "numerics": "rtl",
+        "tile": 32,
+        "clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "interlocks": "none",
+        "max_cycles": 100000000
+      }
+    },
+    {
+      "schema": "atlas.penguin-group-profile.v1",
+      "axis": "n",
+      "groups": 2,
+      "panels": 2,
+      "pipeline": "atlas-compile-unscheduled",
+      "scope": "Atlas device-only microbenchmark; Penguin RTL numerics, static hazards, no host or TL100 claims",
+      "provenance": {
+        "atlas": {
+          "commit": "1e6fd8d3d3675535245bbc3bfe0697e7b366cdd0",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "evaluator_sha256": "2e1545ee42c602216daa7277d83329b220bbb5c42f8404400e04bb7a897cb45a",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "tools": {
+          "atlas-opt": "4604ba97c2453f16836aa12ee2c76cfcee6b9fe1b2b85cad3da41479b2aaf8ac",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        },
+        "input_sha256": "86834d792f34e590d01ce38bb0d60e45a836e94d307e7473ff9dc5d2e18ddd3b"
+      },
+      "measurements": {
+        "separate": {
+          "exact": true,
+          "output_sha256": "071568b78814073c994f4318b145dd6b14aa3d366ac70a151110957a448696ba",
+          "launches": 2,
+          "device_cycles": 9902,
+          "dma_read_bytes": 8192,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "75fa6345b85ca7b20dfce49d07d98bd8a5591930fc3e52c60d47985f40d9adc4",
+            "abi_sha256": "d051a22f2a485d45da8d9e0b9a532e94b47c9cc23e5f81def0bfb1298c59f70f",
+            "encoded_bytes": 228,
+            "fp8_loads_before": 4,
+            "fp8_loads_after": 4
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 4951,
+              "total_instructions": 56,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 4951,
+              "total_instructions": 56,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 2048
+            }
+          ]
+        },
+        "grouped_weights": {
+          "exact": true,
+          "output_sha256": "071568b78814073c994f4318b145dd6b14aa3d366ac70a151110957a448696ba",
+          "launches": 1,
+          "device_cycles": 9827,
+          "dma_read_bytes": 8192,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "3b8fa3f52867992aeddbb8d385fe4d9234e9d522cafef1c9e6e9626e9702fb07",
+            "abi_sha256": "da388e0e0a358ba5548374a0a555e5daf396e863576e7073e6be7d377bd8e36b",
+            "encoded_bytes": 448,
+            "fp8_loads_before": 8,
+            "fp8_loads_after": 8
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 9827,
+              "total_instructions": 111,
+              "dram_read_bytes": 8192,
+              "dram_write_bytes": 4096
+            }
+          ]
+        },
+        "grouped_operands": {
+          "exact": true,
+          "output_sha256": "071568b78814073c994f4318b145dd6b14aa3d366ac70a151110957a448696ba",
+          "launches": 1,
+          "device_cycles": 8160,
+          "dma_read_bytes": 6144,
+          "dma_write_bytes": 4096,
+          "image": {
+            "program_sha256": "27210d079314ae12f9d3f0bbe0b3226d64fdc8163d78773a785c18efc1d4222b",
+            "abi_sha256": "da388e0e0a358ba5548374a0a555e5daf396e863576e7073e6be7d377bd8e36b",
+            "encoded_bytes": 380,
+            "fp8_loads_before": 8,
+            "fp8_loads_after": 6
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 8160,
+              "total_instructions": 94,
+              "dram_read_bytes": 6144,
+              "dram_write_bytes": 4096
+            }
+          ]
+        }
+      },
+      "name": "n2-k64-unscheduled",
+      "raw_report_path": "out/penguin-final/n2-k64-unscheduled/comparison.json",
+      "raw_report_sha256": "86181f0f18a73297dd02e0bf80ff722ef33b3d58957661194321f0831e95ae0a",
+      "model": {
+        "schema": "atlas.penguin-run.v1",
+        "hardware": "atlas",
+        "numerics": "rtl",
+        "tile": 32,
+        "clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "interlocks": "none",
+        "max_cycles": 100000000
+      }
+    },
+    {
+      "schema": "atlas.penguin-group-profile.v1",
+      "axis": "n",
+      "groups": 4,
+      "panels": 8,
+      "pipeline": "atlas-compile",
+      "scope": "Atlas device-only microbenchmark; Penguin RTL numerics, static hazards, no host or TL100 claims",
+      "provenance": {
+        "atlas": {
+          "commit": "1e6fd8d3d3675535245bbc3bfe0697e7b366cdd0",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "evaluator_sha256": "2e1545ee42c602216daa7277d83329b220bbb5c42f8404400e04bb7a897cb45a",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "tools": {
+          "atlas-opt": "4604ba97c2453f16836aa12ee2c76cfcee6b9fe1b2b85cad3da41479b2aaf8ac",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        },
+        "input_sha256": "e006c0775ab5c91652629335ed89d9bf254b8f7787a86bf8862ddd5488ee2b12"
+      },
+      "measurements": {
+        "separate": {
+          "exact": true,
+          "output_sha256": "51f1b4f5a7e0f7d12a8ead41cd0192305a13ac3817e220f79b48bcf1b232ef89",
+          "launches": 4,
+          "device_cycles": 54776,
+          "dma_read_bytes": 65536,
+          "dma_write_bytes": 8192,
+          "image": {
+            "program_sha256": "e0808d9eb3e69bfa058850257efe5a9bd4ce6e3604f22fac84934cc2079b7765",
+            "abi_sha256": "41f60ba715d56d1a3f3ba6edb15c5b9250d83d16681025bdb8ad8cad1d24c267",
+            "encoded_bytes": 672,
+            "fp8_loads_before": 16,
+            "fp8_loads_after": 16
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 13694,
+              "total_instructions": 167,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 13694,
+              "total_instructions": 167,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 13694,
+              "total_instructions": 167,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 13694,
+              "total_instructions": 167,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            }
+          ]
+        },
+        "grouped_weights": {
+          "exact": true,
+          "output_sha256": "51f1b4f5a7e0f7d12a8ead41cd0192305a13ac3817e220f79b48bcf1b232ef89",
+          "launches": 1,
+          "device_cycles": 53924,
+          "dma_read_bytes": 65536,
+          "dma_write_bytes": 8192,
+          "image": {
+            "program_sha256": "997a870c970120b117dc37f8a7694fb8a30c4b6a0c55256fc54f95c822add626",
+            "abi_sha256": "db1bdff10e37a67c16380660441976ecf7555da66286499024b5f1ff1e70d13e",
+            "encoded_bytes": 2624,
+            "fp8_loads_before": 64,
+            "fp8_loads_after": 64
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 53924,
+              "total_instructions": 655,
+              "dram_read_bytes": 65536,
+              "dram_write_bytes": 8192
+            }
+          ]
+        },
+        "grouped_operands": {
+          "exact": true,
+          "output_sha256": "51f1b4f5a7e0f7d12a8ead41cd0192305a13ac3817e220f79b48bcf1b232ef89",
+          "launches": 1,
+          "device_cycles": 35713,
+          "dma_read_bytes": 40960,
+          "dma_write_bytes": 8192,
+          "image": {
+            "program_sha256": "6e7a839dbff1f4edfc6731bd626cd8f0b8b903047b7b734b8029fb039731c02d",
+            "abi_sha256": "db1bdff10e37a67c16380660441976ecf7555da66286499024b5f1ff1e70d13e",
+            "encoded_bytes": 1944,
+            "fp8_loads_before": 64,
+            "fp8_loads_after": 40
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 35713,
+              "total_instructions": 485,
+              "dram_read_bytes": 40960,
+              "dram_write_bytes": 8192
+            }
+          ]
+        }
+      },
+      "name": "n4-k256-scheduled",
+      "raw_report_path": "out/penguin-final/n4-k256-scheduled/comparison.json",
+      "raw_report_sha256": "a26da522e4da40f69d7abd39021674817c8d32b7b3101284e95af31d935a8571",
+      "model": {
+        "schema": "atlas.penguin-run.v1",
+        "hardware": "atlas",
+        "numerics": "rtl",
+        "tile": 32,
+        "clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "interlocks": "none",
+        "max_cycles": 100000000
+      }
+    },
+    {
+      "schema": "atlas.penguin-group-profile.v1",
+      "axis": "n",
+      "groups": 4,
+      "panels": 8,
+      "pipeline": "atlas-compile-unscheduled",
+      "scope": "Atlas device-only microbenchmark; Penguin RTL numerics, static hazards, no host or TL100 claims",
+      "provenance": {
+        "atlas": {
+          "commit": "1e6fd8d3d3675535245bbc3bfe0697e7b366cdd0",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "evaluator_sha256": "2e1545ee42c602216daa7277d83329b220bbb5c42f8404400e04bb7a897cb45a",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "tools": {
+          "atlas-opt": "4604ba97c2453f16836aa12ee2c76cfcee6b9fe1b2b85cad3da41479b2aaf8ac",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        },
+        "input_sha256": "e006c0775ab5c91652629335ed89d9bf254b8f7787a86bf8862ddd5488ee2b12"
+      },
+      "measurements": {
+        "separate": {
+          "exact": true,
+          "output_sha256": "51f1b4f5a7e0f7d12a8ead41cd0192305a13ac3817e220f79b48bcf1b232ef89",
+          "launches": 4,
+          "device_cycles": 60148,
+          "dma_read_bytes": 65536,
+          "dma_write_bytes": 8192,
+          "image": {
+            "program_sha256": "7878623a726ac74128b0ebd5066ca9368820e37546431c75102bcbc30ce21a0c",
+            "abi_sha256": "41f60ba715d56d1a3f3ba6edb15c5b9250d83d16681025bdb8ad8cad1d24c267",
+            "encoded_bytes": 704,
+            "fp8_loads_before": 16,
+            "fp8_loads_after": 16
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 15037,
+              "total_instructions": 175,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 15037,
+              "total_instructions": 175,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 15037,
+              "total_instructions": 175,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 15037,
+              "total_instructions": 175,
+              "dram_read_bytes": 16384,
+              "dram_write_bytes": 2048
+            }
+          ]
+        },
+        "grouped_weights": {
+          "exact": true,
+          "output_sha256": "51f1b4f5a7e0f7d12a8ead41cd0192305a13ac3817e220f79b48bcf1b232ef89",
+          "launches": 1,
+          "device_cycles": 59935,
+          "dma_read_bytes": 65536,
+          "dma_write_bytes": 8192,
+          "image": {
+            "program_sha256": "87a32a061c06abca1faf0c1e3182fe69e6bd1b5dede3d8ecd46a38af8ecd7dcc",
+            "abi_sha256": "db1bdff10e37a67c16380660441976ecf7555da66286499024b5f1ff1e70d13e",
+            "encoded_bytes": 2764,
+            "fp8_loads_before": 64,
+            "fp8_loads_after": 64
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 59935,
+              "total_instructions": 690,
+              "dram_read_bytes": 65536,
+              "dram_write_bytes": 8192
+            }
+          ]
+        },
+        "grouped_operands": {
+          "exact": true,
+          "output_sha256": "51f1b4f5a7e0f7d12a8ead41cd0192305a13ac3817e220f79b48bcf1b232ef89",
+          "launches": 1,
+          "device_cycles": 39861,
+          "dma_read_bytes": 40960,
+          "dma_write_bytes": 8192,
+          "image": {
+            "program_sha256": "fe8b088be1e20a0b0291ebbad02e720d2684b954fc69ba9bcf9ee330007c1ad1",
+            "abi_sha256": "db1bdff10e37a67c16380660441976ecf7555da66286499024b5f1ff1e70d13e",
+            "encoded_bytes": 1884,
+            "fp8_loads_before": 64,
+            "fp8_loads_after": 40
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 39861,
+              "total_instructions": 470,
+              "dram_read_bytes": 40960,
+              "dram_write_bytes": 8192
+            }
+          ]
+        }
+      },
+      "name": "n4-k256-unscheduled",
+      "raw_report_path": "out/penguin-final/n4-k256-unscheduled/comparison.json",
+      "raw_report_sha256": "d2cfbfb866870e2d5cb0b17990a14a54d6d1456b2351ea7a6817ef35d1fc34ff",
+      "model": {
+        "schema": "atlas.penguin-run.v1",
+        "hardware": "atlas",
+        "numerics": "rtl",
+        "tile": 32,
+        "clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "interlocks": "none",
+        "max_cycles": 100000000
+      }
+    },
+    {
+      "schema": "atlas.penguin-group-profile.v1",
+      "axis": "n",
+      "groups": 8,
+      "panels": 2,
+      "pipeline": "atlas-compile",
+      "scope": "Atlas device-only microbenchmark; Penguin RTL numerics, static hazards, no host or TL100 claims",
+      "provenance": {
+        "atlas": {
+          "commit": "1e6fd8d3d3675535245bbc3bfe0697e7b366cdd0",
+          "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "design_sha256": "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e",
+        "penguin": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "a99c9e04df89e417f391f808bc3665a9cc36123804f69bad8d5666eeb276fbf0",
+          "binary_sha256": "3156d12c5f85514d1edac085956941938d48a1e635b69aeb4fa780d16496cd10",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "evaluator_sha256": "2e1545ee42c602216daa7277d83329b220bbb5c42f8404400e04bb7a897cb45a",
+        "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+        "tools": {
+          "atlas-opt": "4604ba97c2453f16836aa12ee2c76cfcee6b9fe1b2b85cad3da41479b2aaf8ac",
+          "atlas-emit": "8176bde98f4a70ef2e6c53298a443a1af21114ca5a3b17b22d68f87103e696dd"
+        },
+        "input_sha256": "fa0cd7e77be97a4e29315e31e85e9a6564c661047f41ddcfdd5cf62e255058d7"
+      },
+      "measurements": {
+        "separate": {
+          "exact": true,
+          "output_sha256": "76fc16b9c72e0e49491c90459b3f06740f9ff85f9a72884222029d587747046e",
+          "launches": 8,
+          "device_cycles": 37440,
+          "dma_read_bytes": 32768,
+          "dma_write_bytes": 16384,
+          "image": {
+            "program_sha256": "8ce93f843a78bcfa8f4241cdb2663dc7e5d899a2e511be44ee9a2a2b1023a1e1",
+            "abi_sha256": "d051a22f2a485d45da8d9e0b9a532e94b47c9cc23e5f81def0bfb1298c59f70f",
+            "encoded_bytes": 240,
+            "fp8_loads_before": 4,
+            "fp8_loads_after": 4
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 4680,
+              "total_instructions": 59,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 4680,
+              "total_instructions": 59,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 4680,
+              "total_instructions": 59,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 4680,
+              "total_instructions": 59,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 4680,
+              "total_instructions": 59,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 4680,
+              "total_instructions": 59,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 4680,
+              "total_instructions": 59,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 2048
+            },
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 4680,
+              "total_instructions": 59,
+              "dram_read_bytes": 4096,
+              "dram_write_bytes": 2048
+            }
+          ]
+        },
+        "grouped_weights": {
+          "exact": true,
+          "output_sha256": "76fc16b9c72e0e49491c90459b3f06740f9ff85f9a72884222029d587747046e",
+          "launches": 1,
+          "device_cycles": 35223,
+          "dma_read_bytes": 32768,
+          "dma_write_bytes": 16384,
+          "image": {
+            "program_sha256": "01f0b9cb4d90a984d1229d669cccbd73f404b4ac39df33f8fe295f88ffe250b0",
+            "abi_sha256": "f9cac288f8f8a308f58996d104484db7ee11cb47cbbc1df9cb8c30ad1ee7906b",
+            "encoded_bytes": 1804,
+            "fp8_loads_before": 32,
+            "fp8_loads_after": 32
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 35223,
+              "total_instructions": 450,
+              "dram_read_bytes": 32768,
+              "dram_write_bytes": 16384
+            }
+          ]
+        },
+        "grouped_operands": {
+          "exact": true,
+          "output_sha256": "76fc16b9c72e0e49491c90459b3f06740f9ff85f9a72884222029d587747046e",
+          "launches": 1,
+          "device_cycles": 24706,
+          "dma_read_bytes": 18432,
+          "dma_write_bytes": 16384,
+          "image": {
+            "program_sha256": "8f9581c168ba87dfa50e7ebbbbfb0a75d47e23d8d221d88762043cfdf86bea5a",
+            "abi_sha256": "f9cac288f8f8a308f58996d104484db7ee11cb47cbbc1df9cb8c30ad1ee7906b",
+            "encoded_bytes": 1336,
+            "fp8_loads_before": 32,
+            "fp8_loads_after": 18
+          },
+          "runs": [
+            {
+              "completed": true,
+              "stop": "Halt(Ecall)",
+              "cycles": 24706,
+              "total_instructions": 333,
+              "dram_read_bytes": 18432,
+              "dram_write_bytes": 16384
+            }
+          ]
+        }
+      },
+      "name": "n8-k64-scheduled",
+      "raw_report_path": "out/penguin-final/n8-k64-scheduled/comparison.json",
+      "raw_report_sha256": "88cb6ea452a64abba4ebd04e66e580c642ed2727ad20b32aaea7f03b7995b13d",
+      "model": {
+        "schema": "atlas.penguin-run.v1",
+        "hardware": "atlas",
+        "numerics": "rtl",
+        "tile": 32,
+        "clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "interlocks": "none",
+        "max_cycles": 100000000
+      }
+    }
+  ],
+  "prior_timing_failure": {
+    "source": "Before the DMA bank issue reservation in 1e6fd8d3",
+    "raw_path": "out/penguin-groups/n2-k64/separate/launch-0",
+    "program_sha256": "ea7de655b6cfeef8e4ac2ec4c587631979e4b40492c0a770f1b79720470ee5f1",
+    "stats": {
+      "clock_ghz": 0.5,
+      "completed": false,
+      "cycles": 817,
+      "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+      "dram_read_bytes": 1024,
+      "dram_write_bytes": 0,
+      "hardware": "atlas",
+      "interlocks": "none",
+      "max_cycles": 100000000,
+      "numerics": "rtl",
+      "schema": "atlas.penguin-run.v1",
+      "stop": "Error(Hazards { id: 9, insn: DmaLoad { rd: XReg(6), rs1: XReg(1), rs2: XReg(2), ch: Channel(0) }, at: 785, hazards: [Structural { res: VmemBank(0), cycle: 786, holder: Some(6), clear_from: 814 }] })",
+      "tile": 32,
+      "total_instructions": 9,
+      "units": [
+        {
+          "busy_cycles": 5,
+          "instructions": 5,
+          "name": "Scalar0",
+          "utilization": 0.006119951040391677
+        },
+        {
+          "busy_cycles": 0,
+          "instructions": 0,
+          "name": "Matrix0",
+          "utilization": 0.0
+        },
+        {
+          "busy_cycles": 0,
+          "instructions": 0,
+          "name": "Matrix1",
+          "utilization": 0.0
+        },
+        {
+          "busy_cycles": 0,
+          "instructions": 0,
+          "name": "Vector0",
+          "utilization": 0.0
+        },
+        {
+          "busy_cycles": 0,
+          "instructions": 0,
+          "name": "XLU",
+          "utilization": 0.0
+        },
+        {
+          "busy_cycles": 777,
+          "instructions": 2,
+          "name": "DMA0",
+          "utilization": 0.9510403916768666
+        },
+        {
+          "busy_cycles": 35,
+          "instructions": 1,
+          "name": "LSU",
+          "utilization": 0.042839657282741736
+        }
+      ]
+    }
+  },
+  "validation": {
+    "upstream_penguin_passed": 72,
+    "log_hashes": {
+      "penguin-compiler-regression-final.log": "e1c22191c9c46b0ce8958f480d6fbbde3da24af91805b717350a901db4a9dd63",
+      "penguin-adjacent-regression-final.log": "825573bf7732686a4f3edb57f48b9b0aaa963b04b6aeafbedc99bdc949fdb777",
+      "penguin-adapter-final-tests.log": "3f56766649149f52bd2f81e3853d4e16118a52eefe96a89d986065415ffaa63d",
+      "penguin-native-tests.log": "2774bd8712e31ecc3fe0d3a8b1db9413bff5b6137dab2bde06fe08e34a8874a0",
+      "penguin-upstream-tests.log": "e439666849ed3cf1915f380aa1562ced7a3c56dabf8ce3dadafcad8f495f71eb",
+      "penguin-prior-timing-control.log": "c2707414e5cfc90f1481d21e37d0960ec8ee4c9cd91ebcb88b09198cd582c813"
+    },
+    "compiler_unittest_methods": 98,
+    "compiler_reported_skips": 3,
+    "adapter_and_native_entry_pytest_passed": 8,
+    "cpp_verification_suites_passed": 8
+  }
+}
