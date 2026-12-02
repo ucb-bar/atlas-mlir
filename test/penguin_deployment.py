@@ -47,6 +47,7 @@ class PenguinRuntime(ModelRuntime):
         out.mkdir(parents=True)
         self.imem, self.errors, self.seen = {}, [], set()
         self.starts, self.polls, self.running = 0, 0, False
+        self.imem_writes = 0
         self.totals, self.transfers = Counter(), Counter()
         self.callbacks = READ(self.read), WRITE(self.write), MEMORY(self.put), MEMORY(self.get)
         # The shared reset-entry host callback implementation has this CSR map.
@@ -58,6 +59,7 @@ class PenguinRuntime(ModelRuntime):
             if address == 0x20000:
                 self.imem.clear()
             self.imem[(address - 0x20000) // 4] = word
+            self.imem_writes += 1
             return
         if address != 0x40018 or word != 1 or self.running or self.errors:
             self.errors.append(f'unexpected launch CSR {address:#x}:{word}')
@@ -105,10 +107,15 @@ class PenguinRuntime(ModelRuntime):
         self.transfers[f'{operation}_bytes'] += count
         self.transfers[f'{operation}_calls'] += 1
 
-    def finish(self):
+    def finish(self, host_counters):
         if build_record(Path(os.environ['ATLAS_RUST_NPU_MODEL'])) != self.before:
             self.errors.append('Penguin runner changed during execution')
+        if (host_counters['launches'] != self.starts
+                or host_counters['imem_words_written'] != self.imem_writes
+                or host_counters['image_loads'] + host_counters['image_reuses'] != self.starts):
+            self.errors.append('generated host counters differ from observed reset-entry I/O')
         report = dict(launches=self.starts, totals=dict(self.totals), host_transfers=dict(self.transfers),
+                      host_counters=host_counters, observed_imem_write_bytes=self.imem_writes * 4,
                       errors=self.errors, runner=self.before)
         (self.output / 'runtime.json').write_text(json.dumps(report, indent=2) + '\n')
         if self.errors:
@@ -201,8 +208,10 @@ def replay(application, inputs_path, expected_path, out, *, mutation_byte=0, mut
             status = library.model_bind(*runtime.callbacks)
             if status == 0:
                 status = library.model_run()
-            execution = runtime.finish()
-            if status or execution['launches'] != library.model_counter(3):
+            counters = {name: library.model_counter(index) for index, name in
+                        enumerate(('image_loads', 'image_reuses', 'imem_words_written', 'launches'))}
+            execution = runtime.finish(counters)
+            if status:
                 raise ValueError('native driver failed or launch counts disagree')
             planned = sum(c.get('launches_per_invocation', 0) for c in deployment['calls'])
             if execution['launches'] != planned:
