@@ -1054,12 +1054,23 @@ def _antialias(target, args, kwargs, rules):
     options.update(kwargs)
     source = _tensor(args[0])
     extents = options.get("output_size")
+    if target.endswith(".vec"):
+        scales = options.get("scale_factors")
+        if scales is None:
+            scales = (None, None)
+    else:
+        scales = (options.get("scales_h"), options.get("scales_w"))
     if (source.dtype != "f32" or source.raw.ndim != 4 or not all(source.raw.shape)
-            or not isinstance(extents, (tuple, list)) or len(extents) != 2
-            or any(type(extent) is not int or extent <= 0 for extent in extents)
             or options.get("align_corners") is not False
-            or any(options.get(name) is not None for name in names[2:])):
-        raise ValueError("antialias resize needs NCHW F32, half-pixel coordinates and no explicit scales")
+            or not isinstance(scales, (tuple, list)) or len(scales) != 2
+            or any(scale is not None and (type(scale) not in (float, int) or scale not in (1., .5))
+                   for scale in scales)):
+        raise ValueError("antialias resize needs NCHW F32, half-pixel coordinates and unchanged or factor-two dimensions")
+    if extents is None and target.endswith(".vec") and None not in scales:
+        extents = [int(length * scale) for length, scale in zip(source.raw.shape[2:], scales, strict=True)]
+    if (not isinstance(extents, (tuple, list)) or len(extents) != 2
+            or any(type(extent) is not int or extent <= 0 for extent in extents)):
+        raise ValueError("antialias resize requires positive output dimensions")
     if extents[1] == 1 and tuple(extents) != source.raw.shape[2:]:
         raise ValueError("antialias resize to width one is unqualified")
     capability = rules.get("source_cpu_capability")
@@ -1071,7 +1082,9 @@ def _antialias(target, args, kwargs, rules):
     for axis in (3, 2):
         length, extent = values.shape[axis], extents[axis - 2]
         scale, remainder = divmod(length, extent)
-        if remainder or scale not in (1, 2) or length > 1 << 23:
+        explicit = scales[axis - 2]
+        if (remainder or scale not in (1, 2) or length > 1 << 23
+                or explicit is not None and explicit != extent / length):
             raise ValueError("antialias resize requires unchanged or factor-two dimensions")
         if scale == 1:
             continue
