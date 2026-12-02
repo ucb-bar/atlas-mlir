@@ -188,6 +188,25 @@ def carrier_clock(placement, rows=None):
     return rows[0]["clock_hz"], tuple(row["id"] for row in rows)
 
 
+def development_ddr(profile):
+    """A simulator address budget, explicitly separate from board/F2 memory."""
+    if (not isinstance(profile, dict) or set(profile) !=
+            {"backend", "model_commit", "model_binary_sha256", "capacity_bytes"}
+            or profile.get("backend") != "penguin-perfmodel"):
+        raise ValueError("incomplete Penguin development memory profile")
+    for key, count in (("model_commit", 40), ("model_binary_sha256", 64)):
+        value = profile[key]
+        if not isinstance(value, str) or len(value) != count or any(c not in "0123456789abcdef" for c in value):
+            raise ValueError("invalid development model identity")
+    base = SOC.memory_region("ddr").base
+    dma = SOC.memory_region("dma")
+    size = profile["capacity_bytes"]
+    if type(size) is not int or not 0 < size or not dma.base <= base < base + size <= dma.end:
+        raise ValueError("development memory exceeds the 32-bit Atlas DMA aperture")
+    return MemoryRegion("ddr", base, size, "penguin-perfmodel",
+                        "Development address budget only; not populated board or FireSim memory")
+
+
 def deployment_ddr(deployment):
     """Resolve the native DDR window and the exact SoC declaration for a deployment."""
     memory = deployment.get("target_memory")

@@ -12,7 +12,7 @@
   ],
   "conversions": [
     {"from": "input", "to": "tile", "path": "conversion/input_to_tile", "pass": "convert-merlin-input-to-atlas-tile"},
-    {"from": "tile", "to": "isa", "path": "conversion/tile_to_isa", "pass": "atlas-compile-unscheduled"},
+    {"from": "tile", "to": "isa", "path": "conversion/tile_to_isa", "pass": "atlas-compile-deployment"},
     {"from": "isa", "to": "llvm", "path": "conversion/isa_to_llvm", "pass": "convert-atlas-to-llvm"}
   ],
   "global_opt": {"pipeline": "global-opt/pipeline.json"},

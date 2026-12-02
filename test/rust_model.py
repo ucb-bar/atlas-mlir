@@ -11,10 +11,11 @@ class Application:
     Only the ordinary reset-entry runtime is modeled here.
     """
 
-    def __init__(self, package, name, destination, *, base, size):
+    def __init__(self, package, name, destination, *, base, size, executor=None):
         import ctypes
 
         self.ctypes = ctypes
+        self.execute = executor or execute
         destination.mkdir(parents=True)
         self.destination, self.base = destination, base
         self.memory = bytearray([0xa5]) * size
@@ -72,7 +73,7 @@ uint64_t launches(void) {{return host.launches;}}
                 assert address == 0x40018 and value == 1
                 physical = {'instructions': [{'word_u32': self.words[i]}
                             for i in range(self.library.word_count())]}
-                actual, stats = execute(physical, self.memory, self.base,
+                actual, stats = self.execute(physical, self.memory, self.base,
                                         self.destination / f'launch-{len(self.stats)}')
                 self.memory[:] = actual
                 self.stats.append(stats)

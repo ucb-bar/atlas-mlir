@@ -242,6 +242,8 @@ def platform_files(deployment, payloads=None):
     function reads only the packaged SHA helper, never payload paths, and can
     also bind a saved deployment.
     """
+    if deployment.get("development_memory") is not None or deployment.get("placement") == "development":
+        _refuse("deployment_provider_contract", "development simulator memory cannot produce a hardware handoff")
     host, sizes, usable, clock = _host_abi(deployment["provider"])
     if host != deployment["host_allocation"]:
         _refuse("deployment_provider_contract", "host allocation differs from provider")

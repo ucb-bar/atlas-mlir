@@ -10,6 +10,9 @@ namespace mlir::atlas {
 // No candidate, uncertain aliasing, or allocation failure leaves IR unchanged.
 // Work exhaustion fails compilation rather than choosing the original IR.
 LogicalResult reuseAtlasImmutableWeights(func::FuncOp function);
+// Also admit FP8 inputs used as MXU activations. The same complete-write scan
+// and allocation trial apply; this is selected explicitly by the operand pass.
+LogicalResult reuseAtlasImmutableOperands(func::FuncOp function);
 void registerReuseAtlasImmutableWeightsPass();
 } // namespace mlir::atlas
 
