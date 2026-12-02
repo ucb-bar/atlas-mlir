@@ -71,13 +71,14 @@ def test_reduction_uses_rne_32_tree_then_chopped_seeded_tile_carry():
     np.testing.assert_array_equal(result.raw, [0x3f900000])
 
 
-def test_mean_is_sum_then_device_reciprocal_multiply():
-    value = f32(np.full((2, 32), 0x3f800000, np.uint32))
+def test_mean_is_device_sum_then_binary32_division():
+    words = np.array([[1., 2., 7.], [9., 4., -1.]], dtype=np.float32)
+    value = f32(words.view(np.uint32))
     result = placed.call("aten.mean.dim", [value, [-1], True], {}, rules())
-    np.testing.assert_array_equal(result.raw, [[0x3f800000], [0x3f800000]])
-    bf = Tensor(np.full((1, 32), 0x3f80, np.uint16), "bf16")
+    np.testing.assert_array_equal(result.raw, [[0x40555555], [0x40800000]])
+    bf = Tensor((value.raw >> 16).astype(np.uint16), "bf16")
     result = placed.call("aten.mean.dim", [bf, [1], False], {}, rules())
-    np.testing.assert_array_equal(result.raw, [0x3f80])
+    np.testing.assert_array_equal(result.raw, [0x4055, 0x4080])
     assert result.dtype == "bf16"
 
 

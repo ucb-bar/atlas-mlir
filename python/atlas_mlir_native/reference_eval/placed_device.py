@@ -207,15 +207,18 @@ def _reduce(target, args, kwargs, rules):
     for extent in value.raw.shape[rank - len(axes):]:
         count *= extent
     bits = _operand(value).reshape((*shape, count))
-    rtl = _rtl(rules, ("rcp",) if "mean" in target else ())
+    rtl = _rtl(rules)
     policy = rules.get("reduction_policy", rules.get("reduction", REDUCTION_POLICY))
     result = _sum(rtl, bits, policy)
+    if keepdim:
+        result = result.reshape((*shape, *((1,) * len(axes))))
     if "mean" in target:
         if count == 0:
             raise ValueError("empty selected device mean is unqualified")
-        result = _pointwise(rtl, "div", [result, _operand(count)])
-    if keepdim:
-        result = result.reshape((*shape, *((1,) * len(axes))))
+        from .host import _pack as pack_host
+
+        total = _pack(result, "f32").raw.view(np.float32)
+        return pack_host(np.divide(total, np.float32(count)), dtype)
     return _pack(result, dtype)
 
 
