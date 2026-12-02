@@ -143,6 +143,7 @@ motivate the following order after baseline/candidate checkpoint replay:
 
 | Candidate | Current path and next qualification |
 | --- | --- |
+| Retain several instruction images | `runtime/atlas_host.c` already provides `atlas_host_keep_images`, but the authored driver explicitly disables it. Qualify relocated images and the entry jump in the replay/handoff path, budget the host shadow and slot table, and compare observed upload bytes. This can address the measured K-segment image switching without changing tensor ownership. |
 | Reuse packed activations across projections | Current grouping shares activations across N tiles within one contraction. Prove identical values, quantization scale/reduction, and lifetime before sharing across gate/up or Q/K/V. |
 | Residency sessions | Current callbacks stage intermediates through host memory and restart device images. Introduce explicit ownership, invalidation, capacity, and dependency checks before retaining data across launches. |
 | Counted dispatch loops | Distinguish smaller generated host code from fewer physical starts. Inspect actual loop/start counters; a counted loop alone need not reduce launches. |
