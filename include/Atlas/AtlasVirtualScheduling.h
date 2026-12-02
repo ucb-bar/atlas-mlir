@@ -7,7 +7,8 @@ namespace mlir::atlas {
 
 // Register the pre-allocation virtual scheduling pass with atlas-opt.
 void registerScheduleAtlasVirtualPass();
-std::unique_ptr<Pass> createScheduleAtlasVirtualPass();
+std::unique_ptr<Pass> createScheduleAtlasVirtualPass(
+    bool preciseResidentSlots = false, bool prefetchResidentWeights = false);
 
 } // namespace mlir::atlas
 

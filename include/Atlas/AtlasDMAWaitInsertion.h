@@ -13,11 +13,13 @@ namespace mlir::atlas {
 // DMA.WAIT immediately before the first instruction that needs it complete,
 // then verifies the generated artifact. Streams without the mark are left
 // unchanged.
-LogicalResult insertAtlasDMAWaits(ModuleOp module);
+LogicalResult insertAtlasDMAWaits(ModuleOp module, bool serialize = false);
+// Unit module marker: the stream keeps at most one explicit DMA in flight.
+constexpr char kAtlasDMASerialized[] = "atlas.dma_serialized";
 
 // Register the DMA wait insertion pass with atlas-opt.
 void registerInsertAtlasDMAWaitsPass();
-std::unique_ptr<Pass> createInsertAtlasDMAWaitsPass();
+std::unique_ptr<Pass> createInsertAtlasDMAWaitsPass(bool serialize = false);
 
 } // namespace mlir::atlas
 

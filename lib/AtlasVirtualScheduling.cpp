@@ -29,6 +29,7 @@
 #include <random>
 #include <string>
 #include <tuple>
+#include <utility>
 
 using namespace mlir;
 using namespace mlir::atlas;
@@ -75,10 +76,32 @@ bool isImplicitMemory(Operation *op) {
 // other work can move across them. DMA ordering and slot limits are edges of
 // their own (buildGraph, SlotPool). An operation missing from the table is a
 // full barrier.
-Effects effectsOf(Operation *op) {
+// A full-resident pinned input/output slot has a fixed, verified VMEM span.
+// Its read or write can move past unrelated work; the graph below preserves
+// every dependence between overlapping spans. Other slot accesses remain
+// barriers because their address or lifetime may be allocator-owned.
+std::optional<std::pair<uint64_t, uint64_t>> preciseResidentSpan(
+    Operation *op, bool enabled) {
+  if (!enabled || !isa<VirtualRestoreOp, VirtualSaveOp>(op))
+    return std::nullopt;
+  auto function = op->getParentOfType<func::FuncOp>();
+  if (!function || !usesAtlasFullResidentVMEM(function))
+    return std::nullopt;
+  auto slot = atlasAccessedSlot(op).getDefiningOp<VirtualSlotOp>();
+  if (!slot || !slot.getPinned() ||
+      !(isa<VirtualRestoreOp>(op) ? slot.getPurpose() == "input"
+                                  : slot.getPurpose() == "output"))
+    return std::nullopt;
+  uint64_t begin = uint64_t(slot.getSlotWord()) * 4;
+  return std::make_pair(begin, begin + uint64_t(slot.getWords()) * 4);
+}
+
+Effects effectsOf(Operation *op, bool preciseResidentSlots) {
   Effects e;
   e.reads = bit(kBarrier);
-  if (isa<VirtualPackFP8Op, VirtualPackRoundTripBF16Op>(op))
+  if (preciseResidentSpan(op, preciseResidentSlots))
+    return e;
+  if (isa<VirtualPackFP8Op, VirtualPackRoundTripBF16Op, VirtualRawPackFP8Op>(op))
     e.writes = bit(kPack);
   else if (auto load = dyn_cast<VirtualMXULoadWeightOp>(op))
     e.reads |= bit(kUnit0 + unitOf(load.getWeight().getType()));
@@ -96,7 +119,9 @@ Effects effectsOf(Operation *op) {
                 VirtualVPUUnaryOp, VirtualVPUBinaryOp, VirtualVPUReduceOp,
                 VirtualVPUSplatOp, VirtualXLUTransposeOp,
                 VirtualScaleConstantOp, VirtualSlotOp,
-                arith::ConstantOp, arith::AddIOp, arith::CmpIOp>(op))
+                arith::ConstantOp, arith::AddIOp, arith::CmpIOp,
+                arith::SubIOp, arith::AndIOp, arith::OrIOp, arith::XOrIOp,
+                arith::ShLIOp, arith::ShRUIOp, arith::ExtUIOp>(op))
     e.writes = bit(kNumPseudo) - 1;
   return e;
 }
@@ -156,7 +181,7 @@ SmallVector<Operation *> freeOperations(Block &block) {
 
 // Fails, with an error, on a block whose transfers or MXU chains break the
 // rules the verifier enforces, since no order of it could be checked.
-FailureOr<BlockGraph> buildGraph(Block &block) {
+FailureOr<BlockGraph> buildGraph(Block &block, bool preciseResidentSlots) {
   BlockGraph g;
   g.nodes = freeOperations(block);
   unsigned n = g.nodes.size();
@@ -187,7 +212,7 @@ FailureOr<BlockGraph> buildGraph(Block &block) {
   // does, orders after its last writer and every reader since.
   std::vector<Effects> effects;
   for (Operation *op : g.nodes)
-    effects.push_back(effectsOf(op));
+    effects.push_back(effectsOf(op, preciseResidentSlots));
   for (unsigned r = 0; r < kNumPseudo; ++r) {
     std::optional<unsigned> writer;
     SmallVector<unsigned> readers;
@@ -203,6 +228,25 @@ FailureOr<BlockGraph> buildGraph(Block &block) {
         writer = i;
       } else if (reads) {
         readers.push_back(i);
+      }
+    }
+  }
+  // Preserve source order for overlapping fixed resident slots whenever at
+  // least one access writes. External slots are normally disjoint, but this
+  // also protects repeated saves to one output slot and any alias admitted
+  // by a future verifier.
+  if (preciseResidentSlots) {
+    for (unsigned i = 0; i < n; ++i) {
+      auto left = preciseResidentSpan(g.nodes[i], true);
+      if (!left)
+        continue;
+      for (unsigned j = i + 1; j < n; ++j) {
+        auto right = preciseResidentSpan(g.nodes[j], true);
+        if (right && left->first < right->second &&
+            right->first < left->second &&
+            (isa<VirtualSaveOp>(g.nodes[i]) ||
+             isa<VirtualSaveOp>(g.nodes[j])))
+          edge(i, j);
       }
     }
   }
@@ -563,6 +607,18 @@ public:
     return counts;
   }
 
+  // Address proof values have no legal spill rewrite. Check their peak before
+  // accepting a schedule; ordinary pressure is still costed and spilled.
+  unsigned protectedScalarsDuring(Operation *op,
+                                  const llvm::DenseSet<Value> &protectedScalars) const {
+    unsigned count = 0;
+    for (Value value : values)
+      count += protectedScalars.contains(value);
+    for (Value result : op->getResults())
+      count += protectedScalars.contains(result);
+    return count;
+  }
+
   // Live values once `op` has run, if it is placed next.
   KindCounts after(Operation *op) const {
     KindCounts counts = live;
@@ -722,8 +778,11 @@ private:
 
 class BlockScheduler {
 public:
-  BlockScheduler(Block &block, const BlockGraph &g, const Liveness &liveness)
-      : block(block), g(g), liveness(liveness) {
+  BlockScheduler(Block &block, const BlockGraph &g, const Liveness &liveness,
+                 bool preciseResidentSlots, bool prefetchResidentWeights)
+      : block(block), g(g), liveness(liveness),
+        preciseResidentSlots(preciseResidentSlots),
+        prefetchResidentWeights(prefetchResidentWeights) {
     unsigned n = g.nodes.size();
     for (Operation *op : g.nodes) {
       Cost cost = costOf(op);
@@ -787,14 +846,20 @@ public:
   // block's end; then the earliest in source order.
   // A load starts as soon as the frontend is free, so with `lookahead` loaded
   // tiles awaiting their first use, another load waits while anything else
-  // is ready: a boundary tile must not drain transfers whose users all come
-  // after it, and each holds a staging window until its first use.
+  // is ready. This bounds resident-register pressure and prevents a boundary
+  // tile from draining transfers whose users all come after it.
   std::vector<unsigned> listSchedule(const KindCounts &capacity,
                                      unsigned lookahead) const {
     Pressure pressure(block, g.nodes, liveness, capacity);
     llvm::SmallDenseSet<Value> unused;
-    auto isLoad = [](Operation *op) {
-      return isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op);
+    std::vector<bool> prefetchedFor(g.nodes.size(), false);
+    llvm::DenseMap<Operation *, unsigned> index;
+    for (unsigned i = 0; i < g.nodes.size(); ++i)
+      index[g.nodes[i]] = i;
+    auto isLoad = [&](Operation *op) {
+      return isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op) ||
+             (isa<VirtualRestoreOp>(op) &&
+              preciseResidentSpan(op, preciseResidentSlots).has_value());
     };
     return build([&](const Machine &machine, ArrayRef<unsigned> ready) {
       auto held = [&](unsigned node) {
@@ -805,6 +870,53 @@ public:
                     [&](unsigned node) { return !held(node); });
       if (eligible.empty())
         eligible.assign(ready.begin(), ready.end());
+      // If the next contraction of this unit shares the current FP8 tile,
+      // preload its independent pinned weight while both weight slots are
+      // available. The graph and pressure checks still guard all resource,
+      // alias and register dependences; one lookahead per contraction avoids
+      // hoisting an unbounded row of weights before any useful compute.
+      std::optional<std::pair<unsigned, unsigned>> prefetch;
+      if (prefetchResidentWeights && preciseResidentSlots &&
+          kVirtualMXUSlots >= 2) {
+        auto operands = [](Operation *op) -> std::pair<Value, Value> {
+          if (auto reset = dyn_cast<VirtualMXUResetOp>(op))
+            return {reset.getActivation(), reset.getWeight()};
+          if (auto acc = dyn_cast<VirtualMXUAccumulateOp>(op))
+            return {acc.getActivation(), acc.getWeight()};
+          return {};
+        };
+        for (unsigned current : ready) {
+          if (prefetchedFor[current])
+            continue;
+          auto [activation, weight] = operands(g.nodes[current]);
+          if (!activation)
+            continue;
+          unsigned unit = unitOf(weight.getType());
+          for (unsigned next = current + 1; next < g.nodes.size(); ++next) {
+            auto [nextActivation, nextWeight] = operands(g.nodes[next]);
+            if (!nextActivation || unitOf(nextWeight.getType()) != unit)
+              continue;
+            if (nextActivation == activation) {
+              auto load = nextWeight.getDefiningOp<VirtualMXULoadWeightOp>();
+              auto restore = load ? load.getSrc().getDefiningOp<VirtualRestoreOp>()
+                                  : VirtualRestoreOp{};
+              if (restore && preciseResidentSpan(restore, true)) {
+                unsigned loadNode = index.lookup(load);
+                unsigned restoreNode = index.lookup(restore);
+                for (unsigned candidate : {restoreNode, loadNode})
+                  if (llvm::is_contained(eligible, candidate) &&
+                      pressure.spillCost(g.nodes[candidate]) == 0) {
+                    prefetch = {{current, candidate}};
+                    break;
+                  }
+              }
+            }
+            break;
+          }
+          if (prefetch)
+            break;
+        }
+      }
       auto key = [&](unsigned node) {
         Operation *op = g.nodes[node];
         int start = machine.start(node);
@@ -812,15 +924,18 @@ public:
                           machine.frontendAfter(node, start), -heights[node],
                           node);
       };
-      unsigned best = eligible.front();
+      unsigned best = prefetch ? prefetch->second : eligible.front();
       auto bestKey = key(best);
-      for (unsigned node : ArrayRef(eligible).drop_front()) {
-        auto nodeKey = key(node);
-        if (nodeKey < bestKey) {
-          best = node;
-          bestKey = nodeKey;
+      if (!prefetch)
+        for (unsigned node : ArrayRef(eligible).drop_front()) {
+          auto nodeKey = key(node);
+          if (nodeKey < bestKey) {
+            best = node;
+            bestKey = nodeKey;
+          }
         }
-      }
+      if (prefetch && isa<VirtualMXULoadWeightOp>(g.nodes[best]))
+        prefetchedFor[prefetch->first] = true;
       Operation *op = g.nodes[best];
       for (Value operand : op->getOperands())
         unused.erase(operand);
@@ -867,6 +982,8 @@ private:
   Block &block;
   const BlockGraph &g;
   const Liveness &liveness;
+  bool preciseResidentSlots;
+  bool prefetchResidentWeights;
   std::vector<Cost> costs;
   std::vector<int> heights;
   std::vector<unsigned> firstOutput;
@@ -898,12 +1015,16 @@ void reorder(Block &block, ArrayRef<Operation *> ops) {
 LogicalResult scheduleBlock(Block &block, unsigned index,
                             const Liveness &liveness,
                             const KindCounts &capacity,
-                            std::optional<unsigned> randomSeed) {
-  FailureOr<BlockGraph> graph = buildGraph(block);
+                            const llvm::DenseSet<Value> &protectedScalars,
+                            std::optional<unsigned> randomSeed,
+                            bool preciseResidentSlots,
+                            bool prefetchResidentWeights) {
+  FailureOr<BlockGraph> graph = buildGraph(block, preciseResidentSlots);
   if (failed(graph))
     return failure();
   const BlockGraph &g = *graph;
-  BlockScheduler scheduler(block, g, liveness);
+  BlockScheduler scheduler(block, g, liveness, preciseResidentSlots,
+                           prefetchResidentWeights);
   auto opsOf = [&](ArrayRef<unsigned> order) {
     SmallVector<Operation *> ops;
     for (unsigned node : order)
@@ -918,10 +1039,22 @@ LogicalResult scheduleBlock(Block &block, unsigned index,
   auto cycles = [&](ArrayRef<unsigned> order) {
     return scheduler.makespan(order) + scheduler.spillCost(opsOf(order), capacity);
   };
+  auto protectedPeak = [&](ArrayRef<unsigned> order) {
+    SmallVector<Operation *> ops = opsOf(order);
+    Pressure pressure(block, ops, liveness, capacity);
+    unsigned peak = 0;
+    for (Operation *op : ops) {
+      peak = std::max(peak, pressure.protectedScalarsDuring(op, protectedScalars));
+      pressure.place(op);
+    }
+    return peak;
+  };
   std::vector<unsigned> order;
   int best = 0;
   for (unsigned lookahead : {1u, 2u, 4u, kMaxQueuedDMA}) {
     std::vector<unsigned> candidate = scheduler.listSchedule(capacity, lookahead);
+    if (protectedPeak(candidate) > unsigned(capacity[indexOf(RegisterKind::Scalar)]))
+      continue;
     int estimate = cycles(candidate);
     if (order.empty() || estimate < best) {
       order = std::move(candidate);
@@ -930,7 +1063,7 @@ LogicalResult scheduleBlock(Block &block, unsigned index,
   }
   std::vector<unsigned> source(g.nodes.size());
   std::iota(source.begin(), source.end(), 0u);
-  if (best < cycles(source))
+  if (!order.empty() && best < cycles(source))
     reorder(block, opsOf(order));
   return success();
 }
@@ -954,6 +1087,19 @@ struct ScheduleAtlasVirtualPass
       llvm::cl::desc("Pick a random legal order instead, for soundness "
                      "testing; negative disables"),
       llvm::cl::init(-1)};
+  Option<bool> preciseResidentSlots{
+      *this, "precise-resident-slots", llvm::cl::init(false),
+      llvm::cl::desc("Schedule proven pinned full-resident input/output slot "
+                     "accesses by physical VMEM span instead of as barriers")};
+  Option<bool> prefetchResidentWeights{
+      *this, "prefetch-resident-weights", llvm::cl::init(false),
+      llvm::cl::desc("Prefetch the next pinned weight for a shared FP8 "
+                     "activation before its current MXU contraction")};
+
+  ScheduleAtlasVirtualPass(bool preciseSlots, bool prefetchWeights) {
+    preciseResidentSlots = preciseSlots;
+    prefetchResidentWeights = prefetchWeights;
+  }
 
   void runOnOperation() override {
     ModuleOp module = getOperation();
@@ -969,9 +1115,13 @@ struct ScheduleAtlasVirtualPass
       for (RegisterKind kind : kKinds)
         capacity[indexOf(kind)] = capacities[indexOf(kind)];
       Liveness liveness(function);
+      const auto protectedScalars = addressProofScalarsForSpill(function);
       unsigned index = 0;
       for (Block &block : function.getBody())
-        if (failed(scheduleBlock(block, index++, liveness, capacity, seed)))
+        if (failed(scheduleBlock(block, index++, liveness, capacity,
+                                 protectedScalars, seed,
+                                 preciseResidentSlots,
+                                 prefetchResidentWeights)))
           return signalPassFailure();
     }
     // Every order the dependence graph allows must verify, so a failure here
@@ -990,6 +1140,8 @@ void mlir::atlas::registerScheduleAtlasVirtualPass() {
   PassRegistration<ScheduleAtlasVirtualPass>();
 }
 
-std::unique_ptr<Pass> mlir::atlas::createScheduleAtlasVirtualPass() {
-  return std::make_unique<ScheduleAtlasVirtualPass>();
+std::unique_ptr<Pass> mlir::atlas::createScheduleAtlasVirtualPass(
+    bool preciseResidentSlots, bool prefetchResidentWeights) {
+  return std::make_unique<ScheduleAtlasVirtualPass>(preciseResidentSlots,
+                                                     prefetchResidentWeights);
 }

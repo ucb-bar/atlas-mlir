@@ -1,6 +1,8 @@
 #include "Atlas/AtlasVirtualVerification.h"
+#include "Atlas/AtlasAddressAnalysis.h"
 #include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasSpilling.h"
+#include "Atlas/AtlasVirtualAllocation.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -20,6 +22,43 @@ using namespace mlir;
 using namespace mlir::atlas;
 
 namespace {
+// One scalar arithmetic admission rule is shared by every virtual family.
+std::optional<LogicalResult> verifyScalarArithmetic(Operation &operation) {
+  if (auto constant = dyn_cast<arith::ConstantOp>(operation)) {
+    Type type = constant.getResult().getType();
+    if (!isa<IntegerAttr>(constant.getValue()) || (!type.isInteger(1) && !type.isInteger(32)))
+      return constant.emitOpError("virtual scalar constants require i1 or i32");
+    return success();
+  }
+  if (isa<arith::AddIOp, arith::SubIOp, arith::AndIOp, arith::OrIOp,
+          arith::XOrIOp, arith::ShLIOp, arith::ShRUIOp>(operation)) {
+    Type type = operation.getResult(0).getType();
+    bool logical = isa<arith::AndIOp, arith::OrIOp, arith::XOrIOp>(operation);
+    if (!type.isInteger(32) && !(logical && type.isInteger(1)))
+      return operation.emitOpError("virtual scalar arithmetic requires i32 (logical bitwise operations also admit i1)");
+    if (auto flags = operation.getAttrOfType<arith::IntegerOverflowFlagsAttr>("overflowFlags");
+        flags && flags.getValue() != arith::IntegerOverflowFlags::none)
+      return operation.emitOpError("virtual scalar arithmetic requires wrapping arithmetic");
+    if (isa<arith::ShLIOp, arith::ShRUIOp>(operation)) {
+      auto range = provenI32UnsignedRange(operation.getOperand(1), &operation);
+      if (!range || range->last >= 32)
+        return operation.emitOpError("virtual shift distance needs a proven unsigned range below32");
+    }
+    return success();
+  }
+  if (auto extension = dyn_cast<arith::ExtUIOp>(operation)) {
+    if (!extension.getIn().getType().isInteger(1) || !extension.getOut().getType().isInteger(32))
+      return extension.emitOpError("virtual extension requires i1 to i32");
+    return success();
+  }
+  if (auto cmp = dyn_cast<arith::CmpIOp>(operation)) {
+    if (!cmp.getLhs().getType().isInteger(32) || !cmp.getRhs().getType().isInteger(32))
+      return cmp.emitOpError("virtual scalar comparison requires i32 operands");
+    return success();
+  }
+  return std::nullopt;
+}
+
 // The DRAM bytes [first, last) a virtual DMA launch moves, and whether it
 // writes them. The launch's op verifier proves its address and size.
 struct DRAMEffect {
@@ -275,6 +314,8 @@ LogicalResult verifyVirtualBlock(Block &block, bool entry, bool cfg,
         isAtlasSlotAccess(&operation) || isa<VirtualControlOp>(operation)) {
       if (!state || operation.getOperand(0) != state)
         return operation.emitOpError("nonlinear virtual state chain");
+      if (auto save = dyn_cast<VirtualSaveOp>(operation))
+        if (save.getSlot().getDefiningOp<VirtualSlotOp>().getPurpose() == "output") ++outputs;
       state = operation.getResult(0);
       continue;
     }
@@ -303,26 +344,10 @@ LogicalResult verifyVirtualBlock(Block &block, bool entry, bool cfg,
     }
     if (isa<VirtualVPUUnaryOp, VirtualVPUBinaryOp, VirtualVPUReduceOp,
             VirtualVPUSplatOp, VirtualXLUTransposeOp, VirtualPackFP8Op,
-            VirtualPackRoundTripBF16Op, VirtualScaleConstantOp>(operation))
+            VirtualPackRoundTripBF16Op, VirtualRawPackFP8Op, VirtualScaleConstantOp>(operation))
       continue;
-    if (auto constant = dyn_cast<arith::ConstantOp>(operation)) {
-      Type type = constant.getResult().getType();
-      if (!isa<IntegerAttr>(constant.getValue()) ||
-          (!type.isInteger(1) && !type.isInteger(32)))
-        return constant.emitOpError("virtual scalar constants require i1 or i32");
-      continue;
-    }
-    if (auto add = dyn_cast<arith::AddIOp>(operation)) {
-      if (!add.getResult().getType().isInteger(32))
-        return add.emitOpError("virtual scalar addition requires i32");
-      if (add.getOverflowFlags() != arith::IntegerOverflowFlags::none)
-        return add.emitOpError("virtual scalar addition requires wrapping arithmetic");
-      continue;
-    }
-    if (auto cmp = dyn_cast<arith::CmpIOp>(operation)) {
-      if (!cmp.getLhs().getType().isInteger(32) ||
-          !cmp.getRhs().getType().isInteger(32))
-        return cmp.emitOpError("virtual scalar comparison requires i32 operands");
+    if (auto scalar = verifyScalarArithmetic(operation)) {
+      if (failed(*scalar)) return failure();
       continue;
     }
     if (cfg) {
@@ -368,6 +393,28 @@ LogicalResult verifyVirtualBlock(Block &block, bool entry, bool cfg,
 
 LogicalResult verifyVirtualFunction(func::FuncOp function,
                                   bool allowMXUPressure, bool allowMXUCFG) {
+  if (function->hasAttr(kAtlasExtendedSpillFrame) &&
+      (!isa<UnitAttr>(function->getAttr(kAtlasExtendedSpillFrame)) ||
+       function->hasAttr("atlas.resident_vmem")))
+    return function.emitOpError("extended spill frame is a unit marker for DRAM-mode functions");
+  if (function->hasAttr("atlas.resident_full_vmem") &&
+      (!isa<UnitAttr>(function->getAttr("atlas.resident_full_vmem")) ||
+       !function->hasAttr("atlas.resident_vmem")))
+    return function.emitOpError("full VMEM address contract requires resident VMEM mode and a unit marker");
+  if (function->hasAttr("atlas.resident_vmem")) {
+    if (!isa<UnitAttr>(function->getAttr("atlas.resident_vmem")) ||
+        function.getNumArguments() || function->hasAttr("atlas.input_dram_base") ||
+        function->hasAttr("atlas.output_dram_base") || function->hasAttr("atlas.control_dram_base"))
+      return function.emitOpError("resident VMEM mode requires a unit marker and no DRAM or scalar boundary");
+    bool otherBoundary = false;
+    function.walk([&](Operation *op) {
+      otherBoundary |= isa<VirtualInputFP8Op, VirtualInputBF16Op, VirtualOutputBF16Op,
+                           VirtualDMALoadFP8Op, VirtualDMALoadBF16Op,
+                           VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op>(op);
+    });
+    if (otherBoundary)
+      return function.emitOpError("resident VMEM mode accepts only pinned input/output slots");
+  }
   if (function->hasAttr("atlas.memory_controls")) {
     if (!isa<UnitAttr>(function->getAttr("atlas.memory_controls")) ||
         !function.getNumArguments() || function.getNumArguments() > 256)
@@ -407,17 +454,25 @@ LogicalResult verifyVirtualFunction(func::FuncOp function,
     function.emitOpError("virtual CFG requires a return block");
     return failure();
   }
-  // For this first CFG slice, all externally visible outputs live in the
+  if (failed(verifyAtlasOutputBuffer(function))) return failure();
+  bool explicitBuffer = function->hasAttr("atlas.output_dram_bytes");
+  // For the indexed ABI, all externally visible outputs live in the
   // unique return block. Thus every terminating path executes them exactly
   // once. More general path-sensitive boundary effects need a separate proof.
   for (Block &block : function.getBody())
     for (Operation &op : block)
       if (isa<VirtualOutputBF16Op, VirtualDMAStoreFP8Op,
               VirtualDMAStoreBF16Op>(op) &&
-          &block != returnBlock) {
+          &block != returnBlock && !explicitBuffer) {
         op.emitOpError("virtual CFG outputs must be in the return block");
         return failure();
       }
+  for (Block &block : function.getBody())
+    for (Operation &op : block)
+      if (auto save = dyn_cast<VirtualSaveOp>(op))
+        if (save.getSlot().getDefiningOp<VirtualSlotOp>().getPurpose() == "output" &&
+            &block != returnBlock)
+          return save.emitOpError("resident VMEM outputs must be in the return block");
   llvm::DenseSet<Block *> reachable;
   llvm::SmallVector<Block *> pending{&function.getBody().front()};
   while (!pending.empty()) {

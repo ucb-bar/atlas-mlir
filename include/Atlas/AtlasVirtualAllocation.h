@@ -36,6 +36,14 @@ struct DMATransferPlacement {
 // layout, not a parameter: lowerPack's loop is written for exactly this row.
 constexpr unsigned kPackRelayoutRowWords = 8;
 
+// Conservative Sophia Lake bringup contract within the selected RTL's larger
+// VMEM: prefix for PACK, persistent external slots, then private spills.
+constexpr uint32_t kAtlasFullResidentVmemWords = 0x100000 / 4;
+constexpr uint32_t kAtlasFullResidentExternalBeginWord = 0x1000 / 4;
+constexpr uint32_t kAtlasFullResidentSpillBeginWord = 0xF9000 / 4;
+constexpr uint32_t kAtlasFullResidentSpillWords =
+    kAtlasFullResidentVmemWords - kAtlasFullResidentSpillBeginWord;
+
 struct FixedResourcePlacement {
   unsigned tensorTemporary;
   unsigned scalarTemporary;
@@ -87,12 +95,40 @@ struct FixedResourcePlacement {
   }
 };
 
+// Opt-in resident-only address contract. Ordinary virtual/DMA programs and
+// existing resident programs retain the selected bank-2 temporary frame.
+bool usesAtlasFullResidentVMEM(func::FuncOp function);
+// Opt-in DRAM-mode frame: an `atlas.dram_extended_spill_frame` unit marker on
+// a function without resident VMEM boundaries extends the bank-2 temporary
+// frame through bank 3, ending at the conservative 1 MiB bringup capacity.
+// Boundary windows, PACK scratch and DMA staging keep their selected places.
+constexpr char kAtlasExtendedSpillFrame[] = "atlas.dram_extended_spill_frame";
+bool usesAtlasExtendedSpillFrame(func::FuncOp function);
+FixedResourcePlacement atlasResourcesFor(bool fullResident, bool extendedFrame = false);
+FixedResourcePlacement atlasResourcesFor(func::FuncOp function);
+bool atlasResidentSlotSpan(func::FuncOp function, uint32_t word,
+                           uint32_t words, bool external);
+
 enum class RegisterKind { BF16, FP8, Scalar };
 using RegisterCapacities = std::array<unsigned, 3>;
 
+// A literal operand implemented by one RV32 immediate ALU instruction, with
+// an optional Boolean finishing instruction. operand identifies the literal;
+// source is the other, register-valued input. finish is empty/invert/eq/ne.
+struct ScalarImmediate {
+  Value source;
+  StringRef kind, finish;
+  int32_t immediate;
+  unsigned operand;
+};
+std::optional<ScalarImmediate> scalarImmediateFor(Operation *operation);
+// True only for a nonempty-use literal whose every use is the dedicated
+// immediate operand selected above. Its source identity remains in CFG proof.
+bool isVirtualScalarImmediate(Value value);
+
 // The registers `value` takes once allocated: a pair for a BF16 tile, one
 // tensor register for an FP8 tile, one scalar register for an i1/i32 control.
-// None for a DMA immediate, which each launch builds (isVirtualDMAImmediate),
+// None for a DMA immediate or an ALU-only literal (isVirtualScalarImmediate),
 // a memory-resident entry control (isAtlasMemoryControl), or any other type.
 // A loaded tile takes them from where it is staged (stagingPoint).
 std::optional<RegisterKind> registerKindOf(Value value);
@@ -104,6 +140,9 @@ struct RegisterPressure {
   // operation where that many values need registers.
   unsigned peak = 0;
   Operation *peakAt = nullptr;
+  // Union of values held at all points attaining that peak, including
+  // operands/results. Pressure recovery must not demote unrelated phis.
+  llvm::SmallVector<Value> peakValues;
   // The registers the coloring used; empty when it did not fit.
   std::optional<unsigned> used;
 };
@@ -160,7 +199,7 @@ private:
   std::array<RegisterPressure, 3> pressure;
   bool mixedFp8 = false;
   bool hasPack = false;
-  const FixedResourcePlacement fixedResources;
+  FixedResourcePlacement fixedResources;
 };
 
 } // namespace mlir::atlas

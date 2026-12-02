@@ -4,6 +4,8 @@
 #include <cctype>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
+#include <unordered_map>
 
 using namespace mlir::atlas;
 using namespace mlir::atlas::timing;
@@ -757,6 +759,19 @@ Footprint mlir::atlas::timing::footprintOf(const Instr &in,
     if (addr)
       *addr *= 4;
     auto bytes = reg(regs, in.rs2);
+    // RTL captures only 13 size bits and requires complete 32-byte beats.
+    // Zero beats can underflow its last-beat counter, so never model them as
+    // an empty access. Unknown sizes retain the conservative anywhere access.
+    if (bytes && (*bytes == 0 || *bytes % 32 != 0 || *bytes >= 8192)) {
+      b.f.error = "DMA size must be nonzero, a multiple of 32 bytes, and less than 8192 bytes";
+      break;
+    }
+    // Store VMEM reads do not observe the 128-beat queue's enqueue readiness;
+    // TileLink backpressure can fill it before a larger command finishes.
+    if (!load && bytes && *bytes > 4096) {
+      b.f.error = "DMA store size must not exceed 4096 bytes";
+      break;
+    }
     b.x(in.rd, false, 0);
     b.x(in.rs1, false, 0);
     b.x(in.rs2, false, 0);
@@ -837,32 +852,61 @@ static bool contains(const std::vector<int> &v, int x) {
   return std::find(v.begin(), v.end(), x) != v.end();
 }
 
+// MXU sequencer operands: the accumulator and weight slot an instruction
+// names, or -1.
+static bool isCompute(const OpInfo &o) {
+  return o.opClass == OpClass::MatMul || o.opClass == OpClass::MatMulAcc;
+}
+static bool isAccPush(const OpInfo &o) {
+  return o.opClass == OpClass::AccPushFp8 || o.opClass == OpClass::AccPushBf16;
+}
+static int accOf(const Instr &in) {
+  const OpInfo &o = *in.op;
+  if (isCompute(o) || isAccPush(o))
+    return in.rd;
+  if (o.opClass == OpClass::PopBf16 || o.opClass == OpClass::PopFp8)
+    return in.rs2;
+  return -1;
+}
+static int slotOf(const Instr &in) {
+  if (isCompute(*in.op))
+    return in.rs2;
+  if (in.op->opClass == OpClass::WeightPush)
+    return in.rd;
+  return -1;
+}
+
 Dependence mlir::atlas::timing::dependence(const Instr &a, const Footprint &fa,
                                            const Instr &b,
                                            const Footprint &fb) {
   Dependence best;
-  auto consider = [&](int d, EdgeKind kind, const std::string &why) {
+  // Reasons are built only for a distance that raises the best so far.
+  auto consider = [&](int d, EdgeKind kind, auto why) {
     if (d > best.distance)
-      best = {d, kind, why};
+      best = {d, kind, why()};
   };
   const OpInfo &A = *a.op;
   const OpInfo &B = *b.op;
 
   if (isBarrier(a))
-    consider(1, EdgeKind::Order, A.name + " is a barrier");
+    consider(1, EdgeKind::Order,
+             [&] { return std::string(A.name + " is a barrier"); });
   if (isBarrier(b))
-    consider(1, EdgeKind::Order, B.name + " is a barrier");
+    consider(1, EdgeKind::Order,
+             [&] { return std::string(B.name + " is a barrier"); });
   if (b.release)
     consider(fa.doneAge + 1, EdgeKind::Order,
-             "atlas.complete waits for prior fixed-latency work to complete");
+             [&] { return std::string("atlas.complete waits for prior fixed-latency work to complete"); });
 
   if (A.engine == Engine::Dma && B.engine == Engine::Dma) {
     bool aWait = A.opClass == OpClass::DmaWait,
          bWait = B.opClass == OpClass::DmaWait;
     if (!aWait && !bWait)
-      consider(1, EdgeKind::Order, "DMA queue order");
+      consider(1, EdgeKind::Order,
+             [&] { return std::string("DMA queue order"); });
     else if (A.channel == B.channel)
-      consider(1, EdgeKind::Order, "DMA channel " + std::to_string(A.channel));
+      consider(1, EdgeKind::Order,
+             [&] { return std::string("DMA channel " + std::to_string(A.channel)); });
   }
 
   for (const Access &x : fa.accesses) {
@@ -879,77 +923,55 @@ Dependence mlir::atlas::timing::dependence(const Instr &a, const Footprint &fa,
                       : x.write          ? EdgeKind::RAW
                                          : EdgeKind::WAR;
       consider(std::max(d, 1), kind,
-               std::string(edgeKindName(kind)) + " on " +
-                   elementName(x.res, element));
+             [&] { return std::string(std::string(edgeKindName(kind)) + " on " +
+                   elementName(x.res, element)); });
     }
   }
 
   for (int r : fa.mregWrites) {
     if (contains(fb.mregReads, r))
       consider(fa.writeRelease + 1, EdgeKind::RAW,
-               "m" + std::to_string(r) + " reserved for writing until age " +
-                   std::to_string(fa.writeRelease));
+             [&] { return std::string("m" + std::to_string(r) + " reserved for writing until age " +
+                   std::to_string(fa.writeRelease)); });
     if (contains(fb.mregWrites, r))
       consider(fa.writeRelease + 1, EdgeKind::WAW,
-               "m" + std::to_string(r) + " reserved for writing until age " +
-                   std::to_string(fa.writeRelease));
+             [&] { return std::string("m" + std::to_string(r) + " reserved for writing until age " +
+                   std::to_string(fa.writeRelease)); });
   }
   if (!fb.writeDuringRead)
     for (int r : fa.mregReads)
       if (contains(fb.mregWrites, r))
         consider(fa.readRelease + 1, EdgeKind::WAR,
-                 "m" + std::to_string(r) + " reserved for reading until age " +
-                     std::to_string(fa.readRelease));
+             [&] { return std::string("m" + std::to_string(r) + " reserved for reading until age " +
+                     std::to_string(fa.readRelease)); });
 
   // npu_model mxu.py sequencer rules.
   if (A.mxu >= 0 && A.mxu == B.mxu) {
     int m = A.mxu;
     const MxuTiming &mt = kMxuTiming[m];
-    std::string mx = "MXU" + std::to_string(m) + ": ";
-    auto isCompute = [](const OpInfo &o) {
-      return o.opClass == OpClass::MatMul || o.opClass == OpClass::MatMulAcc;
-    };
-    auto isAccPush = [](const OpInfo &o) {
-      return o.opClass == OpClass::AccPushFp8 ||
-             o.opClass == OpClass::AccPushBf16;
-    };
-    auto accOf = [&](const Instr &in) {
-      const OpInfo &o = *in.op;
-      if (isCompute(o) || isAccPush(o))
-        return in.rd;
-      if (o.opClass == OpClass::PopBf16 || o.opClass == OpClass::PopFp8)
-        return in.rs2;
-      return -1;
-    };
-    auto slotOf = [&](const Instr &in) {
-      if (isCompute(*in.op))
-        return in.rs2;
-      if (in.op->opClass == OpClass::WeightPush)
-        return in.rd;
-      return -1;
-    };
+    auto mx = [m] { return "MXU" + std::to_string(m) + ": "; };
     bool bWeight = B.opClass == OpClass::WeightPush;
     if (isCompute(A) && !bWeight && accOf(a) == accOf(b))
       consider(mt.defUseLatency.accumulatorRow0, EdgeKind::Rule,
-               mx + "wait until row 0 of the matmul on acc" +
-                   std::to_string(accOf(a)) + " is written");
+             [&] { return std::string(mx() + "wait until row 0 of the matmul on acc" +
+                   std::to_string(accOf(a)) + " is written"); });
     if (m == 0 && isCompute(A) && bWeight && slotOf(a) == slotOf(b))
       consider(mt.weightOverwriteAfterCompute, EdgeKind::Rule,
-               mx + "weight slot still feeding the systolic array");
+             [&] { return std::string(mx() + "weight slot still feeding the systolic array"); });
     if (m == 1) {
       bool aWeight = A.opClass == OpClass::WeightPush;
       if (aWeight && (bWeight || isCompute(B)) && slotOf(a) == slotOf(b))
         consider(kMxu1WeightUseAfterPush, EdgeKind::Rule,
-                 mx + "weight push still active on w" +
-                     std::to_string(slotOf(a)));
+             [&] { return std::string(mx() + "weight push still active on w" +
+                     std::to_string(slotOf(a))); });
       if (isCompute(A) && bWeight && slotOf(a) == slotOf(b))
         consider(mt.weightOverwriteAfterCompute, EdgeKind::Rule,
-                 mx + "matmul still reading w" + std::to_string(slotOf(a)));
+             [&] { return std::string(mx() + "matmul still reading w" + std::to_string(slotOf(a))); });
       if (isAccPush(A) && (isCompute(B) || B.opClass == OpClass::AccPushFp8) &&
           accOf(a) == accOf(b))
         consider(kMxu1AccumulatorUseAfterPush, EdgeKind::Rule,
-                 mx + "accumulator push still active on acc" +
-                     std::to_string(accOf(a)));
+             [&] { return std::string(mx() + "accumulator push still active on acc" +
+                     std::to_string(accOf(a))); });
     }
   }
   return best;
@@ -989,35 +1011,28 @@ bool mlir::atlas::timing::conflictsAtCompletion(const Footprint &dma,
 namespace {
 // Adds an edge, or raises the distance of an existing edge between the nodes.
 struct EdgeSet {
-  DepGraph &g;
-  std::map<std::pair<int, int>, int> index;
+  std::vector<Edge> &edges;
+  std::unordered_map<uint64_t, int> index;
 
   void add(int from, int to, int distance, EdgeKind kind,
            const std::string &reason) {
-    auto it = index.find({from, to});
-    if (it == index.end()) {
-      index[{from, to}] = static_cast<int>(g.edges.size());
-      g.edges.push_back({from, to, distance, kind, reason});
-    } else if (distance > g.edges[it->second].distance) {
-      g.edges[it->second] = {from, to, distance, kind, reason};
-    }
+    uint64_t key = (static_cast<uint64_t>(from) << 32) | static_cast<uint32_t>(to);
+    auto [it, fresh] = index.try_emplace(key, static_cast<int>(edges.size()));
+    if (fresh)
+      edges.push_back({from, to, distance, kind, reason});
+    else if (distance > edges[it->second].distance)
+      edges[it->second] = {from, to, distance, kind, reason};
   }
 };
-} // namespace
 
-DepGraph mlir::atlas::timing::buildGraph(const std::vector<Instr> &instrs,
-                                         const RegValues &entry,
-                                         const IncomingDma *incomingDma) {
-  DepGraph g;
-  g.nodes = instrs;
-  int n = static_cast<int>(instrs.size());
-  RegValues regs = entry;
-  for (const Instr &in : instrs) {
-    g.footprints.push_back(footprintOf(in, regs));
-    applyScalar(in, regs);
-  }
-
-  EdgeSet edges{g, {}};
+// The edges of the all-pairs scan: dependence() for every ordered pair, then
+// DMA completion and incoming-wait guards. buildGraph must produce exactly
+// these, in this order; ATLAS_TIMING_GRAPH_SELFCHECK=1 compares the two.
+std::vector<Edge> allPairsEdges(const DepGraph &g,
+                                const IncomingDma *incomingDma) {
+  std::vector<Edge> out;
+  EdgeSet edges{out, {}};
+  int n = static_cast<int>(g.nodes.size());
   for (int b = 0; b < n; b++)
     for (int a = 0; a < b; a++) {
       Dependence d =
@@ -1025,9 +1040,6 @@ DepGraph mlir::atlas::timing::buildGraph(const std::vector<Instr> &instrs,
       if (d.distance > 0)
         edges.add(a, b, d.distance, d.kind, d.reason);
     }
-
-  // A DMA's completion is known only once its dma.wait issues, so later
-  // conflicting accesses wait for that dma.wait.
   for (int d = 0; d < n; d++) {
     const OpInfo &op = *g.nodes[d].op;
     if (op.opClass != OpClass::DmaLoad && op.opClass != OpClass::DmaStore)
@@ -1051,9 +1063,6 @@ DepGraph mlir::atlas::timing::buildGraph(const std::vector<Instr> &instrs,
                   op.name + " may still be in flight (no dma.wait in between)");
     }
   }
-
-  // A wait for a transfer from an earlier block guards conflicting accesses
-  // and channel reuse.
   for (int w = 0; w < n; w++) {
     const OpInfo &op = *g.nodes[w].op;
     if (op.opClass != OpClass::DmaWait)
@@ -1076,6 +1085,256 @@ DepGraph mlir::atlas::timing::buildGraph(const std::vector<Instr> &instrs,
           guarded |= conflictsAtCompletion(dma, g.footprints[k], kind);
         }
       } else {
+        for (const Access &a : g.footprints[k].accesses)
+          if (a.res == Res::Vmem)
+            guarded = true;
+      }
+      if (guarded)
+        edges.add(w, k, 1, EdgeKind::Order,
+                  op.name + " guards a transfer started in an earlier block");
+    }
+  }
+  return out;
+}
+
+// Instructions listed under every key an access may touch. Keys are coarse
+// (one per register, MXU row group or 1 KiB of VMEM), so two overlapping
+// accesses always share a key; an access at an unknown place is listed apart
+// and meets every access to its resource. Lists hold ascending instruction
+// indices.
+struct AccessIndex {
+  struct Lists {
+    std::vector<int> all, writers;
+  };
+  static constexpr int kResources = static_cast<int>(Res::DmaBase) + 1;
+  std::array<std::unordered_map<int, Lists>, kResources> keyed;
+  std::array<Lists, kResources> anywhere, any;
+
+  static int shift(Res r) {
+    return r == Res::MReg || r == Res::Acc || r == Res::Weight ||
+                   r == Res::Vmem
+               ? 5
+               : 0;
+  }
+  static void push(std::vector<int> &v, int i) {
+    if (v.empty() || v.back() != i)
+      v.push_back(i);
+  }
+  static void put(Lists &l, int i, bool write) {
+    push(l.all, i);
+    if (write)
+      push(l.writers, i);
+  }
+  void add(int i, const Access &x) {
+    int r = static_cast<int>(x.res);
+    put(any[r], i, x.write);
+    if (x.anywhere) {
+      put(anywhere[r], i, x.write);
+      return;
+    }
+    int s = shift(x.res);
+    for (int k = x.first >> s, last = (x.first + x.count - 1) >> s; k <= last;
+         k++)
+      put(keyed[r][k], i, x.write);
+  }
+  // Calls f on each listed instruction after `after` whose access may overlap
+  // y, only writers when writersOnly.
+  template <typename F>
+  void visit(const Access &y, bool writersOnly, int after, F f) const {
+    int r = static_cast<int>(y.res);
+    auto each = [&](const Lists &l) {
+      const std::vector<int> &v = writersOnly ? l.writers : l.all;
+      for (auto it = std::upper_bound(v.begin(), v.end(), after);
+           it != v.end(); ++it)
+        f(*it);
+    };
+    if (y.anywhere) {
+      each(any[r]);
+      return;
+    }
+    each(anywhere[r]);
+    int s = shift(y.res);
+    for (int k = y.first >> s, last = (y.first + y.count - 1) >> s; k <= last;
+         k++) {
+      auto it = keyed[r].find(k);
+      if (it != keyed[r].end())
+        each(it->second);
+    }
+  }
+};
+
+bool isTransfer(const OpInfo &op) {
+  return op.opClass == OpClass::DmaLoad || op.opClass == OpClass::DmaStore;
+}
+} // namespace
+
+// The all-pairs edges, found by indexing each instruction's resources: only
+// pairs that share a register, MXU row group, VMEM range, DMA queue or
+// channel, MXU accumulator or weight slot, or that involve a barrier or
+// atlas.complete can depend, and dependence() and conflictsAtCompletion()
+// decide each such pair exactly as before.
+DepGraph mlir::atlas::timing::buildGraph(const std::vector<Instr> &instrs,
+                                         const RegValues &entry,
+                                         const IncomingDma *incomingDma) {
+  DepGraph g;
+  g.nodes = instrs;
+  int n = static_cast<int>(instrs.size());
+  RegValues regs = entry;
+  for (const Instr &in : instrs) {
+    g.footprints.push_back(footprintOf(in, regs));
+    applyScalar(in, regs);
+  }
+
+  EdgeSet edges{g.edges, {}};
+  std::vector<int> stamp(n, -1), cand;
+  auto take = [&](int owner) {
+    return [&, owner](int a) {
+      if (stamp[a] != owner) {
+        stamp[a] = owner;
+        cand.push_back(a);
+      }
+    };
+  };
+
+  // Earlier instructions by what dependence() compares.
+  AccessIndex earlier;
+  std::vector<int> barriers, queued;
+  std::map<int, std::vector<int>> dmaByChannel, waitsByChannel;
+  std::unordered_map<int, std::vector<int>> mregWriters, mregReaders;
+  std::map<std::pair<int, int>, std::vector<int>> mxuSlot, mxuAcc;
+  auto record = [](std::vector<int> &v, int i) { AccessIndex::push(v, i); };
+  for (int b = 0; b < n; b++) {
+    const Instr &in = g.nodes[b];
+    const OpInfo &B = *in.op;
+    const Footprint &fb = g.footprints[b];
+    cand.clear();
+    auto add = take(b);
+    auto addAll = [&](const std::vector<int> &v) {
+      for (int a : v)
+        add(a);
+    };
+    bool dmaWait = B.opClass == OpClass::DmaWait;
+    if (isBarrier(in) || in.release) {
+      for (int a = 0; a < b; a++)
+        cand.push_back(a);
+    } else {
+      addAll(barriers);
+      if (B.engine == Engine::Dma) {
+        if (dmaWait) {
+          addAll(dmaByChannel[B.channel]);
+        } else {
+          addAll(queued);
+          addAll(waitsByChannel[B.channel]);
+        }
+      }
+      for (const Access &y : fb.accesses)
+        earlier.visit(y, !y.write, -1, add);
+      for (int r : fb.mregReads)
+        addAll(mregWriters[r]);
+      for (int r : fb.mregWrites) {
+        addAll(mregWriters[r]);
+        addAll(mregReaders[r]);
+      }
+      if (B.mxu >= 0) {
+        if (slotOf(in) >= 0)
+          addAll(mxuSlot[{B.mxu, slotOf(in)}]);
+        if (accOf(in) >= 0)
+          addAll(mxuAcc[{B.mxu, accOf(in)}]);
+      }
+      std::sort(cand.begin(), cand.end());
+    }
+    for (int a : cand) {
+      Dependence d = dependence(g.nodes[a], g.footprints[a], in, fb);
+      if (d.distance > 0)
+        edges.add(a, b, d.distance, d.kind, d.reason);
+    }
+
+    if (isBarrier(in))
+      barriers.push_back(b);
+    if (B.engine == Engine::Dma) {
+      dmaByChannel[B.channel].push_back(b);
+      (dmaWait ? waitsByChannel[B.channel] : queued).push_back(b);
+    }
+    for (const Access &x : fb.accesses)
+      if (!x.atCompletion)
+        earlier.add(b, x);
+    for (int r : fb.mregWrites)
+      record(mregWriters[r], b);
+    for (int r : fb.mregReads)
+      record(mregReaders[r], b);
+    if (B.mxu >= 0) {
+      if (slotOf(in) >= 0)
+        record(mxuSlot[{B.mxu, slotOf(in)}], b);
+      if (accOf(in) >= 0)
+        record(mxuAcc[{B.mxu, accOf(in)}], b);
+    }
+  }
+
+  // A DMA's completion is known only once its dma.wait issues, so later
+  // conflicting accesses wait for that dma.wait.
+  AccessIndex every;
+  for (int k = 0; k < n; k++)
+    for (const Access &y : g.footprints[k].accesses)
+      every.add(k, y);
+  std::vector<int> nextWait(n, -1);
+  std::map<int, int> upcoming;
+  for (int k = n - 1; k >= 0; k--) {
+    const OpInfo &op = *g.nodes[k].op;
+    if (isTransfer(op)) {
+      auto it = upcoming.find(op.channel);
+      nextWait[k] = it == upcoming.end() ? -1 : it->second;
+    } else if (op.opClass == OpClass::DmaWait) {
+      upcoming[op.channel] = k;
+    }
+  }
+  for (int d = 0; d < n; d++) {
+    const OpInfo &op = *g.nodes[d].op;
+    if (!isTransfer(op))
+      continue;
+    int wait = nextWait[d];
+    cand.clear();
+    auto add = take(n + d);
+    for (const Access &x : g.footprints[d].accesses)
+      if (x.atCompletion)
+        every.visit(x, false, d, add);
+    std::sort(cand.begin(), cand.end());
+    for (int k : cand) {
+      EdgeKind kind;
+      if (k == wait ||
+          !conflictsAtCompletion(g.footprints[d], g.footprints[k], kind))
+        continue;
+      if (wait >= 0 && wait < k)
+        edges.add(wait, k, 1, kind,
+                  std::string(edgeKindName(kind)) + " with " + op.name +
+                      " (done once the wait issues)");
+      else
+        edges.add(d, k, 1, EdgeKind::Order,
+                  op.name + " may still be in flight (no dma.wait in between)");
+    }
+  }
+
+  // A wait for a transfer from an earlier block guards conflicting accesses
+  // and channel reuse.
+  std::map<int, int> firstTransfer;
+  for (int d = n - 1; d >= 0; d--)
+    if (isTransfer(*g.nodes[d].op))
+      firstTransfer[g.nodes[d].op->channel] = d;
+  for (int w = 0; w < n; w++) {
+    const OpInfo &op = *g.nodes[w].op;
+    if (op.opClass != OpClass::DmaWait)
+      continue;
+    auto first = firstTransfer.find(op.channel);
+    if (first != firstTransfer.end() && first->second < w)
+      continue;
+    for (int k = w + 1; k < n; k++) {
+      bool guarded = isTransfer(*g.nodes[k].op);
+      if (incomingDma) {
+        guarded = guarded && g.nodes[k].op->channel == op.channel;
+        for (const Footprint &dma : (*incomingDma)[op.channel]) {
+          EdgeKind kind;
+          guarded |= conflictsAtCompletion(dma, g.footprints[k], kind);
+        }
+      } else {
         // The transfer latched its registers at launch, so only the VMEM it
         // moves at completion may conflict.
         for (const Access &a : g.footprints[k].accesses)
@@ -1085,6 +1344,27 @@ DepGraph mlir::atlas::timing::buildGraph(const std::vector<Instr> &instrs,
       if (guarded)
         edges.add(w, k, 1, EdgeKind::Order,
                   op.name + " guards a transfer started in an earlier block");
+    }
+  }
+
+  static const bool selfCheck = [] {
+    const char *v = std::getenv("ATLAS_TIMING_GRAPH_SELFCHECK");
+    return v && *v && std::string(v) != "0";
+  }();
+  if (selfCheck) {
+    std::vector<Edge> reference = allPairsEdges(g, incomingDma);
+    bool same = reference.size() == g.edges.size();
+    for (size_t e = 0; same && e < reference.size(); e++) {
+      const Edge &x = reference[e], &y = g.edges[e];
+      same = x.from == y.from && x.to == y.to && x.distance == y.distance &&
+             x.kind == y.kind && x.reason == y.reason;
+    }
+    if (!same) {
+      fprintf(stderr,
+              "atlas timing graph self-check: indexed edges differ from the "
+              "all-pairs scan (%zu vs %zu edges, %d nodes)\n",
+              g.edges.size(), reference.size(), n);
+      abort();
     }
   }
 

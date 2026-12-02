@@ -2,6 +2,7 @@
 #define ATLAS_GENERATED_ARTIFACT_H
 
 #include "mlir/IR/BuiltinOps.h"
+#include "Atlas/AtlasTargetConfig.h"
 #include "mlir/Support/LogicalResult.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
@@ -9,7 +10,10 @@
 namespace mlir::atlas {
 
 // Bounded virtual-to-machine policy, including instructions added by timing.
-constexpr unsigned kAtlasGeneratedWordLimit = 2048;
+constexpr unsigned kAtlasGeneratedWordLimit = kAtlasIMEMCapacityBytes / 4;
+constexpr llvm::StringLiteral kAtlasProgramSizeLimit = "atlas.program_size_limit_bytes";
+// Optional smaller deployment budget; never exceeds selected physical IMEM.
+FailureOr<unsigned> atlasProgramWordLimit(Operation *operation);
 
 // Module attributes stamped by virtual-to-machine lowering.
 constexpr llvm::StringLiteral kAtlasGeneratedMarker = "atlas.generated_from_virtual";
@@ -22,6 +26,8 @@ constexpr llvm::StringLiteral kAtlasSourceMemoryContract = "atlas.virtual_source
 constexpr llvm::StringLiteral kAtlasBufferContract = "atlas.virtual_buffer_contract";
 constexpr llvm::StringLiteral kAtlasTimingState = "atlas.timing_state";
 constexpr llvm::StringLiteral kAtlasTimingProvider = "atlas.timing_provider";
+// Optional in-program C00 snapshot interval, published as a u32 delta in C11.
+constexpr llvm::StringLiteral kAtlasKernelCycleProfile = "atlas.kernel_cycle_profile";
 // Set by virtual-to-machine lowering, which launches explicit DMA without
 // waits; insert-atlas-dma-waits completes the stream and removes it.
 constexpr llvm::StringLiteral kAtlasDMAWaitsPending = "atlas.dma_waits_pending";
