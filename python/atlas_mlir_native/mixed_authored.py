@@ -33,13 +33,17 @@ class AuthoredSource(TypedSource):
         calls = receipt["atlas"]["calls"]
         if len(calls) != len(self.intrinsics):
             raise ValueError("typed Atlas operation count differs from authenticated source")
-        # A decomposed host site can emit several operations. Its last result
-        # is the captured tensor presented to the authored quantizer.
-        host_results = {sites.data[0].data: op.results[0] for op in self.nodes.values()
-                        if not op.name.startswith("atlas.") and len(op.results) == 1
-                        and (sites := op.attributes.get("prov.original_sites")) is not None
-                        and len(sites) == 1}
         producers = {}
+        block = self.block
+        for op, results in [(block.parent_op(), block.args),
+                            *((op, op.results) for op in self.nodes.values())]:
+            for binding in op.attributes.get("prov.source_results", ()):
+                fields = binding.data
+                key = (fields["site"].data, fields["index"].value.data)
+                position = fields["position"].value.data
+                if key in producers or not 0 <= position < len(results):
+                    raise ValueError("ambiguous or invalid imported source result")
+                producers[key] = results[position]
         for (_, _, op), call in zip(self.intrinsics.values(), calls, strict=True):
             if (f"{op.name}.default" != call["target"]
                     or op.attributes["m2m.schema"].data != call["schema"]
@@ -58,8 +62,6 @@ class AuthoredSource(TypedSource):
                 else:
                     node, result = operand["node_id"], operand["result_index"]
                     expected = producers.get((node, result))
-                    if expected is None and isinstance(op, QuantizeActOp) and result == 0:
-                        expected = host_results.get(node)
                     if value is not expected:
                         raise ValueError("Atlas operand differs from its authenticated producer result")
             producers.update({(call["node_id"], i): value for i, value in enumerate(op.results)})

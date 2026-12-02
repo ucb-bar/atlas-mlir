@@ -139,7 +139,7 @@ class LinalgSource:
         module.verify()
         functions = list(module.body.block.ops)
         body, = [func for func in functions if isinstance(func, FuncOp) and func.body.blocks]
-        block = body.body.block
+        block = self.block = body.body.block
         decls = {op.sym_name.data: op for op in functions if isinstance(op, FuncOp) and not op.body.blocks}
         self.inputs = [f"arg{i}" for i in range(len(block.args))]
         self.slots = dict(zip(self.inputs, block.args, strict=True))

@@ -38,6 +38,11 @@ def capture_authored(source, output):
         saved, inputs, contract_bytes=(source.export_dir / "manifest.json").read_bytes(),
         policy_bytes=(source.export_dir / "policy.json").read_bytes(), authored=True,
     )
+    calls = receipt["atlas"]["calls"]
+    native_sites = {call["node_id"] for call in calls}
+    source_results = sorted({(value["node_id"], value["result_index"])
+                             for call in calls for value in call["operands"]
+                             if value["input_index"] is None and value["node_id"] not in native_sites})
     unused_meta = [name for name, value in saved.state_dict.items() if value.is_meta]
     arguments = {spec.target for spec in saved.graph_signature.input_specs}
     if arguments.intersection(unused_meta):
@@ -52,7 +57,7 @@ def capture_authored(source, output):
         (work / "workload.toml").write_text(config)
         workload = _SavedWorkload("atlas_authored", work, "saved:forward", 0, {},
                                   config=tomllib.loads(config),
-                                  programs=(Program("forward", saved, inputs),))
+                                  programs=(Program("forward", saved, inputs, source_results=tuple(source_results)),))
         stage = work / "published"
         stage.mkdir()
         bundle = capture(workload, format="as_authored", out=stage / "bundle",
