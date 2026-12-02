@@ -94,8 +94,8 @@ def test_fixed_address_driver_host_object_and_mutation(tmp_path, monkeypatch, gr
     if k == 33 and grouping == 'bounded':
         execute = penguin_deployment.execute
 
-        def corrupt_guard(*args):
-            actual, stats = execute(*args)
+        def corrupt_guard(*args, **kwargs):
+            actual, stats = execute(*args, **kwargs)
             return actual[:-1] + bytes([actual[-1] ^ 1]), stats
 
         with monkeypatch.context() as patch:

@@ -11,7 +11,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))
-from penguin_model import build_record, execute
+from penguin_model import PersistentRunner, build_record, execute
 
 RUNNER = Path(os.environ.get("ATLAS_PENGUIN_RUNNER", ROOT / "out/penguin-runner/atlas-penguin-runner"))
 
@@ -83,3 +83,27 @@ def test_dma_must_stay_inside_the_returned_memory_image(tmp_path, monkeypatch, s
             execute(physical, memory, 0x90000000, out)
         stats = json.loads((out / 'stats.json').read_text())
         assert not stats['completed'] and 'Dram' in stats['stop']
+
+
+@pytest.mark.skipif(not RUNNER.is_file(), reason="build the Penguin observation adapter")
+def test_server_matches_fresh_process_and_resets_after_fault(tmp_path, monkeypatch):
+    monkeypatch.setenv('ATLAS_RUST_NPU_MODEL', str(RUNNER))
+    prefix = [0x900000b7, (32 << 20) | (2 << 7) | 0x13]
+    wait = (1 << 25) | 0x7f
+    load = (1 << 15) | (2 << 20) | 0x7b
+    store = (1 << 25) | (1 << 7) | (2 << 20) | 0x7b
+    memory = bytes(range(256)) * 16
+    with PersistentRunner(RUNNER, tmp_path / 'server') as server:
+        # Loading VMEM must not affect the following store in a fresh model.
+        # The invalid instruction must not poison the subsequent ecall run.
+        for index, words in enumerate(([*prefix, load, wait, 0x73],
+                                       [*prefix, store, wait, 0x73], [0], [0x73])):
+            physical = {'instructions': [{'word_u32': w} for w in words]}
+            if words == [0]:
+                with pytest.raises(RuntimeError, match='Penguin execution failed'):
+                    execute(physical, memory, 0x90000000, tmp_path / f'server-{index}', launcher=server)
+                continue
+            expected = execute(physical, memory, 0x90000000, tmp_path / f'fresh-{index}')
+            actual = execute(physical, memory, 0x90000000, tmp_path / f'server-{index}', launcher=server)
+            assert actual == expected
+    assert server.process.returncode == 0
