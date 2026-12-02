@@ -83,7 +83,10 @@ class AuthoredStages:
         root = out / 'reference'
         rules = out / 'target-rules.json'
         selected = dict(npu_model_revision=MODEL_REVISION, numerics='rtl', k_order='ascending-k32',
-                        selected_unit='mxu1')
+                        selected_unit='mxu1', host_order={
+                            'aten.layer_norm.default': 'lexicographic-f32',
+                            'aten.native_layer_norm.default': 'lexicographic-f32',
+                        })
         if math := context['authored_host_math']:
             check_hashes(math['reference_hashes'])
             selected['host_math'] = math['reference']

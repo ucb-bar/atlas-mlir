@@ -6,7 +6,7 @@ import os
 import numpy as np
 import pytest
 
-from atlas_mlir_native.reference_eval import host
+from atlas_mlir_native.reference_eval import evaluate, host
 from atlas_mlir_native.reference_eval.evaluator import Tensor
 
 
@@ -58,6 +58,32 @@ def test_ordered_sum_rounds_every_add_and_preserves_dimension():
     mean = host.call("aten.mean.dim", [x, [1], False], {},
                      {"host_order": {"aten.mean.dim": "lexicographic-f32"}})
     np.testing.assert_array_equal(values(mean), [0, 2])
+
+
+def test_layer_norm_uses_explicit_f32_order():
+    target = "aten.layer_norm.default"
+    x = Tensor(np.array([[0xcb80, 0x3f80, 0x4b80]], np.uint16), "bf16")
+    ordered = host.call(target, [x, [3]], {}, {"host_order": {target: "lexicographic-f32"}})
+    np.testing.assert_array_equal(ordered.raw, [[0xbf9d, 0x3351, 0x3f9d]])
+    eager = host.call(target, [x, [3]], {}, {"host_order": {"default": "lexicographic-f32"}})
+    np.testing.assert_array_equal(eager.raw, [[0xbf9d, 0x339d, 0x3f9d]])
+
+
+def test_native_layer_norm_bf16_binds_result_zero_and_auxiliaries():
+    target = "aten.native_layer_norm.default"
+    x = Tensor(np.array([[0xcb80, 0x3f80, 0x4b80]], np.uint16), "bf16")
+    nodes = [
+        dict(id="x", op="placeholder", input_kind="USER_INPUT"),
+        dict(id="norm", op="call_function", target=target, args=[{"node_id": "x"}, [3]],
+             results=[dict(id="value:output", dtype="bf16", shape=[1, 3]),
+                      dict(id="value:mean", dtype="bf16", shape=[1, 1]),
+                      dict(id="value:rstd", dtype="bf16", shape=[1, 1])]),
+        dict(id="out", op="output", args=[{"value_id": "value:output"}]),
+    ]
+    result = evaluate(nodes, {}, {"x": x}, {"host_order": {target: "lexicographic-f32"}})
+    np.testing.assert_array_equal(result.outputs.raw, [[0xbf9d, 0x3351, 0x3f9d]])
+    for value in result.values["norm"][1:]:
+        assert value.dtype == "bf16" and value.raw.shape == (1, 1)
 
 
 def test_host_matmul_refuses_device_and_uses_unfused_k_order():

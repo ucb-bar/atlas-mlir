@@ -1158,7 +1158,9 @@ def _composite(target, args, kwargs, rules):
     if value.dtype not in {"f32", "bf16"}: raise ValueError("normalization requires floating input")
     x = _pack(_numbers(value), "f32"); dims = list(range(rank-len(shape), rank))
     rms = target == "aten.rms_norm.default"
-    if not rms and value.dtype == "bf16":
+    order = (rules or {}).get("host_order")
+    ordered_norm = not rms and isinstance(order, Mapping) and order.get(target) == "lexicographic-f32"
+    if not rms and value.dtype == "bf16" and not ordered_norm:
         return _torch_bf16_layer_norm(target, value, shape, options)
     weight = options.get("weight")
     bias = None if rms else options.get("bias")
@@ -1167,7 +1169,9 @@ def _composite(target, args, kwargs, rules):
     mean = _pack(np.zeros(tuple(1 if i in dims else n for i,n in enumerate(value.raw.shape)), np.float32), "f32") if rms else _reduce(x, dims, True, "mean", rules, target)
     centered = np.subtract(_numbers(x), _numbers(mean))
     variance = _reduce(_pack(np.multiply(centered, centered), "f32"), dims, True, "mean", rules, target)
-    inv = _host_math("rsqrtf", np.add(_numbers(variance), np.float32(eps)).view(np.uint32), rules)
+    radicand = np.add(_numbers(variance), np.float32(eps))
+    inv = (np.divide(np.float32(1), np.sqrt(radicand)) if ordered_norm
+           else _host_math("rsqrtf", radicand.view(np.uint32), rules))
     result = np.multiply(centered, inv)
     for affine, operation in ((weight, np.multiply), (bias, np.add)):
         if affine is not None:
@@ -1175,4 +1179,6 @@ def _composite(target, args, kwargs, rules):
             if affine.raw.shape != shape or affine.dtype != value.dtype: raise ValueError("normalization affine source dtype/shape differs")
             result = operation(result, _numbers(affine))
     output = _pack(result, value.dtype)
-    return (output, mean, _pack(inv, "f32")) if target == "aten.native_layer_norm.default" else output
+    if target == "aten.native_layer_norm.default":
+        return output, _pack(_numbers(mean), value.dtype), _pack(inv, value.dtype)
+    return output
