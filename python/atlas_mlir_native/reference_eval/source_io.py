@@ -30,6 +30,20 @@ def digest(path):
     return result.hexdigest()
 
 
+def export_capture_capability(path, binding_sha256, inventory):
+    binding = checked_path(path)
+    raw = binding.read_bytes()
+    if sha256(raw).hexdigest() != binding_sha256:
+        raise ValueError("authored capture binding differs from trusted digest")
+    record = json.loads(raw)
+    if record.get("schema") != "atlas.authored_capture.v1" or record.get("source_files") != inventory:
+        raise ValueError("authored capture binding differs from the authenticated export")
+    bundle = checked_path(binding.parent / "bundle/bundle.json").read_bytes()
+    if sha256(bundle).hexdigest() != record["bundle_sha256"]:
+        raise ValueError("authored capture bundle differs from its verified binding")
+    return json.loads(bundle)["environment"]["cpu_capability"]
+
+
 def capture_sources(path, *, receipt_sha256):
     """Authenticate only inputs, constants, and original source trace against receipt."""
     root = checked_path(path)

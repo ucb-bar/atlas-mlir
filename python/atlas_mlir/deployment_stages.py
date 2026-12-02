@@ -64,12 +64,13 @@ def reference(context):
     context['reference'] = out / 'reference'
 
 
-def evaluate_authored(source, rules, destination, log):
+def evaluate_authored(source, rules, destination, log, binding, binding_sha256):
     from .deployment_gate import checker_environment
 
     interpreter = os.environ.get('ATLAS_MODEL_CHECKER_PYTHON', sys.executable)
     command = [interpreter, '-m', 'atlas_mlir_native.reference_eval', str(source), '--evaluate-export',
-               '--target-rules', str(rules), '--out', str(destination)]
+               '--target-rules', str(rules), '--out', str(destination),
+               '--export-capture-binding', str(binding), '--receipt-sha256', binding_sha256]
     with log.open('w') as stream:
         result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT,
                                 env=checker_environment(os.environ))

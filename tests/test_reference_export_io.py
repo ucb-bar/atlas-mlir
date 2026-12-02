@@ -2,6 +2,7 @@
 import builtins
 import hashlib
 import json
+import sys
 from unittest.mock import patch
 import zipfile
 
@@ -184,6 +185,27 @@ def test_dead_forward_keeps_layer_norm_on_unwritten_storage(tmp_path):
     assert not dead
     with pytest.raises(ValueError, match="empty_like buffer that no copy_ has written"):
         evaluate([node for node in nodes if node["id"] not in dead], constants, inputs)
+
+
+def test_export_evaluator_refuses_conflicting_capture_capability(tmp_path, monkeypatch, capsys):
+    from atlas_mlir_native.reference_eval import __main__ as cli
+
+    source = bundle(tmp_path)
+    capture_dir = tmp_path / "bundle"
+    capture_dir.mkdir()
+    manifest = b'{"environment":{"cpu_capability":"default"}}'
+    (capture_dir / "bundle.json").write_bytes(manifest)
+    binding = tmp_path / "source.json"
+    binding.write_text(json.dumps(dict(schema="atlas.authored_capture.v1", source_files=source.inventory,
+                                       bundle_sha256=hashlib.sha256(manifest).hexdigest())))
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps({"source_cpu_capability": "avx512"}))
+    monkeypatch.setattr(cli, "load_export", lambda _: source)
+    monkeypatch.setattr(sys, "argv", ["reference_eval", str(tmp_path), "--evaluate-export",
+                                      "--target-rules", str(rules), "--export-capture-binding", str(binding),
+                                      "--receipt-sha256", hashlib.sha256(binding.read_bytes()).hexdigest()])
+    assert cli.main() == 1
+    assert "override conflicts with the authenticated capture" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("index", [-1, 1, True])

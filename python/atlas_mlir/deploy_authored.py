@@ -1,5 +1,6 @@
 """Deploy an authenticated as-authored FP8 program through the Merlin OOT compiler."""
 
+from hashlib import sha256
 import json
 import os
 
@@ -58,14 +59,18 @@ class AuthoredStages:
         record = json.loads(binding.read_text())
         mixed, application = out / 'compiled/mixed/program.json', out / 'compiled/application/manifest.json'
         compiled = json.loads(application.read_text())
-        if (record['source_files'] != source.inventory or record['bundle_sha256'] != digest(root / 'bundle.json')
+        capture_path = root / 'bundle.json'
+        capture = safe_path(capture_path).read_bytes()
+        if (record['source_files'] != source.inventory or record['bundle_sha256'] != sha256(capture).hexdigest()
                 or compiled['mixed_sha256'] != digest(mixed)):
             raise Refusal('authored capture drift between source and application')
-        hashes = {str(path): digest(path) for path in (binding, root / 'bundle.json', mixed, application)}
+        hashes = {str(path): digest(path) for path in (binding, mixed, application)}
+        hashes[str(capture_path)] = record['bundle_sha256']
         hashes.update({str(program.directory / name): entry['sha256']
                        for name, entry in program.record['files'].items()})
         check_hashes(hashes)
-        context.update(authored_export=source, authored_hashes=hashes)
+        context.update(authored_export=source, authored_hashes=hashes,
+                       authored_capture_binding=binding)
         deployment_link.objects(context)
 
     def reference(self, context):
@@ -78,7 +83,9 @@ class AuthoredStages:
                                          k_order='ascending-k32', selected_unit='mxu1'), indent=2) + '\n')
         source = context['authored_export']
         source.verify_unchanged()
-        deployment_stages.evaluate_authored(source.root, rules, root, out / 'reference.log')
+        binding = context['authored_capture_binding']
+        deployment_stages.evaluate_authored(source.root, rules, root, out / 'reference.log',
+                                            binding, context['authored_hashes'][str(binding)])
         source.verify_unchanged()
         context['reference'] = root
 
