@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 from atlas_mlir_native.soc import SOC
 from atlas_mlir_native.tile_abi import TileABI
+from atlas_mlir_native.tile_groups import IMAGE_POLICY
 
 
 def checked_input(source: Path, context: dict):
@@ -90,6 +91,9 @@ def checked_image(design, words, products):
 
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
+    image_policy = context.get("atlas_image_policy")
+    if image_policy not in (None, IMAGE_POLICY):
+        raise ValueError("unsupported Atlas native image policy")
     text, design, policy, products = checked_input(source, context)
     geometry = TileABI.selected(design, binaries)
     if context.get("atlas_placement") == "onchip":
@@ -122,8 +126,12 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         abi["geometry"] = asdict(geometry)
         abi_path.write_text(json.dumps(abi, indent=2) + "\n")
-        lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes])
-        lower("optimized.mlir", "machine.mlir", ["atlas-compile-unscheduled"])
+        optimizations = [p.name for p in policy.passes]
+        if image_policy == IMAGE_POLICY:
+            optimizations.append("reuse-atlas-immutable-operands")
+        lower("virtual.mlir", "optimized.mlir", optimizations)
+        lower("optimized.mlir", "machine.mlir",
+              [f"atlas-compile-deployment=schedule={'true' if image_policy == IMAGE_POLICY else 'false'}"])
         lower("machine.mlir", "llvm.mlir", ["convert-atlas-to-llvm"])
         words = subprocess.check_output([emit, "machine.mlir"], cwd=work, text=True).splitlines()
         image, counts = checked_image(design, words, products)
@@ -138,6 +146,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         record = {
             "schema": "merlin.oot.compile", "input_sha256": hashlib.sha256(text.encode()).hexdigest(),
             "design_sha256": design.sha256, "passes": passes, "knobs": policy.knob_values(),
+            "atlas_image_policy": image_policy,
+            "immutable_fp8_loads": (work / "optimized.mlir").read_text().count('"atlas.virtual_input_fp8"'),
             "stages": [{"level": "tile", "ir": "tile.mlir"}, {"level": "isa", "ir": "machine.mlir"},
                        {"level": "llvm", "ir": "llvm.mlir"}],
             "device_image": {"path": "program.bin", "abi": "abi.json", "word_count": len(words),
