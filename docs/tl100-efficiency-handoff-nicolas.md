@@ -1,29 +1,35 @@
 # Handoff for Nicolas — TinyLlama / TL100 efficiency
 
-**Paused on December 3 at the user's request. All task replay/compile workers
-were stopped after verifying their process identities; partial artifacts are
-preserved.** See the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
+The December 3 PC reproduction qualified **instruction residency and eight-output
+grouping** on the full 22-layer TinyLlama session. Each of three independent
+publications passed all 90 exact original outputs. Flipping one input byte
+changed all 90 outputs under each policy, with identical mutated output hashes
+across policies. The earlier laptop interruption at 12,619 launches remains in
+the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
-Work resumed earlier on December 3, on `ucb-bar/atlas-mlir` branch
-`perf/tl100-efficiency`. The two earlier battery stops and partial baseline runs
-remain preserved. The older SmolVLA branches were used as references, not merged.
-The new baseline replay uses identical compiled artifacts and a frozen checker
-from `f0769fb2`; **both original and mutation passed**. Baseline/grouped paired
-qualification is now complete, with an authenticated
-[full-session receipt](measurements/tl100-efficiency-checkpoint.json).
+### Paired Penguin development measurements
 
-Instruction residency is now implemented as an opt-in authored publication
-policy, `ATLAS_NATIVE_IMEM_RESIDENCY=auto`. The full TinyLlama original matched all
-90 outputs: uploads 82,611,056 → 164,268 bytes, with unchanged DMA and dispatches.
-Entry overhead is 49,632 device cycles (two per launch). Its mutation check was
-interrupted at the user's pause, so the default remains `off`. There is no
-qualified full-session residency receipt yet.
+| Original session | Four outputs, residency off | Four outputs, residency auto | Eight-output limit, residency auto |
+| --- | ---: | ---: | ---: |
+| Physical dispatches | 24,816 | 24,816 | 22,088 |
+| Modeled device cycles | 2,021,510,656 | 2,021,560,288 | 2,015,940,608 |
+| Device DMA reads (bytes) | 2,569,273,344 | 2,569,273,344 | 2,479,882,240 |
+| Device DMA writes (bytes) | 191,758,336 | 191,758,336 | 281,149,440 |
+| Instruction uploads (bytes) | 82,611,056 | 164,268 | 111,428 |
+| Host payload reads (bytes) | 161,728,512 | 161,728,512 | 251,119,616 |
 
-`ATLAS_NATIVE_OUTPUT_GROUP_LIMIT=8` is also available as an opt-in; the default
-remains four. All 27 legal eight-output image signatures, 22 planner/tail checks,
-and 12 existing publication regression checks passed. Its full-model comparison
-is the remaining gate before recommending it for deployment. Full-model
-compilation was interrupted; no full-model eight-output result is claimed.
+Residency cuts upload bytes by 99.80%. The paired comparison verified identical
+device-memory hashes, DMA and MAC counts at every launch of both invocations.
+Each cached entry costs two device cycles. Five image loads suffice for the
+session. [Residency comparison](measurements/tl100-efficiency-residency.json)
+
+With residency held at auto, 264 of 396 accelerator calls select eight outputs.
+This removes 2,728 dispatches (10.99%) and 5,619,680 device cycles (0.278%).
+Extra K continuations shift 89,391,104 bytes from DMA reads to writes. Total
+device DMA stays at 2,761,031,680 bytes and host payload reads rise by the same
+89,391,104 bytes. Both settings remain opt-in. Pricing host work, uploads and
+launch gaps requires a full-system interval. FireSim and silicon validation
+remain outstanding. [Width comparison](measurements/tl100-efficiency-eight-output.json)
 
 ## What is complete
 
@@ -87,25 +93,32 @@ pins, diagnostics, and receipts are on the feature branch.
 
 ## Next steps
 
-1. **Finish full-model instruction residency qualification.** The original run
-   confirms 82,611,056 → 164,268 upload bytes with five slots and 16,084 bytes
-   of occupied IMEM. Mutation was interrupted after 12,619/24,816 launches;
-   rerun both cases before issuing a full-session PASS. The opt-in driver publishes
-   per-launch image/entry bindings and enforces them in Penguin, including entry
-   overhead and rejection of escapes into other cached images. Host storage is
-   131,072 shadow bytes plus 24 bytes per slot; on-chip placement falls back to
-   the existing one-image policy. See the [implementation](tl100-efficiency-deployment.md#authored-instruction-residency).
-2. **Complete the wider-group full-model comparison.** FFN projections contribute
-   about 78% of grouped device cycles. An isolated eight-output experiment passed
-   all 27 legal image signatures and linear/attention tail callbacks. It is now
-   an opt-in compiler setting, with the default still four. Compare its dispatch benefit against
-   extra partial-result traffic and host work before selecting it.
-3. **F2 validation is still required.** Use
+1. **F2 validation is still required.** Use
    `FireSimTetheredPenguin26TL100Config`, include host and upload costs, and align
    the interval/utilization definitions with Agustin and Lux. No hardware kit or
    full-system speedup is claimed by this development replay.
 
-## Local artifacts and resume command
+## December 3 PC reproduction
+
+The local worktree is `/home/jeremy/Projects/atlas-mlir-tl100-efficiency`.
+The compiler revision was `86368e93`. A verified local checkpoint supplied the
+weights. Both CPU profile probes passed with the documented single-thread
+settings, and both independently regenerated reference files reproduced the
+SHA-256 digests in the checkpoint receipt. The local source environment used
+Python 3.12 and Torch 2.10.0+cpu. Penguin used the pinned model, RTL numerics,
+LibTorch 2.15.0+cpu and the same adapter and lockfile hashes as the laptop.
+
+The source is in `out/source`. PC publications are `out/four-off`,
+`out/four-auto` and `out/eight-auto`. Each had separate compile-only and
+replay-existing processes. To regenerate the compact comparisons from completed
+publications, source the PC’s `out/env.sh` and use fresh receipt paths.
+
+```sh
+python tools/compare_native_session_residency.py out/four-off out/four-auto out/residency-comparison.json
+python tools/compare_native_session_groups.py out/four-auto out/eight-auto out/eight-output-comparison.json
+```
+
+## Laptop artifacts and historical pause procedure
 
 Worktree: `/home/jeremymills/projects/atlas-mlir-tl100-efficiency`.
 Large checkpoints/captures remain local under `out/`; they were not pushed.
@@ -130,7 +143,7 @@ Large checkpoints/captures remain local under `out/`; they were not pushed.
 - CPU-order diagnostics: `out/tinyllama-cpu-order-{baseline,grouped}-hostnorm/`.
 - Earlier failed four-thread runs: `out/tinyllama-{baseline,grouped}-session-runner/`.
 
-First finish the four-output cache qualification, reusing its compiled
+At the laptop pause, the remaining task was to finish four-output cache qualification, reusing its compiled
 publication. The checker cannot resume midway through a mutation run: preserve
 the partial replay, then run both inputs again in a fresh process.
 
@@ -151,8 +164,7 @@ mv out/tinyllama-grouped-imem/replay "$atlas_saved_replay"
   docs/measurements/tl100-efficiency-residency.json
 ```
 
-The comparison tool refuses incomplete sessions; its full comparison is pending
-these gates. It checks every intermediate device-memory hash, each entry binding,
+The comparison tool refuses incomplete sessions; the PC run completed both gates. It checks every intermediate device-memory hash, each entry binding,
 the instruction-count difference, DMA/MAC counts, and observed upload totals.
 
 Then reproduce the eight-output candidate in a fresh directory. Separate
