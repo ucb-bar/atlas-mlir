@@ -17,6 +17,8 @@ struct Observed {
     write_bytes: u64,
     memory_start: u64,
     memory_end: u64,
+    image_frame: Option<(u32, u32)>,
+    entry_visits: u32,
 }
 
 impl FunctionalModel for Observed {
@@ -26,6 +28,17 @@ impl FunctionalModel for Observed {
     fn fetch(&mut self) -> Option<Instruction> { self.arch.fetch() }
     fn set_pc(&mut self, pc: u32) { self.arch.set_pc(pc); }
     fn execute(&mut self, insn: &Instruction, pc: u32) -> Result<Option<u32>, Fault> {
+        if let Some((start, end)) = self.image_frame {
+            // Execute the entry JAL and its delay slot exactly once, then
+            // confine every issued instruction (including ECALL) to this image.
+            let allowed = if self.entry_visits < 2 {
+                pc == self.entry_visits
+            } else {
+                start <= pc && pc < end
+            };
+            if !allowed { return Err(Fault::Imem { start: u64::from(pc) * 4, len: 4 }); }
+            if self.entry_visits < 2 { self.entry_visits += 1; }
+        }
         let transfer = match *insn {
             Instruction::DmaLoad { rs1, rs2, .. } => Some((true, rs1, u64::from(self.arch.xreg(rs2)))),
             Instruction::DmaStore { rd, rs2, .. } => Some((false, rd, u64::from(self.arch.xreg(rs2)))),
@@ -80,8 +93,8 @@ fn activity_bins(run: &Run) -> [u64; 8] {
 }
 
 fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
-    if args.len() != 8 {
-        return Err("usage: atlas-penguin-runner PROGRAM INPUT BASE OUTPUT REPORT MAX_CYCLES TRACE".into());
+    if args.len() != 8 && args.len() != 10 {
+        return Err("usage: atlas-penguin-runner PROGRAM INPUT BASE OUTPUT REPORT MAX_CYCLES TRACE [ENTRY_WORD END_WORD]".into());
     }
     if numerics::NAME != "rtl" || configs::NAME != "atlas" {
         return Err("benchmark requires the atlas hardware configuration and rtl-numerics feature".into());
@@ -93,10 +106,25 @@ fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
     if program.is_empty() || !program.len().is_multiple_of(4) || max_cycles == 0 {
         return Err("nonempty instruction words and a positive cycle limit are required".into());
     }
+    let image_frame = if args.len() == 10 {
+        let (start, end): (u32, u32) = (args[8].parse()?, args[9].parse()?);
+        if start < 2 || start >= end || end as usize > program.len() / 4 || start > 0x7ffff {
+            return Err("resident image frame exceeds the supplied program".into());
+        }
+        // Atlas uses an instruction-indexed PC and JAL's encoded offset / 2.
+        let imm = start * 2;
+        let jump = ((imm >> 20) << 31) | (((imm >> 1) & 0x3ff) << 21)
+            | (((imm >> 11) & 1) << 20) | (imm & 0xff000) | 0x6f;
+        if program[..4] != jump.to_le_bytes() || program[4..8] != 0x13u32.to_le_bytes() {
+            return Err("resident entry must be JAL x0 to the image followed by NOP".into());
+        }
+        Some((start, end))
+    } else { None };
     let mut state = Selected::state();
     state.write_imem(0, &program).map_err(|e| format!("program: {e:?}"))?;
     state.write_dram(base, &memory).map_err(|e| format!("input: {e:?}"))?;
     let observed = Observed { arch: state, read_bytes: 0, write_bytes: 0,
+        image_frame, entry_visits: 0,
         memory_start: base, memory_end: base.checked_add(memory.len() as u64).ok_or("memory range overflow")? };
     let mut cfg = Selected::core();
     cfg.interlocks = Interlocks::NONE;
@@ -132,6 +160,9 @@ fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
         "numerics": numerics::NAME, "tile": State::WIDTH, "clock_ghz": clock_ghz,
         "dram_model": dram, "interlocks": "none", "max_cycles": max_cycles,
         "completed": completed, "stop": format!("{:?}", run.stop),
+        "image_frame": image_frame.map(|(start, end)| json!({
+            "entry_word": start, "end_word": end, "entry_instructions": core.state().entry_visits,
+        })),
         "cycles": stats.cycles, "total_instructions": stats.instructions,
         "dram_read_bytes": core.state().read_bytes, "dram_write_bytes": core.state().write_bytes,
         "dma_commands": {"read": count("dma.load"), "write": count("dma.store")},

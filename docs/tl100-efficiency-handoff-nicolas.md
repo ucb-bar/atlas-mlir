@@ -1,14 +1,16 @@
 # Handoff for Nicolas — TinyLlama / TL100 efficiency
 
-Stopped at the user's request because the laptop battery was low. All replay
-workers were stopped; the completed evidence and interrupted baseline mutation
-were preserved. Work is on `ucb-bar/atlas-mlir`, branch `perf/tl100-efficiency`.
-The older SmolVLA branches were used as references, not merged.
+Work resumed on December 3 at the user's request, on `ucb-bar/atlas-mlir` branch
+`perf/tl100-efficiency`. The two earlier battery stops and partial baseline runs
+remain preserved. The older SmolVLA branches were used as references, not merged.
+The new baseline replay uses identical compiled artifacts and a frozen checker
+from `f0769fb2`; its original again passed 90/90 outputs, with mutation pending.
 
-After a brief continuation, the baseline original passed all 90 checks a second
-time in a fresh replay of the identical compiled artifacts. The user then asked
-to stop and push; that attempt's mutation run was also interrupted. Both attempts
-are preserved, and no replay workers remain running.
+Instruction residency is now implemented as an opt-in authored publication
+policy, `ATLAS_NATIVE_IMEM_RESIDENCY=auto`. A two-image grouped fixture passed
+original and mutation checks on Penguin: upload bytes 11,616 → 5,840; device
+cycles 230,270 → 230,278 across four launches. Full TinyLlama residency validation
+is the next gate; the default remains `off`.
 
 ## What is complete
 
@@ -71,12 +73,14 @@ pins, diagnostics, and receipts are on the feature branch.
    fresh destination; the checker cannot resume midway through a session.
    Grouped's complete receipt is already available. Allow about 25 minutes for
    compilation and both baseline runs on this laptop.
-2. **Reduce instruction uploads.** The existing host cache replay predicts
+2. **Qualify full-model instruction residency.** The existing host cache replay predicts
    82,611,056 → 164,268 bytes for the grouped sequence with five slots and 16,084
    bytes of IMEM. This was checked against the C runtime with fake halted MMIO;
-   it is **not enabled or NPU-qualified**. Publish per-launch image/entry bindings,
-   qualify relocated execution and invalid-entry refusals, and account for the
-   host shadow/slot memory before enabling `atlas_host_keep_images` here.
+   it is **not yet a full-model NPU measurement**. The opt-in driver now publishes
+   per-launch image/entry bindings and enforces them in Penguin, including entry
+   overhead and rejection of escapes into other cached images. Host storage is
+   131,072 shadow bytes plus 24 bytes per slot; on-chip placement falls back to
+   the existing one-image policy. See the [implementation](tl100-efficiency-deployment.md#authored-instruction-residency).
 3. **F2 validation is still required.** Use
    `FireSimTetheredPenguin26TL100Config`, include host and upload costs, and align
    the interval/utilization definitions with Agustin and Lux. No hardware kit or
@@ -93,6 +97,9 @@ Large checkpoints/captures remain local under `out/`; they were not pushed.
 - Interrupted baseline mutation: `out/tinyllama-cpu-order-baseline/replay/mutated/`.
 - Repeated exact baseline original and latest interrupted mutation:
   `out/tinyllama-cpu-order-baseline-complete/replay/`.
+- December 3 baseline continuation: `out/tinyllama-baseline-dec3/`, with the
+  frozen checker and process identity under `out/baseline-dec3-harness/` and
+  `out/tinyllama-baseline-dec3-process.json`.
 - CPU-order diagnostics: `out/tinyllama-cpu-order-{baseline,grouped}-hostnorm/`.
 - Earlier failed four-thread runs: `out/tinyllama-{baseline,grouped}-session-runner/`.
 

@@ -19,6 +19,7 @@ import numpy as np
 
 from atlas_mlir.deploy import check_hashes, digest
 from atlas_mlir.exactness.check_model import FixedWindow, build_library
+from atlas_mlir.exactness.resident_schedule import resident_schedule
 from atlas_mlir.exactness.model_runtime import (
     MEMORY, READ, WRITE, ModelRuntime, active_dram_prefix,
     check_immutable_memory, output_ranges,
@@ -49,6 +50,8 @@ class PenguinRuntime(ModelRuntime):
         self.imem, self.errors, self.seen = {}, [], set()
         self.starts, self.polls, self.running = 0, 0, False
         self.imem_writes = 0
+        self.residency = resident_schedule(deployment)
+        self.residency_record = deployment['provider'].get('imem_residency')
         self.totals, self.transfers = Counter(), Counter()
         self.callbacks = READ(self.read), WRITE(self.write), MEMORY(self.put), MEMORY(self.get)
         # The shared reset-entry host callback implementation has this CSR map.
@@ -57,7 +60,10 @@ class PenguinRuntime(ModelRuntime):
 
     def write(self, _, address, word):
         if 0x20000 <= address < 0x40000 and address % 4 == 0:
-            if address == 0x20000:
+            if self.running or self.errors:
+                self.errors.append('instruction write before successful device completion')
+                return
+            if address == 0x20000 and self.residency is None:
                 self.imem.clear()
             self.imem[(address - 0x20000) // 4] = word
             self.imem_writes += 1
@@ -69,16 +75,22 @@ class PenguinRuntime(ModelRuntime):
         self.polls, self.running = 0, True
         folder = self.output / f'launch-{self.starts:06d}'
         try:
-            raw = b''.join(self.imem[i].to_bytes(4, 'little') for i in range(len(self.imem)))
-            identity = sha256(raw).hexdigest()
-            if self.images.get(identity) != raw:
-                raise ValueError('launched image differs from publication')
+            if self.residency is None:
+                words = [self.imem[i] for i in range(len(self.imem))]
+                raw = b''.join(word.to_bytes(4, 'little') for word in words)
+                identity = sha256(raw).hexdigest()
+                if self.images.get(identity) != raw:
+                    raise ValueError('launched image differs from publication')
+                frame = None
+            else:
+                identity, words, frame = self._resident_start()
             initial = bytes(self.memory)
-            physical = {'instructions': [{'word_u32': self.imem[i]} for i in range(len(self.imem))]}
-            actual, stats = execute(physical, initial, self.base, folder, launcher=self.launcher)
+            physical = {'instructions': [{'word_u32': word} for word in words]}
+            actual, stats = execute(physical, initial, self.base, folder, launcher=self.launcher, image_frame=frame)
             check_immutable_memory(initial, actual, output_ranges(self.plans[identity], self.base, len(initial)))
             self.memory[:] = actual
             record = dict(index=self.starts, image_sha256=identity,
+                          imem_entry=None if frame is None else frame[0],
                           input_sha256=sha256(initial).hexdigest(), output_sha256=sha256(actual).hexdigest(),
                           stats=stats, protected_memory_unchanged=True)
             with (self.output / 'launches.jsonl').open('a') as log:
@@ -92,6 +104,24 @@ class PenguinRuntime(ModelRuntime):
                 print(f'{self.output.parent.name}: {self.starts} launches, {self.totals["cycles"]} device cycles', flush=True)
         except Exception as error:
             self.errors.append(repr(error))
+
+    def _resident_start(self):
+        if self.starts > len(self.residency['starts']):
+            raise ValueError('start beyond the published resident schedule')
+        identity, entry = self.residency['starts'][self.starts - 1]
+        body = self.images[identity]
+        end = entry + len(body) // 4
+        if type(entry) is not int or not 2 <= entry < end <= self.residency['imem_words']:
+            raise ValueError('resident image frame exceeds instruction memory')
+        imm = 2 * entry
+        jump = ((imm >> 20) << 31) | (((imm >> 1) & 0x3ff) << 21) | (((imm >> 11) & 1) << 20) | (imm & 0xff000) | 0x6f
+        if self.imem.get(0) != jump or self.imem.get(1) != 0x13:
+            raise ValueError('resident entry differs from the scheduled image')
+        if any(self.imem.get(entry + i // 4) != int.from_bytes(body[i:i+4], 'little') for i in range(0, len(body), 4)):
+            raise ValueError('resident image differs from the published body')
+        # Preserve the full installed image, including other cached bodies.
+        # The Rust execution guard refuses entry into any of those other words.
+        return identity, [self.imem.get(i, 0x13) for i in range(max(self.imem) + 1)], (entry, end)
 
     def _transfer(self, operation, address, value, count):
         if self.running or self.errors:
@@ -115,6 +145,12 @@ class PenguinRuntime(ModelRuntime):
                 or host_counters['imem_words_written'] != self.imem_writes
                 or host_counters['image_loads'] + host_counters['image_reuses'] != self.starts):
             self.errors.append('generated host counters differ from observed reset-entry I/O')
+        if self.residency is not None:
+            record = self.residency_record
+            if (self.starts != len(self.residency['starts'])
+                    or self.imem_writes != record['imem_words']['resident']
+                    or host_counters['image_loads'] != record['image_loads']):
+                self.errors.append('observed instruction residency differs from the published schedule')
         report = dict(launches=self.starts, totals=dict(self.totals), host_transfers=dict(self.transfers),
                       host_counters=host_counters, observed_imem_write_bytes=self.imem_writes * 4,
                       errors=self.errors, runner=self.before)

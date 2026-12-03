@@ -156,3 +156,61 @@ the shared migration branch.
 
 The presentation's [pass-order figure](figures/README.md) explains the technical
 flow without making a performance claim.
+
+## Authored instruction residency
+
+The December 3 implementation adds `ATLAS_NATIVE_IMEM_RESIDENCY=off|auto` to
+`authored_application.py`; the default is `off` while full-model qualification
+is pending. In `auto`, the compiler replays the exact generated callback order
+through the existing `atlas_host_keep_images` cost rule. It selects residency
+only when all launched images are PC-independent, fit IMEM, and require fewer
+instruction writes than the existing one-image policy. Single-image applications,
+unprofitable orders, unsupported control flow, and on-chip placement fall back.
+
+Admission is deliberately limited to straight-line images with one terminal
+ECALL and optional DBG0 writes. Atlas DELAY is admitted (its opcode is shared
+with JALR, but its funct3 and register fields distinguish it). Branches, PC-relative
+addressing, indirect jumps, CSR reads, and early halts retain the word-zero form.
+No program words or numerical operations are rewritten.
+
+The driver supplies a 131,072-byte host shadow plus 24 bytes per slot to the
+existing runtime. Generated C static assertions verify their ABI sizes; both
+arrays occupy actual BSS and remain subject to the existing measured ELF section
+budget. The host shadow is distinct from actual occupied device IMEM. A smaller
+shadow can be considered later; no host memory saving is claimed here.
+
+Publication binds each start to its compiled call, image hash, and entry word.
+The Penguin checker preserves observed IMEM across starts, verifies the selected
+body and JAL/NOP entry, then executes those entry instructions on the unchanged
+upstream simulator. Its adapter confines every issued instruction to the selected
+body after the one-time entry sequence, including ECALL: jumping to another
+cached image cannot pass merely because its outputs happen to match. State and
+VMEM still reset per launch; only installed instruction bytes are retained.
+The functional checker's schedule validator is shared without importing its
+Python simulator into the Penguin environment.
+
+The first two-head long-K fixture (`M=3, N=100, K=803`, grouped by four) passed
+exact outputs and rejected changed input under both policies. Residency changed
+four uploads into two loads and two reuses: 11,616 → 5,840 instruction bytes,
+230,270 → 230,278 device cycles, with identical dispatch and DMA counts. The
+additional two cycles per launch are included; uploads and host work still lie
+outside this device cycle interval. Tests also refuse a corrupt cached body,
+a wrong entry, escapes forward/backward into other valid images, and re-entry
+into the launch sequence, with recovery on the next persistent-model request.
+
+For the full session, use the qualified one-thread source profile and a newly
+built runner, and preserve the old runner while a baseline replay uses it:
+
+```sh
+source out/env.sh
+export PYTHONPATH="$PWD/out/deps/atlas-torchao/src:$PYTHONPATH"
+export ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export ATLAS_RUST_NPU_MODEL="$PWD/out/penguin-imem-runner/atlas-penguin-runner"
+export ATLAS_NATIVE_IMEM_RESIDENCY=auto
+"$ATLAS_TL100_PYTHON" tools/profile_native_session.py \
+  out/tinyllama-source-cpu-order out/tinyllama-grouped-imem \
+  --grouping bounded
+```
+
+The full-session instruction-traffic estimate is not yet a measured result.
+Silicon/F2 qualification and total host/device timing remain outstanding.

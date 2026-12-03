@@ -33,7 +33,8 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.mark.parametrize('grouping', ['off', 'bounded'])
 @pytest.mark.parametrize('k', [33, 803])
-def test_fixed_address_driver_host_object_and_mutation(tmp_path, monkeypatch, grouping, k):
+@pytest.mark.parametrize('imem_policy', ['off', 'auto'])
+def test_fixed_address_driver_host_object_and_mutation(tmp_path, monkeypatch, grouping, k, imem_policy):
     mixed, values, expected = fixture(tmp_path / 'source.mlir', False, k)
     # Add a real standard-MLIR host region after the two-head device contraction.
     module = parse_module((tmp_path / 'source.mlir').read_text(), dialects=(Atlas,))
@@ -50,6 +51,7 @@ def test_fixed_address_driver_host_object_and_mutation(tmp_path, monkeypatch, gr
     adapter = TypedSource(path, arguments=[SimpleNamespace(name=f'x{i}', kind='input') for i in range(4)], values=values)
     mixed = MixedProgram(adapter, _describe(adapter), digest(path))
     monkeypatch.setenv('ATLAS_NATIVE_GROUPING', grouping)
+    monkeypatch.setenv('ATLAS_NATIVE_IMEM_RESIDENCY', imem_policy)
     appdir = tmp_path / 'application'
     kwargs = {}
     if grouping == 'bounded':
@@ -81,6 +83,42 @@ def test_fixed_address_driver_host_object_and_mutation(tmp_path, monkeypatch, gr
     assert metrics['mxu']['mxu1']['issued_macs'] == 2 * 4 * ((k + 31) // 32) * 32 ** 3
     assert metrics['dual_mxu_useful_mac_utilization'] == metrics['mxu']['mxu1']['useful_mac_utilization'] / 2
     deployment = json.loads((appdir / 'deployment.json').read_text())
+    residency = deployment['provider'].get('imem_residency')
+    if imem_policy == 'auto' and k == 803 and grouping == 'bounded':
+        assert residency, 'the alternating long-K images must benefit from residency'
+        assert residency['imem_words']['resident'] < residency['imem_words']['one_image']
+        assert counters['imem_words_written'] == residency['imem_words']['resident']
+        assert counters['image_loads'] == residency['image_loads']
+        launches = [json.loads(line) for line in (tmp_path / 'replay/original/execution/launches.jsonl').read_text().splitlines()]
+        assert all(row['stats']['image_frame']['entry_instructions'] == 2 for row in launches)
+        assert all(row['stats']['instruction_counts']['jal'] == 1 for row in launches)
+        # Both the host slot array and the shadow are actual linked BSS.
+        assert residency['host_shadow_bytes'] == deployment['host_map']['imem_bytes']
+        assert residency['host_slot_bytes'] == 24 * residency['slots']
+        entry = residency['starts'][0][1]
+        write = penguin_deployment.PenguinRuntime.write
+
+        def corrupt_body(self, context, address, word):
+            if address == 0x20000 + 4 * entry:
+                word ^= 1
+            return write(self, context, address, word)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(penguin_deployment.PenguinRuntime, 'write', corrupt_body)
+            with pytest.raises(ValueError, match='resident image differs from the published body'):
+                replay(appdir, inputs, wanted, tmp_path / 'corrupt-image', mutation_mask=0x40)
+
+        def wrong_entry(self, context, address, word):
+            if address == 0x20000:
+                word = 0x73  # Early successful halt must not bypass the intended image.
+            return write(self, context, address, word)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(penguin_deployment.PenguinRuntime, 'write', wrong_entry)
+            with pytest.raises(ValueError, match='resident entry differs from the scheduled image'):
+                replay(appdir, inputs, wanted, tmp_path / 'wrong-entry', mutation_mask=0x40)
+    elif imem_policy == 'off' or k == 33:
+        assert residency is None
     if kwargs:
         from atlas_mlir_native.deployment_platform import platform_files
         assert deployment['placement'] == 'development'

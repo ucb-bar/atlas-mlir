@@ -107,3 +107,42 @@ def test_server_matches_fresh_process_and_resets_after_fault(tmp_path, monkeypat
             actual = execute(physical, memory, 0x90000000, tmp_path / f'server-{index}', launcher=server)
             assert actual == expected
     assert server.process.returncode == 0
+
+
+def jump(offset):
+    imm = (offset * 2) & 0x1fffff
+    return ((imm >> 20) << 31) | (((imm >> 1) & 0x3ff) << 21) | (((imm >> 11) & 1) << 20) | (imm & 0xff000) | 0x6f
+
+
+@pytest.mark.skipif(not RUNNER.is_file(), reason='build the Penguin observation adapter')
+@pytest.mark.parametrize('target', [0, 1, 2, 8])
+def test_resident_execution_cannot_leave_selected_image(tmp_path, monkeypatch, target):
+    monkeypatch.setenv('ATLAS_RUST_NPU_MODEL', str(RUNNER))
+    # Valid entry at 4. JAL at 4 then a delay-slot NOP attempts to leave [4, 7).
+    # The other cached words are valid ECALLs, so ordinary halt checking alone
+    # would incorrectly accept an escape into a neighbouring image.
+    words = [jump(4), 0x13, 0x73, 0x73, jump(target - 4), 0x13, 0x73, 0x73, 0x73]
+    physical = {'instructions': [{'word_u32': w} for w in words]}
+    with PersistentRunner(RUNNER, tmp_path / 'server') as server:
+        with pytest.raises(RuntimeError, match='Penguin execution failed'):
+            execute(physical, bytes(4096), 0x90000000, tmp_path / 'escape', launcher=server, image_frame=(4, 7))
+        stats = json.loads((tmp_path / 'escape/stats.json').read_text())
+        assert not stats['completed'] and 'Imem' in stats['stop']
+        # A failed frame must not poison the next request's entry state.
+        physical['instructions'][4]['word_u32'] = 0x73
+        memory, stats = execute(physical, bytes(4096), 0x90000000, tmp_path / 'recovered',
+                                launcher=server, image_frame=(4, 7))
+        assert memory == bytes(4096)
+        assert stats['instruction_counts'] == {'jal': 1, 'addi': 1, 'ecall': 1}
+        assert stats['image_frame'] == dict(entry_word=4, end_word=7, entry_instructions=2)
+
+
+@pytest.mark.skipif(not RUNNER.is_file(), reason='build the Penguin observation adapter')
+@pytest.mark.parametrize('words,frame', [([0x73, 0x13, 0x73], (2, 3)),
+                                      ([jump(2), 0x73, 0x73], (2, 3)),
+                                      ([jump(2), 0x13, 0x73], (3, 4))])
+def test_resident_entry_and_delay_slot_are_checked(tmp_path, monkeypatch, words, frame):
+    monkeypatch.setenv('ATLAS_RUST_NPU_MODEL', str(RUNNER))
+    with pytest.raises(RuntimeError, match='Penguin execution failed'):
+        execute({'instructions': [{'word_u32': w} for w in words]}, bytes(4096),
+                0x90000000, tmp_path / 'run', image_frame=frame)
