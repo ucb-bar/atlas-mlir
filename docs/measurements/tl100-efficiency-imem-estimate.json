@@ -1,0 +1,34 @@
+{
+  "scope": "Existing host runtime replay with fake halted MMIO; proposed cache not enabled or NPU-qualified",
+  "cases": {
+    "baseline": {
+      "current_observed_upload_bytes": 40391824,
+      "proposed_upload_bytes": 82776,
+      "capacity_bytes": 14496,
+      "slots": 4,
+      "image_loads": 4,
+      "launches": 35904,
+      "reduction_fraction": 0.997950674374101,
+      "host_runtime_mmio_matches_prediction": true,
+      "device_relocation_qualified": false,
+      "launch_log_sha256": "2fb3c760fb3bb7319659cee53d5b469cb704c81fd9e8bfa45fb3c0f49d36bdeb"
+    },
+    "grouped": {
+      "current_observed_upload_bytes": 82611056,
+      "proposed_upload_bytes": 164268,
+      "capacity_bytes": 16084,
+      "slots": 5,
+      "image_loads": 5,
+      "launches": 24816,
+      "reduction_fraction": 0.998011549446844,
+      "host_runtime_mmio_matches_prediction": true,
+      "device_relocation_qualified": false,
+      "launch_log_sha256": "cbe3f7dad59f80e1e6ebd58f30e69a7c2180f9e1644952a1864a86cbeade3e3f"
+    }
+  },
+  "evidence": {
+    "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/runtime/atlas_host.c": "4dd8b1361fd9f7c03fa210ea0bbec5f637c905885d1cdfbe616a1dc3b1575828",
+    "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/python/atlas_mlir_native/imem_residency.py": "8bff25bbd455b984b7d3dae9cbae6a1e77dd4b991d261eb3cf9c28ee9033e7d2",
+    "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/test/test_imem_residency.py": "ca2407634fadd2dbfcaf6f802d9c609a0ea5f95d29ab65d68d12064783c10e69"
+  }
+}
