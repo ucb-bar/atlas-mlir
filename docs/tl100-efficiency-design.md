@@ -2,8 +2,10 @@
 
 Status: bounded grouping, scheduled image qualification, and authored application
 integration complete locally. See the [deployment checkpoint](tl100-efficiency-deployment.md).
-Owner: Jeremy Mills. Full-model source regeneration is underway from the pinned
-checkpoint; the user is arranging FireSim validation. The
+Owner: Jeremy Mills. Full-model source regeneration and compilation are complete.
+The first replay exposed an unqualified four-thread import; a separate
+single-threaded reproduction selects the existing upstream reduction fixes.
+The user is arranging FireSim validation. The
 [utilization and session replay extension](tl100-efficiency-utilization.md)
 implements Agustin's reporting definitions for Penguin device intervals.
 
@@ -280,11 +282,14 @@ cycles omit host execution, launch overhead, and image loading.
    and attention fixtures execute the actual generated driver, host regions,
    and grouped device images with exact outputs and changed-input checks.
    All four fixtures compile to RV64 objects. This is not full checkpoint replay.
-4. **Regenerate and replay the complete TinyLlama checkpoint.** The user approved
-   the 2.2 GB download. Use identical prefill/decode captures and independent
-   references for grouping off/bounded. The published-driver Penguin checker is
-   implemented and fixture-tested; full checkpoint replay remains pending.
-   Preserve the separate functional qualification, ELF and kit gates.
+4. **Resolve full TinyLlama checkpoint exactness.** The verified 2.2 GB checkpoint,
+   both captures/imports, independent reference, and both publications are ready.
+   Baseline executed all 35,904 launches, but failed the strict output gate.
+   The first discrepancy is host RMSNorm FP32 summation order, before device
+   execution. Reimport and recompile under the existing qualified single-threaded
+   CPU profile, then repeat the strict original and mutation gates for both
+   variants before claiming checkpoint success or a kit.
+   See the [reproducible cutpoint diagnosis](tl100-efficiency-utilization.md#baseline-numerical-failure).
 5. **Measure on TL100 when available.** The user handles F2. Use the team's agreed
    workload, interval, and roofline/utilization definitions before promoting
    comparable numbers into the Apple performance table.
