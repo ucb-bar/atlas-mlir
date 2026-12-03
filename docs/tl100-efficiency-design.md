@@ -1,5 +1,10 @@
 # TL100 deployment efficiency
 
+Paused at the user's request on December 3. Code and completed evidence are
+saved; no task workers remain running. Resume from the
+[handoff](tl100-efficiency-handoff-nicolas.md), which distinguishes qualified
+baseline results from the incomplete residency and eight-output full-model runs.
+
 Status: bounded grouping, scheduled image qualification, and authored application
 integration complete locally. See the [deployment checkpoint](tl100-efficiency-deployment.md).
 Owner: Jeremy Mills. Full-model source regeneration and compilation are complete.

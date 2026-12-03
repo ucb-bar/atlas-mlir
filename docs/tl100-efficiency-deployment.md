@@ -212,8 +212,10 @@ export ATLAS_NATIVE_IMEM_RESIDENCY=auto
   --grouping bounded
 ```
 
-The full-session instruction-traffic estimate is not yet a measured result.
-Silicon/F2 qualification and total host/device timing remain outstanding.
+The full-model original subsequently confirmed 164,268 instruction-upload bytes
+and exact agreement on all 90 outputs, with 49,632 extra device cycles. The user
+paused during mutation after 12,619 launches; full-session qualification remains
+pending. Silicon/F2 qualification and total host/device timing remain outstanding.
 
 ## Optional eight-output grouping
 
