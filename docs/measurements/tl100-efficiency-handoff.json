@@ -2863,6 +2863,804 @@
     "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/out/tinyllama-cpu-order-grouped/replay/original/result.json": "d6aaeef7a447bb4092d5f7a4a34f7c0b6eb1e687fba618da075bda6cda292b90",
     "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/out/tinyllama-cpu-order-grouped-hostnorm/diagnostic.json": "36328f1658707ee463a4de5ca2646c2e8eb159ac89268f199cffa5b0100e3162",
     "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/out/tinyllama-cpu-order-grouped/session-replay.json": "8a5ca328e289c84dbc00ad433e86033e5256aebe487b60e17d75540e237013dd",
-    "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/out/tinyllama-cpu-order-grouped/phase-metrics.json": "6f9c721dc41515d4b398bd7f5bc27d2c712ec7082bfd3fcc4b199f441c18915b"
+    "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/out/tinyllama-cpu-order-grouped/phase-metrics.json": "6f9c721dc41515d4b398bd7f5bc27d2c712ec7082bfd3fcc4b199f441c18915b",
+    "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/out/tinyllama-cpu-order-baseline-complete/prepared.json": "264d13d5b46046c1b68dc57280834a52912e073865869c3589141e592225ce2a",
+    "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/out/tinyllama-cpu-order-baseline-complete/replay/original/result.json": "aa0eba0832f4b0f4b17c75db96c84110ac295d6a2c865ba16d3be3a1fa5e76ff"
+  },
+  "baseline_repeat": {
+    "status": "PARTIAL_STOPPED_BY_USER",
+    "original_exact_outputs": 90,
+    "original": {
+      "execution": {
+        "launches": 35904,
+        "totals": {
+          "cycles": 3266193216,
+          "dram_read_bytes": 3910139904,
+          "dram_write_bytes": 73531392,
+          "total_instructions": 38302528
+        },
+        "host_transfers": {
+          "write_bytes": 3910139904,
+          "write_calls": 3812864,
+          "read_bytes": 43501568,
+          "read_calls": 51040
+        },
+        "host_counters": {
+          "image_loads": 8536,
+          "image_reuses": 27368,
+          "imem_words_written": 10097956,
+          "launches": 35904
+        },
+        "observed_imem_write_bytes": 40391824,
+        "errors": [],
+        "runner": {
+          "schema": "atlas.penguin-runner-build.v1",
+          "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+          "simulator_source": "/home/jeremymills/projects/penguin-perfmodel",
+          "hardware": "atlas",
+          "numerics": "rtl",
+          "interlocks": "none",
+          "adapter_sha256": "c525a948e6fab5cf1fe1a8671e25a88bd9ef6acd3e9fa77a003a7ba739509e80",
+          "binary_sha256": "078b491cccccfa46e35488ea324f578c301a9b4fef02ee796c6945325d43422b",
+          "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+          "libtorch_version": "2.15.0+cpu",
+          "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+          "rustc": "rustc 1.92.0 (ded5c06cf 2025-12-08)"
+        },
+        "utilization": {
+          "schema": "atlas.penguin-utilization.v1",
+          "method": "https://github.com/ucb-bar/merlin/blob/b31fc8e22ebec7c9cca0a1a6785873fedf1716a1/examples/atlas/whole-model/UTILIZATION_METHOD.md",
+          "interval": {
+            "scope": "sum of device reset-to-drain intervals",
+            "cycles": 3266193216,
+            "launches": 35904,
+            "host_execution_and_launch_overhead_included": false,
+            "physical_dbg1_measured": false
+          },
+          "model_clock_ghz": 0.5,
+          "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+          "mac_convention": "one multiply-accumulate is one MAC; source zeros count, compiler padding does not",
+          "mxu": {
+            "mxu0": {
+              "useful_macs": 0,
+              "issued_macs": 0,
+              "nominal_macs_per_cycle": 1024,
+              "useful_mac_utilization": 0.0,
+              "issued_mac_utilization": 0.0,
+              "source_work_efficiency": null,
+              "useful_macs_per_cycle": 0.0
+            },
+            "mxu1": {
+              "useful_macs": 32163495936,
+              "issued_macs": 62377689088,
+              "nominal_macs_per_cycle": 1024,
+              "useful_mac_utilization": 0.009616597036003396,
+              "issued_mac_utilization": 0.01865037000921871,
+              "source_work_efficiency": 0.515625,
+              "useful_macs_per_cycle": 9.847395364867477
+            }
+          },
+          "dual_mxu_nominal_macs_per_cycle": 2048,
+          "dual_mxu_useful_mac_utilization": 0.004808298518001698,
+          "engine_activity": {
+            "definition": "model all-operation inclusive issue-to-done union; not RTL computeBusy",
+            "bit_order": [
+              "MXU0",
+              "MXU1",
+              "VPU"
+            ],
+            "cycles_by_mask": [
+              3137382336,
+              0,
+              128810880,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "busy_cycles": {
+              "Scalar0": 13104256,
+              "Matrix0": 0,
+              "Matrix1": 128810880,
+              "Vector0": 0,
+              "XLU": 0,
+              "DMA0": 3015931776,
+              "LSU": 136160640
+            },
+            "duty": {
+              "Scalar0": 0.004012088426308212,
+              "Matrix0": 0.0,
+              "Matrix1": 0.039437617887698166,
+              "Vector0": 0.0,
+              "XLU": 0.0,
+              "DMA0": 0.9233782500147107,
+              "LSU": 0.04168787055615512
+            },
+            "overlap_mxu0_mxu1": 0.0,
+            "overlap_mxu0_vpu": 0.0,
+            "overlap_mxu1_vpu": 0.0,
+            "overlap_all_three": 0.0,
+            "any_mxu_or_vpu_busy": 0.03943761788769817
+          },
+          "dma": {
+            "requested_read_bytes": 3910139904,
+            "requested_write_bytes": 73531392,
+            "commands": {
+              "read": 3818496,
+              "write": 71808
+            },
+            "active_cycles": 3015931776,
+            "requested_bytes_per_cycle": 1.2196679842715097,
+            "requested_bytes_per_active_cycle": 1.3208757995459377,
+            "useful_macs_per_requested_byte": 8.073832790445168,
+            "useful_logical_bytes": null
+          },
+          "issued_instruction_counts": {
+            "addi": 5431360,
+            "csrrw": 35904,
+            "delay": 9642688,
+            "dma.config": 35904,
+            "dma.load": 3818496,
+            "dma.store": 71808,
+            "dma.wait": 3890304,
+            "ecall": 35904,
+            "lui": 7636992,
+            "vload": 3818496,
+            "vmatmul.acc.mxu1": 1873344,
+            "vmatmul.mxu1": 30272,
+            "vmatpop.bf16.acc.mxu1": 35904,
+            "vmatpush.weight.mxu1": 1903616,
+            "vstore": 71808,
+            "vmatpush.acc.bf16.mxu1": 5632
+          },
+          "vpu_useful_throughput": null,
+          "vpu_useful_utilization": null,
+          "hardware_roofline": null,
+          "unqualified": [
+            "VPU source operation decomposition and initiation rates",
+            "logical minimum tensor traffic",
+            "TL100 SerialTL bandwidth",
+            "end-to-end target cycles"
+          ]
+        }
+      },
+      "outputs": [
+        {
+          "index": 0,
+          "exact": true,
+          "sha256": "fc812dd6c63b599021f0e3171e0d7e65c51823b6217683e16a91ab87a386b208",
+          "expected_sha256": "fc812dd6c63b599021f0e3171e0d7e65c51823b6217683e16a91ab87a386b208",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 1,
+          "exact": true,
+          "sha256": "76c8ec508557c646c1aadbb9f0f66e91ac5266ee8832e5580d730dd5e3a2ef97",
+          "expected_sha256": "76c8ec508557c646c1aadbb9f0f66e91ac5266ee8832e5580d730dd5e3a2ef97",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 2,
+          "exact": true,
+          "sha256": "b3d8f574880681459e8cff6bbd1fcb77ebeb73f8f00d269fac03e8e57ebe5af9",
+          "expected_sha256": "b3d8f574880681459e8cff6bbd1fcb77ebeb73f8f00d269fac03e8e57ebe5af9",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 3,
+          "exact": true,
+          "sha256": "b1c7c23a3a75459b62d9537431a9bf98719fcce11743c2215cfaa8e734d3dae3",
+          "expected_sha256": "b1c7c23a3a75459b62d9537431a9bf98719fcce11743c2215cfaa8e734d3dae3",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 4,
+          "exact": true,
+          "sha256": "af8a839836a6fd387024ee09ab1722e3a766062b1f041ccc74ff22bb7f243e23",
+          "expected_sha256": "af8a839836a6fd387024ee09ab1722e3a766062b1f041ccc74ff22bb7f243e23",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 5,
+          "exact": true,
+          "sha256": "228e5aec671e7902cb06b68f99633a4b0cca597342b6aef4856402df92112f84",
+          "expected_sha256": "228e5aec671e7902cb06b68f99633a4b0cca597342b6aef4856402df92112f84",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 6,
+          "exact": true,
+          "sha256": "a593b8ffe4cc2ef9b35ef2cee415b9ff0e8885e0d13b56090633b0ba954e585d",
+          "expected_sha256": "a593b8ffe4cc2ef9b35ef2cee415b9ff0e8885e0d13b56090633b0ba954e585d",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 7,
+          "exact": true,
+          "sha256": "47f27cb7ba2160c23e8095b836b8453fac4842a2c2a6c011dbccdd60c7097ce1",
+          "expected_sha256": "47f27cb7ba2160c23e8095b836b8453fac4842a2c2a6c011dbccdd60c7097ce1",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 8,
+          "exact": true,
+          "sha256": "27aff89ef8d15abb6df888f587fa445612a52477cc6a6b58f316d77dddb63712",
+          "expected_sha256": "27aff89ef8d15abb6df888f587fa445612a52477cc6a6b58f316d77dddb63712",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 9,
+          "exact": true,
+          "sha256": "8ca20d167153f767afeaed8e09f9131f9660885e2d04a7ee34b1639754664847",
+          "expected_sha256": "8ca20d167153f767afeaed8e09f9131f9660885e2d04a7ee34b1639754664847",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 10,
+          "exact": true,
+          "sha256": "fce2ee0dee0196d4d46d4fe0eba980fc49c386e404aaa415d6465ce4139391f8",
+          "expected_sha256": "fce2ee0dee0196d4d46d4fe0eba980fc49c386e404aaa415d6465ce4139391f8",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 11,
+          "exact": true,
+          "sha256": "a4fc3aba844a8e85e7fd795d1cd6e49e5c784cd37ca0ff3547a2320a3104ad72",
+          "expected_sha256": "a4fc3aba844a8e85e7fd795d1cd6e49e5c784cd37ca0ff3547a2320a3104ad72",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 12,
+          "exact": true,
+          "sha256": "d35323434482183641ea0d203ff35bd1b6ac194afa54323e8f0d1ffa7e4e3823",
+          "expected_sha256": "d35323434482183641ea0d203ff35bd1b6ac194afa54323e8f0d1ffa7e4e3823",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 13,
+          "exact": true,
+          "sha256": "424cd8fe8efda892372d49711b8ebded2dc834b3da13f9b91815a848d7544489",
+          "expected_sha256": "424cd8fe8efda892372d49711b8ebded2dc834b3da13f9b91815a848d7544489",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 14,
+          "exact": true,
+          "sha256": "e113e3ed06eeb9851c5558c6576a4f5609da37c072099db2fc7f42bffa92db38",
+          "expected_sha256": "e113e3ed06eeb9851c5558c6576a4f5609da37c072099db2fc7f42bffa92db38",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 15,
+          "exact": true,
+          "sha256": "5298c538f494771d51c26380b3f2d4bb7708bd9a10af1f4b49b0edf2df574c1c",
+          "expected_sha256": "5298c538f494771d51c26380b3f2d4bb7708bd9a10af1f4b49b0edf2df574c1c",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 16,
+          "exact": true,
+          "sha256": "26e0554f302bcdd1664a79c7bed4049fdc0f50de1fa637ff6ae88919118c8a68",
+          "expected_sha256": "26e0554f302bcdd1664a79c7bed4049fdc0f50de1fa637ff6ae88919118c8a68",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 17,
+          "exact": true,
+          "sha256": "06fc084fe1533580b6c8203de210664ccaff39b46c57ee97dde3bc2107873089",
+          "expected_sha256": "06fc084fe1533580b6c8203de210664ccaff39b46c57ee97dde3bc2107873089",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 18,
+          "exact": true,
+          "sha256": "4868114e7ddcf57f0650ca8515f4ff3fb18ad836eddd3ca2357e001c04959046",
+          "expected_sha256": "4868114e7ddcf57f0650ca8515f4ff3fb18ad836eddd3ca2357e001c04959046",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 19,
+          "exact": true,
+          "sha256": "6f91222a0b062a3d17b3f5c0029990cd12ca79dd1ffa539929abd42ec23eb606",
+          "expected_sha256": "6f91222a0b062a3d17b3f5c0029990cd12ca79dd1ffa539929abd42ec23eb606",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 20,
+          "exact": true,
+          "sha256": "d6eba9afc9b6ceda8a4b9d5f1f653b66ba1ea5116017a51fb0862c095514b8e6",
+          "expected_sha256": "d6eba9afc9b6ceda8a4b9d5f1f653b66ba1ea5116017a51fb0862c095514b8e6",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 21,
+          "exact": true,
+          "sha256": "063ad44d47bba782a83285cb962fe9fe1e6ed73d4171d035e5ec290e888168e0",
+          "expected_sha256": "063ad44d47bba782a83285cb962fe9fe1e6ed73d4171d035e5ec290e888168e0",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 22,
+          "exact": true,
+          "sha256": "a73e4e2dee3c37c5ba2495454c882467dc220146897869068ff71adbb77af600",
+          "expected_sha256": "a73e4e2dee3c37c5ba2495454c882467dc220146897869068ff71adbb77af600",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 23,
+          "exact": true,
+          "sha256": "ff1c3d638b0c04e3c03d3803c6d9fd8bc6839c5468ec05af46b375e47fb032b0",
+          "expected_sha256": "ff1c3d638b0c04e3c03d3803c6d9fd8bc6839c5468ec05af46b375e47fb032b0",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 24,
+          "exact": true,
+          "sha256": "b238bb726a20aa99bf2d3df9a12c6877117114ab009cb2d1a8d75a7f517ac8e8",
+          "expected_sha256": "b238bb726a20aa99bf2d3df9a12c6877117114ab009cb2d1a8d75a7f517ac8e8",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 25,
+          "exact": true,
+          "sha256": "0586939b72a0c152dcc628a83a0dc2e38f10c36f083acfd9583a172f8d7cca41",
+          "expected_sha256": "0586939b72a0c152dcc628a83a0dc2e38f10c36f083acfd9583a172f8d7cca41",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 26,
+          "exact": true,
+          "sha256": "e5330e55a253efe020e1d883997cc3bc81c8caede09fe9312949bcb50895c9b0",
+          "expected_sha256": "e5330e55a253efe020e1d883997cc3bc81c8caede09fe9312949bcb50895c9b0",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 27,
+          "exact": true,
+          "sha256": "e8e015e95f4daedf1aa8a5228953cc1e3c1161a7c3894b9f933d4c327225eb59",
+          "expected_sha256": "e8e015e95f4daedf1aa8a5228953cc1e3c1161a7c3894b9f933d4c327225eb59",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 28,
+          "exact": true,
+          "sha256": "b982c623f756aeb30ec3bd55a80782652fd48c006a2e60276b5107a60821857d",
+          "expected_sha256": "b982c623f756aeb30ec3bd55a80782652fd48c006a2e60276b5107a60821857d",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 29,
+          "exact": true,
+          "sha256": "b1129a11c023d4a1f93a26188b07cc1c05bbccd2a2136adf24babbf28af83b95",
+          "expected_sha256": "b1129a11c023d4a1f93a26188b07cc1c05bbccd2a2136adf24babbf28af83b95",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 30,
+          "exact": true,
+          "sha256": "d42b9b39f49b603e72393ddce49ab6c6eee83a6fabffc49da7f5b7d0a9ab8c18",
+          "expected_sha256": "d42b9b39f49b603e72393ddce49ab6c6eee83a6fabffc49da7f5b7d0a9ab8c18",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 31,
+          "exact": true,
+          "sha256": "9b2f9058320defcb9a7cd34a2155dba56ed63f86772165144f2486e02958715a",
+          "expected_sha256": "9b2f9058320defcb9a7cd34a2155dba56ed63f86772165144f2486e02958715a",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 32,
+          "exact": true,
+          "sha256": "2896eb44c93b88282b6760b61d0fcd4ca8db3dabd185b4c1846922cf9e6547ed",
+          "expected_sha256": "2896eb44c93b88282b6760b61d0fcd4ca8db3dabd185b4c1846922cf9e6547ed",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 33,
+          "exact": true,
+          "sha256": "3a31e0f123186e4fd9bc5cf1e74e27b8b40e9a46d479fb881f2ea870a0835936",
+          "expected_sha256": "3a31e0f123186e4fd9bc5cf1e74e27b8b40e9a46d479fb881f2ea870a0835936",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 34,
+          "exact": true,
+          "sha256": "d4765712528c153b177a0e08f4a520163fb5f51e3e46b61d6f8de482e38af3f7",
+          "expected_sha256": "d4765712528c153b177a0e08f4a520163fb5f51e3e46b61d6f8de482e38af3f7",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 35,
+          "exact": true,
+          "sha256": "d0b23031dcd4716c88ab4f24680905c89875e52a406584540f37a325006476c5",
+          "expected_sha256": "d0b23031dcd4716c88ab4f24680905c89875e52a406584540f37a325006476c5",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 36,
+          "exact": true,
+          "sha256": "ebe59e54a22f06fdbae364eeecec1cc4eced98d4fddfc0eb62e19550274a0635",
+          "expected_sha256": "ebe59e54a22f06fdbae364eeecec1cc4eced98d4fddfc0eb62e19550274a0635",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 37,
+          "exact": true,
+          "sha256": "abc3ae474138a842edb9d98d4f0c3620ed78a838182a3f8fb8110e83acfebb41",
+          "expected_sha256": "abc3ae474138a842edb9d98d4f0c3620ed78a838182a3f8fb8110e83acfebb41",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 38,
+          "exact": true,
+          "sha256": "75042a7a3bf97ba0f793add49ceabe64e65723870fb14a65721254ec2cbb434c",
+          "expected_sha256": "75042a7a3bf97ba0f793add49ceabe64e65723870fb14a65721254ec2cbb434c",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 39,
+          "exact": true,
+          "sha256": "d1efef2701007084df0a0ea553c315d0e449a361f4f03c26a9c96f39146f69df",
+          "expected_sha256": "d1efef2701007084df0a0ea553c315d0e449a361f4f03c26a9c96f39146f69df",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 40,
+          "exact": true,
+          "sha256": "a76f3fe4cb3163dcb5f567aa7b96c317a197637c919d292fcc15af4a979b922f",
+          "expected_sha256": "a76f3fe4cb3163dcb5f567aa7b96c317a197637c919d292fcc15af4a979b922f",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 41,
+          "exact": true,
+          "sha256": "5b289b00687c5e92fc8f1316dfa6e9ddce779e46d385a38ec0f5a555e12c855e",
+          "expected_sha256": "5b289b00687c5e92fc8f1316dfa6e9ddce779e46d385a38ec0f5a555e12c855e",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 42,
+          "exact": true,
+          "sha256": "4876ad70081710855abd2ee1a90771373a232bb40b3f6555e2730d6336ba2895",
+          "expected_sha256": "4876ad70081710855abd2ee1a90771373a232bb40b3f6555e2730d6336ba2895",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 43,
+          "exact": true,
+          "sha256": "143ba480da9867bd838f11c44dac85bced34f931efa115c4c37f154b615de2bf",
+          "expected_sha256": "143ba480da9867bd838f11c44dac85bced34f931efa115c4c37f154b615de2bf",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 44,
+          "exact": true,
+          "sha256": "16eba3b1776e3f94537d055797274a346e5b5016e87e588c7faf34ab87cdc5b6",
+          "expected_sha256": "16eba3b1776e3f94537d055797274a346e5b5016e87e588c7faf34ab87cdc5b6",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 45,
+          "exact": true,
+          "sha256": "99c0b4499069562f7772f49315646f7cea73983b357c244fd56788d7ce117096",
+          "expected_sha256": "99c0b4499069562f7772f49315646f7cea73983b357c244fd56788d7ce117096",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 46,
+          "exact": true,
+          "sha256": "7923e20fa357e88c1c30886acd269183ab93637e68c0b8a8cdde94019ed9b767",
+          "expected_sha256": "7923e20fa357e88c1c30886acd269183ab93637e68c0b8a8cdde94019ed9b767",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 47,
+          "exact": true,
+          "sha256": "7d1158e753851893ab41765506ca2952b3bda91b74ba418dcbd80b72cfdc273e",
+          "expected_sha256": "7d1158e753851893ab41765506ca2952b3bda91b74ba418dcbd80b72cfdc273e",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 48,
+          "exact": true,
+          "sha256": "100f91b74c24cd2baf35c122d42f9776e5dd258c9583e7d447ce652e398f6d01",
+          "expected_sha256": "100f91b74c24cd2baf35c122d42f9776e5dd258c9583e7d447ce652e398f6d01",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 49,
+          "exact": true,
+          "sha256": "213ebea90503b36b2cbfa08d0149a60850952ccadb30538d8a53c2273dd42691",
+          "expected_sha256": "213ebea90503b36b2cbfa08d0149a60850952ccadb30538d8a53c2273dd42691",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 50,
+          "exact": true,
+          "sha256": "eca1ee72734c0261f3890a487688845e8a500d93d160334e914c3978ff3eff98",
+          "expected_sha256": "eca1ee72734c0261f3890a487688845e8a500d93d160334e914c3978ff3eff98",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 51,
+          "exact": true,
+          "sha256": "adf7ac77680d41c3cb2bf49eb5620a577a927e4d5acd995bbe75fa87fa98400f",
+          "expected_sha256": "adf7ac77680d41c3cb2bf49eb5620a577a927e4d5acd995bbe75fa87fa98400f",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 52,
+          "exact": true,
+          "sha256": "a6692000b9bfcef380d29bf34baee3bd2590a7d016fdfd3ccb7605a9327dffd1",
+          "expected_sha256": "a6692000b9bfcef380d29bf34baee3bd2590a7d016fdfd3ccb7605a9327dffd1",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 53,
+          "exact": true,
+          "sha256": "549b0aabe754ed7ecaefcb6d496349018e8b648a556aa72c6936545d1cb54fbd",
+          "expected_sha256": "549b0aabe754ed7ecaefcb6d496349018e8b648a556aa72c6936545d1cb54fbd",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 54,
+          "exact": true,
+          "sha256": "4db727150a06b90744b0599a04cee3e8f80f89ae6b5db7c701d4ff008ab8214c",
+          "expected_sha256": "4db727150a06b90744b0599a04cee3e8f80f89ae6b5db7c701d4ff008ab8214c",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 55,
+          "exact": true,
+          "sha256": "98a1f2ce03d3cd5f7e676c29abc74631fcef809bf11b167026e28b36ffb822b7",
+          "expected_sha256": "98a1f2ce03d3cd5f7e676c29abc74631fcef809bf11b167026e28b36ffb822b7",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 56,
+          "exact": true,
+          "sha256": "c3a195b13f5fba8d43c7403f0ad42b8fa90fe27dd612f4da48299c65e010f236",
+          "expected_sha256": "c3a195b13f5fba8d43c7403f0ad42b8fa90fe27dd612f4da48299c65e010f236",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 57,
+          "exact": true,
+          "sha256": "171539a2e25cf5f6ef67c710a6aeac98ff221083ad2c120828352ba813e6d935",
+          "expected_sha256": "171539a2e25cf5f6ef67c710a6aeac98ff221083ad2c120828352ba813e6d935",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 58,
+          "exact": true,
+          "sha256": "07ae48f1ce3e57505917ad70fdbc0edaf48d946fc329ff621d0d87e6ef0f89b0",
+          "expected_sha256": "07ae48f1ce3e57505917ad70fdbc0edaf48d946fc329ff621d0d87e6ef0f89b0",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 59,
+          "exact": true,
+          "sha256": "cbe8d720e9a7ec13eab9bd152d6fa8f3d7de1dba47cd73ed01114e91d00e9862",
+          "expected_sha256": "cbe8d720e9a7ec13eab9bd152d6fa8f3d7de1dba47cd73ed01114e91d00e9862",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 60,
+          "exact": true,
+          "sha256": "268248d657a979f143a612b077419cf47ebc18c1496a33394cb9a66cb3fe7087",
+          "expected_sha256": "268248d657a979f143a612b077419cf47ebc18c1496a33394cb9a66cb3fe7087",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 61,
+          "exact": true,
+          "sha256": "486c12df4cde3d80576eb47d07a3089b17dd4a2b82af2c1054496eb92a1b1b99",
+          "expected_sha256": "486c12df4cde3d80576eb47d07a3089b17dd4a2b82af2c1054496eb92a1b1b99",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 62,
+          "exact": true,
+          "sha256": "2d98e1dfe4980df0b1d8fbac55e6aeccfbfa4fb900254d53df1b6753996f6585",
+          "expected_sha256": "2d98e1dfe4980df0b1d8fbac55e6aeccfbfa4fb900254d53df1b6753996f6585",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 63,
+          "exact": true,
+          "sha256": "b1f983760ae9a3eb25528e33501e7cd43db7e7001a9264bfb193647edfc264ea",
+          "expected_sha256": "b1f983760ae9a3eb25528e33501e7cd43db7e7001a9264bfb193647edfc264ea",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 64,
+          "exact": true,
+          "sha256": "361482512278b56124e39e42ac50a147d860468d652658eddbb68f1a14b78a73",
+          "expected_sha256": "361482512278b56124e39e42ac50a147d860468d652658eddbb68f1a14b78a73",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 65,
+          "exact": true,
+          "sha256": "aa33c2c7b329a70240b896a885d7ea571349f68c4af629529e037253e30ae67d",
+          "expected_sha256": "aa33c2c7b329a70240b896a885d7ea571349f68c4af629529e037253e30ae67d",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 66,
+          "exact": true,
+          "sha256": "79f8b75803ab1ac0830869625faf5cd472fb20863dbc9b863dbd112e03b620c6",
+          "expected_sha256": "79f8b75803ab1ac0830869625faf5cd472fb20863dbc9b863dbd112e03b620c6",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 67,
+          "exact": true,
+          "sha256": "6a49e83f147e675c282a4bea7e7b0f59b299b390444957f3af7a1247ea8ed3e9",
+          "expected_sha256": "6a49e83f147e675c282a4bea7e7b0f59b299b390444957f3af7a1247ea8ed3e9",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 68,
+          "exact": true,
+          "sha256": "1239244ee6c4f1320202740993e9c741d658a47a867b998748cd996b65aa2989",
+          "expected_sha256": "1239244ee6c4f1320202740993e9c741d658a47a867b998748cd996b65aa2989",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 69,
+          "exact": true,
+          "sha256": "121b0f066bd08bac3b9f9073feaf17dd87aa14c8b0d408f7393620bc9ec9749c",
+          "expected_sha256": "121b0f066bd08bac3b9f9073feaf17dd87aa14c8b0d408f7393620bc9ec9749c",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 70,
+          "exact": true,
+          "sha256": "f6d0670cc34896a43d0a97fa3c99cc013a70eb23f89676993643de5ca52256d4",
+          "expected_sha256": "f6d0670cc34896a43d0a97fa3c99cc013a70eb23f89676993643de5ca52256d4",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 71,
+          "exact": true,
+          "sha256": "553a4061aaf35b58ed7e81567774b06cc3513548e329fbc7da3b6a885cfb68a9",
+          "expected_sha256": "553a4061aaf35b58ed7e81567774b06cc3513548e329fbc7da3b6a885cfb68a9",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 72,
+          "exact": true,
+          "sha256": "d8fb2a774b2bf4f99c9c7f474a292f5317485729de78100ac8ad631ce3b2784d",
+          "expected_sha256": "d8fb2a774b2bf4f99c9c7f474a292f5317485729de78100ac8ad631ce3b2784d",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 73,
+          "exact": true,
+          "sha256": "bd641b4f88240157829903531ecf9196cb7be8f2d0aac88c26bd710c50d48f4f",
+          "expected_sha256": "bd641b4f88240157829903531ecf9196cb7be8f2d0aac88c26bd710c50d48f4f",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 74,
+          "exact": true,
+          "sha256": "a669172be576bdfd9536ac4eb937bf71f5f96ba25e9469c11d9d8cca7fc7b13b",
+          "expected_sha256": "a669172be576bdfd9536ac4eb937bf71f5f96ba25e9469c11d9d8cca7fc7b13b",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 75,
+          "exact": true,
+          "sha256": "2468379561d050e92ae8f018021ad408d453742f68c0c15bb7241e34c93ec5b9",
+          "expected_sha256": "2468379561d050e92ae8f018021ad408d453742f68c0c15bb7241e34c93ec5b9",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 76,
+          "exact": true,
+          "sha256": "e1d7b53ac891598e0f666e207e5bd78e0e1d3798322cd5b981b51b0334dc8665",
+          "expected_sha256": "e1d7b53ac891598e0f666e207e5bd78e0e1d3798322cd5b981b51b0334dc8665",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 77,
+          "exact": true,
+          "sha256": "1647cfbf5590e912a51123a1ca7a866a6127ac304283725e108f6896a2670660",
+          "expected_sha256": "1647cfbf5590e912a51123a1ca7a866a6127ac304283725e108f6896a2670660",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 78,
+          "exact": true,
+          "sha256": "cb3b189cb077fa7d4ff655ae6cbb8f1c07bdf74b27d13668539865d643f4c07d",
+          "expected_sha256": "cb3b189cb077fa7d4ff655ae6cbb8f1c07bdf74b27d13668539865d643f4c07d",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 79,
+          "exact": true,
+          "sha256": "a6249a81f78be5ffcf28477ca43c721a0d7f01ed4b2b003df689581498b04bfb",
+          "expected_sha256": "a6249a81f78be5ffcf28477ca43c721a0d7f01ed4b2b003df689581498b04bfb",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 80,
+          "exact": true,
+          "sha256": "7e326df41872a28a2b5aa30a08d722360ac50504ec291f50f12159731d95ec52",
+          "expected_sha256": "7e326df41872a28a2b5aa30a08d722360ac50504ec291f50f12159731d95ec52",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 81,
+          "exact": true,
+          "sha256": "7501d2823e57ff9757c8d9d81a293f98115aaaed432bb8fe09bcf416ba060335",
+          "expected_sha256": "7501d2823e57ff9757c8d9d81a293f98115aaaed432bb8fe09bcf416ba060335",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 82,
+          "exact": true,
+          "sha256": "3f5abdd0032767c15c9cb12fd2dd7793cc03b8e467727fcade6f9d0c41544b06",
+          "expected_sha256": "3f5abdd0032767c15c9cb12fd2dd7793cc03b8e467727fcade6f9d0c41544b06",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 83,
+          "exact": true,
+          "sha256": "8179a2e504f90da2b213755ea18d319f110abc8095abec09f597d24f2ed10bcd",
+          "expected_sha256": "8179a2e504f90da2b213755ea18d319f110abc8095abec09f597d24f2ed10bcd",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 84,
+          "exact": true,
+          "sha256": "161607b8ab536ff92099cf1d3e4d634f1fff45e18d6f6c8252b2aac53a0fd99e",
+          "expected_sha256": "161607b8ab536ff92099cf1d3e4d634f1fff45e18d6f6c8252b2aac53a0fd99e",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 85,
+          "exact": true,
+          "sha256": "ef36021809017e7c0ca84c4c43223c8546ac0b1f5cbfbde26b3216bef00066ce",
+          "expected_sha256": "ef36021809017e7c0ca84c4c43223c8546ac0b1f5cbfbde26b3216bef00066ce",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 86,
+          "exact": true,
+          "sha256": "636d0ccd3e2fb90520b99cbc786708435bc0bd806968be89af9e9f15aa64e303",
+          "expected_sha256": "636d0ccd3e2fb90520b99cbc786708435bc0bd806968be89af9e9f15aa64e303",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 87,
+          "exact": true,
+          "sha256": "28bae71f70cfb1fcf8d4a6b51f228af157640a0790f003254edd0702ce29afa4",
+          "expected_sha256": "28bae71f70cfb1fcf8d4a6b51f228af157640a0790f003254edd0702ce29afa4",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 88,
+          "exact": true,
+          "sha256": "30627f2a56b5fe171695517372a05953fb719a140a7b947e885b2e139d9b7c4a",
+          "expected_sha256": "30627f2a56b5fe171695517372a05953fb719a140a7b947e885b2e139d9b7c4a",
+          "mismatched_bytes": 0
+        },
+        {
+          "index": 89,
+          "exact": true,
+          "sha256": "a8c858f7bd5dd21707043bbc868fc654deb36291c99fed2520cbca2fbc783341",
+          "expected_sha256": "a8c858f7bd5dd21707043bbc868fc654deb36291c99fed2520cbca2fbc783341",
+          "mismatched_bytes": 0
+        }
+      ],
+      "immutable_buffers_unchanged": true
+    },
+    "mutation_status": "INTERRUPTED_NOT_QUALIFIED",
+    "mutation_last_completed_launch": 7706,
+    "publication": "/home/jeremymills/projects/atlas-mlir-tl100-efficiency/out/tinyllama-cpu-order-baseline-complete"
   }
 }

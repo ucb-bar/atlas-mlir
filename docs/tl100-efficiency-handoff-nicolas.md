@@ -5,6 +5,11 @@ workers were stopped; the completed evidence and interrupted baseline mutation
 were preserved. Work is on `ucb-bar/atlas-mlir`, branch `perf/tl100-efficiency`.
 The older SmolVLA branches were used as references, not merged.
 
+After a brief continuation, the baseline original passed all 90 checks a second
+time in a fresh replay of the identical compiled artifacts. The user then asked
+to stop and push; that attempt's mutation run was also interrupted. Both attempts
+are preserved, and no replay workers remain running.
+
 ## What is complete
 
 - Bounded N-tile grouping is integrated into the authored linear and attention
@@ -86,6 +91,8 @@ Large checkpoints/captures remain local under `out/`; they were not pushed.
 - Grouped passing receipt: `out/tinyllama-cpu-order-grouped/session-replay.json`.
 - Baseline exact original: `out/tinyllama-cpu-order-baseline/replay/original/result.json`.
 - Interrupted baseline mutation: `out/tinyllama-cpu-order-baseline/replay/mutated/`.
+- Repeated exact baseline original and latest interrupted mutation:
+  `out/tinyllama-cpu-order-baseline-complete/replay/`.
 - CPU-order diagnostics: `out/tinyllama-cpu-order-{baseline,grouped}-hostnorm/`.
 - Earlier failed four-thread runs: `out/tinyllama-{baseline,grouped}-session-runner/`.
 
