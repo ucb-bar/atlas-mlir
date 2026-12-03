@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "test"), str(ROOT / "tools")]
 from penguin_model import execute
 from profile_native_tile_reads import oracle
+from resident_replay import ResidentReplay
 from rust_model import Application
 
 pytestmark = pytest.mark.skipif(
@@ -136,7 +137,17 @@ int profile_run(profile_context *ctx, const void *const *inputs, void *const *ou
 '''
     (combined / "profile_combined.c").write_text(source)
     memory_bytes = (extent + 4096 + 4095) // 4096 * 4096
-    app = Application(package, "profile", tmp_path / "run", base=base, size=memory_bytes, executor=execute)
+    assert "deployment.json" in manifest["stage_artifacts"]
+    images = {}
+    for image in deployment["provider"]["images"]:
+        path = image["path"]
+        assert manifest["stage_artifacts"][path] == image["sha256"]
+        images[image["sha256"]] = (appdir / path).read_bytes()
+    resident = ResidentReplay.from_publication(deployment, images)
+    if k == 803 and not linear:
+        assert resident is not None
+    app = Application(package, "profile", tmp_path / "run", base=base, size=memory_bytes,
+                      executor=execute, resident=resident)
     args = [ctypes.create_string_buffer(v.tobytes()) for v in values]
     raw = ctypes.create_string_buffer(b"\xa5" * (expected.nbytes + 16))
     result = (ctypes.c_uint8 * expected.nbytes).from_buffer(raw, 8)

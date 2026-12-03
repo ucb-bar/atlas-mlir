@@ -25,6 +25,7 @@ from atlas_mlir.exactness.model_runtime import (
 )
 from penguin_model import PersistentRunner, build_record, execute
 from penguin_utilization import summarize
+from resident_replay import ResidentReplay
 
 
 class PenguinRuntime(ModelRuntime):
@@ -42,6 +43,8 @@ class PenguinRuntime(ModelRuntime):
         self.tile_extent = extent
         self.memory = bytearray([0xa5]) * ((extent + 8191) // 4096 * 4096)
         self.images, self.plans, self.output = images, plans, out
+        self.resident = ResidentReplay.from_publication(deployment, images)
+        self.deployment_residency = deployment['provider'].get('imem_residency')
         calls = [c for c in deployment['calls'] if c['placement'] == 'accelerator']
         self.useful = None if any('source_contraction' not in c for c in calls) else {
             unit: sum(c['source_contraction']['useful_macs'][unit] for c in calls) for unit in ('mxu0', 'mxu1')}
@@ -58,7 +61,7 @@ class PenguinRuntime(ModelRuntime):
 
     def write(self, _, address, word):
         if 0x20000 <= address < 0x40000 and address % 4 == 0:
-            if address == 0x20000:
+            if address == 0x20000 and self.resident is None:
                 self.imem.clear()
             self.imem[(address - 0x20000) // 4] = word
             self.imem_writes += 1
@@ -70,12 +73,17 @@ class PenguinRuntime(ModelRuntime):
         self.polls, self.running = 0, True
         folder = self.output / f'launch-{self.starts:06d}'
         try:
-            raw = b''.join(self.imem[i].to_bytes(4, 'little') for i in range(len(self.imem)))
-            identity = sha256(raw).hexdigest()
-            if self.images.get(identity) != raw:
-                raise ValueError('launched image differs from publication')
+            entry = None
+            if self.resident is None:
+                words = [self.imem[i] for i in range(len(self.imem))]
+                raw = b''.join(word.to_bytes(4, 'little') for word in words)
+                identity = sha256(raw).hexdigest()
+                if self.images.get(identity) != raw:
+                    raise ValueError('launched image differs from publication')
+            else:
+                identity, entry, words = self.resident.launch(self.imem, self.starts - 1)
             initial = bytes(self.memory)
-            physical = {'instructions': [{'word_u32': self.imem[i]} for i in range(len(self.imem))]}
+            physical = {'instructions': [{'word_u32': word} for word in words]}
             actual, stats = execute(physical, initial, self.base, folder, launcher=self.launcher)
             check_immutable_memory(initial, actual, output_ranges(self.plans[identity], self.base, len(initial)))
             self.memory[:] = actual
@@ -84,15 +92,18 @@ class PenguinRuntime(ModelRuntime):
                           stats=stats, protected_memory_unchanged=True)
             record['host_imem_upload_bytes'] = (self.imem_writes - self.imem_words_at_last_launch) * 4
             self.imem_words_at_last_launch = self.imem_writes
+            if entry is not None:
+                record['imem_entry'] = entry
             if self.launch_phases is not None:
                 record['phase'] = self.launch_phases[self.starts - 1]
             with (self.output / 'launches.jsonl').open('a') as log:
                 log.write(json.dumps(record, separators=(',', ':')) + '\n')
             for key in ('cycles', 'dram_read_bytes', 'dram_write_bytes', 'total_instructions'):
                 self.totals[key] += stats[key]
-            if identity in self.seen:
+            image_entry = (identity, entry)
+            if image_entry in self.seen:
                 shutil.rmtree(folder)
-            self.seen.add(identity)
+            self.seen.add(image_entry)
             if self.starts % 100 == 0:
                 print(f'{self.output.parent.name}: {self.starts} launches, {self.totals["cycles"]} device cycles', flush=True)
         except Exception as error:
@@ -120,6 +131,12 @@ class PenguinRuntime(ModelRuntime):
                 or host_counters['imem_words_written'] != self.imem_writes
                 or host_counters['image_loads'] + host_counters['image_reuses'] != self.starts):
             self.errors.append('generated host counters differ from observed reset-entry I/O')
+        if self.resident is not None:
+            published = self.deployment_residency
+            if (self.starts != len(self.resident.starts)
+                    or self.imem_writes != published['imem_words']['resident']
+                    or host_counters['image_loads'] != published['image_loads']):
+                self.errors.append('observed launches and IMEM uploads differ from the published resident schedule')
         if self.launch_phases is not None and (
                 len(self.launch_phases) != self.starts or self.imem_words_at_last_launch != self.imem_writes):
             self.errors.append('phase plan does not cover all observed launches and uploads')
@@ -168,7 +185,10 @@ def replay(application, inputs_path, expected_path, out, *, mutation_byte=0, mut
                    str(Path(inputs_path).resolve()): digest(inputs_path),
                    str(Path(expected_path).resolve()): digest(expected_path)})
     check_hashes(hashes)
-    deployment = json.loads((application / 'deployment.json').read_text())
+    deployment_path = application / 'deployment.json'
+    if str(deployment_path) not in hashes:
+        raise ValueError('deployment is not authenticated by publication')
+    deployment = json.loads(deployment_path.read_text())
     if deployment.get('paging') or deployment.get('resident') or deployment.get('state_inputs'):
         raise ValueError('Penguin replay supports only the authored reset-entry application')
     inputs = _archive(inputs_path, deployment['inputs'], 'input')

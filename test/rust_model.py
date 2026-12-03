@@ -8,14 +8,16 @@ class Application:
     """Execute exported application C with synchronous Rust-backed MMIO.
 
     Device cycles exclude host transfers, image loading and callback overhead.
-    Only the ordinary reset-entry runtime is modeled here.
+    Replay starts at reset, including the published entry jump for resident images.
     """
 
-    def __init__(self, package, name, destination, *, base, size, executor=None):
+    def __init__(self, package, name, destination, *, base, size, executor=None, resident=None):
         import ctypes
 
         self.ctypes = ctypes
         self.execute = executor or execute
+        self.resident = resident
+        self.invocation_start = 0
         destination.mkdir(parents=True)
         self.destination, self.base = destination, base
         self.memory = bytearray([0xa5]) * size
@@ -71,8 +73,11 @@ uint64_t launches(void) {{return host.launches;}}
                 self.words[(address - 0x20000) // 4] = value
             else:
                 assert address == 0x40018 and value == 1
-                physical = {'instructions': [{'word_u32': self.words[i]}
-                            for i in range(self.library.word_count())]}
+                if self.resident is None:
+                    words = [self.words[i] for i in range(self.library.word_count())]
+                else:
+                    _, _, words = self.resident.launch(self.words, len(self.stats) - self.invocation_start)
+                physical = {'instructions': [{'word_u32': word} for word in words]}
                 actual, stats = self.execute(physical, self.memory, self.base,
                                         self.destination / f'launch-{len(self.stats)}')
                 self.memory[:] = actual
@@ -110,6 +115,7 @@ uint64_t launches(void) {{return host.launches;}}
             return -1
 
     def invoke(self, inputs, outputs):
+        self.invocation_start = len(self.stats)
         array = self.ctypes.c_void_p * len(inputs)
         result = self.library.invoke(array(*(self.ctypes.addressof(value) for value in inputs)),
                                     (self.ctypes.c_void_p * len(outputs))(
@@ -117,6 +123,8 @@ uint64_t launches(void) {{return host.launches;}}
         assert not self.errors, self.errors
         assert result == 0, result
         assert self.library.launches() == len(self.stats)
+        if self.resident is not None:
+            assert len(self.stats) - self.invocation_start == len(self.resident.starts)
 
 
 def execute(physical, memory, base, destination):

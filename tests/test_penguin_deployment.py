@@ -84,6 +84,11 @@ def test_fixed_address_driver_host_object_and_mutation(tmp_path, monkeypatch, gr
     launches = [json.loads(row) for row in log.read_text().splitlines()]
     assert [row['phase'] for row in launches] == launch_phases
     assert sum(row['host_imem_upload_bytes'] for row in launches) == execution['observed_imem_write_bytes']
+    if k == 803 and grouping == 'bounded':
+        residency = published['provider']['imem_residency']
+        starts = [(residency['images'][index], entry) for index, entry in residency['starts']]
+        assert len({entry for _, entry in starts}) > 1
+        assert [(row['image_sha256'], row['imem_entry']) for row in launches] == starts
     if grouping == 'off':
         assert counters['image_reuses'] > 0, 'singleton fixture must reuse its installed image'
     metrics = execution['utilization']
