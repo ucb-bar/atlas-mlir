@@ -4,9 +4,9 @@ Status: bounded grouping, scheduled image qualification, and authored applicatio
 integration complete locally. See the [deployment checkpoint](tl100-efficiency-deployment.md).
 Owner: Jeremy Mills. Full-model source regeneration and compilation are complete.
 The first replay exposed an unqualified four-thread import. The corrected
-single-threaded reproduction matches all 90 outputs for both policies; grouped
-also passed mutation rejection. Baseline mutation was stopped for low battery;
-the December 3 continuation is rerunning that gate. Opt-in instruction residency
+single-threaded reproduction matches all 90 outputs for both policies; both
+passed mutation rejection. The December 3 continuation completed the previously
+interrupted baseline gate. Opt-in instruction residency
 has passed the grouped long-K fixture and is proceeding to full-model validation.
 See the [handoff for Nicolas](tl100-efficiency-handoff-nicolas.md).
 The user is arranging FireSim validation. The

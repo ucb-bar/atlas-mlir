@@ -4,7 +4,9 @@ Work resumed on December 3 at the user's request, on `ucb-bar/atlas-mlir` branch
 `perf/tl100-efficiency`. The two earlier battery stops and partial baseline runs
 remain preserved. The older SmolVLA branches were used as references, not merged.
 The new baseline replay uses identical compiled artifacts and a frozen checker
-from `f0769fb2`; its original again passed 90/90 outputs, with mutation pending.
+from `f0769fb2`; **both original and mutation passed**. Baseline/grouped paired
+qualification is now complete, with an authenticated
+[full-session receipt](measurements/tl100-efficiency-checkpoint.json).
 
 Instruction residency is now implemented as an opt-in authored publication
 policy, `ATLAS_NATIVE_IMEM_RESIDENCY=auto`. A two-image grouped fixture passed
@@ -21,9 +23,9 @@ is the next gate; the default remains `off`.
   is all 22 layers, 32-token prefill, and one teacher-forced decode using the live
   64-slot cache. Both compiled originals match **all 90 independent outputs
   exactly**, including logits and full K/V caches.
-- **Grouped also passed the one-byte input-mutation test**, with changed outputs
-  and no runtime faults. **Baseline mutation was interrupted**; it has no passing
-  full-session receipt. Do not describe the paired qualification as complete.
+- **Both policies passed the one-byte input-mutation test**, with all 90 outputs
+  changed and no runtime faults. Earlier interrupted runs remain preserved as
+  history; the December 3 baseline receipt supersedes their incomplete status.
 - Reporting follows Agustin's pinned `UTILIZATION_METHOD.md`: useful and issued
   MAC utilization are separate from engine activity; work and cycles are summed
   before normalization. Physical TL100 roofline and end-to-end timing remain
@@ -45,7 +47,12 @@ Both rows use identical source inputs and exact reference outputs. These are
 
 The cycle interval excludes CPU work, packing, instruction uploads, and host
 launch gaps. Thus the instruction-upload regression is not priced into the
-cycle improvement. [Current receipt](measurements/tl100-efficiency-handoff.json)
+cycle improvement. [Current receipt](measurements/tl100-efficiency-checkpoint.json)
+
+Grouped useful MXU1 MAC utilization is 3.0134% during prefill and 0.09417% during
+decode. Issued-MAC utilization is 3.0134% in both: one-token decode still executes
+32 physical rows, so only 1/32 of that issued work belongs to the source. These
+use the device interval only; the separate dual-MXU denominator halves them.
 
 ## Reproduction fix
 
@@ -69,11 +76,7 @@ pins, diagnostics, and receipts are on the feature branch.
 
 ## Next steps
 
-1. **Complete baseline qualification.** Rerun its original and mutation in a
-   fresh destination; the checker cannot resume midway through a session.
-   Grouped's complete receipt is already available. Allow about 25 minutes for
-   compilation and both baseline runs on this laptop.
-2. **Qualify full-model instruction residency.** The existing host cache replay predicts
+1. **Qualify full-model instruction residency.** The existing host cache replay predicts
    82,611,056 → 164,268 bytes for the grouped sequence with five slots and 16,084
    bytes of IMEM. This was checked against the C runtime with fake halted MMIO;
    it is **not yet a full-model NPU measurement**. The opt-in driver now publishes
@@ -81,6 +84,11 @@ pins, diagnostics, and receipts are on the feature branch.
    overhead and rejection of escapes into other cached images. Host storage is
    131,072 shadow bytes plus 24 bytes per slot; on-chip placement falls back to
    the existing one-image policy. See the [implementation](tl100-efficiency-deployment.md#authored-instruction-residency).
+2. **Evaluate wider groups before integrating them.** FFN projections contribute
+   about 78% of grouped device cycles. An isolated eight-output experiment passed
+   five image signatures and the long-K native callback checks, but has not
+   changed the production grouping policy. Compare its dispatch benefit against
+   extra partial-result traffic and host work before selecting it.
 3. **F2 validation is still required.** Use
    `FireSimTetheredPenguin26TL100Config`, include host and upload costs, and align
    the interval/utilization definitions with Agustin and Lux. No hardware kit or
@@ -97,22 +105,32 @@ Large checkpoints/captures remain local under `out/`; they were not pushed.
 - Interrupted baseline mutation: `out/tinyllama-cpu-order-baseline/replay/mutated/`.
 - Repeated exact baseline original and latest interrupted mutation:
   `out/tinyllama-cpu-order-baseline-complete/replay/`.
-- December 3 baseline continuation: `out/tinyllama-baseline-dec3/`, with the
+- Passing December 3 baseline: `out/tinyllama-baseline-dec3/`, with the
   frozen checker and process identity under `out/baseline-dec3-harness/` and
   `out/tinyllama-baseline-dec3-process.json`.
+- Cache-enabled full replay in progress: `out/tinyllama-grouped-imem/` and
+  `out/tinyllama-imem-dec3-replay.log`. Compilation completed; the first process
+  could not reserve the fixed address range after compiling, so replay restarted
+  in a fresh process with the identical publication. The refused attempt is
+  preserved in `replay-mmap-failed/`; it executed no device launches.
 - CPU-order diagnostics: `out/tinyllama-cpu-order-{baseline,grouped}-hostnorm/`.
 - Earlier failed four-thread runs: `out/tinyllama-{baseline,grouped}-session-runner/`.
 
-After reconnecting power, use a fresh output directory and preserve these files:
+To reproduce the new candidate from scratch, use a fresh output directory:
 
 ```sh
 source out/env.sh
 export PYTHONPATH="$PWD/out/deps/atlas-torchao/src:$PYTHONPATH"
 export ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-atlas_resume_out="out/tinyllama-baseline-$(date +%Y%m%d-%H%M%S)"
+export ATLAS_RUST_NPU_MODEL="$PWD/out/penguin-imem-runner/atlas-penguin-runner"
+export ATLAS_NATIVE_IMEM_RESIDENCY=auto
+atlas_resume_out="out/tinyllama-imem-$(date +%Y%m%d-%H%M%S)"
 "$ATLAS_TL100_PYTHON" tools/profile_native_session.py \
   out/tinyllama-source-cpu-order "$atlas_resume_out" \
-  --grouping off
+  --grouping bounded --compile-only
+"$ATLAS_TL100_PYTHON" tools/profile_native_session.py \
+  out/tinyllama-source-cpu-order "$atlas_resume_out" \
+  --grouping bounded --replay-existing
 "$ATLAS_TL100_PYTHON" tools/report_native_session_phases.py \
   "$atlas_resume_out"
 ```
