@@ -1,6 +1,10 @@
 # Handoff for Nicolas — TinyLlama / TL100 efficiency
 
-Work resumed on December 3 at the user's request, on `ucb-bar/atlas-mlir` branch
+**Paused on December 3 at the user's request. All task replay/compile workers
+were stopped after verifying their process identities; partial artifacts are
+preserved.** See the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
+
+Work resumed earlier on December 3, on `ucb-bar/atlas-mlir` branch
 `perf/tl100-efficiency`. The two earlier battery stops and partial baseline runs
 remain preserved. The older SmolVLA branches were used as references, not merged.
 The new baseline replay uses identical compiled artifacts and a frozen checker
@@ -11,13 +15,15 @@ qualification is now complete, with an authenticated
 Instruction residency is now implemented as an opt-in authored publication
 policy, `ATLAS_NATIVE_IMEM_RESIDENCY=auto`. The full TinyLlama original matched all
 90 outputs: uploads 82,611,056 → 164,268 bytes, with unchanged DMA and dispatches.
-Entry overhead is 49,632 device cycles (two per launch). Its mutation check is
-still pending, so the default remains `off`.
+Entry overhead is 49,632 device cycles (two per launch). Its mutation check was
+interrupted at the user's pause, so the default remains `off`. There is no
+qualified full-session residency receipt yet.
 
 `ATLAS_NATIVE_OUTPUT_GROUP_LIMIT=8` is also available as an opt-in; the default
 remains four. All 27 legal eight-output image signatures, 22 planner/tail checks,
 and 12 existing publication regression checks passed. Its full-model comparison
-is the remaining gate before recommending it for deployment.
+is the remaining gate before recommending it for deployment. Full-model
+compilation was interrupted; no full-model eight-output result is claimed.
 
 ## What is complete
 
@@ -81,10 +87,10 @@ pins, diagnostics, and receipts are on the feature branch.
 
 ## Next steps
 
-1. **Qualify full-model instruction residency.** The existing host cache replay predicts
-   82,611,056 → 164,268 bytes for the grouped sequence with five slots and 16,084
-   bytes of IMEM. This was checked against the C runtime with fake halted MMIO;
-   it is **not yet a full-model NPU measurement**. The opt-in driver now publishes
+1. **Finish full-model instruction residency qualification.** The original run
+   confirms 82,611,056 → 164,268 upload bytes with five slots and 16,084 bytes
+   of occupied IMEM. Mutation was interrupted after 12,619/24,816 launches;
+   rerun both cases before issuing a full-session PASS. The opt-in driver publishes
    per-launch image/entry bindings and enforces them in Penguin, including entry
    overhead and rejection of escapes into other cached images. Host storage is
    131,072 shadow bytes plus 24 bytes per slot; on-chip placement falls back to
@@ -113,15 +119,20 @@ Large checkpoints/captures remain local under `out/`; they were not pushed.
 - Passing December 3 baseline: `out/tinyllama-baseline-dec3/`, with the
   frozen checker and process identity under `out/baseline-dec3-harness/` and
   `out/tinyllama-baseline-dec3-process.json`.
-- Cache-enabled full replay in progress: `out/tinyllama-grouped-imem/` and
+- Interrupted cache-enabled replay: `out/tinyllama-grouped-imem/` and
   `out/tinyllama-imem-dec3-replay.log`. Compilation completed; the first process
   could not reserve the fixed address range after compiling, so replay restarted
   in a fresh process with the identical publication. The refused attempt is
   preserved in `replay-mmap-failed/`; it executed no device launches.
+- Interrupted eight-output compilation: `out/tinyllama-wide-imem/`, with its
+  log at `out/tinyllama-wide-dec3.log`. Preserve this directory and compile
+  the next attempt into a fresh destination.
 - CPU-order diagnostics: `out/tinyllama-cpu-order-{baseline,grouped}-hostnorm/`.
 - Earlier failed four-thread runs: `out/tinyllama-{baseline,grouped}-session-runner/`.
 
-To reproduce the new candidate from scratch, use a fresh output directory:
+First finish the four-output cache qualification, reusing its compiled
+publication. The checker cannot resume midway through a mutation run: preserve
+the partial replay, then run both inputs again in a fresh process.
 
 ```sh
 source out/env.sh
@@ -129,7 +140,27 @@ export PYTHONPATH="$PWD/out/deps/atlas-torchao/src:$PYTHONPATH"
 export ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 export ATLAS_RUST_NPU_MODEL="$PWD/out/penguin-imem-runner/atlas-penguin-runner"
 export ATLAS_NATIVE_IMEM_RESIDENCY=auto
-atlas_resume_out="out/tinyllama-imem-$(date +%Y%m%d-%H%M%S)"
+export ATLAS_NATIVE_OUTPUT_GROUP_LIMIT=4
+atlas_saved_replay="out/tinyllama-grouped-imem/replay-interrupted-$(date +%Y%m%d-%H%M%S)"
+mv out/tinyllama-grouped-imem/replay "$atlas_saved_replay"
+"$ATLAS_TL100_PYTHON" tools/profile_native_session.py \
+  out/tinyllama-source-cpu-order out/tinyllama-grouped-imem \
+  --grouping bounded --replay-existing
+"$ATLAS_TL100_PYTHON" tools/compare_native_session_residency.py \
+  out/tinyllama-cpu-order-grouped out/tinyllama-grouped-imem \
+  docs/measurements/tl100-efficiency-residency.json
+```
+
+The comparison tool refuses incomplete sessions; its full comparison is pending
+these gates. It checks every intermediate device-memory hash, each entry binding,
+the instruction-count difference, DMA/MAC counts, and observed upload totals.
+
+Then reproduce the eight-output candidate in a fresh directory. Separate
+compilation and replay processes avoid the observed local fixed-address collision:
+
+```sh
+export ATLAS_NATIVE_OUTPUT_GROUP_LIMIT=8
+atlas_resume_out="out/tinyllama-wide-$(date +%Y%m%d-%H%M%S)"
 "$ATLAS_TL100_PYTHON" tools/profile_native_session.py \
   out/tinyllama-source-cpu-order "$atlas_resume_out" \
   --grouping bounded --compile-only
