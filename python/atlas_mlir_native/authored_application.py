@@ -24,7 +24,7 @@ from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr, development_ddr
 from .source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
 from .tile_abi import TileABI
-from .tile_groups import GroupReuseUnavailable, candidates as group_candidates, segments as group_segments
+from .tile_groups import GroupReuseUnavailable, candidates as group_candidates
 from .static_quantize import emit_pack
 
 
@@ -117,11 +117,11 @@ def _tile_ports(abi, geometry, panels, seeded, groups=1):
     return inputs, outputs[0] if groups == 1 else outputs
 
 
-def _tiles(design, geometry, k, out, tiles, *, onchip, groups=1, cache=None):
+def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=None):
     from .model_executor import _compile
 
     selected, cache = [], {} if cache is None else cache
-    for panels, seeded in group_segments(geometry, k, groups):
+    for panels, seeded in segments:
         key = panels, seeded, groups
         if key not in tiles:
             if key not in cache:
@@ -140,11 +140,13 @@ def _tiles(design, geometry, k, out, tiles, *, onchip, groups=1, cache=None):
     return selected
 
 
-def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled, max_groups=4):
-    for plan in group_candidates(geometry, n, k, enabled=enabled, max_groups=max_groups):
+def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled, max_groups=4,
+                  uniform_continuations=False):
+    for plan in group_candidates(geometry, n, k, enabled=enabled, max_groups=max_groups,
+                                 uniform_continuations=uniform_continuations):
         trial = dict(tiles)
         try:
-            selected = _tiles(design, geometry, k, out, trial, onchip=onchip,
+            selected = _tiles(design, geometry, plan.segments, out, trial, onchip=onchip,
                               groups=plan.groups, cache=cache)
         except GroupReuseUnavailable:
             continue
@@ -527,6 +529,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     group_limit = os.environ.get('ATLAS_NATIVE_OUTPUT_GROUP_LIMIT', '4')
     if group_limit not in ('4', '8'):
         raise ValueError('ATLAS_NATIVE_OUTPUT_GROUP_LIMIT must be 4 or 8')
+    segment_policy = os.environ.get("ATLAS_NATIVE_K_SEGMENTS", "greedy")
+    if segment_policy not in ("greedy", "uniform-continuations"):
+        raise ValueError("ATLAS_NATIVE_K_SEGMENTS must be greedy or uniform-continuations")
     imem_policy = os.environ.get('ATLAS_NATIVE_IMEM_RESIDENCY', 'off')
     if imem_policy not in ('off', 'auto'):
         raise ValueError('ATLAS_NATIVE_IMEM_RESIDENCY must be off or auto')
@@ -561,7 +566,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             else:
                 raise ValueError("the Atlas device phase requires one typed contraction")
             plan, selected = _select_tiles(design, geometry, n, k, out.parent / "oot", tiles,
-                                          onchip=onchip, cache=tile_cache, enabled=grouping == "bounded", max_groups=int(group_limit))
+                                          onchip=onchip, cache=tile_cache, enabled=grouping == "bounded",
+                                          max_groups=int(group_limit), uniform_continuations=segment_policy == "uniform-continuations")
             panels = [key[0] for key in tiles]
             if isinstance(operation, (QKMatmulOp, PVMatmulOp)):
                 sources.append(_attention(geometry, shape, selected, panels, entry, groups=plan.groups))
@@ -609,6 +615,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     select_imem(placement, images, image_schedules, enabled=imem_policy == 'auto')
     placement['native_optimization_policy'] = dict(grouping=grouping, max_output_groups=int(group_limit),
                                                   instruction_residency=imem_policy)
+    if segment_policy != "greedy":
+        placement['native_optimization_policy']['k_segments'] = segment_policy
     mapped = {row["id"]: row["address"] for row in placement["inputs"]}
     mapped.update({key: placement["parameters"]["address"] + offset for key, offset in offsets.items()})
     header, binding = _driver(placement, workspace, [mapped[key] for key in inputs])

@@ -20,7 +20,7 @@ class GroupReuseUnavailable(ValueError):
     """A successfully compiled group did not retain its repeated operands."""
 
 
-def segments(geometry, k, groups):
+def segments(geometry, k, groups, *, uniform_continuations=False):
     if groups == 1:
         return tuple(geometry.segments(k))
     if groups not in GROUPS or groups > geometry.output_slots or k < 1:
@@ -35,6 +35,13 @@ def segments(geometry, k, groups):
             raise ValueError("ABI cannot hold a grouped continuation")
         result.append((panels, seeded))
         remaining -= panels
+    if uniform_continuations and len(result) >= 3:
+        # Move the short tail into the reset image. The first segment has at
+        # least the capacity of a seeded segment, so it remains nonempty.
+        # The callback still visits every K32 panel in ascending order.
+        unused = result[1][0] - result[-1][0]
+        result[0] = (result[0][0] - unused, False)
+        result[-1] = result[1]
     return tuple(result)
 
 
@@ -54,7 +61,7 @@ class GroupPlan:
                     dma_write_bytes_per_m_tile=self.write_bytes)
 
 
-def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS):
+def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS, uniform_continuations=False):
     if min(n, k) < 1:
         raise ValueError("positive contraction extents required")
     if max_groups not in (4, 8):
@@ -62,7 +69,7 @@ def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS):
     tiles = (n + geometry.tile_n - 1) // geometry.tile_n
 
     def plan(groups):
-        parts = segments(geometry, k, groups)
+        parts = segments(geometry, k, groups, uniform_continuations=uniform_continuations)
         batches = tiles // groups
         reads = sum((groups + 1) * p * geometry.register_bytes
                     + (groups * geometry.result_bytes if seeded else 0)

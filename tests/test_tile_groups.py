@@ -6,7 +6,7 @@ import pytest
 
 from atlas_mlir_native import authored_application as application
 from atlas_mlir_native.tile_abi import TileABI
-from atlas_mlir_native.tile_groups import GroupReuseUnavailable, candidates
+from atlas_mlir_native.tile_groups import GroupReuseUnavailable, candidates, segments
 
 GEOMETRY = TileABI(32, 32, 32, 1024, 2, 128, 128, 131072, 0x90000000)
 
@@ -99,3 +99,18 @@ def test_grouped_abi_authenticates_each_output_and_seed():
                 {**abi, "outputs": outputs[:-1]}):
         with pytest.raises(ValueError, match="ordered operand or continuation ABI"):
             application._tile_ports(bad, GEOMETRY, panels, True, g)
+
+
+@pytest.mark.parametrize("groups,k,expected", [
+    (4, 2048, [16, 24, 24]), (4, 5632, [8] + [24] * 7),
+    (8, 2048, [12] + [13] * 4), (8, 2051, [13] * 5),
+    (8, 449, [14, 1]), (8, 443, [14]),
+])
+def test_uniform_continuations_keep_launches_and_dma(groups, k, expected):
+    greedy = candidates(GEOMETRY, 256, k, max_groups=groups)
+    uniform = candidates(GEOMETRY, 256, k, max_groups=groups, uniform_continuations=True)
+    for a, b in zip(greedy, uniform, strict=True):
+        assert (a.groups, a.launches, a.read_bytes, a.write_bytes) == (b.groups, b.launches, b.read_bytes, b.write_bytes)
+        assert sum(p for p, _ in b.segments) == (k + 31) // 32
+        assert all(seeded == bool(i) for i, (_, seeded) in enumerate(b.segments))
+    assert [p for p, _ in segments(GEOMETRY, k, groups, uniform_continuations=True)] == expected
