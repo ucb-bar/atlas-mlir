@@ -7,7 +7,7 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
-### Paired Penguin development measurements
+## Paired Penguin development measurements
 
 | Original session | Four outputs, residency off | Four outputs, residency auto | Eight-output limit, residency auto |
 | --- | ---: | ---: | ---: |
@@ -31,6 +31,21 @@ device DMA stays at 2,761,031,680 bytes and host payload reads rise by the same
 launch gaps requires a full-system interval. FireSim and silicon validation
 remain outstanding. [Width comparison](measurements/tl100-efficiency-eight-output.json)
 
+## Follow-up on K continuation scheduling
+
+With eight-output grouping and residency enabled, the opt-in uniform schedule
+reduced instruction uploads from **111,428 to 73,248 bytes** (34.26%) and
+published five images instead of seven. Modeled device cycles fell from
+2,015,940,608 to 2,015,808,256. Both schedules issued 22,088 launches with
+identical device DMA, issued MACs and host payload transfers. Both originals
+matched all 90 outputs and the two mutations produced identical changes to all
+90. [Paired schedule receipt](measurements/tl100-efficiency-uniform-continuations.json)
+
+`ATLAS_NATIVE_K_SEGMENTS=uniform-continuations` moves the short remainder into
+the reset image of a grouped reduction. For K=2048, the five launches cover
+12, 13, 13, 13 and 13 K32 panels. The four seeded launches share one image. The default is `greedy`. Both publications for this comparison
+compiled from `bc3693e` and used the same independent checkpoint reference.
+
 ## What is complete
 
 - Bounded N-tile grouping is integrated into the authored linear and attention
@@ -47,10 +62,11 @@ remain outstanding. [Width comparison](measurements/tl100-efficiency-eight-outpu
   MAC utilization are separate from engine activity; work and cycles are summed
   before normalization. Physical TL100 roofline and end-to-end timing remain
   unqualified. The Rust simulator is Penguin commit `8781c594`.
-- The runner reuses its process but creates fresh hardware state per launch.
-  This speeds validation, without adding simulated hardware residency.
+- Penguin resets its device state on every launch. For resident IMEM, the
+  checker preserves the installed instruction bytes and verifies the entry
+  and selected body before and during execution.
 
-## Observed original-run comparison
+## Earlier singleton and four-output comparison
 
 Both rows use identical source inputs and exact reference outputs. These are
 **Penguin development measurements, not silicon/F2 presentation numbers**.
@@ -101,8 +117,9 @@ pins, diagnostics, and receipts are on the feature branch.
 ## December 3 PC reproduction
 
 The local worktree is `/home/jeremy/Projects/atlas-mlir-tl100-efficiency`.
-The compiler revision was `86368e93`. A verified local checkpoint supplied the
-weights. Both CPU profile probes passed with the documented single-thread
+The width and residency measurements used compiler revision `86368e93` on an
+AMD Ryzen 9 9950X. The local weights matched the pinned checkpoint SHA-256
+`6e6001da2106d4757498752a021df6c2bdc332c650aae4bae6b0c004dcf14933`. Both CPU profile probes passed with the documented single-thread
 settings, and both independently regenerated reference files reproduced the
 SHA-256 digests in the checkpoint receipt. The local source environment used
 Python 3.12 and Torch 2.10.0+cpu. Penguin used the pinned model, RTL numerics,
@@ -116,6 +133,7 @@ publications, source the PC’s `out/env.sh` and use fresh receipt paths.
 ```sh
 python tools/compare_native_session_residency.py out/four-off out/four-auto out/residency-comparison.json
 python tools/compare_native_session_groups.py out/four-auto out/eight-auto out/eight-output-comparison.json
+python tools/compare_native_session_groups.py --compare-segments out/eight-greedy-control out/eight-uniform out/segment-comparison.json
 ```
 
 ## Laptop artifacts and historical pause procedure
@@ -161,7 +179,7 @@ mv out/tinyllama-grouped-imem/replay "$atlas_saved_replay"
   --grouping bounded --replay-existing
 "$ATLAS_TL100_PYTHON" tools/compare_native_session_residency.py \
   out/tinyllama-cpu-order-grouped out/tinyllama-grouped-imem \
-  docs/measurements/tl100-efficiency-residency.json
+  out/laptop-residency-comparison.json
 ```
 
 The comparison tool refuses incomplete sessions; the PC run completed both gates. It checks every intermediate device-memory hash, each entry binding,

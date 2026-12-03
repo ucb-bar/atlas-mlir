@@ -280,12 +280,10 @@ cycles omit host execution, launch overhead, and image loading.
    and attention fixtures execute the actual generated driver, host regions,
    and grouped device images with exact outputs and changed-input checks.
    All four fixtures compile to RV64 objects. This is not full checkpoint replay.
-4. **Finish baseline mutation qualification.** Both corrected originals match
-   all 90 outputs; grouped also passed the input-mutation check. Baseline mutation
-   was interrupted at the user's battery stop and must be rerun. The host
-   reduction-order mismatch is fixed by selecting the existing qualified CPU
-   profile. Preserve the independent reference and remaining ELF/kit gates.
-   See the [resume instructions](tl100-efficiency-handoff-nicolas.md).
+4. **Complete checkpoint qualification.** Singleton and grouped replays passed
+   both original and mutation checks after selecting the qualified CPU profile.
+   The PC comparison subsequently covered instruction residency and eight-output
+   grouping on the same source. [Session results](tl100-efficiency-handoff-nicolas.md)
 5. **Measure on TL100 when available.** The user handles F2. Use the team's agreed
    workload, interval, and roofline/utilization definitions before promoting
    comparable numbers into the Apple performance table.
@@ -344,7 +342,7 @@ produce a Merlin code change if the first useful improvement is wholly in Atlas.
 - [ ] Obtain authenticated TL100 baseline/candidate runs and compare total cycles.
 - [ ] Share one consistent before/after table with Nicolas and the agreed slide owner.
 
-Local source regeneration needs the verified checkpoint download. Hardware
+Local source regeneration used the verified checkpoint. Hardware
 access remains an external prerequisite for TL100 measurements. No new F2
 allocation or presentation performance claim is implied by local unit tests or
 a successful compiler build.
