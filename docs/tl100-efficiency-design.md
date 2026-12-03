@@ -45,14 +45,15 @@ Use task-owned worktrees; leave the existing working checkouts and saved work al
 | --- | --- | --- |
 | atlas-mlir | `perf/tl100-efficiency`, based on `refactor/incremental-migration` at `65c8d22c25accea50b544cc5eda6f07b86608149` | Atlas layout, transfers, tile formation, native scheduling, application callbacks, measurements |
 | Merlin | `perf/tl100-efficiency`, based on `refactor/incremental-migration` at `6e9bd5c098ed0d428b12c51e10ec51087917fc32` | Shared region assembly, liveness, host workspace, and dispatch mechanisms if needed |
-| model2MLIR | `refactor/incremental-migration`; Atlas currently pins `0a1cf419c155740fcabe39c52daad4e74c74f16e` | Capture and source numerical semantics; no planned changes |
+| model2MLIR | `refactor/incremental-migration`; Atlas pins `a16e07f0e09c14606203f07dbc38e31a9b12cec7` | Capture and qualified CPU reduction semantics; upstream source unchanged |
 | atlascc | `feat/atlas-migration` | Kit packaging, execution, provenance; no planned changes |
 
-Atlas's declared Merlin dependency is `c92c79846fded4e77c9316cdc130e7f076750004`.
-The newer Merlin branch tip includes host workspace changes and additional
-documentation. Record the actual
-revision used by every experiment; a moving branch name is not a dependency lock.
-Do not change package pins merely to match a branch name.
+The `oot` extra pins Merlin `6e9bd5c098ed0d428b12c51e10ec51087917fc32`,
+including borrowed-buffer preservation and the shared host workspace API used
+by the authored compiler. model2MLIR `a16e07f` supplies the qualified CPU
+reduction order. These are the actual dependency revisions used by the local
+full-session experiment, not moving branch references. The separate legacy
+`capture` extra retains its existing dependency set.
 
 Historical donor branches are references, not integration bases:
 `perf/model-traffic-reduction`, `perf/model-dispatch-reduction`, and
