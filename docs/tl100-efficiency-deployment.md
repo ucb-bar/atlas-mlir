@@ -3,9 +3,11 @@
 Implementation: `0f5b4051`, branch `perf/tl100-efficiency`, based on
 `refactor/incremental-migration`. This checkpoint completes local group
 qualification and connects the optimization to authored application publication.
-Full TinyLlama source regeneration and compilation have completed. Baseline
-replay failed checkpoint exactness, with the first discrepancy isolated to host
-RMSNorm reduction order before the first NPU launch. The
+Full TinyLlama source regeneration and compilation have completed. After
+correcting the CPU import profile, both originals match all 90 outputs; grouped
+also passed mutation rejection. Baseline mutation was interrupted at the user's
+battery stop. The [handoff](tl100-efficiency-handoff-nicolas.md) records the
+remaining work. The
 [utilization and replay extension](tl100-efficiency-utilization.md) records the
 new execution checker and agreed metric definitions.
 The user is arranging TL100 F2 validation separately.

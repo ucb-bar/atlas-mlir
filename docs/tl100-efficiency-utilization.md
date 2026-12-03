@@ -1,5 +1,11 @@
 # Penguin utilization and full-session replay
 
+Current stopping point: both corrected originals match all 90 outputs; grouped
+also passed mutation rejection. Baseline mutation was stopped at the user's
+request due to low battery. See the [handoff for Nicolas](tl100-efficiency-handoff-nicolas.md)
+and [current receipt](measurements/tl100-efficiency-handoff.json). No replay
+workers remain running; paired qualification is not yet complete.
+
 Implementation: `d41cfa2e`, on `perf/tl100-efficiency`. This extends the
 [bounded deployment checkpoint](tl100-efficiency-deployment.md) with source-work
 accounting and a development replay of the original published native driver.
@@ -97,8 +103,9 @@ The full model2MLIR capture, quantized export, both phase captures/imports, and
 independent checkpoint oracle have all completed. Baseline and grouped native
 publications have compiled. The initial four-thread import **failed baseline
 checkpoint exactness** at host RMSNorm, before the first NPU launch. A separate
-single-threaded reproduction selects the existing model2MLIR reduction fixes;
-full-model correctness and mutation qualification are being rerun.
+single-threaded reproduction selects the existing model2MLIR reduction fixes.
+Both originals now match all 90 outputs exactly, and grouped passed mutation
+rejection. The user's battery stop interrupted baseline mutation.
 Use the migrated
 [source recipe](../examples/merlin_models/tiny_llama/README.md#replay), through
 `checkpoint_oracle.py`. Required directories are `model2mlir`, `export`, `prefill`,
