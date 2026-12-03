@@ -16,7 +16,17 @@ python examples/merlin_models/tiny_llama/compose_native.py "$out" "$out/native-s
 
 Select the atlas-torchao source revision `6400f1258dadc7c14ce623320062adda42cd826f`, the TinyLlama-1.1B-Chat-v1.0 checkpoint revision `fe8a4ea1ffedaf415f4da2f062534de366a451e6`, the source and simulator environments, and an empty output directory. The following commands use the model2MLIR Python environment. Set `ATLAS_MODEL_CHECKER_PYTHON`, `NPU_MODEL_ROOT` and `ATLAS_CHECKER_QUALIFICATION` to the Python interpreter, source tree and passing qualification receipt of the pinned Atlas model. Point `ATLAS_TORCHAO_ROOT` at the source checkout and `PYTHONPATH` at its `src` directory, the OOT `python` directory, model2MLIR and Merlin `src`.
 
+Native checkpoint exactness requires the CPU reduction fixes in model2MLIR
+`a16e07f0e09c14606203f07dbc38e31a9b12cec7` and its qualified source profile:
+PyTorch 2.10, DEFAULT x86 kernels, one thread, and the qualified oneDNN AVX512
+BF16 matrix-vector kernel. Keep this environment for import **and** composition;
+composition independently reimports the complete source. The import flag below
+refuses unsupported environments instead of silently selecting a different
+summation order. Four-thread import can differ at the first RMSNorm even when
+the installed model2MLIR revision contains the fix.
+
 ```sh
+export ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 model=$atlas_oot/examples/merlin_models/tiny_llama
 python -m m2m.cli capture "$model2mlir/workloads/tiny_llama" --format fp32 \
   --out "$out/model2mlir" --set conditioning.split_ratio=0 \
@@ -26,7 +36,8 @@ python "$ATLAS_TORCHAO_ROOT/src/eval.py" --model "$checkpoint" --device cpu \
 for phase in prefill decode; do
   python "$model/capture.py" "$phase" --checkpoint "$checkpoint" \
     --export "$out/export" --bundle "$out/model2mlir" --out "$out/$phase"
-  python "$atlas_oot/tools/import_atlas_phase.py" "$out/$phase" --out "$out/$phase/model2mlir"
+  python "$atlas_oot/tools/import_atlas_phase.py" "$out/$phase" --out "$out/$phase/model2mlir" \
+    --require-qualified-cpu
 done
 python "$model/checkpoint_oracle.py" --checkpoint "$checkpoint" \
   --bundle "$out/model2mlir" --out "$out/reference"
