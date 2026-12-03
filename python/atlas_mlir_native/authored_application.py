@@ -460,6 +460,17 @@ def _address(address):
 def _driver(deployment, workspace, sources):
     outputs = deployment["outputs"]
     host_map = deployment["host_map"]
+    residency = deployment['provider'].get('imem_residency')
+    image_storage, image_policy = '', 'atlas_host_keep_images(host, NULL, 0, NULL, 0)'
+    if residency:
+        image_storage = f"""
+static uint32_t driver_imem_copy[{residency['copy_words']}];
+static atlas_host_image_slot driver_imem_slots[{residency['slots']}];
+_Static_assert(sizeof(driver_imem_copy) == {residency['host_shadow_bytes']}u, "IMEM shadow footprint differs");
+_Static_assert(sizeof(driver_imem_slots) == {residency['host_slot_bytes']}u, "IMEM slot footprint differs");
+"""
+        image_policy = (f"atlas_host_keep_images(host, driver_imem_copy, {residency['copy_words']}u, "
+                        f"driver_imem_slots, {residency['slots']}u)")
     adapter = f"""#pragma once
 #include "capsule_combined.h"
 #define MERLIN_DEPLOYMENT_IMEM_BASE UINT64_C({host_map['imem_address']})
@@ -475,13 +486,14 @@ extern const size_t merlin_deployment_hash_count;
     hashes = ",\n  ".join(f"{{{row['address']}u, {row['bytes']}u, \"{row['id']}\", \"{row['role']}\"}}" for row in outputs)
     return adapter, f"""
 static atlas_authored_context driver;
+{image_storage}
 const atlas_authored_hash_range merlin_deployment_hash_ranges[] = {{
   {hashes}
 }};
 const size_t merlin_deployment_hash_count = {len(outputs)}u;
 int merlin_deployment_bind(atlas_host *host, atlas_tile_memory_io io, size_t polls) {{
   if (!host || !io.write || !io.read || !polls) return -1;
-  int status = atlas_host_keep_images(host, NULL, 0, NULL, 0);
+  int status = {image_policy};
   if (status) return status;
   driver.host = host;
   driver.io = io;
@@ -508,9 +520,13 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
              for slot, value in adapter.slots.items() if hasattr(value.type, "get_shape")}
     phases, entries, sources, members, tiles = [], [], [], {}, {}
     host_temporaries, tile_cache = {}, {}
+    image_schedules = {}
     grouping = os.environ.get("ATLAS_NATIVE_GROUPING", "bounded")
     if grouping not in ("bounded", "off"):
         raise ValueError("ATLAS_NATIVE_GROUPING must be bounded or off")
+    imem_policy = os.environ.get('ATLAS_NATIVE_IMEM_RESIDENCY', 'off')
+    if imem_policy not in ('off', 'auto'):
+        raise ValueError('ATLAS_NATIVE_IMEM_RESIDENCY must be off or auto')
     calls = [dict(placement="accelerator" if step.target == "device" else "host") for step in mixed.graph.steps]
     for index, (region, step) in enumerate(zip(manifest["regions"], mixed.graph.steps, strict=True)):
         ops = [adapter.nodes[key] for key in region["operations"]]
@@ -550,6 +566,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                 sources.append(_linear(geometry, shape, operation, selected, panels, entry, groups=plan.groups))
             calls[index]["tile_grouping"] = plan.record()
             calls[index]["launches_per_invocation"] = batch * -(-m // geometry.tile_m) * plan.launches
+            image_schedules[index] = (selected, batch * -(-m // geometry.tile_m) * -(-n // (geometry.tile_n * plan.groups)))
             if isinstance(operation, (QLinearOp, QKMatmulOp, PVMatmulOp)):
                 calls[index]["source_contraction"] = dict(batch=batch, m=m, n=n, k=k,
                                                           useful_macs=dict(mxu0=0, mxu1=batch * m * n * k))
@@ -585,6 +602,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     placement, plans, workspace, params, offsets = _layout(adapter, types, images, ports, clock=clock,
                                                          workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
                                                          target_memory=target_memory, development_memory=development_memory)
+    from .authored_imem import select as select_imem
+    select_imem(placement, images, image_schedules, enabled=imem_policy == 'auto')
     mapped = {row["id"]: row["address"] for row in placement["inputs"]}
     mapped.update({key: placement["parameters"]["address"] + offset for key, offset in offsets.items()})
     header, binding = _driver(placement, workspace, [mapped[key] for key in inputs])

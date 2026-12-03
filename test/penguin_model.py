@@ -76,7 +76,7 @@ class PersistentRunner:
             self.process.stdout.close()
 
 
-def execute(physical, memory, base, destination, *, launcher=None):
+def execute(physical, memory, base, destination, *, launcher=None, image_frame=None):
     binary = Path(os.environ["ATLAS_RUST_NPU_MODEL"])
     build_record(binary)
     destination.mkdir(parents=True)
@@ -87,16 +87,23 @@ def execute(physical, memory, base, destination, *, launcher=None):
     (destination / "program.json").write_text(json.dumps({
         "words": [row["word_u32"] for row in physical["instructions"]],
         "simulator": "penguin-perfmodel", "memory_base": base, "memory_bytes": len(memory),
+        "image_frame": image_frame,
     }) + "\n")
     command = [str(binary.resolve()), str(destination / "program.bin"), str(destination / "input.bin"),
                str(base), str(destination / "output.bin"), str(destination / "stats.json"),
                "100000000", str(destination / "trace.kanata")]
+    if image_frame is not None:
+        command.extend(map(str, image_frame))
     result = (subprocess.run(command, capture_output=True, text=True, timeout=120) if launcher is None
               else launcher.run(command))
     (destination / "runner.log").write_text(result.stdout + result.stderr)
     if result.returncode:
         raise RuntimeError(f"Penguin execution failed; see {destination}: {result.stderr}")
     stats = json.loads((destination / "stats.json").read_text())
+    expected_frame = None if image_frame is None else dict(entry_word=image_frame[0], end_word=image_frame[1],
+                                                          entry_instructions=2)
+    if stats.get('image_frame') != expected_frame:
+        raise ValueError('Penguin did not enforce the selected instruction image frame')
     if (stats.get("schema") != "atlas.penguin-run.v1" or not stats.get("completed")
             or stats.get("stop") != "Halt(Ecall)"
             or (stats.get("hardware"), stats.get("numerics"), stats.get("interlocks")) != ("atlas", "rtl", "none")):
