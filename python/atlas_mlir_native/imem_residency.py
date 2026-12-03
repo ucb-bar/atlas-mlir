@@ -113,6 +113,38 @@ def choose(order, words, always_loaded, relocatable, capacity_words):
                 images=images, starts=[[index[digest], entry] for digest, entry in zip(order, entries)])
 
 
+def relocatable_tile(words):
+    if not words or words[-1] != 0x73 or words.count(0x73) != 1:
+        return False
+    previous_redirect = False
+    for index, word in enumerate(words):
+        opcode = word & 0x7f
+        if opcode == 0x17:
+            return False
+        if opcode == 0x73 and index != len(words) - 1 and word & 0xfff07fff != 0xc1001073:
+            return False
+        if opcode == 0x67 and word & 0xfffff != 0x1067:
+            return False
+        redirect = opcode in (0x63, 0x6f)
+        if redirect:
+            if previous_redirect or index + 2 >= len(words):
+                return False
+            if opcode == 0x63:
+                displacement = ((word >> 31) << 12) | (((word >> 7) & 1) << 11)
+                displacement |= (((word >> 25) & 63) << 5) | (((word >> 8) & 15) << 1)
+                displacement -= (word >> 31) << 13
+            else:
+                if word & 0xf80:
+                    return False
+                displacement = ((word >> 31) << 20) | (((word >> 12) & 255) << 12)
+                displacement |= (((word >> 20) & 1) << 11) | (((word >> 21) & 1023) << 1)
+                displacement -= (word >> 31) << 21
+            if not 0 <= index + displacement // 2 < len(words):
+                return False
+        previous_redirect = redirect
+    return True
+
+
 def relocatable(physical_program):
     """No register-indirect jump or PC-relative upper immediate; branches are encoded relative.
 

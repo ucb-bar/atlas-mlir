@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from atlas_mlir_native.imem_residency import (call_programs, choose, launch_order, one_image_words, relocatable,
-                                              resident_words)
+                                              relocatable_tile, resident_words)
 
 ROOT = Path(__file__).resolve().parents[1]
 ECALL, NOP = 0x73, 0x13
@@ -110,6 +110,17 @@ class ImemResidencyTest(unittest.TestCase):
         self.assertIsNone(choose(order[:2], words, (), dict.fromkeys(words, True), 48))
         self.assertIsNone(choose(order, words, (), {**dict.fromkeys(words, True), "shared": False}, 48))
         self.assertIsNone(choose(order, words, (), dict.fromkeys(words, True), 13))
+
+    def test_tile_relocation_requires_a_bounded_relative_target_and_terminal_halt(self):
+        self.assertTrue(relocatable_tile([0x0040006F, NOP, ECALL]))
+        self.assertTrue(relocatable_tile([NOP, 0xFE000FE3, NOP, ECALL]))
+        self.assertTrue(relocatable_tile([0xC1009073, ECALL]))
+        for body in ([NOP], [ECALL, ECALL], [ECALL, NOP], [0x17, ECALL], [0x67, ECALL],
+                     [0xC10090F3, ECALL], [0xC1109073, ECALL],
+                     [0x0060006F, NOP, ECALL], [0x004000EF, NOP, ECALL], [0x0040006F, 0x6F, ECALL],
+                     [NOP, 0x6F, ECALL]):
+            with self.subTest(body=body):
+                self.assertFalse(relocatable_tile(body))
 
     def test_launch_order_and_relocation_facts(self):
         calls = [dict(launches_per_invocation=0), dict(launches_per_invocation=2),
