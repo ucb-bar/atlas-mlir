@@ -2,15 +2,17 @@
 
 import ctypes
 from dataclasses import asdict
+from hashlib import sha256
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 
 import numpy as np
 import pytest
 from xdsl.dialects import arith, builtin, math
 
-from atlas_mlir_native.authored_application import _native_object_flags, _tile_ports, _tile_source
+from atlas_mlir_native.authored_application import _native_object_flags, _tile_ports, _tile_residency, _tile_source
 from atlas_mlir_native.tile_abi import TileABI
 
 
@@ -173,3 +175,18 @@ def test_native_tile_transfer_failure_stops_execution(tile_callback, stage, stat
     assert tile_callback.counter(0) == reads
     assert tile_callback.counter(2) == starts
     assert tile_callback.guards()
+
+
+def test_resident_tile_launches_match_the_published_call_order():
+    first = struct.pack("<3I", 0x00100093, 0x13, 0x73)
+    second = struct.pack("<4I", 0x00200093, 0x13, 0x13, 0x73)
+    images = [first, second]
+    rows = [dict(path=f"tiles/{index}/program.bin", sha256=sha256(raw).hexdigest())
+            for index, raw in enumerate(images)]
+    calls = [(2, [0, 1] * 3), (4, [1, 0] * 3)]
+    provider = _tile_residency(images, rows, calls, 16)
+    residency = provider["imem_residency"]
+    assert [residency["images"][image] for image, _ in residency["starts"]] == [
+        rows[index]["sha256"] for _, order in calls for index in order]
+    assert [call["context_index"] for call in provider["regions"]] == [2, 4]
+    assert not _tile_residency(images, rows, [(2, [0] * 6)], 16)

@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 import os
 import shlex
+import struct
 import subprocess
 from math import prod
 from pathlib import Path
@@ -21,6 +22,7 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
+from .imem_residency import choose, relocatable_tile
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -181,7 +183,22 @@ def _align(size, alignment=64):
     return -(-size // alignment) * alignment
 
 
-def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None):
+def _tile_residency(images, image_rows, launch_sequences, capacity_words):
+    words = {row["sha256"]: [word for word, in struct.iter_unpack("<I", raw)]
+             for row, raw in zip(image_rows, images, strict=True)}
+    order = [image_rows[image]["sha256"] for _, sequence in launch_sequences for image in sequence]
+    residency = choose(order, words, (), {digest: relocatable_tile(body) for digest, body in words.items()},
+                       capacity_words)
+    if not residency:
+        return {}
+    residency["calls"] = [[index, [image_rows[image]["path"] for image in sequence]]
+                          for index, sequence in launch_sequences]
+    return dict(imem_residency=residency, regions=[dict(context_index=index, launches_per_invocation=len(sequence))
+                                                   for index, sequence in launch_sequences])
+
+
+def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None,
+            launch_sequences=()):
     base = ports[0][0][0]["address"]
     if onchip and target_memory is not None:
         raise ValueError("external DDR profiles require a board deployment")
@@ -246,6 +263,8 @@ def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onc
     provider = dict(window=window, host_allocation=host, host_map=host_map, allocation_alignment=64,
                     window_section=WINDOW_SECTION, parameter_section=PARAMETER_SECTION, image_section=IMAGE_SECTION,
                     sys_clk_freq_hz=clock, images=image_rows, reservations=reservations)
+    if not onchip:
+        provider.update(_tile_residency(images, image_rows, launch_sequences, imem.capacity_bytes // 4))
     deployment = dict(schema="merlin.onchip_deployment.v1", placement="onchip" if onchip else "oot_fixed_window",
                       host_linker_abi="symbolic_reservations_v1", host_allocation=host, host_map=host_map,
                       inputs=inputs, outputs=outputs, hash_ranges=outputs, allocations=allocations,
@@ -472,6 +491,11 @@ def _address(address):
 def _driver(deployment, workspace, sources):
     outputs = deployment["outputs"]
     host_map = deployment["host_map"]
+    residency = deployment["provider"].get("imem_residency")
+    storage = (f"static uint32_t imem_copy[{residency['copy_words']}];\n"
+               f"static atlas_host_image_slot image_slots[{residency['slots']}];\n" if residency else "")
+    policy = (f"imem_copy, {residency['copy_words']}u, image_slots, {residency['slots']}u"
+              if residency else "NULL, 0, NULL, 0")
     adapter = f"""#pragma once
 #include "capsule_combined.h"
 #define MERLIN_DEPLOYMENT_IMEM_BASE UINT64_C({host_map['imem_address']})
@@ -486,14 +510,14 @@ extern const size_t merlin_deployment_hash_count;
 """
     hashes = ",\n  ".join(f"{{{row['address']}u, {row['bytes']}u, \"{row['id']}\", \"{row['role']}\"}}" for row in outputs)
     return adapter, f"""
-static atlas_authored_context driver;
+{storage}static atlas_authored_context driver;
 const atlas_authored_hash_range merlin_deployment_hash_ranges[] = {{
   {hashes}
 }};
 const size_t merlin_deployment_hash_count = {len(outputs)}u;
 int merlin_deployment_bind(atlas_host *host, atlas_tile_memory_io io, size_t polls) {{
   if (!host || !io.write || !io.read || !polls) return -1;
-  int status = atlas_host_keep_images(host, NULL, 0, NULL, 0);
+  int status = atlas_host_keep_images(host, {policy});
   if (status) return status;
   driver.host = host;
   driver.io = io;
@@ -519,6 +543,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
              for slot, value in adapter.slots.items() if hasattr(value.type, "get_shape")}
     phases, entries, sources, members, tiles = [], [], [], {}, {}
     host_temporaries, tile_cache = {}, {}
+    launch_sequences = []
     grouping = os.environ.get("ATLAS_NATIVE_GROUPING", "bounded")
     if grouping not in ("bounded", "off"):
         raise ValueError("ATLAS_NATIVE_GROUPING must be bounded or off")
@@ -561,6 +586,11 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                 sources.append(_linear(geometry, shape, operation, selected, panels, entry, groups=plan.groups))
             calls[index]["tile_grouping"] = plan.record()
             calls[index]["launches_per_invocation"] = batch * -(-m // geometry.tile_m) * plan.launches
+            if not onchip:
+                repeats, remainder = divmod(calls[index]["launches_per_invocation"], len(selected))
+                if remainder:
+                    raise ValueError("grouped launch count disagrees with the compiled tile sequence")
+                launch_sequences.append((index, selected * repeats))
             if isinstance(operation, (QLinearOp, QKMatmulOp, PVMatmulOp)):
                 calls[index]["source_contraction"] = dict(batch=batch, m=m, n=n, k=k,
                                                           useful_macs=dict(mxu0=0, mxu1=batch * m * n * k))
@@ -595,7 +625,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                            host_temporaries=host_temporaries)
     placement, plans, workspace, params, offsets = _layout(adapter, types, images, ports, clock=clock,
                                                          workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
-                                                         target_memory=target_memory)
+                                                         target_memory=target_memory,
+                                                         launch_sequences=launch_sequences)
     mapped = {row["id"]: row["address"] for row in placement["inputs"]}
     mapped.update({key: placement["parameters"]["address"] + offset for key, offset in offsets.items()})
     header, binding = _driver(placement, workspace, [mapped[key] for key in inputs])
