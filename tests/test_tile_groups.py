@@ -38,6 +38,22 @@ def test_narrower_windows_retain_legal_seeded_fallback(slots):
         assert all((plan.groups + 1) * p + plan.groups * s <= slots for p, s in plan.segments)
 
 
+@pytest.mark.parametrize('n,k', [(256, 2048), (249, 2051), (5632, 2048)])
+def test_eight_output_opt_in_reduces_dispatches_without_extra_traffic(n, k):
+    default, wide = (candidates(GEOMETRY, n, k, max_groups=limit)[0] for limit in (4, 8))
+    assert default.groups == 4 and wide.groups == 8
+    assert wide.launches < default.launches
+    assert wide.read_bytes + wide.write_bytes <= default.read_bytes + default.write_bytes
+    assert sum(p for p, _ in wide.segments) == (k + 31) // 32
+    assert all(9 * p + 8 * seeded <= GEOMETRY.input_slots for p, seeded in wide.segments)
+
+
+def test_wider_opt_in_preserves_cheaper_four_output_down_projection():
+    assert candidates(GEOMETRY, 2048, 5632, max_groups=8)[0].groups == 4
+    assert candidates(GEOMETRY, 100, 2048, max_groups=8)[0].groups == 4
+    assert candidates(GEOMETRY, 256, 2048, enabled=False, max_groups=8)[0].groups == 1
+
+
 def test_reuse_refusal_discards_trial_images_and_retries_smaller_groups(monkeypatch, tmp_path):
     attempted, tiles = [], {}
 

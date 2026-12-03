@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Qualify every admitted grouped image signature through the native entry.
 
-Checks both two/four-output groups, all bounded panel counts, and reset/seeded
+Checks selected two/four/eight-output groups, all legal panel counts, and reset/seeded
 entry with Penguin's RTL numerics and strict hazards. This qualifies image
 signatures, not a complete model checkpoint or hardware timing.
 """
@@ -33,7 +33,7 @@ def halves(words):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--groups", nargs="+", type=int, choices=(2, 4), default=(2, 4))
+    parser.add_argument("--groups", nargs="+", type=int, choices=(2, 4, 8), default=(2, 4))
     parser.add_argument("--panels", nargs="+", type=int, default=range(1, MAX_PANELS + 1))
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -56,6 +56,9 @@ def main():
     for groups in args.groups:
         for panels in args.panels:
             for seeded in (False, True):
+                if ((groups + 1) * panels + groups * int(seeded) > geometry.input_slots
+                        or groups > geometry.output_slots):
+                    continue
                 name = f"g{groups}-p{panels}-seed{int(seeded)}"
                 folder = root / name
                 _compile(design, geometry, panels, seeded, folder, groups=groups)
@@ -119,8 +122,17 @@ def main():
                     cycles=stats["cycles"], dma_read_bytes=stats["dram_read_bytes"], dma_write_bytes=stats["dram_write_bytes"]))
                 (root / "qualification.partial.json").write_text(json.dumps(report, indent=2) + "\n")
                 print(name, "PASS", stats["cycles"], flush=True)
-    report["complete_policy_coverage"] = (set(args.groups) == {2, 4}
-                                           and set(args.panels) == set(range(1, MAX_PANELS + 1)))
+    report['complete_group_coverage'] = {}
+    for groups in args.groups:
+        allowed = {(panels, seeded) for panels in range(1, MAX_PANELS + 1) for seeded in (False, True)
+                   if groups <= geometry.output_slots
+                   and (groups + 1) * panels + groups * int(seeded) <= geometry.input_slots}
+        actual = {(row['panels'], row['seeded']) for row in report['cases'] if row['groups'] == groups}
+        report['complete_group_coverage'][str(groups)] = bool(allowed) and actual == allowed
+    report['max_output_groups'] = max(args.groups)
+    required_groups = {2, 4} if max(args.groups) == 4 else {2, 4, 8}
+    report['complete_policy_coverage'] = (required_groups <= set(args.groups)
+                                        and all(report['complete_group_coverage'].values()))
     if _compiler_inputs() != compiler:
         raise ValueError("compiler inputs changed during qualification")
     (root / "qualification.json").write_text(json.dumps(report, indent=2) + "\n")

@@ -140,8 +140,8 @@ def _tiles(design, geometry, k, out, tiles, *, onchip, groups=1, cache=None):
     return selected
 
 
-def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled):
-    for plan in group_candidates(geometry, n, k, enabled=enabled):
+def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled, max_groups=4):
+    for plan in group_candidates(geometry, n, k, enabled=enabled, max_groups=max_groups):
         trial = dict(tiles)
         try:
             selected = _tiles(design, geometry, k, out, trial, onchip=onchip,
@@ -524,6 +524,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     grouping = os.environ.get("ATLAS_NATIVE_GROUPING", "bounded")
     if grouping not in ("bounded", "off"):
         raise ValueError("ATLAS_NATIVE_GROUPING must be bounded or off")
+    group_limit = os.environ.get('ATLAS_NATIVE_OUTPUT_GROUP_LIMIT', '4')
+    if group_limit not in ('4', '8'):
+        raise ValueError('ATLAS_NATIVE_OUTPUT_GROUP_LIMIT must be 4 or 8')
     imem_policy = os.environ.get('ATLAS_NATIVE_IMEM_RESIDENCY', 'off')
     if imem_policy not in ('off', 'auto'):
         raise ValueError('ATLAS_NATIVE_IMEM_RESIDENCY must be off or auto')
@@ -558,7 +561,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             else:
                 raise ValueError("the Atlas device phase requires one typed contraction")
             plan, selected = _select_tiles(design, geometry, n, k, out.parent / "oot", tiles,
-                                          onchip=onchip, cache=tile_cache, enabled=grouping == "bounded")
+                                          onchip=onchip, cache=tile_cache, enabled=grouping == "bounded", max_groups=int(group_limit))
             panels = [key[0] for key in tiles]
             if isinstance(operation, (QKMatmulOp, PVMatmulOp)):
                 sources.append(_attention(geometry, shape, selected, panels, entry, groups=plan.groups))
@@ -604,6 +607,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                                                          target_memory=target_memory, development_memory=development_memory)
     from .authored_imem import select as select_imem
     select_imem(placement, images, image_schedules, enabled=imem_policy == 'auto')
+    placement['native_optimization_policy'] = dict(grouping=grouping, max_output_groups=int(group_limit),
+                                                  instruction_residency=imem_policy)
     mapped = {row["id"]: row["address"] for row in placement["inputs"]}
     mapped.update({key: placement["parameters"]["address"] + offset for key, offset in offsets.items()})
     header, binding = _driver(placement, workspace, [mapped[key] for key in inputs])
