@@ -1,5 +1,11 @@
 # Bounded Atlas grouping in native deployment
 
+The December 3 PC run qualified the four-output residency and eight-output
+policies on the complete original and mutated TinyLlama session. Nicolas’s
+[handoff](tl100-efficiency-handoff-nicolas.md) records the paired Penguin
+measurements and reproduction commands. Both options remain opt-in pending
+full-system timing.
+
 Implementation: `0f5b4051`, branch `perf/tl100-efficiency`, based on
 `refactor/incremental-migration`. This checkpoint completes local group
 qualification and connects the optimization to authored application publication.
@@ -252,6 +258,6 @@ and unchanged 1,474,560 DMA bytes. Host I/O bytes also stayed constant: uploads
 fell while reads of partial results rose. That small device-cycle gain does not
 price host packing, launch gaps, or asymmetric bus costs.
 
-Full-model measurement with eight-output selection is the next gate. Keep this
+The PC run completed the eight-output full-model gate. Keep this
 setting opt-in until that paired session passes; F2 remains necessary to decide
 whether its dispatch reduction improves total guest time.

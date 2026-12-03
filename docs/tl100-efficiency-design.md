@@ -1,22 +1,10 @@
 # TL100 deployment efficiency
 
-Paused at the user's request on December 3. Code and completed evidence are
-saved; no task workers remain running. Resume from the
-[handoff](tl100-efficiency-handoff-nicolas.md), which distinguishes qualified
-baseline results from the incomplete residency and eight-output full-model runs.
-
-Status: bounded grouping, scheduled image qualification, and authored application
-integration complete locally. See the [deployment checkpoint](tl100-efficiency-deployment.md).
-Owner: Jeremy Mills. Full-model source regeneration and compilation are complete.
-The first replay exposed an unqualified four-thread import. The corrected
-single-threaded reproduction matches all 90 outputs for both policies; both
-passed mutation rejection. The December 3 continuation completed the previously
-interrupted baseline gate. Opt-in instruction residency
-has passed the grouped long-K fixture and is proceeding to full-model validation.
-See the [handoff for Nicolas](tl100-efficiency-handoff-nicolas.md).
-The user is arranging FireSim validation. The
-[utilization and session replay extension](tl100-efficiency-utilization.md)
-implements Agustin's reporting definitions for Penguin device intervals.
+The December 3 PC run qualified the four-output residency and eight-output
+policies on the complete original and mutated TinyLlama session. Nicolas’s
+[handoff](tl100-efficiency-handoff-nicolas.md) records the paired Penguin
+measurements and reproduction commands. Both options remain opt-in pending
+full-system timing.
 
 ## Objective and deliverables
 
@@ -352,7 +340,7 @@ produce a Merlin code change if the first useful improvement is wholly in Atlas.
 - [x] Execute published linear/attention fixtures and compile their RV64 objects.
 - [x] Separate useful/issued work, engine activity, and device DMA under the agreed metric contract.
 - [x] Implement the fixed-address Penguin session checker and qualify it on published fixtures.
-- [ ] Replay the current full-model exactness and mutation gates on the candidate.
+- [x] Replay the current full-model exactness and mutation gates on the candidate.
 - [ ] Obtain authenticated TL100 baseline/candidate runs and compare total cycles.
 - [ ] Share one consistent before/after table with Nicolas and the agreed slide owner.
 
