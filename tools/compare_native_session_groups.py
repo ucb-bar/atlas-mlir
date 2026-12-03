@@ -1,4 +1,4 @@
-"""Compare authenticated four- and eight-output full TinyLlama replays on Penguin."""
+"""Compare authenticated grouped full TinyLlama replays on Penguin."""
 
 import argparse
 from collections import Counter
@@ -13,11 +13,16 @@ from atlas_mlir.deploy import digest
 from report_native_session_phases import report
 
 
-def comparison(before, after):
+def comparison(before, after, *, compare_segments=False):
     records = []
     identities = []
     evidence = {}
-    for limit, root in [(4, before), (8, after)]:
+    labels = ("greedy", "uniform") if compare_segments else ("four", "eight")
+    for label, root in zip(labels, (before, after), strict=True):
+        limit = 4 if label == "four" else 8
+        expected_policy = dict(grouping="bounded", max_output_groups=limit, instruction_residency="auto")
+        if label == "uniform":
+            expected_policy["k_segments"] = "uniform-continuations"
         root = root.resolve()
         phases = report(root)
         evidence.update(phases["evidence"])
@@ -25,7 +30,7 @@ def comparison(before, after):
         prepared, deployment, replay = [json.loads(path.read_text()) for path in paths]
         evidence.update({str(path): digest(path) for path in paths})
         policy = deployment["native_optimization_policy"]
-        if policy != dict(grouping="bounded", max_output_groups=limit, instruction_residency="auto"):
+        if policy != expected_policy:
             raise ValueError(f"unexpected policy for {root}")
         calls = [row for row in deployment["calls"] if row["placement"] == "accelerator"]
         groups = Counter(row["tile_grouping"]["groups"] for row in calls)
@@ -33,16 +38,31 @@ def comparison(before, after):
             raise ValueError(f"no selected {limit}-output call")
         identity = dict(
             sources=prepared["sources"], compiler=prepared["compiler_inputs"],
+            revision=prepared["atlas_commit"], tracked_diff=prepared["tracked_diff_sha256"],
             inputs=digest(root / "inputs.npz"), expected=digest(root / "expected.npz"),
             parameters=deployment["parameters"]["sha256"], mutation=replay["mutation"],
             contractions=[c["source_contraction"] for c in calls],
             checker=replay["implementation_sha256"],
         )
+        if label == "uniform":
+            for call in calls:
+                plan = call["tile_grouping"]
+                sizes = {seg["panels"] for seg in plan["segments"] if seg["seeded"]}
+                if plan["groups"] > 1 and len(sizes) > 1:
+                    raise ValueError("candidate uses multiple seeded lengths in one grouped call")
+        if compare_segments:
+            identity["plans_except_segments"] = [
+                {k: v for k, v in row["tile_grouping"].items() if k != "segments"} for row in calls
+            ]
         cases = {}
         for name in ("original", "mutated"):
             result = replay["cases"][name]
             execution = result["execution"]
             identity[name] = [result["outputs"], execution["runner"]]
+            if compare_segments:
+                identity[f"{name}_work"] = [execution["launches"], execution["host_transfers"],
+                                             execution["totals"]["dram_read_bytes"], execution["totals"]["dram_write_bytes"],
+                                             execution["utilization"]["mxu"]["mxu1"]["issued_macs"]]
             cases[name] = dict(
                 exact_outputs=sum(o["exact"] for o in result["outputs"]),
                 outputs_checked=len(result["outputs"]), launches=execution["launches"],
@@ -52,15 +72,16 @@ def comparison(before, after):
             log = root / f"replay/{name}/execution/launches.jsonl"
             evidence[str(log)] = digest(log)
         records.append(dict(policy=policy, selected_calls_by_width=dict(groups), cases=cases,
-                            phases=phases["phases"]))
+                            image_count=len(deployment["provider"]["images"]), phases=phases["phases"]))
         identities.append(identity)
     for key in identities[0]:
         if identities[0][key] != identities[1][key]:
-            raise ValueError(f"four- and eight-output replays differ in {key}")
+            raise ValueError(f"paired replays differ in {key}")
     evidence[str(Path(__file__).resolve())] = digest(Path(__file__))
-    return dict(schema="atlas.penguin-tinyllama-output-groups.v1", status="PASS",
+    schema = "atlas.penguin-tinyllama-uniform-continuations.v1" if compare_segments else "atlas.penguin-tinyllama-output-groups.v1"
+    return dict(schema=schema, status="PASS",
                 scope="Penguin development replay. Device intervals exclude host execution, uploads and launch gaps.",
-                four=records[0], eight=records[1], evidence=evidence)
+                **dict(zip(labels, records, strict=True)), evidence=evidence)
 
 
 if __name__ == "__main__":
@@ -68,7 +89,9 @@ if __name__ == "__main__":
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("out", type=Path)
+    parser.add_argument("--compare-segments", action="store_true",
+                        help="compare greedy and uniform continuations at width eight")
     args = parser.parse_args()
-    result = comparison(args.before, args.after)
+    result = comparison(args.before, args.after, compare_segments=args.compare_segments)
     with args.out.open("x") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")

@@ -9,11 +9,8 @@ full-system timing.
 Implementation: `0f5b4051`, branch `perf/tl100-efficiency`, based on
 `refactor/incremental-migration`. This checkpoint completes local group
 qualification and connects the optimization to authored application publication.
-Full TinyLlama source regeneration and compilation have completed. After
-correcting the CPU import profile, both originals match all 90 outputs; grouped
-also passed mutation rejection. Baseline mutation was interrupted at the user's
-battery stop. The [handoff](tl100-efficiency-handoff-nicolas.md) records the
-remaining work. The
+Both the singleton and bounded-group baselines passed all 90 original output
+checks and the input mutation using the qualified CPU profile. The
 [utilization and replay extension](tl100-efficiency-utilization.md) records the
 new execution checker and agreed metric definitions.
 The user is arranging TL100 F2 validation separately.
@@ -166,8 +163,7 @@ flow without making a performance claim.
 ## Authored instruction residency
 
 The December 3 implementation adds `ATLAS_NATIVE_IMEM_RESIDENCY=off|auto` to
-`authored_application.py`; the default is `off` while full-model qualification
-is pending. In `auto`, the compiler replays the exact generated callback order
+`authored_application.py`. The default is `off`. In `auto`, the compiler replays the exact generated callback order
 through the existing `atlas_host_keep_images` cost rule. It selects residency
 only when all launched images are PC-independent, fit IMEM, and require fewer
 instruction writes than the existing one-image policy. Single-image applications,
@@ -204,24 +200,11 @@ outside this device cycle interval. Tests also refuse a corrupt cached body,
 a wrong entry, escapes forward/backward into other valid images, and re-entry
 into the launch sequence, with recovery on the next persistent-model request.
 
-For the full session, use the qualified one-thread source profile and a newly
-built runner, and preserve the old runner while a baseline replay uses it:
-
-```sh
-source out/env.sh
-export PYTHONPATH="$PWD/out/deps/atlas-torchao/src:$PYTHONPATH"
-export ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-export ATLAS_RUST_NPU_MODEL="$PWD/out/penguin-imem-runner/atlas-penguin-runner"
-export ATLAS_NATIVE_IMEM_RESIDENCY=auto
-"$ATLAS_TL100_PYTHON" tools/profile_native_session.py \
-  out/tinyllama-source-cpu-order out/tinyllama-grouped-imem \
-  --grouping bounded
-```
-
-The full-model original subsequently confirmed 164,268 instruction-upload bytes
-and exact agreement on all 90 outputs, with 49,632 extra device cycles. The user
-paused during mutation after 12,619 launches; full-session qualification remains
-pending. Silicon/F2 qualification and total host/device timing remain outstanding.
+The first laptop replay stopped during mutation after 12,619 launches. On the
+PC, separate compile-only and replay-existing processes completed both cases.
+Each session issued 24,816 launches, observed 164,268 upload bytes, and paid
+49,632 device cycles for the entry sequences. Nicolas’s handoff lists the
+source pins and commands. [Full residency comparison](measurements/tl100-efficiency-residency.json)
 
 ## Optional eight-output grouping
 
@@ -258,6 +241,25 @@ and unchanged 1,474,560 DMA bytes. Host I/O bytes also stayed constant: uploads
 fell while reads of partial results rose. That small device-cycle gain does not
 price host packing, launch gaps, or asymmetric bus costs.
 
-The PC run completed the eight-output full-model gate. Keep this
-setting opt-in until that paired session passes; F2 remains necessary to decide
-whether its dispatch reduction improves total guest time.
+The PC run completed the eight-output full-model gate. Compared with four
+outputs at the same residency setting, eight outputs removed 2,728 dispatches
+at the same total device DMA. F2 timing is still needed to price the extra
+partial-result reads and host work. [Full width comparison](measurements/tl100-efficiency-eight-output.json)
+
+## Uniform K continuations
+
+Set `ATLAS_NATIVE_K_SEGMENTS=uniform-continuations` to reuse a single seeded
+image length within a grouped contraction. The planner first derives legal
+segments from the input slots, output group and compile-work cap. If there
+are at least two continuations, it moves enough K32 panels out of the reset
+segment to fill the last continuation. The reset image has room for at least
+as many panels as a seeded image, so the new reset segment remains nonempty.
+Generated callbacks consume the selected segments in ascending K order.
+
+For equal width and residency, the two same-revision eight-output Penguin
+runs passed both TinyLlama cases. The uniform schedule saved 38,180 instruction
+upload bytes and 132,352 modeled device cycles per session. The planner suite
+passed 24 checks. A further 75 callback/application checks ran with the new
+setting, including K=2051 tails, and 28 regression checks passed under the
+default. The handoff contains the replay comparison command.
+[Schedule receipt](measurements/tl100-efficiency-uniform-continuations.json)
