@@ -475,11 +475,11 @@ def objects(context, *, directory='objects'):
     # Host math is linked only from an archive selected by its declared hash;
     # its members are bounded by the final ELF record, not by object sizing.
     candidates = {digest(path): safe_path(path) for path in context.get('host_archives', ())}
-    host_archives = []
+    host_archives = {}
     for contract in c_interface.get('host_linkage', []):
         if contract.get('archive_sha256') not in candidates:
             raise Refusal('declared host math archive is not supplied: ' + str(contract.get('archive_sha256')))
-        host_archives.append(candidates[contract['archive_sha256']])
+        host_archives[candidates[contract['archive_sha256']]] = contract['archive_sha256']
     from merlin.runtime.phase_object import phase_stack_usage
 
     math = context.get('authored_host_math')
@@ -494,7 +494,7 @@ def objects(context, *, directory='objects'):
         path = safe_path(archive['path'])
         if digest(path) != archive['sha256']:
             raise Refusal('RV64 host-math archive changed before linking')
-        host_archives.append(path)
+        host_archives[path] = archive['sha256']
     root = safe_path(context['out'] / directory)
     root.mkdir(exist_ok=False)
     generated = root / 'generated'
@@ -614,6 +614,8 @@ target_link_options(atlas_deployment PRIVATE "-T''' + str(generated / 'chip.ld')
     _run(configure, root / 'configure.log', env=env)
     _configure_check(root / 'configure.log')
     _run([cmake, '--build', build, '--target', 'atlas_deployment_sizing', '-j2'], root / 'objects.log', env=env)
+    if host_archives:
+        check_hashes(host_archives)
     paths, runtime_sources = _object_paths(build)
     measurements = [measure(path) for path in [*paths, *phases]]
     link_command = build / 'CMakeFiles' / 'atlas_deployment.dir' / 'link.txt'
@@ -624,7 +626,7 @@ target_link_options(atlas_deployment PRIVATE "-T''' + str(generated / 'chip.ld')
             if not archive.is_relative_to(build):
                 raise Refusal('platform archive outside managed build')
             archives.append(archive)
-    for path in [*paths, *runtime_sources, *archives, *host_archives, entry, final, link_command,
+    for path in [*paths, *runtime_sources, *archives, entry, final, link_command,
                  build / 'compile_commands.json', build / 'CMakeCache.txt',
                  platform / 'riscv-gcc.cmake',
                  platform / 'platform' / 'penguin26' / 'chip_config.h',
@@ -641,6 +643,9 @@ target_link_options(atlas_deployment PRIVATE "-T''' + str(generated / 'chip.ld')
         raise Refusal('bound window plus instruction images exceed the deployment window')
     relocated_host = deployment['host_allocation'].get('placement') == 'after_window_data'
     linked = _sizing_link(build, link_command, root, env, relocating=relocated_host)
+    if host_archives:
+        check_hashes(host_archives)
+        hashes.update((str(path), expected) for path, expected in host_archives.items())
     readelf = shutil.which('riscv64-unknown-elf-readelf')
     if readelf is None:
         raise Refusal('RISC-V readelf must be available on PATH to read generated stack usage')
