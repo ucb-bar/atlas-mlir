@@ -5,6 +5,7 @@ import os
 import shlex
 import subprocess
 from math import prod
+from pathlib import Path
 
 import numpy as np
 
@@ -13,6 +14,7 @@ from merlin.runtime.artifact import llvm_tool, link_input
 from merlin.runtime.host_phase import HostProfile
 from merlin.runtime.native import rename_phase
 from merlin.runtime.static import static_driver
+from xdsl.dialects.math import FmaOp
 
 from atlas_mlir.toolchain import data_root
 
@@ -25,6 +27,22 @@ from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
 from .source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
 from .tile_abi import TileABI
 from .static_quantize import emit_pack
+
+
+def _native_object_flags(triple, ops):
+    flags = ("-relocation-model=pic",)
+    if not any(isinstance(child, FmaOp) for op in ops for child in op.walk()):
+        return flags
+    try:
+        cpu_flags = [line.partition(":")[2].split()
+                     for line in Path("/proc/cpuinfo").read_text().splitlines()
+                     if line.partition(":")[0].strip() == "flags"]
+    except OSError:
+        cpu_flags = []
+    if not triple.startswith("x86_64-") or not cpu_flags or not all(
+            {"avx", "fma"}.issubset(features) for features in cpu_flags):
+        raise ValueError("native authored FMA requires verified x86-64 AVX and FMA support")
+    return (*flags, "-mattr=+fma")
 
 
 def _write(root, name, value):
@@ -179,6 +197,7 @@ def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onc
 
     def public(slot, index, role):
         dtype, shape = _dtype(adapter.slots[slot])
+        dtype = "bool" if dtype == "i1" else dtype
         row = allocate(f"{role}:{slot}", types[slot].nbytes, f"public_{role}")
         return dict(**row, id=slot, index=index, layout="dense", endianness="little", ownership="caller",
                     type=dict(dtype=dtype, shape=shape, numerical_policy="raw-bit-pattern"))
@@ -332,19 +351,20 @@ def _attention_contract(op):
         raise ValueError("attention requires nonempty static operands")
     batch, m, k = lhs[:-2], *lhs[-2:]
     n = rhs[-2]
-    exponent = ("i32", batch + [1, 1])
-    if (rhs[:-2] != batch or rhs[-1] != k or _dtype(op.lhs_exp) != exponent
-            or _dtype(op.rhs_exp) != exponent or _dtype(op.result) != ("f32", batch + [m, n])):
-        raise ValueError("attention requires matching batches and one exponent per matrix")
+    exponents = (_dtype(op.lhs_exp), _dtype(op.rhs_exp))
+    if (rhs[:-2] != batch or rhs[-1] != k or _dtype(op.result) != ("f32", batch + [m, n])
+            or any(dtype != "i32" or shape not in ([], batch + [1, 1]) for dtype, shape in exponents)):
+        raise ValueError("attention requires matching batches and a scalar or per-matrix exponent")
     literals = _literals(op)
     shift = literals.get("pop_shift", 0)
     if type(shift) is not int or not -127 <= shift <= 127 or (shift and not isinstance(op, PVMatmulOp)):
         raise ValueError("unsupported attention readout shift")
-    return prod(batch), m, n, k, shift
+    return prod(batch), m, n, k, shift, tuple(not shape for _, shape in exponents)
 
 
 def _attention(geometry, shape, selected, panels, entry):
-    batch, m, n, k, shift = shape
+    batch, m, n, k, shift, shared = shape
+    lhs_index, rhs_index = ("0" if whole else "matrix" for whole in shared)
     rows, cols = geometry.tile_m, geometry.tile_n
     group = cols // geometry.result_registers
     calls = _tile_calls(geometry, k, selected, panels)
@@ -357,7 +377,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   for (size_t matrix = 0; matrix < {batch}u; ++matrix) {{
     const uint8_t *activation = lhs + matrix * {m * k}u;
     const uint8_t *weight = rhs + matrix * {n * k}u;
-    const int64_t exponent = (int64_t)lhs_exp[matrix] + rhs_exp[matrix] + ({shift});
+    const int64_t exponent = (int64_t)lhs_exp[{lhs_index}] + rhs_exp[{rhs_index}] + ({shift});
     if (exponent < -126 || exponent > 127) return -3;
     const float scale = atlas_float((uint32_t)(exponent + 127) << 23);
     for (size_t row = 0; row < {m}u; row += {rows}u) {{
@@ -455,7 +475,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             operation = ops[0]
             if isinstance(operation, (QKMatmulOp, PVMatmulOp)):
                 shape = _attention_contract(operation)
-                batch, m, n, k, _ = shape
+                batch, m, n, k = shape[:4]
                 selected = _tiles(design, geometry, k, out.parent / "oot", tiles, onchip=onchip)
                 sources.append(_attention(geometry, shape, selected, [key[0] for key in tiles], entry))
             elif isinstance(operation, (QLinearOp, QConv2DOp)):
@@ -486,7 +506,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             compiler = shlex.split(os.environ.get("ATLAS_MODEL_CHECKER_CC", "cc"))
             triple = subprocess.check_output([*compiler, "-dumpmachine"], text=True).strip()
             native = link_input(native_dir, record, parameter_count=len(params) + bool(temporary_bytes),
-                                target_triple=triple, object_flags=("-relocation-model=pic",))
+                                target_triple=triple, object_flags=_native_object_flags(triple, ops))
             native = rename_phase(native, native_dir, entry, objcopy)
             phase = dict(entry=entry, rv64=f"{entry}.rv64.o", native=f"{entry}.native.o")
             phases.append(phase)
