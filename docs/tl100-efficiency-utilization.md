@@ -234,6 +234,22 @@ motivate the following order after baseline/candidate checkpoint replay:
 | Counted dispatch loops | Distinguish smaller generated host code from fewer physical starts. Inspect actual loop/start counters; a counted loop alone need not reduce launches. |
 | Weight prefetch | First isolate schedules on the same source, traffic, and images' numerical contract. Validate weight-slot ownership and timing with strict Penguin hazards; then compare total cycles. |
 
+Replaying the observed full-session image order through the existing C host
+runtime with fake halted MMIO gives a concrete residency estimate. Five slots
+and 16,084 bytes of IMEM (including the entry sequence) reduce grouped image
+writes from 82,611,056 to **164,268 bytes**. Every selected image matched its
+requested words, and observed MMIO writes matched `imem_residency.resident_words`.
+This is a host-cache experiment, **not an enabled optimization or relocated NPU
+execution**. The baseline estimate is 40,391,824 → 82,776 bytes with four slots.
+The [estimate receipt](measurements/tl100-efficiency-imem-estimate.json) binds the
+observed launch order and existing runtime/cost-rule implementations.
+
+For this authored path, the remaining work is to publish each launch's image
+and entry binding, support those bindings in Penguin replay, refuse execution
+outside the selected image, and budget the host shadow/slot table in the actual
+link. Keep the current cold-entry form as fallback. Run the existing resident
+image negative tests plus exact original/mutation checks before selecting it.
+
 The resident connected MLP reference has a different operand/transfer contract
 and measurement interval. Its utilization is not a target number for our
 DMA-streamed TinyLlama callbacks. Existing resident/counting modules elsewhere
