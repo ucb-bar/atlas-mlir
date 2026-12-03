@@ -95,11 +95,12 @@ After reconnecting power, use a fresh output directory and preserve these files:
 source out/env.sh
 export PYTHONPATH="$PWD/out/deps/atlas-torchao/src:$PYTHONPATH"
 export ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+atlas_resume_out="out/tinyllama-baseline-$(date +%Y%m%d-%H%M%S)"
 "$ATLAS_TL100_PYTHON" tools/profile_native_session.py \
-  out/tinyllama-source-cpu-order out/tinyllama-cpu-order-baseline-complete \
+  out/tinyllama-source-cpu-order "$atlas_resume_out" \
   --grouping off
 "$ATLAS_TL100_PYTHON" tools/report_native_session_phases.py \
-  out/tinyllama-cpu-order-baseline-complete
+  "$atlas_resume_out"
 ```
 
 The phase reporter requires successful original and mutation gates. The initial
