@@ -39,8 +39,10 @@ class SessionInvocation:
                 or manifest.get('mixed_sha256') != self.source_hashes[str(self.program)]
                 or str(self.evaluator) not in self.source_hashes):
             raise Refusal('session identity differs from the compiled application')
-        if _json(self.program).get('inputs_sha256') != [hashlib.sha256(raw).hexdigest() for _, _, raw in self.inputs]:
+        program = _json(self.program)
+        if program.get('inputs_sha256') != [hashlib.sha256(raw).hexdigest() for _, _, raw in self.inputs]:
             raise Refusal('session input bytes differ from the compiled program')
+        return program
 
 
 def _json(path):
@@ -154,6 +156,9 @@ def _reference(context, deployment):
     elif source := context.get('authored_export'):
         if record.get('mode') != 'source_export' or record.get('inventory') != source.inventory:
             raise Refusal('reference authenticated export inventory differs')
+        binding = str(context['authored_capture_binding'])
+        if record.get('export_capture_binding_sha256') != context['authored_hashes'][binding]:
+            raise Refusal('reference authenticated capture binding differs')
     else:
         if record.get('authentication', {}).get('receipt_sha256') != digest(context['out'] / 'capture/capture_receipt.json'):
             raise Refusal('reference capture identity differs')
@@ -262,17 +267,37 @@ def bind(context):
         original_deployment_sha256=digest(application / 'deployment.json'),
         platform_deployment=prepared['platform_deployment'], objects_receipt_sha256=digest(objects['receipt'])))
     scope = ('authenticated checkpoint session' if session else 'unchanged authenticated source export fixture zero')
-    _write(bundle / 'manifest.json', dict(deployment=deployment,
-        scope=scope + '; no hardware claim',
+    bundle_manifest = dict(deployment=deployment, scope=scope + '; no hardware claim',
         expected_hashes=expected_hashes, window_sha256=digest(bundle / 'window.bin'),
-        binding_sha256=digest(bundle / 'binding.json')))
+        binding_sha256=digest(bundle / 'binding.json'))
+    if math := context.get('authored_host_math'):
+        archive = math['archives']['x86']
+        path = safe_path(archive['path'])
+        (bundle / 'host-math.a').write_bytes(path.read_bytes())
+        if digest(bundle / 'host-math.a') != archive['sha256']:
+            raise Refusal('native host-math archive changed before binding')
+        bundle_manifest['host_math'] = dict(functions=math['functions'], archive_sha256=archive['sha256'],
+                                     policy_sha256=math['policy_sha256'])
+        hashes[str(path)] = archive['sha256']
+        selected_members.append('host-math.a')
+    if session:
+        program = session.verify(manifest)
+        groups = program['phase_outputs']
+        if (set(groups) != {'prefill', 'decode'} or not all(groups.values())
+                or sorted(groups['prefill'] + groups['decode']) != sorted(row['index'] for row in deployment['outputs'])):
+            raise Refusal('session phases must cover the deployed outputs exactly once')
+        selected = program.get('mutation_input')
+        if not isinstance(selected, str) or not selected:
+            raise Refusal('session requires one bound decode token input')
+        bundle_manifest.update(phases=groups, mutation_input=selected)
+        mutation_input(bundle_manifest)
+    _write(bundle / 'manifest.json', bundle_manifest)
     selected_members += ['reference/reference.json', 'binding.json', 'manifest.json']
     selected_members += ['reference/' + name for name in members]
     for name in selected_members:
         path = _member(bundle, name)
         hashes[str(path)] = digest(path)
     if session:
-        session.verify(manifest)
         hashes.update(session.source_hashes)
     elif source := context.get('authored_export'):
         source.verify_unchanged()
@@ -345,11 +370,18 @@ def _case(bundle, output, label, record, deployment):
     return checked_files
 
 
-def _sign_offset(bundle):
-    """Byte offset of the most significant byte of the first nonzero element of input zero, or None."""
+def mutation_input(manifest):
+    selected = manifest.get('mutation_input')
+    rows = [row for row in manifest['deployment']['inputs']
+            if (row['id'] == selected if selected is not None else row['index'] == 0)]
+    if len(rows) != 1:
+        raise Refusal('negative requires exactly one bound mutation input')
+    return rows[0]
+
+
+def _sign_offset(bundle, deployment, row):
+    """Byte offset of the most significant byte of the first nonzero input element, or None."""
     from math import prod
-    deployment = _json(bundle / 'manifest.json')['deployment']
-    row = next(row for row in deployment['inputs'] if row['index'] == 0)
     start = row['address'] - deployment['window']['address']
     data = (bundle / 'window.bin').read_bytes()[start:start + row['bytes']]
     size = row['bytes'] // max(1, prod(row['type']['shape']))
@@ -406,10 +438,12 @@ def exact(context):
     interpreter = safe_path(Path(interpreter_command).resolve(strict=True))
     hashes[str(interpreter)] = digest(interpreter)
     environment = checker_environment(os.environ)
-    # The checker's mutation flips bit 7 of the first byte of input zero with a nonzero low seven bits. When that
+    # The checker's mutation flips bit 7 of the first byte of the selected input with a nonzero low seven bits. When that
     # reaches no output (a low mantissa bit), the one retry flips the sign of the first nonzero element instead. The
     # checker writes no receipt when it refuses, so its log line is the only signal of that case.
-    sign = _sign_offset(context['bundle'])
+    manifest = _json(context['bundle'] / 'manifest.json')
+    deployment, input_row = manifest['deployment'], mutation_input(manifest)
+    sign = _sign_offset(context['bundle'], deployment, input_row)
     for retry in (False, True):
         output.mkdir()
         # Preserve the virtual environment selected by the executable path.
@@ -429,10 +463,16 @@ def exact(context):
     record = _json(receipt)
     if record.get('checker_sha256') != hashes[str(checker)] or record.get('bundle_manifest_sha256') != digest(context['bundle'] / 'manifest.json'):
         raise Refusal('checker or bundle identity differs from execution receipt')
-    deployment = _json(context['bundle'] / 'manifest.json')['deployment']
     checked_files = []
     for label in ('positive', 'negative'):
         checked_files += _case(context['bundle'], output, label, record[label], deployment)
+    if groups := manifest.get('phases'):
+        mismatches = {row['index'] for row in record['negative']['outputs'] if not row['exact']}
+        if not mismatches or not mismatches <= set(groups['decode']):
+            raise Refusal('the decode mutation must change only decode outputs')
+        record['phases'] = {name: dict(positive='EXACT', negative='MISMATCH' if name == 'decode' else 'EXACT',
+                                      outputs=indices) for name, indices in groups.items()}
+        _write(receipt, record)
     pin = 'b97b2f5a97e432141c4ef8504bec396651d77a8f'
     identity = record.get('model_checkout', {})
     if (record.get('model_revision') != pin or record.get('backend') != 'qualified_native'
@@ -455,6 +495,9 @@ def exact(context):
     phases = _json(handoff / 'abi.json').get('host_phases', [])
     if {row['native']: digest(_member(handoff, row['native'])) for row in phases} != build.get('host_phases', {}):
         raise Refusal('executed merlin.c host phase identity differs')
+    if math := context.get('authored_host_math'):
+        if build.get('host_math_archive_sha256') != math['archives']['x86']['sha256']:
+            raise Refusal('executed native host-math archive identity differs')
     if digest(output / 'model-shim.c') != build.get('shim_sha256'):
         raise Refusal('executed model shim identity differs')
     library = output / 'application.so'
@@ -463,13 +506,12 @@ def exact(context):
     flip = record['byte_flip']
     original = (context['bundle'] / 'window.bin').read_bytes()
     offset = flip['window_byte_offset']
-    input_row = next(row for row in deployment['inputs'] if row['index'] == 0)
     input_start = input_row['address'] - deployment['window']['address']
-    if (flip.get('input_index') != 0 or flip.get('input_name') != input_row['id']
+    if (flip.get('input_index') != input_row['index'] or flip.get('input_name') != input_row['id']
             or not input_start <= offset < input_start + input_row['bytes']
             or flip.get('input_byte_offset') != offset - input_start
             or flip.get('address') != deployment['window']['address'] + offset):
-        raise Refusal('executed mutation is outside bound input zero')
+        raise Refusal('executed mutation is outside the bound input')
     changed = bytearray(original)
     changed[offset] ^= flip['xor_mask']
     import hashlib
@@ -485,6 +527,7 @@ def exact(context):
                       output / 'negative-byte-flip.json']
     for path in checked_files:
         hashes[str(path)] = digest(path)
+    context['checker_qualification'] = qualification
     hashes[str(receipt)] = digest(receipt)
     gate = Gate(receipt=receipt, hashes=hashes)
     gate.verify()

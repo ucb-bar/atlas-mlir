@@ -588,13 +588,49 @@ def resident_schedule(deployment):
 
 def step_runtime(request, work, base, size, resident_images=None):
     from functional_runtime import FunctionalModelRuntime
+
+    options = {}
+    if 'manifest' in request:
+        manifest = safe_path(request['manifest'])
+        raw = manifest.read_bytes()
+        expected = request.get('manifest_sha256')
+        if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
+            raise ValueError('kit manifest changed after verification')
+        document = json.loads(raw)
+        sources = [safe_path(manifest.parent / 'qualification' / name)
+                   for name in ('qualification.json', 'memory-qualification.json')]
+        if 'simulation_qualification' in document or any(source.exists() for source in sources):
+            if expected is None:
+                raise ValueError('qualified simulator kits require an atlascc runner that passes the verified manifest digest')
+            qualification = document.get('simulation_qualification')
+            if not isinstance(qualification, dict):
+                raise ValueError('missing packaged simulator qualification digests')
+            options = _kit_execution_options(request, work, sources, qualification)
     images = [safe_path(row['program']).read_bytes() for row in request['images']]
     plans = {hashlib.sha256(raw).hexdigest(): json.loads(safe_path(row['plan']).read_text())
              for raw, row in zip(images, request['images'])}
     return FunctionalModelRuntime(safe_path(request['atlas_root']), safe_path(request['model_root']), images,
         work / 'execution', memory_base=base, memory_bytes=size,
         image_plans=plans, max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True,
-        **({} if resident_images is None else dict(resident_images=resident_images)))
+        resident_images=resident_images, **options)
+
+
+def _kit_execution_options(request, work, sources, qualification):
+    from atlas_mlir.exactness import check_model
+
+    paths = []
+    for source in sources:
+        name = source.name
+        if name not in qualification or not source.is_file():
+            raise ValueError(f'missing packaged simulator qualification: {name}')
+        data = source.read_bytes()
+        if hashlib.sha256(data).hexdigest() != qualification[name]:
+            raise ValueError(f'packaged simulator qualification digest differs: {name}')
+        path = work / name
+        path.write_bytes(data)
+        paths.append(path)
+    check_model.bind_sources(safe_path(request['atlas_root']), ('qualified_native_dot',))
+    return check_model.qualified_execution_options(*paths, work / 'native-cache')
 
 
 def _application_sources(request, shim):

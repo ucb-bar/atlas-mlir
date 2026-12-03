@@ -1,25 +1,62 @@
-"""Package an authenticated two-phase TinyLlama session with the Atlas ELF gate."""
+"""Package an authenticated two-phase causal session with the Atlas ELF gate."""
 
-import argparse
 import json
 from pathlib import Path
 
 import numpy as np
-import torch
-from safetensors.torch import load_file
 
 from atlas_mlir import deployment_gate, deployment_kit, deployment_link
-from atlas_mlir.deploy import Refusal, check_hashes, deploy, digest, safe_path
-from atlas_mlir_native.authored_application import _dtype
-from compose_native import prepare_session, publish_f2
+from atlas_mlir.deploy import Refusal, check_hashes, digest, safe_path
+from atlas_mlir_native.export_loader import (
+    SESSION_BUNDLE, SESSION_EXPORT, SESSION_PHASES as PHASES, SESSION_SOURCES, _json, load_export,
+)
 
 
-PHASES = ("prefill", "decode")
-EVALUATOR = Path(__file__).resolve().with_name("checkpoint_oracle.py")
+EVALUATOR = Path(__file__).resolve().parents[1] / "atlas_mlir_native/checkpoint_oracle.py"
+
+
+def session_root(export):
+    root = export.parent if export.name in ("export", "fx") else export
+    captures = [f"{phase}/fx_manifest.json" for phase in PHASES]
+    if all(safe_path(root / name).is_file() for name in (SESSION_EXPORT, SESSION_BUNDLE, *captures)):
+        from atlas_mlir_native.native_fx import verify_phase
+
+        hashes = source_files(root)
+        for phase in PHASES:
+            verify_phase(root / phase, hashes[str(root / SESSION_BUNDLE)], hashes[str(root / SESSION_EXPORT)], phase=phase)
+        receipt = _json(safe_path(root / "reference/reference.json"))
+        export_manifest = _json(safe_path(root / SESSION_EXPORT))
+        checkpoint = export_manifest.get("model", {}).get("checkpoint", {}).get("files", {}).get("model.safetensors", {})
+        if (not checkpoint.get("sha256") or receipt.get("checkpoint_sha256") != checkpoint["sha256"]
+                or receipt.get("source_sha256") != {name: hashes[str(root / name)] for name in SESSION_SOURCES}
+                or receipt.get("snapshot_sha256") != {
+                    phase: hashes[str(root / f"reference/{phase}.safetensors")] for phase in PHASES}
+                or receipt.get("evaluator_sha256") != hashes[str(EVALUATOR)]):
+            raise Refusal("checkpoint reference differs from the authenticated session")
+        check_hashes(hashes)
+        return root, hashes
+    path = safe_path(root / "phases.json")
+    if path.is_file():
+        manifest = _json(path)
+        if manifest.get("schema") == "atlas.phase_export.v1":
+            rows = manifest.get("phases")
+            if (not isinstance(rows, list) or len(rows) != len(PHASES)
+                    or any(not isinstance(row, dict) or row.get("name") not in PHASES for row in rows)
+                    or rows[0]["name"] == rows[1]["name"]):
+                raise Refusal("invalid phase export metadata")
+            for phase in PHASES:
+                inventory = safe_path(root / phase / "bundle_manifest.json")
+                if not inventory.is_file():
+                    raise Refusal("separate phases require a verified exporter session binding")
+                capture = load_export(root / phase)
+                if not {SESSION_EXPORT, "fx/fx_manifest.json", "verify_bundle.json"} <= _json(inventory)["files"].keys():
+                    raise Refusal(f"{phase} verification receipt is not bound to its capture")
+                capture.verify_unchanged()
+            raise Refusal("separate phases require a verified exporter session binding")
 
 
 def source_files(root):
-    members = [root / "model2mlir/bundle.json", root / "export/manifest.json",
+    members = [root / SESSION_BUNDLE, root / SESSION_EXPORT,
                root / "reference/reference.json", EVALUATOR]
     for phase in PHASES:
         path = root / phase
@@ -32,6 +69,9 @@ def source_files(root):
 
 
 def checkpoint_outputs(root, tokens):
+    import torch
+    from safetensors.torch import load_file
+
     receipt = json.loads(safe_path(root / "reference/reference.json").read_text())
     if (receipt.get("oracle") != "upstream reference_hw RefQuantLinear + patched attention, ipt_linear_bits variant=model47"
             or not receipt.get("reference_contractions")):
@@ -50,24 +90,46 @@ def checkpoint_outputs(root, tokens):
     return receipt, expected
 
 
+def publish_f2(mixed, out, *, profile, design):
+    from atlas_mlir.deploy import Refusal, board_settings
+    from atlas_mlir.deployment_pmu import deploy_memory
+    from atlas_mlir.toolchain import bin_dir, data_root
+    from atlas_mlir_native.authored_application import publish_application
+
+    memory = deploy_memory(profile)
+    if memory is None:
+        raise Refusal("F2 publication requires a staged F2 memory profile")
+    settings = board_settings("ddr", f2_pmu=True)
+    publish_application(mixed, design, out / "compiled" / "application",
+                        clock=settings["clock_hz"], binaries=bin_dir(), runtime=data_root() / "runtime",
+                        target_memory=memory)
+
+
 class SessionStages:
     bind = staticmethod(deployment_gate.bind)
     exact = staticmethod(deployment_gate.exact)
     link = staticmethod(deployment_link.link)
     package = staticmethod(deployment_kit.package)
-    objects = staticmethod(deployment_link.objects)
+
+    def __init__(self, profile, design, hashes):
+        self.profile = profile
+        self.design = design
+        self.hashes = hashes
 
     def admit(self, export, out):
-        hashes = source_files(export)
+        from atlas_mlir_native.compose_native import prepare_session
+
         mixed, tokens = prepare_session(export, out)
-        check_hashes(hashes)
-        return mixed, tokens, out, hashes
+        check_hashes(self.hashes)
+        return mixed, tokens, out, self.hashes
 
     def build(self, arguments):
         mixed, _tokens, out, _hashes = arguments
-        publish_f2(mixed, out)
+        publish_f2(mixed, out, profile=self.profile, design=self.design)
 
     def measure(self, context, arguments):
+        from atlas_mlir_native.authored_application import _dtype
+
         mixed, tokens, out, hashes = arguments
         program = out / "program.json"
         inputs = []
@@ -78,6 +140,10 @@ class SessionStages:
             program, tuple(inputs), {**hashes, str(program): mixed.program_sha256,
                                     str(out / "program.mlir"): mixed.source_mlir_sha256}, EVALUATOR)
         context["session_tokens"] = tokens
+
+    def objects(self, context):
+        deployment_link.objects(context)
+        return deployment_link.with_simulation_objects(context)
 
     def reference(self, context):
         session = context["session_invocation"]
@@ -106,11 +172,3 @@ class SessionStages:
         (reference / "reference.json").write_text(json.dumps(record, indent=2) + "\n")
         check_hashes(session.source_hashes)
         context["reference"] = reference
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="verified phase captures and independent checkpoint outputs")
-    parser.add_argument("out", type=Path)
-    args = parser.parse_args()
-    print(deploy(args.source, out=args.out, f2_pmu=True, stages=SessionStages()))

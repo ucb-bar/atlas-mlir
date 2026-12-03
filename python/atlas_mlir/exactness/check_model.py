@@ -61,7 +61,7 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
-def build_library(bundle, output):
+def build_library(bundle, output, host_math=None):
     handoff = bundle / "application/handoff"
     source = output / "model-shim.c"
     source.write_text('''#include "deployment_adapter.h"
@@ -97,8 +97,19 @@ uint64_t model_counter(unsigned which) {
         if Path(name).name != name or name != f"{row['entry']}.native.o":
             raise ValueError("invalid native host phase member")
         native.append(handoff / name)
+    math_args, math_evidence = [], {}
+    if host_math:
+        from merlin.runtime.host_math_supplier import link_flags
+
+        archive = bundle / 'host-math.a'
+        archive_sha = digest(archive.read_bytes())
+        if archive_sha != host_math['archive_sha256']:
+            raise ValueError('native host-math archive differs from the bound manifest')
+        math_args = ['-Wl,--no-undefined', *link_flags(host_math['functions']), str(archive)]
+        math_evidence = {'host_math_archive_sha256': archive_sha}
     command = [compiler, "-O2", "-std=c11", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
-               "-I", str(handoff), str(handoff / "capsule_combined.c"), str(source), *map(str, native), "-lm", "-o", str(library)]
+               "-I", str(handoff), str(handoff / "capsule_combined.c"), str(source), *map(str, native),
+               *math_args, "-lm", "-o", str(library)]
     completed = subprocess.run(command, capture_output=True, text=True)
     (output / "host-build.log").write_text(completed.stdout + completed.stderr)
     if completed.returncode:
@@ -109,6 +120,7 @@ uint64_t model_counter(unsigned which) {
         generated_header_sha256=digest((handoff / "capsule_combined.h").read_bytes()),
         adapter_header_sha256=digest((handoff / "deployment_adapter.h").read_bytes()),
         **({"host_phases": {path.name: digest(path.read_bytes()) for path in native}} if native else {}),
+        **math_evidence,
         library_sha256=digest(library.read_bytes()))
 
 
@@ -358,6 +370,10 @@ def qualified_execution_options(native_qualification, memory_qualification, nati
     return dict(math_proxy=proxy, memory_factory=None, execution_metadata=metadata)
 
 
+def _default_flip_offset(data):
+    return next((i for i, value in enumerate(data) if value & 0x7f), 0)
+
+
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--bundle", type=Path, required=True)
@@ -368,7 +384,8 @@ def main():
     parser.add_argument("--qualification", type=Path, required=True,
                         help="directory with qualification.json and memory-qualification.json")
     parser.add_argument("--prepare-only", action="store_true")
-    parser.add_argument("--flip-offset", type=int, help="byte offset in input_0; default first nonzero byte")
+    parser.add_argument("--flip-offset", type=int,
+                        help="byte offset in the selected input; default first byte with nonzero low seven bits or zero")
     args = parser.parse_args()
     bundle, output, atlas_root = args.bundle.resolve(), args.out.resolve(), args.atlas_root.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -398,11 +415,18 @@ def main():
             raise AssertionError("instruction image changed")
         images.append(raw)
         plans[digest(raw)] = json.loads((application / Path(row["path"]).parent / "execution_plan.json").read_text())
-    library_path, build = build_library(bundle, output)
+    host_math = manifest.get("host_math")
+    library_path, build = build_library(bundle, output, host_math)
     write_json(output / "host-build.json", build)
     if args.prepare_only:
         print("PREPARED", library_path, flush=True)
         return
+    selected = manifest.get("mutation_input")
+    rows = [row for row in deployment["inputs"]
+            if (row["id"] == selected if selected is not None else row["index"] == 0)]
+    if len(rows) != 1:
+        raise ValueError("negative requires exactly one bound mutation input")
+    mutation = rows[0]
     bind_sources(atlas_root, ("model_runtime", "qualified_native_dot"))
     model_identity = model_checkout_identity()
     options = qualified_execution_options(args.qualification / "qualification.json",
@@ -414,22 +438,24 @@ def main():
     window = FixedWindow(deployment["window"]["address"], deployment["window"]["bytes"] + len(arena))
     try:
         library = ct.CDLL(str(library_path))
+        if host_math and library.merlin_host_check_fp_env() != 1:
+            raise ValueError("native host-math supplier requires round-to-nearest and gradual underflow")
         print("RUN positive", flush=True)
         positive = run_case("positive", payload, library, deployment, options, images, plans, expected, output / "positive",
                             arena=arena, atlas_root=atlas_root)
         if positive["result"] != "EXACT":
             raise AssertionError("positive execution differs from frozen expected output")
-        row = next(row for row in deployment["inputs"] if row["index"] == 0)
+        row = mutation
         start = row["address"] - deployment["window"]["address"]
         input_before = payload[start:start + row["bytes"]]
-        offset = args.flip_offset if args.flip_offset is not None else next(i for i, value in enumerate(input_before) if value & 0x7f)
+        offset = args.flip_offset if args.flip_offset is not None else _default_flip_offset(input_before)
         if not 0 <= offset < row["bytes"]:
-            raise ValueError("flip offset outside input_0")
+            raise ValueError("flip offset outside the selected input")
         negative_payload = bytearray(payload)
         absolute_offset = start + offset
         old = negative_payload[absolute_offset]
         negative_payload[absolute_offset] ^= 0x80
-        changed = dict(input_index=0, input_name=row["id"], input_byte_offset=offset,
+        changed = dict(input_index=row["index"], input_name=row["id"], input_byte_offset=offset,
             window_byte_offset=absolute_offset, address=row["address"] + offset, xor_mask=128,
             before_byte=old, after_byte=negative_payload[absolute_offset],
             input_before_sha256=digest(input_before),
@@ -463,6 +489,8 @@ def main():
             raise AssertionError("functional model checkout changed during execution")
         receipt = dict(schema="atlas.model_check.v1", status="PASS", model_revision=model_identity["revision"],
             model_checkout=model_identity,
+            qualification_sha256={"qualification.json": options["execution_metadata"]["native_qualification_file_sha256"],
+                "memory-qualification.json": options["execution_metadata"]["memory_qualification_file_sha256"]},
             backend="qualified_native", scope=manifest["scope"], positive=positive, negative=negative,
             byte_flip=changed, same_application_library=True, same_instruction_images=True,
             independent_expected_unchanged=True, instruction_images=[dict(path=row["path"], sha256=row["sha256"],

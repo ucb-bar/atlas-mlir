@@ -4,7 +4,7 @@ import json
 import pytest
 
 from atlas_mlir.deploy import Refusal
-from atlas_mlir.deployment_pmu import HEADERS, stage_headers
+from atlas_mlir.deployment_pmu import HEADERS, export_profile, stage_headers
 
 
 def test_selected_image_pins_headers(tmp_path, monkeypatch):
@@ -54,3 +54,11 @@ def test_f2_memory_is_intersected_with_atlas_dma_aperture(tmp_path, monkeypatch)
     assert hashlib.sha256(default_description).hexdigest() == DECLARATION_SHA256
     with pytest.raises(ValueError, match="32-bit Atlas DMA aperture"):
         deployment_ddr({"target_memory": {**memory, "capacity_bytes": 16 << 30}})
+
+
+def test_f2_requires_a_stage_for_an_explicit_profile(tmp_path, monkeypatch):
+    monkeypatch.delenv("ATLAS_F2_PMU_PLATFORM", raising=False)
+    assert export_profile(tmp_path) is None
+    monkeypatch.setenv("ATLAS_F2_PMU_PLATFORM", str(tmp_path / "external.json"))
+    with pytest.raises(Refusal, match="requires a staged platform"):
+        export_profile(tmp_path)
