@@ -6,8 +6,11 @@ import os
 import numpy as np
 import pytest
 
-from atlas_mlir_native.reference_eval import host
+from atlas_mlir_native.reference_eval import evaluate, host
 from atlas_mlir_native.reference_eval.evaluator import Tensor
+from atlas_mlir_native.reference_eval.source_io import (
+    AVX512_BF16_MATVEC, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN, DEFAULT_X86_F32_MEAN,
+)
 
 
 def f32(values):
@@ -60,6 +63,72 @@ def test_ordered_sum_rounds_every_add_and_preserves_dimension():
     np.testing.assert_array_equal(values(mean), [0, 2])
 
 
+@pytest.mark.parametrize("target, dims", [("aten.mean.default", []), ("aten.mean.dim", [[-1]])])
+def test_captured_fp32_mean_order(target, dims):
+    x = np.zeros(16, np.float32)
+    x[[0, 1, 8, 15]] = [2**24, 1, -2**24, 2]
+    nodes = [
+        dict(id="x", op="placeholder", input_kind="USER_INPUT"),
+        dict(id="qualified", op="call_function", target=target, args=[{"node_id": "x"}, *dims]),
+        dict(id="fallback", op="call_function", target=target, args=[{"node_id": "x"}, *dims]),
+        dict(id="out", op="output", args=[({"node_id": "qualified"}, {"node_id": "fallback"})]),
+    ]
+    rules = {"host_order": {"default": "lexicographic-f32"}, "source_cpu_capability": "default"}
+    with pytest.raises(ValueError, match="no authenticated captured host order"):
+        evaluate(nodes, {}, {"x": f32(x)}, rules, host_orders={"qualified": DEFAULT_X86_F32_MEAN})
+    result = evaluate(nodes, {}, {"x": f32(x)}, rules,
+                      host_orders={"qualified": DEFAULT_X86_F32_MEAN, "fallback": CAPTURED_F32_MEAN})
+    assert [output.raw.item() for output in result.outputs] == [0x3e400000, 0x3e000000]
+    with pytest.raises(ValueError, match="cannot reproduce the captured order"):
+        host.call(target, [f32(x[:7]), *dims], {}, rules, capture_order=DEFAULT_X86_F32_MEAN)
+
+
+def test_captured_avx512_bf16_matvec_order():
+    left = np.zeros((1, 1024), dtype=np.uint16)
+    left[0, :5] = [0x4b80, 0, 0xcb80, 0x3f80, 0x4000]
+    right = np.full((4096, 1024), 0x3f80, dtype=np.uint16).T
+    args = [Tensor(left, "bf16"), Tensor(right, "bf16")]
+    target = "aten.mm.default"
+    rules = {"execution": "host", "host_order": {"default": "lexicographic-f32"}}
+    assert np.all(host.call(target, args, {}, rules, capture_order=AVX512_BF16_MATVEC).raw == 0x4000)
+    assert np.all(host.call(target, args, {}, rules).raw == 0x4040)
+    linear = "aten.linear.default"
+    linear_args = [args[0], Tensor(right.T, "bf16")]
+    assert np.all(host.call(linear, linear_args, {}, rules, capture_order=AVX512_BF16_MATVEC).raw == 0x4000)
+    with pytest.raises(ValueError, match="requires a bias-free linear"):
+        host.call(linear, [*linear_args, Tensor(right[0], "bf16")], {}, rules, capture_order=AVX512_BF16_MATVEC)
+    right[0, 0] = 1
+    left.fill(0)
+    left[0, 0] = 0x7f00
+    assert not host.call(target, args, {}, rules, capture_order=AVX512_BF16_MATVEC).raw[0, 0]
+
+
+def test_layer_norm_uses_explicit_f32_order():
+    target = "aten.layer_norm.default"
+    x = Tensor(np.array([[0xcb80, 0x3f80, 0x4b80]], np.uint16), "bf16")
+    ordered = host.call(target, [x, [3]], {}, {"host_order": {target: "lexicographic-f32"}})
+    np.testing.assert_array_equal(ordered.raw, [[0xbf9d, 0x3351, 0x3f9d]])
+    eager = host.call(target, [x, [3]], {}, {"host_order": {"default": "lexicographic-f32"}})
+    np.testing.assert_array_equal(eager.raw, [[0xbf9d, 0x339d, 0x3f9d]])
+
+
+def test_native_layer_norm_bf16_binds_result_zero_and_auxiliaries():
+    target = "aten.native_layer_norm.default"
+    x = Tensor(np.array([[0xcb80, 0x3f80, 0x4b80]], np.uint16), "bf16")
+    nodes = [
+        dict(id="x", op="placeholder", input_kind="USER_INPUT"),
+        dict(id="norm", op="call_function", target=target, args=[{"node_id": "x"}, [3]],
+             results=[dict(id="value:output", dtype="bf16", shape=[1, 3]),
+                      dict(id="value:mean", dtype="bf16", shape=[1, 1]),
+                      dict(id="value:rstd", dtype="bf16", shape=[1, 1])]),
+        dict(id="out", op="output", args=[{"value_id": "value:output"}]),
+    ]
+    result = evaluate(nodes, {}, {"x": x}, {"host_order": {target: "lexicographic-f32"}})
+    np.testing.assert_array_equal(result.outputs.raw, [[0xbf9d, 0x3351, 0x3f9d]])
+    for value in result.values["norm"][1:]:
+        assert value.dtype == "bf16" and value.raw.shape == (1, 1)
+
+
 def test_host_matmul_refuses_device_and_uses_unfused_k_order():
     left = f32([[16777216, 1, -16777216]])
     right = f32([[1], [1], [1]])
@@ -81,6 +150,22 @@ def test_host_matmul_refuses_device_and_uses_unfused_k_order():
     # Round matrix output to BF16 before source bias add; fusing the bias into
     # the F32 accumulator would instead produce the next BF16 code, 0x3f81.
     np.testing.assert_array_equal(bf_linear.raw, [[0x3f80]])
+
+
+def test_captured_k1_matmul_requires_order_and_adds_into_positive_zero():
+    target = "aten.mm.default"
+    nodes = [
+        dict(id="a", op="placeholder", input_kind="USER_INPUT"),
+        dict(id="b", op="placeholder", input_kind="USER_INPUT"),
+        dict(id="mm", op="call_function", target=target, args=[{"node_id": "a"}, {"node_id": "b"}]),
+        dict(id="out", op="output", args=[{"node_id": "mm"}]),
+    ]
+    inputs = {"a": f32([[-0.0], [2.0]]), "b": f32([[1.0]])}
+    rules = {"execution": "host", "host_order": "lexicographic-f32"}
+    with pytest.raises(ValueError, match="no authenticated captured host order"):
+        evaluate(nodes, {}, inputs, rules, host_orders={})
+    result = evaluate(nodes, {}, inputs, rules, host_orders={"mm": CAPTURED_F32_MATMUL})
+    np.testing.assert_array_equal(result.outputs.raw, [[0x00000000], [0x40000000]])
 
 
 def test_mask_and_shape_ops_do_not_interpret_raw_float_words_as_integers():
@@ -132,3 +217,13 @@ def test_merlin_host_math_shared_policy_real_bit_abi():
     np.testing.assert_array_equal(result.raw, [0, 0x80000000, 0x3f576aa4])
     exp = host.call("aten.exp.default", [f32([0])], {}, rules)
     np.testing.assert_array_equal(exp.raw, [0x3f800000])
+
+
+def test_silu_selects_exp_by_contract(monkeypatch):
+    monkeypatch.setattr(host, "_sleef_expf", lambda x: np.ones_like(x))
+    monkeypatch.setattr(host, "_host_math", lambda name, bits, rules: np.zeros_like(bits, dtype=np.float32))
+    rules = {"host_math": {"binding_path": "unused"}}
+    x = f32([2])
+    np.testing.assert_array_equal(values(host.call("aten.silu.default", [x], {}, rules)), [1])
+    np.testing.assert_array_equal(values(host.call("aten.silu.default", [x], {},
+                                                  {**rules, "silu": "merlin-host-math-v1"})), [2])

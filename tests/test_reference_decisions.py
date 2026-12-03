@@ -387,7 +387,8 @@ def test_region_nodes_must_index_the_authenticated_request(selected, indices):
         decisions.SelectedDecisions(app, _install_request(app, rows, nodes), capture, receipt_sha)
 
 
-def _install_softmax(app, *, request=True, mask=0xff7f0000, domain='bf16-row-relative-span80-pad32-v1'):
+def _install_softmax(app, *, request=True, mask=0xff7f0000, domain='bf16-row-relative-span80-pad32-v1',
+                     **native_export):
     rows = [{'id': 'region_7', 'implementation': 'source_masked_softmax', 'placement': 'accelerator',
              'outputs': [{'buffer': 'op11r0'}]}]
     plan_sha = _write(app / 'selected-plan.json', {'schema': 'global_plan_v1', 'selected': rows})
@@ -398,7 +399,8 @@ def _install_softmax(app, *, request=True, mask=0xff7f0000, domain='bf16-row-rel
         {'id': 'op11r0', 'op': 'masked_softmax', 'attrs': {'axis': 1},
          'type': {'numerical_policy': 'bf16-tiled-masked-row-softmax-zero-neginf-v1'}}]})
     export = {'package_name': 'region_006', 'source_interface': {
-        'additive_mask': {'zero_keeps': True, 'finite_exclusion_bits': mask}} if mask is not None else {}}
+        'additive_mask': {'zero_keeps': True, 'finite_exclusion_bits': mask}} if mask is not None else {},
+        **native_export}
     artifacts = {'selected-plan.json': plan_sha, **({'segments/region_006/source-request.json': request_sha} if request else {})}
     return _write(app / 'manifest.json', {'stage_artifacts': artifacts,
                                           'regions': [{'id': 'region_7', 'description': {'native_export': export}}]})
@@ -416,6 +418,18 @@ def test_softmax_declaration_comes_from_the_selected_region(selected):
     assert rules['softmax'] == policy.record['applied'][node['id']]['softmax'] == declared
     assert str(app / 'segments/region_006/source-request.json') in policy.record['identities']
     policy.verify()
+    domain96 = 'bf16-row-relative-span96-pad32-v1'
+    preflight = {'all_scores': 'signed-zero-or-normal-exp-at-least8-abs-at-most128',
+                 'maximum_columns': 1024, 'kept_row_maximum': [-32, 48],
+                 'exact_kept_row_span_at_most': 96, 'before_device_io': True}
+    manifest = _install_softmax(app, domain=domain96, score_domain=domain96, input_preflight=preflight)
+    policy = decisions.SelectedDecisions(app, manifest, capture, receipt_sha)
+    assert policy.node_rules(node, {})['softmax'] == {**declared, 'score_domain': domain96,
+                                                     'input_preflight': preflight}
+    manifest = _install_softmax(app, score_domain=domain96, input_preflight=preflight)
+    policy = decisions.SelectedDecisions(app, manifest, capture, receipt_sha)
+    with pytest.raises(ValueError, match='disagree on the score domain'):
+        policy.node_rules(node, {})
     # The declared domain and mask encoding are read, not assumed.
     policy = decisions.SelectedDecisions(app, _install_softmax(app, mask=None, domain='other-domain'), capture, receipt_sha)
     assert policy.node_rules(node, {})['softmax'] == {**declared, 'score_domain': 'other-domain', 'exclusion_bits': None}

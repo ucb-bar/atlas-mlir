@@ -137,7 +137,7 @@ class Audit:
         if any(spec.get("dtype") is None for spec in results):
             return None
         values = [_stand_in(spec) for spec in results]
-        return values[0] if len(values) == 1 else values
+        return values[0] if len(values) == 1 and not node.get("result_container") else values
 
     def report(self, decisions=None):
         applied = (decisions.record.get("applied", {}) if decisions is not None else {})

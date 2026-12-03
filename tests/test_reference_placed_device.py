@@ -23,6 +23,7 @@ def f32(raw):
 # Compiler declarations, as atlas-mlir row_softmax.py names them.
 ABSOLUTE32 = "bf16-signed-zero-or-normal-exp8-to132-abs-at-most32-v1"
 ROWSPAN80 = "bf16-row-relative-span80-pad32-v1"
+ROWSPAN96 = "bf16-row-relative-span96-pad32-v1"
 POLICIES = {"source_softmax": "bf16-tiled-row-softmax-ltr-fp32-rne-chop-rcp-lut-v1",
             "source_masked_softmax": "bf16-tiled-masked-row-softmax-zero-neginf-v1"}
 
@@ -71,13 +72,14 @@ def test_reduction_uses_rne_32_tree_then_chopped_seeded_tile_carry():
     np.testing.assert_array_equal(result.raw, [0x3f900000])
 
 
-def test_mean_is_sum_then_device_reciprocal_multiply():
-    value = f32(np.full((2, 32), 0x3f800000, np.uint32))
+def test_mean_is_device_sum_then_binary32_division():
+    words = np.array([[1., 2., 7.], [9., 4., -1.]], dtype=np.float32)
+    value = f32(words.view(np.uint32))
     result = placed.call("aten.mean.dim", [value, [-1], True], {}, rules())
-    np.testing.assert_array_equal(result.raw, [[0x3f800000], [0x3f800000]])
-    bf = Tensor(np.full((1, 32), 0x3f80, np.uint16), "bf16")
+    np.testing.assert_array_equal(result.raw, [[0x40555555], [0x40800000]])
+    bf = Tensor((value.raw >> 16).astype(np.uint16), "bf16")
     result = placed.call("aten.mean.dim", [bf, [1], False], {}, rules())
-    np.testing.assert_array_equal(result.raw, [0x3f80])
+    np.testing.assert_array_equal(result.raw, [0x4055, 0x4080])
     assert result.dtype == "bf16"
 
 
@@ -258,6 +260,27 @@ def test_rowspan80_admits_declared_scores_beyond_bounded32():
         placed.call("aten.softmax.int", [f32([[0x42440000]]), -1], {}, route)
 
 
+def test_rowspan96_preserves_subnormal_exponential():
+    words = np.full((3, 34), 0xff7f0000, np.uint32)
+    words[0, :2] = [0x41080000, 0xc2a00000]
+    words[1, [0, 33]] = [0x3f000000, 0xc2b90000]
+    words[2, [0, 1, 32]] = [0xc2000000, 0xc3000000, 0xc2b40000]
+    expected = np.zeros_like(words)
+    expected[:, 0] = 0x3f800000
+    expected[0, 1] = 0x00280000
+    expected[2, 32] = 0x15a10000
+    preflight = {"all_scores": "signed-zero-or-normal-exp-at-least8-abs-at-most128",
+                 "maximum_columns": 1024, "kept_row_maximum": [-32, 48],
+                 "exact_kept_row_span_at_most": 96, "before_device_io": True}
+    route = softmax_rules("source_masked_softmax", ROWSPAN96, input_preflight=preflight)
+    np.testing.assert_array_equal(placed.call("aten.softmax.int", [f32(words), -1], {}, route).raw, expected)
+    with pytest.raises(ValueError, match="maximum/span"):
+        placed.call("aten.softmax.int", [f32([[0x3e800000, 0xc2c00000]]), -1], {}, route)
+    preflight["exact_kept_row_span_at_most"] = 80
+    with pytest.raises(ValueError, match="declared row-relative input preflight"):
+        placed.call("aten.softmax.int", [f32(words), -1], {}, route)
+
+
 def test_softmax_policy_domain_and_mask_come_from_the_selected_declaration():
     scores = [f32([[0, 0x3f800000]]), -1]
     # The declared row-relative domain admits a -32.5 score that the absolute domain refuses.
@@ -272,7 +295,8 @@ def test_softmax_policy_domain_and_mask_come_from_the_selected_declaration():
             (rules(selected_routes=["source_softmax"]), "requires its declared row-softmax policy, not None"),
             (softmax_rules("source_masked_softmax", policy=POLICIES["source_softmax"]),
              "requires its declared row-softmax policy"),
-            (softmax_rules("source_softmax", "bf16-row-relative-span96-pad32-v1"), "unsupported declared softmax score domain"),
+            (softmax_rules("source_softmax", ROWSPAN96), "declared row-relative input preflight"),
+            (softmax_rules("source_softmax", "bf16-row-relative-span96-pad64-v1"), "unsupported declared softmax score domain"),
             (softmax_rules("source_masked_softmax", exclusion_bits=None), "declared finite exclusion bits 0xff7f0000, not None")]:
         with pytest.raises(ValueError, match=reason):
             placed.call("aten.softmax.int", scores, {}, refused)

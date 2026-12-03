@@ -1,11 +1,12 @@
 """Read authenticated PT2 source graphs and raw storage, without torch or pickle.
 
-This is an adapter for PyTorch's serialized export schema 8.17, not an export
-executor. Returned nodes use the independent evaluator's source-trace schema.
+This adapts PyTorch's serialized export schemas 8.15 and 8.17 to the
+independent evaluator's source-trace schema.
 Graph outputs retain the serialized export's flat output order.
 """
 from __future__ import annotations
 
+from collections import defaultdict
 import json
 import math
 from pathlib import PurePosixPath
@@ -14,17 +15,94 @@ import zipfile
 
 import numpy as np
 
-from .evaluator import Tensor
+from .evaluator import Tensor, _arity, _references, _select_indices
 from .source_io import checked_path
 
 
-# torch/_export/serde/schema.py, SCHEMA_VERSION=(8, 17). These are serialization
-# enum values, not torch runtime dtypes; no framework module is imported.
+# In torch/_export/serde/schema.py, 8.17 adds nested tensor arguments and
+# optional node names. The reader handles both additions and their absence.
+_SUPPORTED_SCHEMAS = {(8, 15), (8, 17)}
+
+# These are serialization enum values shared by both schemas.
 _DTYPES = {1: ("uint8", "u1", "u8"), 4: ("int32", "<i4", "i32"),
            5: ("int64", "<i8", "i64"), 7: ("float32", "<u4", "f32"),
            12: ("bool", "?", "bool"), 13: ("bfloat16", "<u2", "bf16")}
 _FIXTURE_DTYPES = {"U8": "u8", "I32": "i32", "I64": "i64",
                    "F32": "f32", "BOOL": "bool", "BF16": "bf16"}
+_DISCARDABLE = frozenset({"aten.select.int", "aten.layer_norm.default"})
+
+
+def _validate_discardable(node, metadata):
+    def tensor_meta(ref):
+        if not isinstance(ref, dict):
+            raise ValueError("discarded source operation requires a tensor")
+        record = metadata.get(ref.get("value_id", ref.get("node_id")), {})
+        if "shape" not in record or "dtype" not in record:
+            raise ValueError("discarded source operation has unverified tensor metadata")
+        return record["shape"], record["dtype"]
+
+    args, kwargs = node.get("args", ()), node.get("kwargs", {})
+    if node["target"] == "aten.select.int":
+        _arity(args, kwargs, 3)
+        shape, dtype = tensor_meta(args[0])
+        axis, _ = _select_indices(shape, args[1], args[2])
+        shape = shape[:axis] + shape[axis + 1:]
+    else:
+        names = ("weight", "bias", "eps", "cudnn_enable")
+        _arity(args, kwargs, 2, 6, names)
+        options = dict(zip(names, args[2:]))
+        if options.keys() & kwargs.keys():
+            raise ValueError("duplicate discarded layer norm argument")
+        options.update(kwargs)
+        shape, dtype = tensor_meta(args[0])
+        normalized = args[1]
+        if (dtype not in ("float32", "bfloat16") or not isinstance(normalized, list)
+                or not normalized or any(type(d) is not int or d <= 0 for d in normalized)
+                or normalized != shape[-len(normalized):]
+                or type(options.get("eps", 1e-5)) not in (float, int)
+                or type(options.get("cudnn_enable", True)) is not bool):
+            raise ValueError("discarded layer norm has invalid arguments")
+        for name in ("weight", "bias"):
+            affine = options.get(name)
+            if affine is not None and tensor_meta(affine) != (normalized, dtype):
+                raise ValueError("discarded layer norm affine tensor differs from its normalized shape or dtype")
+    results = node["results"]
+    if len(results) != 1 or (results[0].get("shape"), results[0].get("dtype")) != (shape, dtype):
+        raise ValueError("discarded source operation differs from result metadata")
+
+
+def dead_forward_values(nodes):
+    users = defaultdict(set)
+    available = set()
+    metadata = {}
+    unproven = set()
+    for node in nodes:
+        refs = set(_references((node.get("args", ()), node.get("kwargs", {}))))
+        for ref in refs:
+            if ref not in available:
+                raise ValueError(f"unknown or forward source value {ref}")
+            users[ref].add(node["id"])
+        available.add(node["id"])
+        results = node.get("results", ())
+        available.update(result["id"] for result in results)
+        if node.get("target") == "aten.empty_like.default" or refs & unproven:
+            unproven.update([node["id"], *(result["id"] for result in results)])
+        metadata.update((result["id"], result) for result in results)
+        if len(results) == 1 and not node.get("result_container"):
+            metadata[node["id"]] = results[0]
+
+    dead = {}
+    for node in reversed(nodes):
+        if node["op"] != "call_function" or node["target"] not in _DISCARDABLE:
+            continue
+        if node["target"] == "aten.layer_norm.default" and node["id"] in unproven:
+            continue
+        references = [node["id"], *(result["id"] for result in node["results"])]
+        readers = set().union(*(users[ref] for ref in references))
+        if readers <= dead.keys():
+            _validate_discardable(node, metadata)
+            dead[node["id"]] = {"operator": node["target"], "source_users": sorted(readers)}
+    return dead
 
 
 def _member(name):
@@ -200,8 +278,11 @@ def export_sources(bundle, case_index=0):
             raise ValueError("expected one raw-storage PT2 source graph")
         model_path, = candidates
         document = _json(archive, model_path)
-        if document.get("schema_version") != {"major": 8, "minor": 17}:
-            raise ValueError("unsupported serialized export schema; expected 8.17")
+        version = document.get("schema_version")
+        if (not isinstance(version, dict) or version.keys() != {"major", "minor"}
+                or type(version["major"]) is not int or type(version["minor"]) is not int
+                or (version["major"], version["minor"]) not in _SUPPORTED_SCHEMAS):
+            raise ValueError("unsupported serialized export schema; expected 8.15 or 8.17")
         prefix = model_path.removesuffix("/models/model.json")
         if archive.read(_member(prefix + "/byteorder")) != b"little":
             raise ValueError("only little-endian raw source storage is admitted")
@@ -278,10 +359,17 @@ def export_sources(bundle, case_index=0):
                         kwargs[item["name"]] = value
                     else:
                         raise ValueError("invalid serialized source argument kind/name")
-                append({"id": name, "op": "call_function",
-                        "target": source["target"].removeprefix("torch.ops."),
-                        "args": args, "kwargs": kwargs,
-                        "results": [_result(x, graph["tensor_values"]) for x in source["outputs"]]})
+                outputs = source["outputs"]
+                node = {"id": name, "op": "call_function", "target": source["target"].removeprefix("torch.ops."),
+                        "args": args, "kwargs": kwargs}
+                if len(outputs) == 1 and "as_tensors" in outputs[0]:
+                    _, items = _union(outputs[0])
+                    if not isinstance(items, list):
+                        raise ValueError("invalid serialized source tensor list")
+                    outputs = [{"as_tensor": item} for item in items]
+                    node["result_container"] = True
+                node["results"] = [_result(x, graph["tensor_values"]) for x in outputs]
+                append(node)
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(f"serialized source node {name} ({source['target']}): {exc}") from exc
         outputs = signature["output_specs"]

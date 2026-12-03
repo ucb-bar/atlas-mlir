@@ -279,9 +279,14 @@ class SelectedDecisions:
                     or not isinstance(nodes[0].get("attrs"), dict)):
                 raise ValueError("selected softmax request has no declared scores input and softmax: " + region_id)
             mask = export.get("source_interface", {}).get("additive_mask") or {}
+            domain = nodes[0]["attrs"].get("input_domain")
+            if "score_domain" in export and export["score_domain"] != domain:
+                raise ValueError("selected softmax export and request disagree on the score domain: " + region_id)
             self._softmax[region_id] = {"region": region_id, "policy": nodes[-1].get("type", {}).get("numerical_policy"),
-                                        "score_domain": nodes[0]["attrs"].get("input_domain"),
+                                        "score_domain": domain,
                                         "exclusion_bits": mask.get("finite_exclusion_bits")}
+            if "input_preflight" in export:
+                self._softmax[region_id]["input_preflight"] = export["input_preflight"]
         return dict(self._softmax[region_id])
 
     def verify(self):
