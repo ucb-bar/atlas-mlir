@@ -9,10 +9,15 @@ qualification is now complete, with an authenticated
 [full-session receipt](measurements/tl100-efficiency-checkpoint.json).
 
 Instruction residency is now implemented as an opt-in authored publication
-policy, `ATLAS_NATIVE_IMEM_RESIDENCY=auto`. A two-image grouped fixture passed
-original and mutation checks on Penguin: upload bytes 11,616 → 5,840; device
-cycles 230,270 → 230,278 across four launches. Full TinyLlama residency validation
-is the next gate; the default remains `off`.
+policy, `ATLAS_NATIVE_IMEM_RESIDENCY=auto`. The full TinyLlama original matched all
+90 outputs: uploads 82,611,056 → 164,268 bytes, with unchanged DMA and dispatches.
+Entry overhead is 49,632 device cycles (two per launch). Its mutation check is
+still pending, so the default remains `off`.
+
+`ATLAS_NATIVE_OUTPUT_GROUP_LIMIT=8` is also available as an opt-in; the default
+remains four. All 27 legal eight-output image signatures, 22 planner/tail checks,
+and 12 existing publication regression checks passed. Its full-model comparison
+is the remaining gate before recommending it for deployment.
 
 ## What is complete
 
@@ -84,10 +89,10 @@ pins, diagnostics, and receipts are on the feature branch.
    overhead and rejection of escapes into other cached images. Host storage is
    131,072 shadow bytes plus 24 bytes per slot; on-chip placement falls back to
    the existing one-image policy. See the [implementation](tl100-efficiency-deployment.md#authored-instruction-residency).
-2. **Evaluate wider groups before integrating them.** FFN projections contribute
+2. **Complete the wider-group full-model comparison.** FFN projections contribute
    about 78% of grouped device cycles. An isolated eight-output experiment passed
-   five image signatures and the long-K native callback checks, but has not
-   changed the production grouping policy. Compare its dispatch benefit against
+   all 27 legal image signatures and linear/attention tail callbacks. It is now
+   an opt-in compiler setting, with the default still four. Compare its dispatch benefit against
    extra partial-result traffic and host work before selecting it.
 3. **F2 validation is still required.** Use
    `FireSimTetheredPenguin26TL100Config`, include host and upload costs, and align

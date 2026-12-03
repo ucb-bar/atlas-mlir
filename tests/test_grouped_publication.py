@@ -45,13 +45,13 @@ def expected_for(values, linear):
                      for a, w, s, t in zip(values[0], values[2], values[1], values[3], strict=True)]).astype(np.float32)
 
 
-def fixture(path, linear, k):
+def fixture(path, linear, k, *, n=100):
     metadata = {key: StringAttr(value) for key, value in
                 dict(code_dtype="uint8", exponent_dtype="int32", weight_format="atlas_e4m3").items()}
     def literals(**values):
         return {**metadata, **{"m2m.literal." + key: StringAttr(json.dumps(value)) for key, value in values.items()}}
 
-    m, n = 3, 100
+    m = 3
     if linear:
         types = [TensorType(bf16, (m, k)), TensorType(i8, (n, k)),
                  TensorType(i32, (n, 1)), TensorType(bf16, (n,))]

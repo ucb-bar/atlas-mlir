@@ -12,7 +12,8 @@ IMAGE_POLICY = "grouped-n-v1"
 # Bound compile work and retained FP8 lifetimes, rather than filling every ABI
 # slot. This is a policy cap; allocation verification remains authoritative.
 MAX_PANELS = 24
-GROUPS = (4, 2, 1)
+GROUPS = (8, 4, 2, 1)
+DEFAULT_MAX_GROUPS = 4
 
 
 class GroupReuseUnavailable(ValueError):
@@ -53,9 +54,11 @@ class GroupPlan:
                     dma_write_bytes_per_m_tile=self.write_bytes)
 
 
-def candidates(geometry, n, k, *, enabled=True):
+def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS):
     if min(n, k) < 1:
         raise ValueError("positive contraction extents required")
+    if max_groups not in (4, 8):
+        raise ValueError('native output group limit must be 4 or 8')
     tiles = (n + geometry.tile_n - 1) // geometry.tile_n
 
     def plan(groups):
@@ -73,7 +76,7 @@ def candidates(geometry, n, k, *, enabled=True):
         for groups in GROUPS[:-1]:
             # Do not compute dummy output tiles. A partial last physical tile
             # is fine; its padding is identical to the singleton baseline.
-            if tiles % groups or groups > geometry.output_slots:
+            if groups > max_groups or tiles % groups or groups > geometry.output_slots:
                 continue
             try:
                 choice = plan(groups)

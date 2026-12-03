@@ -214,3 +214,42 @@ export ATLAS_NATIVE_IMEM_RESIDENCY=auto
 
 The full-session instruction-traffic estimate is not yet a measured result.
 Silicon/F2 qualification and total host/device timing remain outstanding.
+
+## Optional eight-output grouping
+
+`ATLAS_NATIVE_OUTPUT_GROUP_LIMIT=8` extends bounded selection to eight output
+columns of tiles. The default remains `4`, and `ATLAS_NATIVE_GROUPING=off` still
+selects singleton images. The publication records the requested limit together
+with the selected per-call plans and residency setting.
+
+Selection still ranks total DMA bytes before dispatch count. For K=2048, eight
+outputs use a 14-panel initial image and 13-panel seeded continuations, bounded
+by the 128-input ABI. This reduces dispatches at the same DMA cost as four
+outputs. The 2048-by-5632 FFN down projection keeps four outputs because its
+extra continuation traffic makes eight more expensive. M/N/K padding and K32
+rounding order remain unchanged; a group never adds a dummy output tile.
+
+All **27 legal eight-output image signatures** passed independent arithmetic,
+full output/protected-memory checks, exact transfer counts, and strict Penguin
+hazard checking: initial panels 1–14 and seeded panels 1–13. The
+[image receipt](measurements/tl100-efficiency-eight-output-images.json) records
+complete coverage for group eight; it does not claim to requalify the other
+sizes or a complete model session. Reproduce it with:
+
+```sh
+"$ATLAS_TL100_PYTHON" tools/qualify_native_groups.py --groups 8 \
+  --panels 1 2 3 4 5 6 7 8 9 10 11 12 13 14 --out out/eight-output-qualification
+```
+
+Twenty-two planner/publication checks passed, including real linear and two-head
+attention callbacks at M=3, N=249, K=2048/2051, exact original outputs, observable
+mutations, immutable parameters, and interaction with instruction residency.
+For the exploratory two-head N=256, K=2048 fixture (residency disabled), changing
+four to eight outputs gave 12 → 10 dispatches, 1,079,824 → 1,075,708 device cycles,
+and unchanged 1,474,560 DMA bytes. Host I/O bytes also stayed constant: uploads
+fell while reads of partial results rose. That small device-cycle gain does not
+price host packing, launch gaps, or asymmetric bus costs.
+
+Full-model measurement with eight-output selection is the next gate. Keep this
+setting opt-in until that paired session passes; F2 remains necessary to decide
+whether its dispatch reduction improves total guest time.
