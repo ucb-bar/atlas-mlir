@@ -24,14 +24,15 @@ class TileABI:
     def result_bytes(self):
         return self.register_bytes * self.result_registers
 
-    def segments(self, k):
-        """One FP8 A slot and W slot per panel, plus the preceding BF16 seed on reentry."""
+    def segments(self, k, *, row_tiles=1):
+        """One weight per panel, with an activation and continuation per row tile."""
         if k <= 0:
             raise ValueError("positive reduction length required")
         remaining = (k + self.tile_k - 1) // self.tile_k
         seeded = False
         while remaining:
-            panels = min((self.input_slots - int(seeded)) // 2, remaining)
+            seeds = row_tiles if seeded else 0
+            panels = min((self.input_slots - seeds) // (row_tiles + 1), remaining)
             if panels < 1:
                 raise ValueError("Atlas ABI window cannot hold both operands and a live BF16 seed")
             yield panels, seeded

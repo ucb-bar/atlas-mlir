@@ -65,7 +65,7 @@ def _compiler_inputs():
     return inputs
 
 
-def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1):
+def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, row_tiles=1):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -75,8 +75,10 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     from atlas_mlir_native.mxu1_capture import recipe, register_tile
     from atlas_mlir_native.tile_groups import GROUPS, IMAGE_POLICY, MAX_PANELS
 
-    if (groups not in GROUPS or panels < 1 or groups > geometry.output_slots
-            or (groups + 1) * panels + groups * int(seeded) > geometry.input_slots
+    output_tiles = groups * row_tiles
+    if (groups not in GROUPS or row_tiles not in (1, 2) or groups > 1 and row_tiles > 1
+            or panels < 1 or output_tiles > geometry.output_slots
+            or (output_tiles + 1) * panels + output_tiles * int(seeded) > geometry.input_slots
             or groups > 1 and panels > MAX_PANELS):
         raise ValueError("tile group exceeds the bounded native ABI")
 
@@ -84,6 +86,13 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
 
     class Block(torch.nn.Module):
         def forward(self, *args):
+            if row_tiles == 2:
+                first, second = args[-2:] if seeded else (None, None)
+                for k in range(panels):
+                    a0, a1, weight = args[3 * k:3 * k + 3]
+                    first = tile(a0, weight, *identity, first)
+                    second = tile(a1, weight, *identity, second)
+                return first, second
             if groups > 1:
                 outputs = []
                 for group in range(groups):
@@ -102,10 +111,11 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     lhs = torch.zeros(geometry.tile_m, geometry.tile_k, dtype=torch.float8_e4m3fn)
     rhs = torch.zeros(geometry.tile_n, geometry.tile_k, dtype=torch.float8_e4m3fn)
     zero = torch.zeros(geometry.tile_m, geometry.tile_n, dtype=torch.bfloat16)
-    args = (tuple(x.clone() for _ in range(panels) for x in (lhs, rhs))
+    panel_args = (lhs,) * row_tiles + (rhs,)
+    args = (tuple(x.clone() for _ in range(panels) for x in panel_args)
             if groups == 1 else tuple(lhs.clone() for _ in range(panels))
             + tuple(rhs.clone() for _ in range(groups * panels)))
-    args += tuple(zero.clone() for _ in range(groups)) if seeded else ()
+    args += tuple(zero.clone() for _ in range(output_tiles)) if seeded else ()
     ep = torch.export.export(Block(), args)
     bundle = dest / "bundle"
     bundle.mkdir(parents=True)
@@ -117,7 +127,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
         bundle / "programs" / "tile",
         mlir_text=captured.mlir_text,
         arguments=captured.arguments,
-        outputs=[zero.clone() for _ in range(groups)],
+        outputs=[zero.clone() for _ in range(output_tiles)],
     )
     (bundle / "workload.toml").write_text('name = "contract"\n')
     policy = recipe(design)
@@ -156,7 +166,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     validate_bundle(bundle)
     lowered = dest / "lowered"
     result = lower(root, bundle, [design], lowered, check_level="none")
-    if not result["ok"] or result["programs"]["tile"]["forms"] != {"dispatch_tile": panels * groups}:
+    if not result["ok"] or result["programs"]["tile"]["forms"] != {"dispatch_tile": panels * output_tiles}:
         raise ValueError("OOT did not place all the source contractions")
     context = lowered / "tile/context.json"
     if onchip or groups > 1:

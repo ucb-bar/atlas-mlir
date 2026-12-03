@@ -111,6 +111,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       }
       return results.lookup(v);
     };
+    MXU1MatmulOp previousTile;
+    Value weightHandle;
     for (auto &operation : source.front().without_terminator()) {
       auto tile = dyn_cast<MXU1MatmulOp>(operation);
       if (!tile) {
@@ -119,26 +121,31 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       }
       loc = tile.getLoc();
       Value activation = valueOf(tile.getActivation());
-      Value weight = valueOf(tile.getWeight());
-      auto load = VirtualMXULoadWeightOp::create(b, loc, token, wType, state, weight, unit);
-      state = load.getNext();
+      if (!previousTile || tile.getWeight() != previousTile.getWeight() ||
+          tile.getPartial() == previousTile.getResult()) {
+        Value weight = valueOf(tile.getWeight());
+        auto load = VirtualMXULoadWeightOp::create(b, loc, token, wType, state, weight, unit);
+        state = load.getNext();
+        weightHandle = load.getWeight();
+      }
       Value acc;
       if (auto partial = tile.getPartial()) {
         auto previous = valueOf(partial);
         auto seed = VirtualMXULoadAccBF16Op::create(b, loc, token, aType, state, previous, unit);
         auto step = VirtualMXUAccumulateOp::create(b, loc, token, aType, seed.getNext(),
-                                                   activation, load.getWeight(), seed.getAcc());
+                                                   activation, weightHandle, seed.getAcc());
         state = step.getNext();
         acc = step.getNextAcc();
       } else {
         auto reset = VirtualMXUResetOp::create(b, loc, token, aType, state,
-                                               activation, load.getWeight());
+                                               activation, weightHandle);
         state = reset.getNext();
         acc = reset.getAcc();
       }
       auto read = VirtualMXUReadoutBF16Op::create(b, loc, token, bf16, state, acc);
       state = read.getNext();
       results[tile.getResult()] = read.getValue();
+      previousTile = tile;
     }
     for (auto [i, operand] : llvm::enumerate(ret.getOperands())) {
       auto value = valueOf(operand);

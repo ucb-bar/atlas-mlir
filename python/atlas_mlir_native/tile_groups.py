@@ -45,6 +45,11 @@ class GroupPlan:
     read_bytes: int
     write_bytes: int
 
+    def improves(self, baseline, *, baseline_repeats=1):
+        return (self.launches <= baseline.launches * baseline_repeats
+                and self.read_bytes + self.write_bytes
+                < (baseline.read_bytes + baseline.write_bytes) * baseline_repeats)
+
     def record(self):
         return dict(policy=POLICY, axis="n", groups=self.groups,
                     segments=[dict(panels=p, seeded=s) for p, s in self.segments],
@@ -53,19 +58,27 @@ class GroupPlan:
                     dma_write_bytes_per_m_tile=self.write_bytes)
 
 
+def _plan(geometry, parts, groups, batches):
+    reads = sum((groups + 1) * panels * geometry.register_bytes
+                + (groups * geometry.result_bytes if seeded else 0)
+                for panels, seeded in parts)
+    writes = len(parts) * groups * geometry.result_bytes
+    return GroupPlan(groups, parts, batches * len(parts), batches * reads, batches * writes)
+
+
+def row_pairs_improve(geometry, n, k, baseline):
+    columns = -(-n // geometry.tile_n)
+    parts = tuple(geometry.segments(k, row_tiles=2))
+    return _plan(geometry, parts, 2, columns).improves(baseline, baseline_repeats=2)
+
+
 def candidates(geometry, n, k, *, enabled=True):
     if min(n, k) < 1:
         raise ValueError("positive contraction extents required")
     tiles = (n + geometry.tile_n - 1) // geometry.tile_n
 
     def plan(groups):
-        parts = segments(geometry, k, groups)
-        batches = tiles // groups
-        reads = sum((groups + 1) * p * geometry.register_bytes
-                    + (groups * geometry.result_bytes if seeded else 0)
-                    for p, seeded in parts)
-        writes = len(parts) * groups * geometry.result_bytes
-        return GroupPlan(groups, parts, batches * len(parts), batches * reads, batches * writes)
+        return _plan(geometry, segments(geometry, k, groups), groups, tiles // groups)
 
     baseline = plan(1)
     choices = []
@@ -79,7 +92,6 @@ def candidates(geometry, n, k, *, enabled=True):
                 choice = plan(groups)
             except ValueError:
                 continue
-            if (choice.launches <= baseline.launches
-                    and choice.read_bytes + choice.write_bytes < baseline.read_bytes + baseline.write_bytes):
+            if choice.improves(baseline):
                 choices.append(choice)
     return tuple(sorted(choices, key=lambda p: (p.read_bytes + p.write_bytes, p.launches, p.groups))) + (baseline,)

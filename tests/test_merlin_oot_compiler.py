@@ -43,6 +43,19 @@ class AtlasTileTests(unittest.TestCase):
                            "--reuse-atlas-immutable-weights", "--atlas-compile-unscheduled").stdout
         self.assertEqual(machine.count('"atlas.mxu_pop"'), 2)
 
+    def test_independent_rows_share_one_weight_handle(self):
+        source = EXAMPLE.read_text().replace(" -> tensor<32x32xbf16> {",
+                                             " -> (tensor<32x32xbf16>, tensor<32x32xbf16>) {")
+        source = source.replace("(%a1, %w, %first)", "(%a1, %w)").replace(
+            "tensor<32x32xf8E4M3FN>, tensor<32x32xbf16>)", "tensor<32x32xf8E4M3FN>)")
+        source = source.replace("return %second : tensor<32x32xbf16>",
+                                "return %first, %second : tensor<32x32xbf16>, tensor<32x32xbf16>")
+        virtual = self.opt(source, "--lower-atlas-tile-to-virtual").stdout
+        self.assertEqual(virtual.count('"atlas.virtual_input_fp8"'), 3)
+        self.assertEqual(virtual.count('"atlas.virtual_mxu_load_weight"'), 1)
+        machine = self.opt(virtual, "--atlas-compile-unscheduled").stdout
+        self.assertEqual(machine.count('"atlas.mxu_pop"'), 2)
+
     def test_other_tile_width_is_rejected_by_registered_dialect(self):
         wrong = EXAMPLE.read_text().replace("32x32xf8", "32x16xf8")
         result = self.opt(wrong, check=False)

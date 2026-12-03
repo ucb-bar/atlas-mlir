@@ -3,17 +3,27 @@
 import ctypes
 from dataclasses import asdict
 from hashlib import sha256
+import json
 from pathlib import Path
 import shutil
 import struct
 import subprocess
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from xdsl.dialects import arith, builtin, math
+from xdsl.dialects.func import FuncOp, ReturnOp
+from xdsl.ir import Block, Region
 
-from atlas_mlir_native.authored_application import _native_object_flags, _tile_ports, _tile_residency, _tile_source
+from atlas_mlir_native.authored_application import _native_object_flags, _tile_ports, _tile_residency, _tile_source, publish_application
+from atlas_mlir_native.mixed import MixedProgram, _describe, digest
+from atlas_mlir_native.mixed_authored import TypedSource
+from atlas_mlir_native.soc import deployment_ddr
+from atlas_mlir_native.source_ops import QLinearOp, QuantizeActOp
 from atlas_mlir_native.tile_abi import TileABI
+from m2m.ir.text import module_to_text
+from merlin.verification.reference import storage_dtype
 
 
 def test_native_fma_requires_host_support(monkeypatch):
@@ -40,6 +50,98 @@ def test_reindexed_k64_operand_swap_is_refused():
     inputs[2]["address"], inputs[3]["address"] = inputs[3]["address"], inputs[2]["address"]
     with pytest.raises(ValueError, match="ordered operand"):
         _tile_ports(abi, geometry, 2, False)
+
+
+def _row_pair_fixture(path, n, k):
+    metadata = {key: builtin.StringAttr(value) for key, value in
+                dict(code_dtype="uint8", exponent_dtype="int32", weight_format="atlas_e4m3").items()}
+
+    def literals(**values):
+        return {**metadata,
+                **{"m2m.literal." + key: builtin.StringAttr(json.dumps(value)) for key, value in values.items()}}
+
+    tensor = builtin.TensorType
+    types = [tensor(builtin.bf16, (64, k)), tensor(builtin.i8, (n, k)), tensor(builtin.i32, ())]
+    block = Block(arg_types=types)
+    quantizer = QuantizeActOp.create(
+        operands=[block.args[0]], result_types=[tensor(builtin.i8, (64, k)), types[-1]],
+        attributes=literals(mode="static", reduce="tensor", rule="ref", code_dtype="uint8", static_exp=0))
+    result = tensor(builtin.bf16, (64, n))
+    linear = QLinearOp.create(
+        operands=[*quantizer.results, *block.args[1:]], result_types=[result],
+        attributes=literals(out_dtype="bfloat16", weight_format="atlas_e4m3"))
+    block.add_ops([quantizer, linear, ReturnOp(linear.result)])
+    module = builtin.ModuleOp([FuncOp.from_region("forward", types, [result], Region(block))])
+    module.verify()
+    path.write_text(module_to_text(module))
+    arguments = [SimpleNamespace(name=f"x{i}", kind=kind)
+                 for i, kind in enumerate(("input", "constant", "constant"))]
+    values = [np.ones((64, k), dtype=storage_dtype("bf16")), np.full((n, k), 0x38, np.uint8),
+              np.zeros((), dtype=np.int32)]
+    adapter = TypedSource(path, arguments=arguments, values=values)
+    return MixedProgram(adapter, _describe(adapter), digest(path))
+
+
+@pytest.mark.parametrize(("n", "k", "input_slots", "window", "expected", "attempts"), [
+    (32, 384, 128, 163840, ("n", 1, 2), [(12, 1, 1), (12, 1, 2)]),
+    (32, 384, 128, 180224, ("m", 2, 1), [(12, 1, 1), (12, 1, 2)]),
+    (64, 384, 128, 262144, ("n", 2, 2), [(12, 2, 1)]),
+    (128, 384, 128, 524288, ("n", 4, 2), [(12, 4, 1)]),
+    (32, 384, 128, 131072, None, [(12, 1, 1), (12, 1, 2)]),
+    (32, 64, 4, 180224, ("n", 1, 2), [(2, 1, 1)]),
+])
+def test_row_pair_publication_chooses_a_cheaper_fitting_schedule(tmp_path, monkeypatch, n, k, input_slots,
+                                                               window, expected, attempts):
+    from atlas_mlir_native import model_executor
+
+    memory = deployment_ddr({})[0]
+    geometry = TileABI(32, 32, 32, 1024, 2, input_slots, 4, 131072, 0x90000000)
+    monkeypatch.setattr(TileABI, "selected", classmethod(lambda cls, design, binaries: geometry))
+    monkeypatch.setenv("ATLAS_NATIVE_GROUPING", "bounded")
+    observed = []
+
+    def compile_tile(design, geometry, panels, seeded, job, *, groups, row_tiles, **kwargs):
+        observed.append((panels, groups, row_tiles))
+        output_tiles = groups * row_tiles
+        count = (output_tiles + 1) * panels
+        assert not seeded
+        inputs = [dict(index=i, address=geometry.input_base + geometry.result_bytes * i, dtype="fp8_e4m3fn",
+                       layout="row_major", bytes=geometry.register_bytes) for i in range(count)]
+        outputs = [dict(index=i, address=geometry.input_base + geometry.result_bytes * (count + i), dtype="bf16",
+                        layout="bf16_column_halves", bytes=geometry.result_bytes) for i in range(output_tiles)]
+        folder = job / "compiled"
+        folder.mkdir(parents=True)
+        abi = dict(schema="atlas.oot.tile-abi.v1", entry="forward", geometry=asdict(geometry),
+                   inputs=inputs, outputs=outputs)
+        (folder / "abi.json").write_text(json.dumps(abi))
+        (folder / "program.bin").write_bytes(bytes(972 if output_tiles == 1 else 1488))
+        (folder / "compile.json").write_text(json.dumps(dict(immutable_fp8_loads=count)))
+
+    monkeypatch.setattr(model_executor, "_compile", compile_tile)
+    mixed = _row_pair_fixture(tmp_path / "source.mlir", n, k)
+    runtime = Path(__file__).resolve().parents[1] / "runtime"
+    published = tmp_path / "application"
+    profile = dict(profile="test", agfi="test", profile_sha256="a" * 64, base=memory.base,
+                   capacity_bytes=geometry.input_base - memory.base + window, evidence="test fixture")
+    options = dict(clock=500_000_000, binaries=tmp_path, runtime=runtime, target_memory=profile)
+    if expected is None:
+        with pytest.raises(ValueError, match="instruction images exceed the DDR window"):
+            publish_application(mixed, None, published, **options)
+        assert not published.exists()
+    else:
+        publish_application(mixed, None, published, **options)
+        deployment = json.loads((published / "deployment.json").read_text())
+        call, = [call for call in deployment["calls"] if call["placement"] == "accelerator"]
+        axis, output_tiles, launches = expected
+        assert (call["tile_grouping"]["axis"], call["tile_grouping"]["groups"]) == (axis, output_tiles)
+        assert call["launches_per_invocation"] == launches
+        image, = deployment["provider"]["images"]
+        assert image["bytes"] == (972 if output_tiles == 1 else 1488)
+        plan = json.loads((published / "tiles/0/execution_plan.json").read_text())
+        assert len(plan["output_addresses"]) == output_tiles
+        assert not (published / "tiles/1").exists()
+        assert deployment["window_required_bytes"] + deployment["window_image_reserve_bytes"] <= window
+    assert observed == attempts
 
 
 @pytest.fixture(scope="module")
