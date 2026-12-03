@@ -81,11 +81,24 @@ outputs, traffic, counters, and cycles for both original and mutated inputs.
 This adds admission checking; upstream Penguin timing and arithmetic remain
 unchanged. The earlier runner binary is retained alongside the new replay build.
 
+The persistent runner (`f94dc7b5`) avoids starting LibTorch for every tile.
+Every request still constructs fresh model state, memory, and counters; it
+does not add simulated hardware residency. **26 focused tests passed**, including
+fresh-state isolation, recovery after an illegal instruction, and equality with
+one-shot execution. Five repeated-tile checks had identical complete memory and
+statistics, with median checker wall time 0.2673 s → 0.01861 s. This accelerates
+validation only; it is not an NPU speedup. All four published fixtures also
+retained their outputs and counters.
+
 ## Full TinyLlama reproduction
 
 The pinned 2.2 GB checkpoint is downloaded and its full SHA-256 verified.
-The full model2MLIR capture, quantized export, and prefill capture/import have
-passed; decode capture and the independent oracle are still being regenerated.
+The full model2MLIR capture, quantized export, both phase captures/imports, and
+independent checkpoint oracle have all completed. Baseline and grouped native
+publications have compiled. The initial four-thread import **failed baseline
+checkpoint exactness** at host RMSNorm, before the first NPU launch. A separate
+single-threaded reproduction selects the existing model2MLIR reduction fixes;
+full-model correctness and mutation qualification are being rerun.
 Use the migrated
 [source recipe](../examples/merlin_models/tiny_llama/README.md#replay), through
 `checkpoint_oracle.py`. Required directories are `model2mlir`, `export`, `prefill`,
@@ -103,12 +116,19 @@ Inputs for the local regeneration:
 - Compiler environment: Python 3.14.4, Torch 2.10.0+cpu, Transformers 5.19.0,
   xDSL 0.72.0. Required source/oracle imports and a small compiled reference
   preflight passed; that preflight is not checkpoint qualification.
+- Actual dependency checkouts: Merlin `6e9bd5c098ed0d428b12c51e10ec51087917fc32`,
+  model2MLIR `a16e07f0e09c14606203f07dbc38e31a9b12cec7`, and Penguin
+  `8781c5940ef08d3f6243208c319c60042227e69b`. The failed imports used four
+  threads. The corrected import, oracle, and composition use
+  `ATEN_CPU_CAPABILITY=default`, `OMP_NUM_THREADS=1`, and `MKL_NUM_THREADS=1`.
 
-After the independent source/oracle recipe succeeds, use fresh destinations:
+To reproduce, use fresh destinations (the local completed publications use the
+`-session-runner` suffix):
 
 ```sh
 source out/env.sh
 export PYTHONPATH="$PWD/out/deps/atlas-torchao/src:$PYTHONPATH"
+export ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 "$ATLAS_TL100_PYTHON" tools/profile_native_session.py \
   out/tinyllama-source out/tinyllama-baseline --grouping off
 "$ATLAS_TL100_PYTHON" tools/profile_native_session.py \
@@ -127,6 +147,71 @@ Instruction upload bytes stay separate from tensor transfers and device DMA.
 Successful repeated launches retain counters and hashes; the first execution
 of every image and every failed launch retain full raw model artifacts.
 
+### Baseline numerical failure
+
+The original baseline executed all 35,904 starts with no model fault, unexpected
+write, or immutable-buffer change. Nevertheless, all 90 outputs differed from
+the independent checkpoint oracle. Its negative-input test was not attempted,
+and no successful `session-replay.json` was produced. The earliest first-layer
+K cache differed in 32 bytes; later layers amplify the divergence. Completion
+and clean memory checks do not establish numerical correctness.
+
+`tools/diagnose_tinyllama_host_norm.py` isolates the first published native host
+object without recompiling it. Checkpoint embedding and norm weights are checked
+against the prepared inputs. Embedding lookup is exact. The first RMSNorm
+differs from the original Torch implementation in **55 BF16 elements**, on
+zero-based token rows 12, 22, and 23. A direct sequential FP32 sum reproduces
+the native output **exactly**. The maximum mean-square difference from Torch's
+reduction is `1.2514647096395493e-9`. Thus reduction ordering explains this first
+cutpoint mismatch; it does not prove that later host operations are all correct.
+Baseline and grouped publications use identical native host objects.
+
+```sh
+ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 \
+  "$ATLAS_TL100_PYTHON" tools/diagnose_tinyllama_host_norm.py \
+  out/tinyllama-baseline-session-runner out/tinyllama-host-diagnostic
+```
+
+The upstream [TL100 report](https://github.com/ucb-bar/merlin/blob/6e9bd5c098ed0d428b12c51e10ec51087917fc32/docs/atlas-tl100.md)
+describes this same 55-word failure and its source reduction fix. That fix was
+already in the local model2MLIR checkout, but its admission requires one thread.
+Four-thread import silently used the ordinary sequential reduction. The qualified
+profile also preserves the final BF16 projection's oneDNN pair order and partial
+sums. Both guards pass on this machine with the single-threaded environment.
+
+`tools/import_atlas_phase.py --require-qualified-cpu` now rejects an unavailable
+profile before importing and records the source CPU profile in `import.json`.
+The updated TinyLlama recipe sets the same environment for import and independent
+reimport at composition. **Seven focused tests passed**, including refusal of
+the four-thread setup before artifact creation. The corrected source directory
+reuses the immutable captured PT2, inputs, and quantized weights, reimports both
+phases, and regenerates the independent checkpoint oracle. Original failed
+artifacts remain intact.
+
+The diagnostic preserves the independent oracle and strict replay gate. No
+native outputs replace the oracle, and no tolerance or arithmetic-precision
+change is used to pass it. Baseline/grouped equality is a separate property; the
+comparison tool emits only `DIAGNOSTIC_ONLY` observations and never a successful
+qualification receipt.
+
+The completed four-thread publications produced **identical baseline/grouped
+bytes for all 90 outputs**. This isolates grouping from the inherited source
+error, but neither original passed the checkpoint gate and neither mutant ran.
+The [CPU-profile diagnostic receipt](measurements/tl100-efficiency-cpu-profile.json)
+retains both failed originals, cutpoint evidence, and the comparison.
+
+| Diagnostic observation | Baseline | Grouped | Change |
+| --- | ---: | ---: | ---: |
+| Physical dispatches | 35,904 | 24,816 | −30.88% |
+| Modeled device cycles | 3,266,193,216 | 2,021,510,656 | −38.11% |
+| Device DMA bytes | 3,983,671,296 | 2,761,031,680 | −30.69% |
+| Host instruction-upload bytes | 40,391,824 | 82,611,056 | +104.52% |
+
+These are diagnostic device intervals from numerically unqualified originals,
+not presentation results or an end-to-end performance claim. Uploads and CPU
+work lie outside the cycle interval. Keep the instruction-upload increase
+visible when prioritizing the next image-residency experiment.
+
 The full weights exceed the default board layout's available DDR window.
 This development path therefore uses an explicit 2 GiB simulator address budget,
 bound to the Penguin commit and binary hash. Hardware handoff generation rejects
@@ -143,7 +228,7 @@ motivate the following order after baseline/candidate checkpoint replay:
 
 | Candidate | Current path and next qualification |
 | --- | --- |
-| Retain several instruction images | `runtime/atlas_host.c` already provides `atlas_host_keep_images`, but the authored driver explicitly disables it. Qualify relocated images and the entry jump in the replay/handoff path, budget the host shadow and slot table, and compare observed upload bytes. This can address the measured K-segment image switching without changing tensor ownership. |
+| Retain several instruction images | `runtime/atlas_host.c` already provides `atlas_host_keep_images`, but the authored driver explicitly disables it. The full grouped publication's five images total 16,076 bytes against 131,072 bytes of IMEM, before entry-jump/alignment overhead. Qualify relocated images and the entry jump in the replay/handoff path, budget the host shadow and slot table, and compare observed upload bytes. This can address the measured K-segment image switching without changing tensor ownership. |
 | Reuse packed activations across projections | Current grouping shares activations across N tiles within one contraction. Prove identical values, quantization scale/reduction, and lifetime before sharing across gate/up or Q/K/V. |
 | Residency sessions | Current callbacks stage intermediates through host memory and restart device images. Introduce explicit ownership, invalidation, capacity, and dependency checks before retaining data across launches. |
 | Counted dispatch loops | Distinguish smaller generated host code from fewer physical starts. Inspect actual loop/start counters; a counted loop alone need not reduce launches. |

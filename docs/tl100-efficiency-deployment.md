@@ -3,8 +3,9 @@
 Implementation: `0f5b4051`, branch `perf/tl100-efficiency`, based on
 `refactor/incremental-migration`. This checkpoint completes local group
 qualification and connects the optimization to authored application publication.
-Full TinyLlama checkpoint replay is being prepared from the pinned source recipe;
-the user authorized the checkpoint download and local regeneration. The
+Full TinyLlama source regeneration and compilation have completed. Baseline
+replay failed checkpoint exactness, with the first discrepancy isolated to host
+RMSNorm reduction order before the first NPU launch. The
 [utilization and replay extension](tl100-efficiency-utilization.md) records the
 new execution checker and agreed metric definitions.
 The user is arranging TL100 F2 validation separately.
@@ -141,7 +142,7 @@ Raw local artifacts are in `out/group-signature-qualification`,
 `out/deployment-final`, and `out/group-rv64-objects`. Input arrays, intermediate
 IR, images, traces, memory, and counters remain there for inspection.
 
-Once local source regeneration succeeds, run baseline and candidate from
+For full qualification, run baseline and candidate from
 the **same** prefill/decode captures and independent checkpoint outputs. Use
 `ATLAS_NATIVE_GROUPING=off` and `bounded` respectively. Follow the existing
 [TinyLlama deployment procedure](../examples/merlin_models/tiny_llama/README.md)
