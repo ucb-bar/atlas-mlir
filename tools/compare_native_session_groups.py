@@ -15,8 +15,9 @@ from report_native_session_phases import report
 
 
 def comparison(before, after, *, compare_segments=False, compare_activation_dma=None, compare_compact_priority=False,
-               compare_input_slots=False, compare_panel_limit=False, compare_attention_batches=False, compare_scalar_literals=False):
-    packed_schedule = compare_panel_limit or compare_attention_batches or compare_scalar_literals
+               compare_input_slots=False, compare_panel_limit=False, compare_attention_batches=False, compare_scalar_literals=False,
+               compare_uniform_extended=False):
+    packed_schedule = compare_panel_limit or compare_attention_batches or compare_scalar_literals or compare_uniform_extended
     records = []
     identities = []
     launch_counts = []
@@ -39,10 +40,14 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         labels = ("separate_matrices", "grouped_matrices")
     if compare_scalar_literals:
         labels = ("absolute_literals", "relative_literals")
+    if compare_uniform_extended:
+        labels = ("extended", "uniform_26")
     check_launch_counts = compare_compact_priority or compare_input_slots or packed_schedule
     for label, root in zip(labels, (before, after), strict=True):
         limit = 4 if label == "four" else 8
         expected_policy = dict(grouping="bounded", max_output_groups=limit, instruction_residency="auto")
+        if compare_uniform_extended:
+            expected_policy["instruction_residency"] = "compact"
         if label == "uniform" or compare_activation_dma:
             expected_policy["k_segments"] = "uniform-continuations"
         if label == "live_rows":
@@ -55,11 +60,13 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             expected_policy["input_slots"] = "packed-fp8"
         if packed_schedule:
             expected_policy["host_writes"] = "adjacent"
-            if label == "extended_packed" or compare_attention_batches or compare_scalar_literals:
+            if label == "extended_packed" or compare_attention_batches or compare_scalar_literals or compare_uniform_extended:
                 expected_policy["k_segments"] = "extended-continuations"
-        if label == "grouped_matrices" or compare_scalar_literals:
+        if label == "uniform_26":
+            expected_policy["k_segments"] = "uniform-26"
+        if label == "grouped_matrices" or compare_scalar_literals or compare_uniform_extended:
             expected_policy["attention_batches"] = "grouped"
-        if label == "relative_literals":
+        if label == "relative_literals" or compare_uniform_extended:
             expected_policy["scalar_literals"] = "relative"
         root = root.resolve()
         phases = report(root)
@@ -92,7 +99,7 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
                     raise ValueError("candidate uses multiple seeded lengths in one grouped call")
         if packed_schedule:
             identity["widths"] = [c["tile_grouping"]["groups"] for c in calls]
-        if compare_segments:
+        if compare_segments or compare_uniform_extended:
             identity["plans_except_segments"] = [
                 {k: v for k, v in row["tile_grouping"].items() if k != "segments"} for row in calls
             ]
@@ -196,6 +203,8 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         schema = "atlas.penguin-tinyllama-batched-attention.v1"
         if not details["calls_with_fewer_launches"]:
             raise ValueError("batched attention did not remove any launches")
+    if compare_uniform_extended:
+        schema = "atlas.penguin-tinyllama-uniform-26.v1"
     if compare_scalar_literals:
         schema = "atlas.penguin-tinyllama-relative-scalar-literals.v1"
         if records[1]["image_bytes"] >= records[0]["image_bytes"]:
@@ -229,10 +238,13 @@ if __name__ == "__main__":
                         help="compare separate and grouped independent matrices under the extended packed schedule")
     choice.add_argument("--compare-scalar-literals", action="store_true",
                         help="compare identical batched schedules and verify every launch's DRAM under scalar setup changes")
+    choice.add_argument("--compare-uniform-26", action="store_true",
+                        help="compare extended and uniform 26-panel continuations with compact instruction residency")
     args = parser.parse_args()
     result = comparison(args.before, args.after, compare_segments=args.compare_segments,
                         compare_activation_dma=args.compare_activation_dma, compare_compact_priority=args.compare_compact_priority,
                         compare_input_slots=args.compare_input_slots, compare_panel_limit=args.compare_panel_limit,
-                        compare_attention_batches=args.compare_attention_batches, compare_scalar_literals=args.compare_scalar_literals)
+                        compare_attention_batches=args.compare_attention_batches, compare_scalar_literals=args.compare_scalar_literals,
+                        compare_uniform_extended=args.compare_uniform_26)
     with args.out.open("x") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")

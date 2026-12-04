@@ -240,3 +240,15 @@ def test_compact_imem_requires_each_frame_inside_exact_host_shadow():
         record.update(copy_words=capacity, host_shadow_bytes=capacity * 4)
         with pytest.raises(AssertionError):
             resident_schedule(deployment)
+
+
+def test_uniform_extended_lengths_share_the_seed_image_across_different_k():
+    opts = dict(max_groups=8, uniform_continuations=True, packed_inputs=True)
+    for k, reset in ((2048, 12), (5632, 20)):
+        regular = candidates(GEOMETRY, 2048, k, extended_continuations=True, **opts)[0]
+        options = candidates(GEOMETRY, 2048, k, uniform_extended=True, **opts)
+        plan = options[0]
+        assert plan.segments == ((reset, False),) + ((26, True),) * (len(regular.segments) - 1)
+        assert regular in options
+        assert (plan.launches, plan.read_bytes, plan.write_bytes) == (regular.launches, regular.read_bytes, regular.write_bytes)
+    assert candidates(GEOMETRY, 64, 65, uniform_extended=True, **opts)[0] == candidates(GEOMETRY, 64, 65, **opts)[0]
