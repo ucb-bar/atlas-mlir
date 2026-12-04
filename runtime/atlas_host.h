@@ -125,6 +125,10 @@ atlas_host_result atlas_host_ensure_loaded(atlas_host *host,
  * while the host owns an installed trampoline. */
 atlas_host_result atlas_host_ensure_compact_image(atlas_host *host,
                                                   const uint32_t *words, size_t count);
+/* Give each distinct image its own slot, including images of equal length.
+ * The published working set must fit in the configured table and IMEM copy. */
+atlas_host_result atlas_host_ensure_distinct_image(atlas_host *host,
+                                                  const uint32_t *words, size_t count);
 /* Keep several images resident in IMEM, each at its own offset from word 2, and
  * start the selected one through word 0: JAL x0 to its offset, with a NOP in the
  * delay slot. Images must be position independent (branches relative and inside

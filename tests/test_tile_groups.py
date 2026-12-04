@@ -226,16 +226,24 @@ def test_attention_batch_admission_and_traffic(monkeypatch, tmp_path, n, k, batc
     assert grouped.write_bytes == copies * separate.write_bytes
 
 
-def test_compact_imem_requires_each_frame_inside_exact_host_shadow():
+@pytest.mark.parametrize("distinct", [False, True])
+def test_compact_imem_requires_each_frame_inside_exact_host_shadow(distinct):
     from atlas_mlir.exactness.resident_schedule import resident_schedule
 
     record = dict(schema="atlas.imem_residency.v2", runtime="atlas_host_ensure_compact_image",
                   copy_words=7, host_shadow_bytes=28, slots=2, launches=2, images=["a", "b"],
                   starts=[[0, 2], [1, 5]], calls=[[0, ["first", "second"]]])
+    if distinct:
+        record.update(schema="atlas.imem_residency.v3", runtime="atlas_host_ensure_distinct_image", host_slot_bytes=48)
     deployment = dict(provider=dict(host_map=dict(imem_bytes=128), imem_residency=record,
                                     images=[dict(path="first", sha256="a", bytes=12), dict(path="second", sha256="b", bytes=8)],
                                     regions=[dict(context_index=0, launches_per_invocation=2)]))
     assert resident_schedule(deployment) == dict(starts=[("a", 2), ("b", 5)], imem_words=7)
+    if distinct:
+        record["starts"][1][1] = 4
+        with pytest.raises(AssertionError, match="distinct IMEM slot"):
+            resident_schedule(deployment)
+        record["starts"][1][1] = 5
     for capacity in (6, 8, 33):
         record.update(copy_words=capacity, host_shadow_bytes=capacity * 4)
         with pytest.raises(AssertionError):

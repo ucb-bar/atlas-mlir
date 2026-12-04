@@ -123,7 +123,7 @@ static int same_words(const uint32_t *lhs, const uint32_t *rhs, size_t count) {
 
 /* The host copy holds every word written since the image was placed, so it
  * proves the slot's IMEM words without reading IMEM back. */
-static atlas_host_result place_image(atlas_host *host, const uint32_t *words, size_t count, int retain_nop) {
+static atlas_host_result place_image(atlas_host *host, const uint32_t *words, size_t count, int retain_nop, int distinct) {
   if (host->active)
     return ATLAS_HOST_BUSY;
   host->program_loaded = 0;
@@ -144,15 +144,17 @@ static atlas_host_result place_image(atlas_host *host, const uint32_t *words, si
   }
   if (slot) {
     ++host->image_reuses;
-  } else if (oldest) {
+  } else if (oldest && !distinct) {
     slot = oldest;
     for (size_t i = 0; i < count; ++i)
       if (host->imem_copy[slot->offset + i] != words[i]) write_word(host, slot->offset + i, words[i]);
     ++host->image_loads;
   } else {
     if (host->image_slot_count == host->image_slot_capacity ||
-        count > host->imem_copy_words - host->image_slot_end)
+        count > host->imem_copy_words - host->image_slot_end) {
+      if (distinct) return ATLAS_HOST_INVALID;
       drop_images(host);
+    }
     slot = &host->image_slots[host->image_slot_count++];
     *slot = (atlas_host_image_slot){host->image_slot_end, count, 0};
     host->image_slot_end += count;
@@ -179,7 +181,7 @@ static atlas_host_result load_program(atlas_host *host, const uint32_t *words,
   if (host->active)
     return ATLAS_HOST_BUSY;
   if (host->image_slots)
-    return place_image(host, words, word_count, 0);
+    return place_image(host, words, word_count, 0, 0);
   /* A failed replacement must not leave the previous program launchable. */
   host->program_loaded = 0;
   host->resident_words = 0;
@@ -206,14 +208,22 @@ atlas_host_result atlas_host_load(atlas_host *host, const uint32_t *words,
   return result;
 }
 
-atlas_host_result atlas_host_ensure_compact_image(atlas_host *host,
-                                                  const uint32_t *words, size_t count) {
+static atlas_host_result ensure_resident_image(atlas_host *host, const uint32_t *words,
+                                               size_t count, int distinct) {
   if (!host || !host->image_slots)
     return ATLAS_HOST_INVALID;
   uint64_t begin = clock_now(host);
-  atlas_host_result result = place_image(host, words, count, 1);
+  atlas_host_result result = place_image(host, words, count, 1, distinct);
   if (host->clock) host->timings.load_ticks += clock_now(host) - begin;
   return result;
+}
+
+atlas_host_result atlas_host_ensure_compact_image(atlas_host *host, const uint32_t *words, size_t count) {
+  return ensure_resident_image(host, words, count, 0);
+}
+
+atlas_host_result atlas_host_ensure_distinct_image(atlas_host *host, const uint32_t *words, size_t count) {
+  return ensure_resident_image(host, words, count, 1);
 }
 
 atlas_host_result atlas_host_ensure_loaded(atlas_host *host,

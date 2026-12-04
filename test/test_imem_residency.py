@@ -68,13 +68,14 @@ def images_and_order(seed):
 
 
 class ImemResidencyTest(unittest.TestCase):
-    def run_runtime(self, words, order, capacity, resident, *, compact=False):
+    def run_runtime(self, words, order, capacity, resident, *, compact=False, distinct=False):
         compiler = shutil.which("cc")
         self.assertIsNotNone(compiler, "a C compiler is required")
         names = {key: f"image_{i}" for i, key in enumerate(words)}
         source = HARNESS % dict(
-            ensure="atlas_host_ensure_compact_image" if compact else "atlas_host_ensure_loaded",
-            capacity=capacity, slots=max(1, resident_words(order, words, capacity)[1]), resident=int(resident),
+            ensure=("atlas_host_ensure_distinct_image" if distinct else
+                    "atlas_host_ensure_compact_image" if compact else "atlas_host_ensure_loaded"),
+            capacity=capacity, slots=len(set(order)) if distinct else max(1, resident_words(order, words, capacity)[1]), resident=int(resident),
             images="\n".join(f"static const uint32_t {names[key]}[] = {{{','.join(f'{w}u' for w in image)}}};"
                              for key, image in words.items()),
             order=",".join(names[key] for key in order), counts=",".join(str(len(words[key])) for key in order))
@@ -121,6 +122,22 @@ class ImemResidencyTest(unittest.TestCase):
                              (compact["imem_words"]["resident"], entries))
             self.assertEqual(entries, resident_words(order, words, capacity)[3])
         self.assertLess(compact["copy_words"], 128)
+
+    def test_equal_length_images_keep_distinct_bodies_when_it_reduces_uploads(self):
+        words = {"a": [NOP, NOP, ECALL], "b": [0x02a00093, NOP, ECALL]}
+        # Differential patching costs one word per switch here, as does a jump.
+        # A different word at a second site makes separate bodies cheaper.
+        words["b"][1] = 0x00100093
+        order = ["a", "b"] * 12
+        choose_for = lambda capacity, budget: choose(
+            order, words, (), dict.fromkeys(words, True), capacity, compact=True, distinct_host_bytes=budget)
+        record = choose_for(8, 80)
+        self.assertEqual(record["schema"], "atlas.imem_residency.v3")
+        self.assertEqual(record["image_loads"], 2)
+        self.assertEqual(self.run_runtime(words, order, 8, True, distinct=True),
+                         (record["imem_words"]["resident"], [2, 5] * 12))
+        self.assertEqual(choose_for(7, 80)["schema"], "atlas.imem_residency.v2")
+        self.assertEqual(choose_for(8, 79)["schema"], "atlas.imem_residency.v2")
 
     def test_rule_keeps_one_image_unless_it_writes_fewer_words(self):
         words, order = images_and_order(2)

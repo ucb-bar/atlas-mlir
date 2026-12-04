@@ -16,10 +16,12 @@ def resident_schedule(deployment):
     images, starts, calls = record.get("images"), record.get("starts"), record.get("calls")
     imem_words = provider["host_map"]["imem_bytes"] // 4
     paths = {row["path"]: row["sha256"] for row in provider["images"]}
-    compact = record.get("schema") == "atlas.imem_residency.v2"
+    distinct = record.get("schema") == "atlas.imem_residency.v3"
+    compact = distinct or record.get("schema") == "atlas.imem_residency.v2"
     capacity = record.get("copy_words")
     if compact:
-        if (record.get("runtime") != "atlas_host_ensure_compact_image" or type(capacity) is not int
+        runtime = "atlas_host_ensure_distinct_image" if distinct else "atlas_host_ensure_compact_image"
+        if (record.get("runtime") != runtime or type(capacity) is not int
                 or not 3 <= capacity <= imem_words or record.get("host_shadow_bytes") != capacity * 4):
             raise AssertionError("compact IMEM shadow differs from its hardware capacity")
     elif (record.get("schema") != "atlas.imem_residency.v1" or record.get("runtime") != "atlas_host_keep_images"
@@ -56,6 +58,16 @@ def resident_schedule(deployment):
             if type(size) is not int or size <= 0 or size % 4 or type(entry) is not int or entry < 2:
                 raise AssertionError("invalid compact resident image frame")
             ends.append(entry + size // 4)
+        if distinct:
+            offsets, cursor = {}, 2
+            for digest, entry in schedule:
+                if digest not in offsets:
+                    offsets[digest] = cursor
+                    cursor += sizes[digest] // 4
+                if entry != offsets[digest]:
+                    raise AssertionError("distinct IMEM slot differs from the published first-use order")
+            if record.get("slots") != len(offsets) or record.get("host_slot_bytes") != len(offsets) * 24:
+                raise AssertionError("distinct IMEM table differs from the published working set")
         if max(ends, default=0) != capacity:
             raise AssertionError("compact resident frames differ from the published shadow")
     return dict(starts=schedule, imem_words=capacity)

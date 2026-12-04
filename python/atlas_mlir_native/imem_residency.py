@@ -95,11 +95,13 @@ def resident_words(order, words, capacity_words, *, compact=False):
     return written, peak, loads, entries
 
 
-def choose(order, words, always_loaded, relocatable, capacity_words, *, compact=False):
+def choose(order, words, always_loaded, relocatable, capacity_words, *, compact=False, distinct_host_bytes=0):
     """The resident record when every launched image is relocatable and it writes fewer words."""
     if (not order or capacity_words > 0x7ffff
             or any(not relocatable[digest] or len(words[digest]) > capacity_words - 2 for digest in order)):
         return None
+    hardware_words = capacity_words
+    images = list(dict.fromkeys(order))
     today = one_image_words(order, words, always_loaded)
     written, slots, loads, entries = resident_words(order, words, capacity_words, compact=compact)
     if compact:
@@ -107,14 +109,26 @@ def choose(order, words, always_loaded, relocatable, capacity_words, *, compact=
         # Re-evaluate the actual smaller runtime capacity, including evictions.
         capacity_words = max(entry + len(words[digest]) for entry, digest in zip(entries, order, strict=True))
         written, slots, loads, entries = resident_words(order, words, capacity_words, compact=True)
+    schema = "atlas.imem_residency.v2" if compact else "atlas.imem_residency.v1"
+    runtime = "atlas_host_ensure_compact_image" if compact else "atlas_host_keep_images"
+    if compact and distinct_host_bytes:
+        # Assign slots in first-use order. Each body and the NOP are uploaded once.
+        cursor, offsets = 2, {}
+        for image in images:
+            offsets[image] = cursor
+            cursor += len(words[image])
+        switches = 1 + sum(a != b for a, b in zip(order, order[1:]))
+        distinct_writes = cursor - 2 + 1 + switches
+        if (cursor <= hardware_words and cursor * 4 + len(images) * 24 <= distinct_host_bytes
+                and distinct_writes < written):
+            schema, runtime = "atlas.imem_residency.v3", "atlas_host_ensure_distinct_image"
+            capacity_words, written, slots, loads = cursor, distinct_writes, len(images), len(images)
+            entries = [offsets[image] for image in order]
     if written >= today:
         return None
     # The checker binds every start to its compiled image and entry word: word 0 holds JAL x0 to the entry,
     # word 1 a NOP, and the image's words follow from the entry.
-    images = list(dict.fromkeys(order))
     index = {digest: i for i, digest in enumerate(images)}
-    schema = "atlas.imem_residency.v2" if compact else "atlas.imem_residency.v1"
-    runtime = "atlas_host_ensure_compact_image" if compact else "atlas_host_keep_images"
     return dict(schema=schema, runtime=runtime,
                 copy_words=capacity_words, slots=slots, launches=len(order), image_loads=loads,
                 imem_words=dict(one_image=today, resident=written),

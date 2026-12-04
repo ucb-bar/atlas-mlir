@@ -46,16 +46,18 @@ def select(deployment, images, schedules, *, enabled, compact=False):
         region['device_launch_schedule'] = dict(images=[digests[i] for i in selected],
             groups=[dict(repeat=repeat, runs=[dict(image=i, count=1) for i in range(len(selected))])])
     capacity = provider['host_map']['imem_bytes'] // 4
-    selected = choose(order, words, (), {key: pc_independent(value) for key, value in words.items()}, capacity, compact=compact)
+    host = deployment['host_allocation']
+    reserved = sum(row['bytes'] for row in host['declared_reservations'])
+    available = host['bytes'] - reserved
+    selected = choose(order, words, (), {key: pc_independent(value) for key, value in words.items()},
+                      capacity, compact=compact, distinct_host_bytes=available)
     if selected is None:
         return None
     # Both the native and RV64 ABI use three 64-bit fields per image slot. The
     # C assertion and measured ELF sections enforce the actual object footprint.
     selected['host_shadow_bytes'] = 4 * selected['copy_words']
     selected['host_slot_bytes'] = 24 * selected['slots']
-    host = deployment['host_allocation']
-    reserved = sum(row['bytes'] for row in host['declared_reservations'])
-    if selected['host_shadow_bytes'] + selected['host_slot_bytes'] > host['bytes'] - reserved:
+    if selected['host_shadow_bytes'] + selected['host_slot_bytes'] > available:
         return None
     selected['calls'] = calls
     provider.update(regions=regions, imem_residency=selected)

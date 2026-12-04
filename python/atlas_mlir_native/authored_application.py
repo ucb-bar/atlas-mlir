@@ -444,11 +444,10 @@ def _tile_input_writes(geometry, inputs, count, scratch_bytes, adjacent, matrice
     return calls
 
 
-def _tile_source(geometry, images, ports, *, adjacent_writes=False, adjacent_reads=False, matrix_counts=None, shared_weight_images=(), compact_imem=False, forward_seeds=False):
+def _tile_source(geometry, images, ports, *, adjacent_writes=False, adjacent_reads=False, matrix_counts=None, shared_weight_images=(), image_loader="atlas_host_ensure_loaded", forward_seeds=False):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
     group = cols // geometry.result_registers
     max_outputs = max(len(_outputs(output)) for _, output in ports)
-    load_image = "atlas_host_ensure_compact_image" if compact_imem else "atlas_host_ensure_loaded"
     operand_field = "" if adjacent_writes else f"  uint8_t operand[{geometry.register_bytes}];\n"
     parts = [f"""
 typedef struct {{
@@ -536,7 +535,7 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
                              size_t stride, size_t offset, size_t activation_rows, size_t weight_rows,
                              int final_segment{extra_arguments}) {{
 {chr(10).join(calls)}
-  int status = {load_image}(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
+  int status = {image_loader}(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs)+count}u);
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
   if (status) return status;
@@ -991,7 +990,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     callbacks = _tile_source(geometry, images, ports, adjacent_writes=write_policy == "adjacent",
                              adjacent_reads=read_policy == "adjacent", matrix_counts=[key[3] for key in tiles],
                              shared_weight_images={i for i, key in enumerate(tiles) if "shared-weights" in key},
-                             compact_imem=residency is not None and imem_policy == "compact",
+                             image_loader=residency["runtime"] if residency and imem_policy == "compact" else "atlas_host_ensure_loaded",
                              forward_seeds=continuation_io != "host")
     source += driver.source + callbacks + "\n".join(sources) + binding
     members.update({
