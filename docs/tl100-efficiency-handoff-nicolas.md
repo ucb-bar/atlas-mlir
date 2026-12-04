@@ -7,6 +7,25 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Consecutive decode activation slots
+
+With the same 11,176 launches, packing the live activation rows at
+consecutive device addresses reduced host writes from 280,764 to 167,640
+per full TinyLlama session (40.29%). Each one-row FP8 K32 panel contributes
+32 bytes. The generated driver uploads neighboring panels in one callback
+using its existing scratch buffer. Both schedules still wrote the same
+2,161,764,352 operand bytes and took 1,655,929,396 modeled device cycles.
+The candidate issued 26,312 more instructions and uploaded 52 more IMEM
+bytes. Host CPU and bus cycles are outside this interval.
+
+At `e1df363`, both original and mutation runs matched all corresponding
+90 hashes. Across the three staging policies, all 262 admitted image
+fixtures had identical logical input and output payloads and device DMA
+counts. Their protected-memory and independent arithmetic checks also
+passed. The 40 unretained shared-weight forms selected the existing fallback.
+[Full-session comparison](measurements/tl100-efficiency-consecutive-activations.json) ·
+[Per-policy image checks](measurements/tl100-efficiency-staging-images.json)
+
 ## Decode DMA staging in independent VMEM banks
 
 Penguin full-session comparisons at `5547edc` and `58905a1` qualified two

@@ -605,3 +605,21 @@ publications from each matched compiler revision.
 python tools/compare_native_session_groups.py --compare-banked-staging out/banked-staging-control out/banked-staging-candidate out/banked-result.json
 python tools/compare_native_session_groups.py --compare-prefills out/trim-prefills-resumed-control out/trim-prefills-resumed-candidate out/trimmed-result.json
 ```
+
+## Consecutive live FP8 activation slots
+
+Set `ATLAS_NATIVE_INPUT_SLOTS=packed-live-rows` alongside
+`ATLAS_NATIVE_HOST_WRITES=adjacent` and the preceding banked-live-suffix
+configuration. In grouped images whose activation ports have a known
+partial M extent, the compiler places those prefixes consecutively in the
+reserved activation region. Weight, BF16 seed and output addresses retain
+their existing alignment. Full tiles continue to use register-sized FP8
+slots. The driver coalesces complete payloads that fit its existing buffer.
+The default input layout remains `bf16-stride`.
+
+For a matched pair, use `packed-fp8` for the control and
+`packed-live-rows` for the candidate, then compare the qualified replays.
+
+```sh
+python tools/compare_native_session_groups.py --compare-live-ports out/consecutive-activation-control out/consecutive-activation-candidate out/consecutive-activations.json
+```
