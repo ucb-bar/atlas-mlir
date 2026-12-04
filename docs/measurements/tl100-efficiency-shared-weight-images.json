@@ -1,0 +1,207 @@
+{
+  "schema": "atlas.penguin-shared-rhs-image-admission.v1",
+  "scope": "Strict image replay of all compiled shapes admitted by the immutable operand reuse check. The selector falls back on unretained operands.",
+  "penguin_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+  "compiler": {
+    "torch": "2.10.0+cpu",
+    "xdsl": "0.72.0",
+    "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+    "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+    "atlas-opt": "bbb95733cc7be7320d9e99c425c2f86dacabb4937e8a296c0dcfa4cbe8305ef6",
+    "atlas-emit": "25b97a4af7dc9bab2a1afd5e5c328d6711f9e8eb107e78d65c9a3380380bbacd",
+    "python/atlas_mlir_native/model_executor.py": "38377415ee3b16c52c6c10be21e4f019cf0bafd041ec50eabac72a5b977e258a",
+    "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+    "python/atlas_mlir_native/tile_abi.py": "651d9639b388abe2963b54755a8e39a32fd98329bddb07867fc2ece6b615dc35",
+    "python/atlas_mlir_native/tile_groups.py": "9d459353276391699221553dbe81123af4422c9abb6bc35b0d6063641a5db751",
+    "tools/compile.py": "7a9e65bb3a6d95e90f2c05ed4205a55025ddf73c65c7a8e12583a6ed4e187e28",
+    "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+    "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+    "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+    "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+    "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+  },
+  "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+  "evaluator_sha256": "7a0858c3081fbb912671e3ebc81235e9d3d387729a95a215f87021077af4c188",
+  "runs": [
+    {
+      "matrices_per_image": 2,
+      "max_output_groups": 8,
+      "complete_admission_coverage": true,
+      "activation_rows": 17,
+      "checked": 22,
+      "unretained": 29,
+      "report_sha256": "2103eac8599870d5d9fb8e51f45e2107657a3f981759d59fe2d39452d216ecf7",
+      "admitted": {
+        "4": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "8": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ]
+      },
+      "p2_g8": {
+        "name": "g8-p2-seed0",
+        "groups": 8,
+        "panels": 2,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "3a1e644aca19c6d72cefb2d394260ebd8ef0df0199dddfbbc1f4e322d6fdecaa",
+        "abi_sha256": "a9dd1600a6e21c99cba7a87d3d5c0b49aa8d2327a289a3924e24a5c623671f29",
+        "input_sha256": "5a2ddddcbc3b17c646b2e25ae935eb9fcd74c94655bd463287f1b47f8979117f",
+        "output_sha256": "4b5ca738d556edeb92b799e2e3cdf15b1154e6d43b9387da81a5989b6f00e8f7",
+        "compile_sha256": "14af6245a5d6bd4ec58165fa61e5d00adbb11624b6ecc1d84f625941dcce5c1c",
+        "cycles": 13577,
+        "dma_read_bytes": 10368,
+        "dma_write_bytes": 8704
+      }
+    },
+    {
+      "matrices_per_image": 2,
+      "max_output_groups": 8,
+      "complete_admission_coverage": true,
+      "activation_rows": 32,
+      "checked": 22,
+      "unretained": 29,
+      "report_sha256": "c62e089129b3160caad9c92d64c85b90d303c8a0ccbb19fec464033908b635c6",
+      "admitted": {
+        "4": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "8": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ]
+      },
+      "p2_g8": {
+        "name": "g8-p2-seed0",
+        "groups": 8,
+        "panels": 2,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "46a481ff10255674e063630adb62693d5ca2a640680a1e17aa8f6a1ebc1b2a9a",
+        "abi_sha256": "446c39d4d25451fc2e734a591d61c653cac5274b36ba72b082ac8493e0f2a877",
+        "input_sha256": "51ec94be278e03f1be0b7c57b8194af49692092eece7087e25c8c08fa4d61cdd",
+        "output_sha256": "c7bbaa1a6c52d8f1bd5fe7b36361fbb8f2744261081897c42badf4fd477e6291",
+        "compile_sha256": "11f67ca6247ca0fd5099cd7844c6840185302f65d8fabb1b98a693408ae2ef0f",
+        "cycles": 20185,
+        "dma_read_bytes": 12288,
+        "dma_write_bytes": 16384
+      }
+    },
+    {
+      "matrices_per_image": 4,
+      "max_output_groups": 8,
+      "complete_admission_coverage": true,
+      "activation_rows": 17,
+      "checked": 10,
+      "unretained": 11,
+      "report_sha256": "4e140c155a21a829461fd713483af2b3534ee658908b91c37d793b777058ba0b",
+      "admitted": {
+        "8": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ]
+      },
+      "p2_g8": {
+        "name": "g8-p2-seed0",
+        "groups": 8,
+        "panels": 2,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "bcfeb9ff4d8e9a62871c0ce72639907810911e8b0572853ea6a3620a567e4b9d",
+        "abi_sha256": "e61bc68b4fe5c361e487833b3df8fa5da0935750fa2b3d1107c59dfda0478cc1",
+        "input_sha256": "a9f63b3cdde627c46357bb8feba7ff75906a5eabe9e00389b56baa57efaa21b8",
+        "output_sha256": "a3d4186da2a564428f81055b9f1c616acc3a88037c907b02e8384e919a1e8093",
+        "compile_sha256": "608ce1b170d8e34eb5d89b352c5a62710b0685b03f71993838671d4236c6b46d",
+        "cycles": 12168,
+        "dma_read_bytes": 8448,
+        "dma_write_bytes": 8704
+      }
+    },
+    {
+      "matrices_per_image": 4,
+      "max_output_groups": 8,
+      "complete_admission_coverage": true,
+      "activation_rows": 32,
+      "checked": 10,
+      "unretained": 11,
+      "report_sha256": "c37140af8e82342f2512a09440519bd7900ba23e7645b72847ceda2ead34933b",
+      "admitted": {
+        "8": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10
+        ]
+      },
+      "p2_g8": {
+        "name": "g8-p2-seed0",
+        "groups": 8,
+        "panels": 2,
+        "seeded": false,
+        "exact": true,
+        "program_sha256": "b2466dd33b7bf210cffc882b22ecdb988d32836f92b90ed0ddc3290a5e1340ad",
+        "abi_sha256": "446c39d4d25451fc2e734a591d61c653cac5274b36ba72b082ac8493e0f2a877",
+        "input_sha256": "fd2ee4b9681be6647656b1dc1ec775cb637644fa4dfdece65b725839cf7c6f27",
+        "output_sha256": "36368cf65d06cb6c5770b98c465ca4287fa82e5b7d7f5d1d9c1e0fb1ada935ba",
+        "compile_sha256": "a8df315a092e154ef45a032ea35f09e560575433d811ea3c6a9317c62d8d9d40",
+        "cycles": 20185,
+        "dma_read_bytes": 12288,
+        "dma_write_bytes": 16384
+      }
+    }
+  ]
+}

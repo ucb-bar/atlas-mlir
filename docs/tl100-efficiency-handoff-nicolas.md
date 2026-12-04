@@ -7,6 +7,30 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Shared KV weights across prefill heads
+
+The full-row prefill image now loads one set of KV weights for four query
+heads with a proven common RHS. Each head keeps its separate query matrix,
+scale and accumulator. All 44 prefill attention contractions used this image.
+The compiler falls back to independent weights if it cannot keep the shared
+operands in registers.
+
+| Full session on pinned Penguin | Shared decode rows | Shared decode rows and prefill weights |
+| --- | ---: | ---: |
+| Dispatches | 11,176 | 11,176 |
+| Device cycles | 1,662,051,776 | 1,658,873,920 |
+| Device DMA reads (bytes) | 2,166,089,728 | 2,161,764,352 |
+| Device DMA writes (bytes) | 95,901,696 | 95,901,696 |
+| Host write callbacks | 281,116 | 280,764 |
+
+All 3,177,856 saved cycles and 4,325,376 saved DMA read bytes occur in
+prefill. Both clean publications at `94e2664` reproduced the 90 original
+and 90 mutation hashes. Of 144 image forms, 64 retained their shared
+operands and passed the arithmetic and whole-DRAM checks. The other 80
+triggered the reuse fallback.
+[Session comparison](measurements/tl100-efficiency-shared-attention-weights.json) ·
+[Image admission and oracle](measurements/tl100-efficiency-shared-weight-images.json)
+
 ## Shared KV weights across decode rows
 
 All 44 decode attention contractions broadcast each of four KV matrices to
