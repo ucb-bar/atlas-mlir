@@ -282,17 +282,84 @@ def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onc
     return deployment, plans, workspace, bytes(params), offsets
 
 
-def _tile_source(geometry, images, ports):
+def _write_batches(ports, limit):
+    """Runs of consecutive payloads that fit in the caller's staging buffer."""
+    first = 0
+    for i in range(1, len(ports)):
+        previous, port = ports[i - 1], ports[i]
+        if (port["address"] != previous["address"] + previous["bytes"]
+                or port["address"] + port["bytes"] - ports[first]["address"] > limit):
+            yield first, i
+            first = i
+    if ports:
+        yield first, len(ports)
+
+
+def _tile_input_writes(geometry, inputs, count, scratch_bytes, adjacent):
+    rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
+    remainder = len(inputs) % (count + 1)
+    if remainder not in (0, count):
+        raise ValueError("invalid grouped operand/continuation arity")
+    seeds = inputs[-count:] if remainder else []
+    fp8_inputs = inputs[:-count] if seeds else inputs
+    panels = len(fp8_inputs) // (count + 1)
+    seed_writes = []
+    # Consecutive host seeds are full physical tiles apart. A compact seed
+    # leaves a gap, even when the device stores its live result halves together.
+    seed_limit = scratch_bytes if adjacent and all(p["bytes"] == geometry.result_bytes for p in seeds) else 0
+    for first, end in _write_batches(seeds, seed_limit):
+        port = seeds[first]
+        size = seeds[end - 1]["address"] + seeds[end - 1]["bytes"] - port["address"]
+        seed_writes.append(f"  if (ctx->io.write(ctx->io.context, {port['address']}u, (const uint8_t *)(ctx->result + {first * rows * cols}u), {size}u)) return -2;")
+    # Once all seeds have been uploaded, the previous result buffer is free
+    # until the device finishes. It can hold several FP8 panels at no BSS cost.
+    calls = []
+    if fp8_inputs and "zero_padded_rows" in fp8_inputs[0]:
+        calls.append(f"  if (activation_rows != {rows - fp8_inputs[0]['zero_padded_rows']}u) return -2;")
+    if adjacent:
+        calls.extend(seed_writes)
+    scratch = "(uint8_t *)ctx->result" if adjacent else "ctx->operand"
+    for first, end in _write_batches(fp8_inputs, scratch_bytes if adjacent else 0):
+        base = fp8_inputs[first]["address"]
+        for position in range(first, end):
+            port = fp8_inputs[position]
+            if count == 1:
+                operand, tile_rows = ("activation", rows) if position % 2 == 0 else ("weight", cols)
+                panel, tile_index = position // 2, 0
+            else:
+                operand, tile_rows = ("activation", rows) if position < panels else ("weight", cols)
+                panel = position % panels
+                tile_index = 0 if position < panels else (position - panels) // panels
+            source = operand + (f" + {tile_index * cols}u * stride" if tile_index else "")
+            active = f"{operand}_rows"
+            if count > 1 and operand == "weight":
+                active = f"(weight_rows - {tile_index * cols}u < {cols}u ? weight_rows - {tile_index * cols}u : {cols}u)"
+            if "zero_padded_rows" in port:
+                if operand != "activation":
+                    raise ValueError("only grouped activations may use row prefixes")
+                tile_rows = rows - port["zero_padded_rows"]
+            offset = panel * width
+            delta = port["address"] - base
+            destination = f"{scratch} + {delta}u" if delta else scratch
+            calls.append(f"  atlas_panel({destination}, {source}, stride, offset + {offset}u, {active}, {tile_rows}u);")
+        size = fp8_inputs[end - 1]["address"] + fp8_inputs[end - 1]["bytes"] - base
+        calls.append(f"  if (ctx->io.write(ctx->io.context, {base}u, {scratch}, {size}u)) return -2;")
+    if not adjacent:
+        calls.extend(seed_writes)
+    return calls
+
+
+def _tile_source(geometry, images, ports, *, adjacent_writes=False):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
     group = cols // geometry.result_registers
     max_outputs = max(len(_outputs(output)) for _, output in ports)
+    operand_field = "" if adjacent_writes else f"  uint8_t operand[{geometry.register_bytes}];\n"
     parts = [f"""
 typedef struct {{
   atlas_host *host;
   atlas_tile_memory_io io;
   size_t polls;
-  uint8_t operand[{geometry.register_bytes}];
-  uint16_t result[{max_outputs * rows * cols}];
+{operand_field}  uint16_t result[{max_outputs * rows * cols}];
 }} atlas_authored_context;
 static void atlas_panel(uint8_t *dst, const uint8_t *src, size_t stride, size_t offset,
                         size_t active_rows, size_t tile_rows) {{
@@ -322,37 +389,7 @@ static inline uint16_t atlas_bf16(float value) {{
         access = [f"{{{p['address']}u, {p['bytes']}u, ATLAS_HOST_DEVICE_READ}}" for p in inputs]
         access.extend(f"{{{p['address']}u, {p['bytes']}u, ATLAS_HOST_DEVICE_WRITE}}" for p in outputs)
         parts.append(f"static const atlas_host_buffer tile_buffers_{index}[] = {{{', '.join(access)}}};")
-        calls = []
-        remainder = len(inputs) % (count + 1)
-        if remainder not in (0, count):
-            raise ValueError("invalid grouped operand/continuation arity")
-        seeded = remainder == count
-        fp8_inputs = inputs[:-count] if seeded else inputs
-        panels = len(fp8_inputs) // (count + 1)
-        for position, port in enumerate(fp8_inputs):
-            if count == 1:
-                operand, tile_rows = ("activation", rows) if position % 2 == 0 else ("weight", cols)
-                panel, tile_index = position // 2, 0
-            else:
-                operand, tile_rows = ("activation", rows) if position < panels else ("weight", cols)
-                panel = position % panels
-                tile_index = 0 if position < panels else (position - panels) // panels
-            source = operand + (f" + {tile_index * cols}u * stride" if tile_index else "")
-            active = f"{operand}_rows"
-            if count > 1 and operand == "weight":
-                active = f"(weight_rows - {tile_index * cols}u < {cols}u ? weight_rows - {tile_index * cols}u : {cols}u)"
-            if "zero_padded_rows" in port:
-                if operand != "activation":
-                    raise ValueError("only grouped activations may use row prefixes")
-                tile_rows = rows - port["zero_padded_rows"]
-                if position == 0:
-                    calls.append(f"  if (activation_rows != {tile_rows}u) return -2;")
-            offset = panel * width
-            calls.append(f"""  atlas_panel(ctx->operand, {source}, stride, offset + {offset}u, {active}, {tile_rows}u);
-  if (ctx->io.write(ctx->io.context, {port['address']}u, ctx->operand, {port['bytes']}u)) return -2;""")
-        if seeded:
-            for tile_index, seed in enumerate(inputs[-count:]):
-                calls.append(f"  if (ctx->io.write(ctx->io.context, {seed['address']}u, (const uint8_t *)(ctx->result + {tile_index * rows * cols}u), {seed['bytes']}u)) return -2;")
+        calls = _tile_input_writes(geometry, inputs, count, max_outputs * geometry.result_bytes, adjacent_writes)
         reads = []
         for tile_index, output in enumerate(outputs):
             if output.get("layout") == "bf16_compact_column_halves":
@@ -586,6 +623,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     input_layout = os.environ.get("ATLAS_NATIVE_INPUT_SLOTS", "bf16-stride")
     if input_layout not in ("bf16-stride", "packed-fp8"):
         raise ValueError("ATLAS_NATIVE_INPUT_SLOTS must be bf16-stride or packed-fp8")
+    write_policy = os.environ.get("ATLAS_NATIVE_HOST_WRITES", "per-port")
+    if write_policy not in ("per-port", "adjacent"):
+        raise ValueError("ATLAS_NATIVE_HOST_WRITES must be per-port or adjacent")
     compact_priority = os.environ.get("ATLAS_NATIVE_COMPACT_GROUP_PRIORITY", "traffic")
     if compact_priority not in ("traffic", "dispatches"):
         raise ValueError("ATLAS_NATIVE_COMPACT_GROUP_PRIORITY must be traffic or dispatches")
@@ -681,6 +721,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     select_imem(placement, images, image_schedules, enabled=imem_policy == 'auto')
     placement['native_optimization_policy'] = dict(grouping=grouping, max_output_groups=int(group_limit),
                                                   instruction_residency=imem_policy)
+    if write_policy == "adjacent":
+        placement["native_optimization_policy"]["host_writes"] = write_policy
     if input_layout == "packed-fp8":
         placement["native_optimization_policy"]["input_slots"] = input_layout
     if activation_dma != "full":
@@ -695,7 +737,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     headers = runtime_headers(runtime)
     combined_h = (headers["atlas_host_layout.h"] + headers["atlas_host.h"].replace('#include "atlas_host_layout.h"', ""))
     source = '#include "deployment_adapter.h"\n' + (runtime / "atlas_host.c").read_text().replace('#include "atlas_host.h"', "")
-    source += driver.source + _tile_source(geometry, images, ports) + "\n".join(sources) + binding
+    source += driver.source + _tile_source(geometry, images, ports, adjacent_writes=write_policy == "adjacent") + "\n".join(sources) + binding
     members.update({
         "deployment.json": placement, "application-c.json": {},
         "handoff/abi.json": {"source": "capsule_combined.c", "header": "capsule_combined.h", "host_phases": phases},
