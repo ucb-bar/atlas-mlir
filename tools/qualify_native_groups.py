@@ -22,7 +22,7 @@ from atlas_mlir_native.authored_application import _tile_ports
 from atlas_mlir_native.model_executor import _compile, _compiler_inputs
 from atlas_mlir_native.mxu1_lane import mxu1_cap448_lane
 from atlas_mlir_native.tile_abi import TileABI
-from atlas_mlir_native.tile_groups import IMAGE_POLICY, MAX_PANELS
+from atlas_mlir_native.tile_groups import EXTENDED_MAX_PANELS, IMAGE_POLICY, MAX_PANELS
 from merlin.contracts import load_design
 from penguin_model import build_record, execute
 
@@ -34,14 +34,20 @@ def halves(words):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--groups", nargs="+", type=int, choices=(2, 4, 8), default=(2, 4))
-    parser.add_argument("--panels", nargs="+", type=int, default=range(1, MAX_PANELS + 1))
+    parser.add_argument("--panels", nargs="+", type=int)
     parser.add_argument("--activation-rows", type=int, choices=range(1, 32),
                         help="qualify zero-padded activation prefixes with poisoned input tails")
     parser.add_argument("--compact-results", action="store_true", help="qualify packed BF16 outputs and short seeds")
+    parser.add_argument("--extended-continuations", action="store_true", help="include larger packed-input K images")
     parser.add_argument("--packed-inputs", action="store_true", help="qualify packed FP8 input slots")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    if any(p < 1 or p > MAX_PANELS for p in args.panels):
+    if args.extended_continuations and not args.packed_inputs:
+        parser.error("--extended-continuations requires --packed-inputs")
+    cap = EXTENDED_MAX_PANELS if args.extended_continuations else MAX_PANELS
+    if args.panels is None:
+        args.panels = range(1, cap + 1)
+    if any(p < 1 or p > cap for p in args.panels):
         parser.error("panel count exceeds the deployment policy")
     if args.compact_results and args.activation_rows is None:
         parser.error("--compact-results requires --activation-rows")
@@ -63,6 +69,8 @@ def main():
         report["activation_rows"] = args.activation_rows
     if args.compact_results:
         report["compact_results"] = True
+    if args.extended_continuations:
+        report["panel_limit"] = cap
     if args.packed_inputs:
         report["input_slots"] = "packed-fp8"
 
@@ -149,7 +157,7 @@ def main():
                 print(name, "PASS", stats["cycles"], flush=True)
     report['complete_group_coverage'] = {}
     for groups in args.groups:
-        allowed = {(panels, seeded) for panels in range(1, MAX_PANELS + 1) for seeded in (False, True)
+        allowed = {(panels, seeded) for panels in range(1, cap + 1) for seeded in (False, True)
                    if fits(groups, panels, seeded)}
         actual = {(row['panels'], row['seeded']) for row in report['cases'] if row['groups'] == groups}
         report['complete_group_coverage'][str(groups)] = bool(allowed) and actual == allowed

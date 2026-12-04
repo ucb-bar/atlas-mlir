@@ -73,11 +73,11 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     from merlin.oot.grading.probe import compile as oot_compile
     from merlin.oot.repository.hooks import lower
     from atlas_mlir_native.mxu1_capture import recipe, register_tile
-    from atlas_mlir_native.tile_groups import GROUPS, IMAGE_POLICY, MAX_PANELS
+    from atlas_mlir_native.tile_groups import EXTENDED_MAX_PANELS, GROUPS, IMAGE_POLICY, MAX_PANELS
 
     if (groups not in GROUPS or panels < 1 or groups > geometry.output_slots
             or (packed_inputs and groups == 1) or panels > geometry.group_panel_capacity(groups, seeded, packed_inputs)
-            or groups > 1 and panels > MAX_PANELS):
+            or groups > 1 and panels > (EXTENDED_MAX_PANELS if packed_inputs else MAX_PANELS)):
         raise ValueError("tile group exceeds the bounded native ABI")
 
     if activation_rows is not None and (groups == 1 or not 0 < activation_rows < geometry.tile_m):

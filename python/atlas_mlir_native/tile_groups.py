@@ -12,6 +12,7 @@ IMAGE_POLICY = "grouped-n-v1"
 # Bound compile work and retained FP8 lifetimes, rather than filling every ABI
 # slot. This is a policy cap; allocation verification remains authoritative.
 MAX_PANELS = 24
+EXTENDED_MAX_PANELS = 26
 GROUPS = (8, 4, 2, 1)
 DEFAULT_MAX_GROUPS = 4
 
@@ -20,17 +21,18 @@ class GroupReuseUnavailable(ValueError):
     """A successfully compiled group did not retain its repeated operands."""
 
 
-def segments(geometry, k, groups, *, uniform_continuations=False, packed_inputs=False):
+def segments(geometry, k, groups, *, uniform_continuations=False, packed_inputs=False, extended=False):
     if groups == 1:
         return tuple(geometry.segments(k))
     if groups not in GROUPS or groups > geometry.output_slots or k < 1:
         raise ValueError("unsupported native output group")
     remaining = (k + geometry.tile_k - 1) // geometry.tile_k
     result = []
+    panel_limit = EXTENDED_MAX_PANELS if extended and packed_inputs else MAX_PANELS
     while remaining:
         seeded = bool(result)
         capacity = geometry.group_panel_capacity(groups, seeded, packed_inputs)
-        panels = min(remaining, capacity, MAX_PANELS)
+        panels = min(remaining, capacity, panel_limit)
         if panels < 1:
             raise ValueError("ABI cannot hold a grouped continuation")
         result.append((panels, seeded))
@@ -62,7 +64,8 @@ class GroupPlan:
 
 
 def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS,
-               uniform_continuations=False, activation_rows=None, fixed_groups=False, compact_results=False, packed_inputs=False):
+               uniform_continuations=False, activation_rows=None, fixed_groups=False, compact_results=False, packed_inputs=False,
+               extended_continuations=False):
     if activation_rows is not None and not 0 < activation_rows < geometry.tile_m:
         raise ValueError("activation prefix must contain a positive, partial M tile")
     if min(n, k) < 1:
@@ -71,8 +74,9 @@ def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS,
         raise ValueError('native output group limit must be 4 or 8')
     tiles = (n + geometry.tile_n - 1) // geometry.tile_n
 
-    def plan(groups, rows):
-        parts = segments(geometry, k, groups, uniform_continuations=uniform_continuations, packed_inputs=packed_inputs)
+    def plan(groups, rows, parts=None):
+        if parts is None:
+            parts = segments(geometry, k, groups, uniform_continuations=uniform_continuations, packed_inputs=packed_inputs)
         batches = tiles // groups
         activation_bytes = (rows * geometry.tile_k if groups > 1 and rows is not None
                             else geometry.register_bytes)
@@ -97,12 +101,19 @@ def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS,
                 choice = plan(groups, rank_rows)
             except ValueError:
                 continue
-            if (choice.launches <= baseline.launches
-                    and choice.read_bytes + choice.write_bytes < baseline.read_bytes + baseline.write_bytes):
-                choices.append(choice)
+            options = [choice]
+            if extended_continuations and packed_inputs:
+                longer = segments(geometry, k, groups, uniform_continuations=True, packed_inputs=True,
+                                  extended=True)
+                if len(longer) < len(choice.segments):
+                    # Retain the ordinary schedule as a fallback if the larger
+                    # image cannot prove reuse of all its shared activations.
+                    options.append(plan(groups, rank_rows, longer))
+            choices.extend(candidate for candidate in options if candidate.launches <= baseline.launches
+                           and candidate.read_bytes + candidate.write_bytes < baseline.read_bytes + baseline.write_bytes)
     ranked = tuple(sorted(choices, key=lambda p: (p.read_bytes + p.write_bytes, p.launches, p.groups))) + (baseline,)
     if fixed_groups and activation_rows is not None:
         # Keep the full-payload preference and fallback order. Publish the
         # actual transfer sizes of the specialized images for every choice.
-        return tuple(plan(choice.groups, activation_rows) for choice in ranked)
+        return tuple(plan(choice.groups, activation_rows, choice.segments) for choice in ranked)
     return ranked
