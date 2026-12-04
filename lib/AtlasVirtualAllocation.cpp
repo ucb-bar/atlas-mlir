@@ -202,7 +202,7 @@ std::string mlir::atlas::locationText(Location loc) {
 VirtualAllocationPlan::VirtualAllocationPlan()
     : fixedResources(selectedResources()) {}
 
-LogicalResult VirtualAllocationPlan::allocate(func::FuncOp function) {
+LogicalResult VirtualAllocationPlan::allocate(func::FuncOp function, bool bankedDMAStaging) {
   this->function = function;
   workExhausted = false;
   tileRegs.clear();
@@ -210,6 +210,7 @@ LogicalResult VirtualAllocationPlan::allocate(func::FuncOp function) {
   scalarRegs.clear();
   mxuResources.clear();
   dmaTransfers.clear();
+  peakStagingWindows = 0;
   scalarArgumentRegs.clear();
   findReservations(function, mixedFp8, hasPack);
   // Every resource is placed even after one does not fit, so the diagnostics
@@ -217,9 +218,24 @@ LogicalResult VirtualAllocationPlan::allocate(func::FuncOp function) {
   // crosses a block, so each block places its own. DMA comes first: its
   // staging windows decide where each loaded tile's register begins.
   bool fits = true;
+  // Only explicit DMA and register-only MXU operations may occupy the
+  // boundary banks as scratch. Other programs keep the dedicated bank-2
+  // windows, including any mailbox, indexed boundary tile or PACK relayout.
+  bool banked = bankedDMAStaging && !function.getNumArguments() &&
+      llvm::hasSingleElement(function.getBody()) && llvm::all_of(function.front(), [](Operation &op) {
+        return isa<arith::ConstantOp, func::ReturnOp, VirtualStartOp,
+                   VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMAStoreBF16Op,
+                   VirtualDMAStoreBF16SliceOp, VirtualMXULoadWeightOp, VirtualMXULoadAccBF16Op,
+                   VirtualMXUResetOp, VirtualMXUAccumulateOp, VirtualMXUReadoutBF16Op>(op);
+      });
+  std::array<uint32_t, 3> bases = {fixedResources.stagingWord, fixedResources.inputWord,
+                                   fixedResources.outputWord};
+  for (unsigned i = 0; i < kAtlasDMAChannels; ++i)
+    stagingWords[i] = banked ? bases[i % bases.size()] + (i / bases.size()) * kStagingWindowWords
+                             : fixedResources.stagingWord + i * kStagingWindowWords;
   unsigned nextTransfer = 0;
   for (Block &block : function.getBody())
-    fits &= succeeded(placeDMA(block, nextTransfer));
+    fits &= succeeded(placeDMA(block, nextTransfer, banked));
   stageLoads();
   for (RegisterKind kind :
        {RegisterKind::BF16, RegisterKind::FP8, RegisterKind::Scalar})
@@ -323,12 +339,12 @@ LogicalResult VirtualAllocationPlan::placeMXU(Block &block) {
 // stays in flight across a PACK, whose relayout touches only its scratch. A
 // load keeps its window until that first use, where its staging VLOADs read
 // it, or the block end. A load prefers the load channel and a store the store
-// channel, else the lowest free channel, and the lowest free window. With no
+// channel, else the lowest free channel, and a free staging window. With no
 // channel free, the oldest transfer's DMA completes first; with no window
 // free, the oldest store's, else the oldest load's, whose staging VLOADs
 // lowering then emits before this launch instead of at the tile's first use.
 LogicalResult VirtualAllocationPlan::placeDMA(Block &block,
-                                              unsigned &nextTransfer) {
+                                              unsigned &nextTransfer, bool rotateStaging) {
   struct InFlight {
     Operation *op;
     Value loaded;
@@ -336,6 +352,7 @@ LogicalResult VirtualAllocationPlan::placeDMA(Block &block,
     bool holdsChannel = true, holdsWindow = true;
   };
   SmallVector<InFlight, kAtlasDMAChannels> inFlight;
+  unsigned firstWindow = 0;
   // The transfer's DMA completes; a load keeps its window for its VLOADs.
   auto completeDMA = [](InFlight &t) {
     t.holdsChannel = false;
@@ -383,9 +400,17 @@ LogicalResult VirtualAllocationPlan::placeDMA(Block &block,
       channel = oldest.channel;
       completeDMA(oldest);
     }
-    unsigned window = 0;
-    while (window < kAtlasDMAChannels && windowHeld(window))
-      ++window;
+    // Start the next search after the last chosen window when rotating.
+    // This lets a completed DMA's vector read drain while the next DMA uses
+    // another free window. Ownership and the full-window eviction rule hold.
+    unsigned window = kAtlasDMAChannels;
+    for (unsigned i = 0; i < kAtlasDMAChannels; ++i) {
+      unsigned candidate = (firstWindow + i) % kAtlasDMAChannels;
+      if (!windowHeld(candidate)) {
+        window = candidate;
+        break;
+      }
+    }
     if (window == kAtlasDMAChannels) {
       auto store = llvm::find_if(inFlight, [](const InFlight &t) { return t.holdsWindow && !t.loaded; });
       InFlight &oldest = store != inFlight.end() ? *store : *llvm::find_if(inFlight, [](const InFlight &t) { return t.holdsWindow; });
@@ -395,8 +420,7 @@ LogicalResult VirtualAllocationPlan::placeDMA(Block &block,
     release();
     unsigned halves =
         isa<VirtualDMALoadBF16Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op) ? 2 : 1;
-    uint32_t stagingWord =
-        fixedResources.stagingWord + window * kStagingWindowWords;
+    uint32_t stagingWord = stagingWords[window];
     dmaTransfers[op.getResult(0)] = {channel,
                                      halves,
                                      nextTransfer++,
@@ -405,6 +429,9 @@ LogicalResult VirtualAllocationPlan::placeDMA(Block &block,
                                      fixedResources.dmaDramReg,
                                      fixedResources.dmaSizeReg};
     inFlight.push_back({&op, load ? op.getResult(1) : Value(), channel, window});
+    if (rotateStaging)
+      firstWindow = (window + 1) % kAtlasDMAChannels;
+    peakStagingWindows = std::max(peakStagingWindows, unsigned(inFlight.size()));
   }
   return success();
 }
@@ -814,10 +841,8 @@ llvm::json::Object VirtualAllocationPlan::report() const {
       unsigned &used = slotsUsed[mxu->second.unit][weight ? 0 : 1];
       used = std::max(used, mxu->second.slot + 1);
     } else if (auto dma = dmaTransfers.find(value); dma != dmaTransfers.end()) {
-      // Windows are taken lowest first, so the most in use is the most in
-      // flight at once.
-      unsigned window = (dma->second.stagingWord - fixedResources.stagingWord) /
-                        kStagingWindowWords;
+      // Report the extent of the physical staging windows touched.
+      unsigned window = llvm::find(stagingWords, dma->second.stagingWord) - stagingWords.begin();
       entry["kind"] = "dma";
       entry["transfer"] = dma->second.id;
       entry["channel"] = dma->second.channel;
@@ -857,7 +882,7 @@ llvm::json::Object VirtualAllocationPlan::report() const {
     if (synchronousChannels[channel])
       implicitChannels.push_back(channel);
   unsigned peakInFlight =
-      std::max(windowsUsed, implicitChannels.empty() ? 0u : 1u);
+      std::max(peakStagingWindows, implicitChannels.empty() ? 0u : 1u);
 
   Array units;
   for (const auto &used : slotsUsed)
@@ -890,8 +915,7 @@ llvm::json::Object VirtualAllocationPlan::report() const {
   }
   for (unsigned window = 0; window < windowsUsed; ++window)
     windows.push_back(
-        {fixedResources.stagingWord + window * kStagingWindowWords,
-         llvm::formatv("DMA staging {0}", window), kStagingWindowWords});
+        {stagingWords[window], llvm::formatv("DMA staging {0}", window), kStagingWindowWords});
   llvm::sort(windows);
   windows.erase(std::unique(windows.begin(), windows.end()), windows.end());
   Array vmem;

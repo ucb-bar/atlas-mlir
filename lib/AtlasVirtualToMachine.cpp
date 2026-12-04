@@ -102,7 +102,7 @@ public:
       : module(module), function(function), attrs(module.getContext()),
         emitter(module.getContext()), relativeLiterals(relativeLiterals) {}
 
-  LogicalResult plan() {
+  LogicalResult plan(bool bankedDMAStaging) {
     auto limit = atlasProgramWordLimit(function);
     if (failed(limit)) return failure();
     wordLimit = *limit;
@@ -112,7 +112,7 @@ public:
     emitter.setInsertionPointToEnd(emitted->getBody());
     state = StartOp::create(emitter, module.getLoc(), stateType()).getResult();
     allocated = true;
-    if (failed(allocation.allocate(function)) || failed(allocation.verify()))
+    if (failed(allocation.allocate(function, bankedDMAStaging)) || failed(allocation.verify()))
       return failure();
     reusedPrefills = findAtlasReusedDMAPrefills(function, dmaPlacements());
     for (Block &block : function.getBody())
@@ -1293,6 +1293,8 @@ struct LowerAtlasVirtualToMachinePass
            "or schedule-atlas-stream then times it";
   }
 
+  Option<bool> bankedDMAStaging{*this, "banked-dma-staging", llvm::cl::init(false),
+      llvm::cl::desc("Rotate tile-only explicit DMA transfers through free staging windows in three VMEM banks")};
   Option<bool> relativeScalarLiterals{*this, "relative-scalar-literals", llvm::cl::init(false),
       llvm::cl::desc("Use a known scalar helper value for nearby constants")};
 
@@ -1343,7 +1345,7 @@ struct LowerAtlasVirtualToMachinePass
       return signalPassFailure();
     VirtualPlanner planner(module, function, relativeScalarLiterals);
     if (allocationReport.empty() && resourcePlanningReport.empty()) {
-      if (failed(planner.plan()) || failed(planner.materialize()))
+      if (failed(planner.plan(bankedDMAStaging)) || failed(planner.materialize()))
         signalPassFailure();
       return;
     }
@@ -1357,7 +1359,7 @@ struct LowerAtlasVirtualToMachinePass
           failures.push_back(locationText(d.getLocation()) + ": " + d.str());
         return failure();
       });
-      lowered = planner.plan();
+      lowered = planner.plan(bankedDMAStaging);
       report = planner.report();
       if (succeeded(lowered)) {
         if (!resourcePlanningReport.empty())
@@ -1408,10 +1410,11 @@ void mlir::atlas::registerLowerAtlasVirtualToMachinePass() {
 std::unique_ptr<Pass>
 mlir::atlas::createLowerAtlasVirtualToMachinePass(StringRef allocationReport,
                                                 unsigned programSizeLimit,
-                                                bool relativeScalarLiterals) {
+                                                bool relativeScalarLiterals, bool bankedDMAStaging) {
   auto pass = std::make_unique<LowerAtlasVirtualToMachinePass>();
   pass->allocationReport = allocationReport.str();
   pass->programSizeLimit = programSizeLimit;
   pass->relativeScalarLiterals = relativeScalarLiterals;
+  pass->bankedDMAStaging = bankedDMAStaging;
   return pass;
 }

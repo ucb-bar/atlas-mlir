@@ -8,7 +8,8 @@ void registerLowerAtlasVirtualToMachinePass();
 std::unique_ptr<Pass>
 createLowerAtlasVirtualToMachinePass(llvm::StringRef allocationReport = "",
                                     unsigned programSizeLimit = 0,
-                                    bool relativeScalarLiterals = false);
+                                    bool relativeScalarLiterals = false,
+                                    bool bankedDMAStaging = false);
 }
 
 #endif

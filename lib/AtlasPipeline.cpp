@@ -88,7 +88,8 @@ void buildSpillStage(OpPassManager &pm, bool scheduled,
 void buildLowerStage(OpPassManager &pm, const AtlasCompileOptions &options) {
   pm.addPass(createLowerAtlasVirtualToMachinePass(options.allocationReport,
                                                 options.programSizeLimit,
-                                                options.relativeScalarLiterals));
+                                                options.relativeScalarLiterals,
+                                                options.bankedDMAStaging));
 }
 
 // Each transfer's wait goes before what needs it done; the generated-schedule

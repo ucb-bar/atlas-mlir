@@ -14,6 +14,8 @@ struct AtlasCompileOptions : PassPipelineOptions<AtlasCompileOptions> {
       *this, "allocation-report",
       llvm::cl::desc("Write the allocation plan as JSON to this file, also "
                      "when it does not fit")};
+  Option<bool> bankedDMAStaging{*this, "banked-dma-staging", llvm::cl::init(false),
+      llvm::cl::desc("Rotate tile-only explicit DMA transfers through free staging windows in three VMEM banks")};
   Option<bool> relativeScalarLiterals{
       *this, "relative-scalar-literals", llvm::cl::init(false),
       llvm::cl::desc("Use a known scalar helper value for nearby constants")};

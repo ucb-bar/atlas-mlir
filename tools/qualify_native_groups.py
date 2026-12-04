@@ -41,6 +41,7 @@ def main():
                         help="qualify zero-padded activation prefixes with poisoned input tails")
     parser.add_argument("--compact-results", action="store_true", help="qualify packed BF16 outputs and short seeds")
     parser.add_argument("--extended-continuations", action="store_true", help="include larger packed-input K images")
+    parser.add_argument("--banked-staging", action="store_true", help="rotate explicit DMA staging across three free VMEM banks")
     parser.add_argument("--shared-weights", action="store_true", help="qualify one common set of RHS tiles across query matrices")
     parser.add_argument("--relative-literals", action="store_true", help="form scalar setup constants from nearby known values")
     parser.add_argument("--packed-inputs", action="store_true", help="qualify packed FP8 input slots")
@@ -77,6 +78,8 @@ def main():
         report["activation_rows"] = args.activation_rows
     if args.compact_results:
         report["compact_results"] = True
+    if args.banked_staging:
+        report["dma_staging"] = "banked"
     if args.shared_weights:
         report["shared_rhs"] = True
         report["unretained"] = []
@@ -109,7 +112,7 @@ def main():
                 folder = root / name
                 _compile(design, geometry, panels, seeded, folder, groups=groups, activation_rows=args.activation_rows,
                          compact_results=args.compact_results, packed_inputs=args.packed_inputs, matrices=args.matrices,
-                         relative_literals=args.relative_literals, shared_weights=args.shared_weights)
+                         relative_literals=args.relative_literals, shared_weights=args.shared_weights, banked_staging=args.banked_staging)
                 compiled = folder / "compiled"
                 record = json.loads((compiled / "compile.json").read_text())
                 if record["atlas_image_policy"] != IMAGE_POLICY:

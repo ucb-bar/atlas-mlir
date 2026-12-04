@@ -1,6 +1,7 @@
 #ifndef ATLAS_VIRTUAL_ALLOCATION_H
 #define ATLAS_VIRTUAL_ALLOCATION_H
 
+#include "Atlas/AtlasTarget.h"
 #include "Atlas/AtlasVirtualVerification.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Support/LogicalResult.h"
@@ -140,7 +141,7 @@ public:
   // Requires a verified virtual CFG. Rebuild after changing its values or order;
   // placement accessors require successful allocation and live source IR.
   // Query only mapped value kinds; placement references/views expire on rebuild.
-  LogicalResult allocate(func::FuncOp function);
+  LogicalResult allocate(func::FuncOp function, bool bankedDMAStaging = false);
   LogicalResult verify() const;
   bool workBudgetExhausted() const { return workExhausted; }
   unsigned tile(Value value) const;
@@ -165,7 +166,7 @@ public:
 private:
   LogicalResult colorValues(RegisterKind kind);
   LogicalResult placeMXU(Block &block);
-  LogicalResult placeDMA(Block &block, unsigned &nextTransfer);
+  LogicalResult placeDMA(Block &block, unsigned &nextTransfer, bool rotateStaging);
   void stageLoads();
 
   func::FuncOp function;
@@ -176,6 +177,8 @@ private:
   llvm::DenseMap<Value, DMATransferPlacement> dmaTransfers;
   llvm::SmallVector<int32_t> scalarArgumentRegs;
   std::array<RegisterPressure, 3> pressure;
+  std::array<uint32_t, kAtlasDMAChannels> stagingWords{};
+  unsigned peakStagingWindows = 0;
   bool workExhausted = false;
   bool mixedFp8 = false;
   bool hasPack = false;
