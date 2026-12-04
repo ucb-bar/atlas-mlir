@@ -163,6 +163,24 @@ class VirtualDMALoweringTest(unittest.TestCase):
         for lhs, rhs in zip(resources[first], resources[second]):
             self.assertNotEqual(lhs, rhs)
 
+    def test_banked_staging_preserves_dram_operands_and_reserves_pack_scratch(self) -> None:
+        for source, eligible in ((MXU_EXAMPLES["bf16"].read_text(), True), (pack_beside_load(), False)):
+            captures, windows = [], []
+            for option in ("false", "true"):
+                result = run("atlas-opt", source, f"--atlas-compile-deployment=schedule=true banked-dma-staging={option}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                commands, banks = [], set()
+                for row, regs in observed(instructions(result.stdout)):
+                    if row["operation"] == "atlas.dma" and MARKER in row["fields"]:
+                        f = row["fields"]
+                        commands.append((f[MARKER], f["direction"], regs[f["dram"]], regs[f["size"]]))
+                        banks.add(regs[f["reg"]] // 65536)
+                captures.append(sorted(commands))
+                windows.append(banks)
+            self.assertTrue(captures[0])
+            self.assertEqual(captures[0], captures[1])
+            self.assertEqual(windows, [{2}, {0, 1, 2} if eligible else {2}])
+
     def test_relative_helper_immediates_preserve_every_captured_dma_command(self) -> None:
         source = queued_transfers(8)
         captures, upper_counts = [], []

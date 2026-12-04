@@ -65,7 +65,7 @@ def _compiler_inputs():
     return inputs
 
 
-def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, activation_rows=None, compact_results=False, packed_inputs=False, matrices=1, relative_literals=False, shared_weights=False):
+def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, activation_rows=None, compact_results=False, packed_inputs=False, matrices=1, relative_literals=False, shared_weights=False, banked_staging=False):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -178,6 +178,8 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
             record["atlas_placement"] = "onchip"
         if groups > 1:
             record["atlas_image_policy"] = IMAGE_POLICY
+            if banked_staging:
+                record["atlas_banked_dma_staging"] = True
             if relative_literals:
                 record["atlas_relative_scalar_literals"] = True
             if packed_inputs:

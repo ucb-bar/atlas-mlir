@@ -141,7 +141,7 @@ def _tile_ports(abi, geometry, panels, seeded, groups=1, activation_rows=None, c
 
 
 def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=None, activation_rows=None,
-           compact_results=False, packed_inputs=False, matrices=1, relative_literals=False, shared_weights=False):
+           compact_results=False, packed_inputs=False, matrices=1, relative_literals=False, shared_weights=False, banked_staging=False):
     from .model_executor import _compile
 
     selected, cache = [], {} if cache is None else cache
@@ -151,6 +151,8 @@ def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=No
             key += (activation_rows, compact_results)
         if packed_inputs:
             key += ("packed-fp8",)
+        if banked_staging:
+            key += ("banked-staging",)
         if shared_weights:
             key += ("shared-weights",)
         if relative_literals:
@@ -160,7 +162,7 @@ def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=No
                 job = out / f"tile-{len(cache)}"
                 _compile(design, geometry, panels, seeded, job, root=data_root(), onchip=onchip, groups=groups,
                          activation_rows=activation_rows, compact_results=compact_results, packed_inputs=packed_inputs, matrices=matrices,
-                         relative_literals=relative_literals, shared_weights=shared_weights)
+                         relative_literals=relative_literals, shared_weights=shared_weights, banked_staging=banked_staging)
                 root = job / "compiled"
                 abi = json.loads((root / "abi.json").read_text())
                 raw = (root / "program.bin").read_bytes()
@@ -178,7 +180,7 @@ def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=No
 def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled, max_groups=4,
                   uniform_continuations=False, activation_rows=None, fixed_groups=False, compact_results=False,
                   compact_priority="traffic", packed_inputs=False, extended_continuations=False, uniform_extended=False,
-                  attention_matrices=1, relative_literals=False, kv_repeat=1):
+                  attention_matrices=1, relative_literals=False, kv_repeat=1, banked_staging=False):
     choices = group_candidates(geometry, n, k, enabled=enabled, max_groups=max_groups,
                                uniform_continuations=uniform_continuations, activation_rows=activation_rows,
                                fixed_groups=fixed_groups, compact_results=compact_results, packed_inputs=packed_inputs,
@@ -208,7 +210,8 @@ def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled,
                                   activation_rows=activation_rows if plan.groups > 1 else None,
                                   compact_results=compact_results and plan.groups > 1 and activation_rows is not None,
                                   packed_inputs=packed_inputs and plan.groups > 1, matrices=matrices,
-                                  relative_literals=relative_literals and plan.groups > 1, shared_weights=shared)
+                                  relative_literals=relative_literals and plan.groups > 1, shared_weights=shared,
+                                  banked_staging=banked_staging and plan.groups > 1 and activation_rows is not None)
             except GroupReuseUnavailable:
                 continue
             tiles.update(trial)
@@ -732,6 +735,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     input_layout = os.environ.get("ATLAS_NATIVE_INPUT_SLOTS", "bf16-stride")
     if input_layout not in ("bf16-stride", "packed-fp8"):
         raise ValueError("ATLAS_NATIVE_INPUT_SLOTS must be bf16-stride or packed-fp8")
+    staging_policy = os.environ.get("ATLAS_NATIVE_DMA_STAGING", "single-bank")
+    if staging_policy not in ("single-bank", "banked-live-rows"):
+        raise ValueError("ATLAS_NATIVE_DMA_STAGING must be single-bank or banked-live-rows")
     literal_policy = os.environ.get("ATLAS_NATIVE_SCALAR_LITERALS", "absolute")
     if literal_policy not in ("absolute", "relative"):
         raise ValueError("ATLAS_NATIVE_SCALAR_LITERALS must be absolute or relative")
@@ -801,7 +807,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                                           compact_results=activation_dma == "live-rows-and-results", compact_priority=compact_priority,
                                           packed_inputs=input_layout == "packed-fp8", attention_matrices=batch if batchable else 1,
                                           relative_literals=literal_policy == "relative",
-                                          kv_repeat=repeat if batch_policy == "shared-kv" else 1)
+                                          kv_repeat=repeat if batch_policy == "shared-kv" else 1,
+                                          banked_staging=staging_policy == "banked-live-rows")
             panels = [key[0] for key in tiles]
             if isinstance(operation, (QKMatmulOp, PVMatmulOp)):
                 sources.append(_attention(geometry, shape, selected, panels, entry, groups=plan.groups,
@@ -854,6 +861,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                             compact=imem_policy == 'compact')
     placement['native_optimization_policy'] = dict(grouping=grouping, max_output_groups=int(group_limit),
                                                   instruction_residency=imem_policy)
+    if staging_policy != "single-bank":
+        placement["native_optimization_policy"]["dma_staging"] = staging_policy
     if literal_policy == "relative":
         placement["native_optimization_policy"]["scalar_literals"] = literal_policy
     if batch_policy != "separate":
