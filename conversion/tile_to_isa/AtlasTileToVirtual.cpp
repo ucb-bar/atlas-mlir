@@ -36,6 +36,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   Option<std::string> abiReport{*this, "abi-report", llvm::cl::desc("Write the entry's DRAM ABI JSON")};
   Option<uint64_t> windowBase{*this, "window-base", llvm::cl::init(AtlasBoundaryABI::kTileInputBase),
                               llvm::cl::desc("Start of the selected device window")};
+  Option<bool> packFP8{*this, "pack-fp8-inputs", llvm::cl::init(false),
+      llvm::cl::desc("Use one register of DRAM per leading FP8 input")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<AtlasDialect>();
@@ -58,6 +60,20 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     AtlasBoundaryABI abi;
     abi.inputBase = windowBase;
     abi.inputSlots = source.getNumArguments();
+    if (packFP8) {
+      for (auto [i, arg] : llvm::enumerate(source.getArguments())) {
+        if (!isTile(arg.getType(), false)) continue;
+        if (i != abi.packedFP8Inputs) {
+          source.emitError("packed inputs require a leading sequence of FP8 operands");
+          return signalPassFailure();
+        }
+        ++abi.packedFP8Inputs;
+      }
+      if (!abi.packedFP8Inputs) {
+        source.emitError("packed inputs require at least one FP8 operand");
+        return signalPassFailure();
+      }
+    }
     abi.outputBase = abi.inputEnd();
     abi.outputSlots = source.getNumResults();
     if (abi.inputBase >= (uint64_t(1) << 32) ||
@@ -91,6 +107,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     auto lowered = func::FuncOp::create(b, loc, name, b.getFunctionType({}, {token}));
     lowered->setAttr("atlas.input_dram_base", b.getI64IntegerAttr(abi.inputBase));
     lowered->setAttr("atlas.output_dram_base", b.getI64IntegerAttr(abi.outputBase));
+    if (packFP8)
+      lowered->setAttr("atlas.packed_fp8_inputs", b.getI64IntegerAttr(abi.packedFP8Inputs));
     lowered->setAttr("atlas.retain_bf16_accumulators", b.getUnitAttr());
     b.setInsertionPointToStart(lowered.addEntryBlock());
     Value state = VirtualStartOp::create(b, loc, token).getNext();

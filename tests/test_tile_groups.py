@@ -48,6 +48,17 @@ def test_eight_output_opt_in_reduces_dispatches_without_extra_traffic(n, k):
     assert all(9 * p + 8 * seeded <= GEOMETRY.input_slots for p, seeded in wide.segments)
 
 
+def test_packed_fp8_counts_window_bytes_and_eliminates_k_continuations():
+    options = dict(max_groups=8, uniform_continuations=True, packed_inputs=True)
+    plan = candidates(GEOMETRY, 2048, 2048, **options)[0]
+    assert plan.groups == 8 and plan.segments == ((16, False), (24, True), (24, True))
+    assert plan.launches == 24
+    small = replace(GEOMETRY, input_slots=16)
+    for p, seeded in segments(small, 2048, 8, packed_inputs=True):
+        assert 9 * p * 1024 + 8 * int(seeded) * 2048 <= 16 * 2048
+    assert candidates(GEOMETRY, 32, 2048, **options)[0] == candidates(GEOMETRY, 32, 2048)[0]
+
+
 def test_wider_opt_in_preserves_cheaper_four_output_down_projection():
     assert candidates(GEOMETRY, 2048, 5632, max_groups=8)[0].groups == 4
     assert candidates(GEOMETRY, 100, 2048, max_groups=8)[0].groups == 4

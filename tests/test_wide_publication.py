@@ -25,7 +25,9 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.mark.parametrize('linear', [False, True])
 @pytest.mark.parametrize('k', [2048, 2051])
-def test_wide_callbacks_preserve_tail_outputs_and_reduce_launches(tmp_path, monkeypatch, linear, k):
+@pytest.mark.parametrize('input_layout', ['bf16-stride', 'packed-fp8'])
+def test_wide_callbacks_preserve_tail_outputs_and_reduce_launches(tmp_path, monkeypatch, linear, k, input_layout):
+    monkeypatch.setenv('ATLAS_NATIVE_INPUT_SLOTS', input_layout)
     mixed, values, expected = fixture(tmp_path / 'source.mlir', linear, k, n=249)
     # Linear weights/scales/bias are immutable parameters; attention has four live inputs.
     count = 1 if linear else 4

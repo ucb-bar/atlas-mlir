@@ -472,6 +472,8 @@ private:
     if (failed(read))
       return failure();
     abi = *read;
+    if (abi.packedFP8Inputs)
+      return function.emitOpError("packed FP8 ports must be lowered to explicit DMA before machine allocation");
     // The boundary tiles' VMEM windows, and the PACK scratch after the input.
     bool hasPack = false;
     function.walk([&](Operation *op) { hasPack |= isa<VirtualPackFP8Op>(op); });

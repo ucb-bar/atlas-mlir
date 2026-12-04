@@ -117,7 +117,7 @@ def _linear_contract(adapter, quantizer, linear):
     return prod(shape[:-1]), n, k, spatial
 
 
-def _tile_ports(abi, geometry, panels, seeded, groups=1, activation_rows=None, compact_results=False):
+def _tile_ports(abi, geometry, panels, seeded, groups=1, activation_rows=None, compact_results=False, packed_inputs=False):
     inputs, outputs = abi["inputs"], abi["outputs"]
     fp8 = ("fp8_e4m3fn", "row_major", geometry.register_bytes)
     bf16 = ("bf16", "bf16_column_halves", geometry.result_bytes)
@@ -140,8 +140,12 @@ def _tile_ports(abi, geometry, panels, seeded, groups=1, activation_rows=None, c
             raise ValueError("tile ABI differs from the selected activation prefix")
     stride = geometry.result_bytes
     base = geometry.input_base
-    input_rows = [(i, base + i * stride, *port) for i, port in enumerate(expected_inputs)]
-    output_rows = [(i, base + (len(input_rows) + i) * stride, *result_format) for i in range(groups)]
+    input_rows = []
+    address = base
+    for i, port in enumerate(expected_inputs):
+        input_rows.append((i, address, *port))
+        address += geometry.register_bytes if packed_inputs and port[0] == fp8[0] else stride
+    output_rows = [(i, address + i * stride, *result_format) for i in range(groups)]
     if (abi.get("schema") != "atlas.oot.tile-abi.v1" or abi.get("entry") != "forward"
             or abi.get("geometry") != asdict(geometry)
             or [(p["index"], p["address"], p["dtype"], p["layout"], p["bytes"]) for p in inputs]
@@ -151,7 +155,7 @@ def _tile_ports(abi, geometry, panels, seeded, groups=1, activation_rows=None, c
     return inputs, outputs[0] if groups == 1 else outputs
 
 
-def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=None, activation_rows=None, compact_results=False):
+def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=None, activation_rows=None, compact_results=False, packed_inputs=False):
     from .model_executor import _compile
 
     selected, cache = [], {} if cache is None else cache
@@ -159,16 +163,18 @@ def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=No
         key = panels, seeded, groups
         if activation_rows is not None:
             key += (activation_rows, compact_results)
+        if packed_inputs:
+            key += ("packed-fp8",)
         if key not in tiles:
             if key not in cache:
                 job = out / f"tile-{len(cache)}"
                 _compile(design, geometry, panels, seeded, job, root=data_root(), onchip=onchip, groups=groups,
-                         activation_rows=activation_rows, compact_results=compact_results)
+                         activation_rows=activation_rows, compact_results=compact_results, packed_inputs=packed_inputs)
                 root = job / "compiled"
                 abi = json.loads((root / "abi.json").read_text())
                 raw = (root / "program.bin").read_bytes()
                 record = json.loads((root / "compile.json").read_text())
-                cache[key] = raw, _tile_ports(abi, geometry, panels, seeded, groups, activation_rows, compact_results), record
+                cache[key] = raw, _tile_ports(abi, geometry, panels, seeded, groups, activation_rows, compact_results, packed_inputs), record
             raw, ports, record = cache[key]
             if groups > 1 and record["immutable_fp8_loads"] != (groups + 1) * panels:
                 raise GroupReuseUnavailable("compiled group could not retain its shared activation panels")
@@ -179,10 +185,10 @@ def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=No
 
 def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled, max_groups=4,
                   uniform_continuations=False, activation_rows=None, fixed_groups=False, compact_results=False,
-                  compact_priority="traffic"):
+                  compact_priority="traffic", packed_inputs=False):
     choices = group_candidates(geometry, n, k, enabled=enabled, max_groups=max_groups,
                                uniform_continuations=uniform_continuations, activation_rows=activation_rows,
-                               fixed_groups=fixed_groups, compact_results=compact_results)
+                               fixed_groups=fixed_groups, compact_results=compact_results, packed_inputs=packed_inputs)
     if compact_results and activation_rows is not None and compact_priority == "dispatches":
         # Rank only previously admitted groups. Keep singleton as the final fallback.
         choices = (*sorted(choices[:-1], key=lambda p: p.launches), choices[-1])
@@ -191,7 +197,8 @@ def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled,
         try:
             selected = _tiles(design, geometry, plan.segments, out, trial, onchip=onchip,
                               groups=plan.groups, cache=cache, activation_rows=activation_rows if plan.groups > 1 else None,
-                              compact_results=compact_results and plan.groups > 1 and activation_rows is not None)
+                              compact_results=compact_results and plan.groups > 1 and activation_rows is not None,
+                              packed_inputs=packed_inputs and plan.groups > 1)
         except GroupReuseUnavailable:
             continue
         # Only successful, selected images enter the published application.
@@ -597,6 +604,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     activation_dma = os.environ.get("ATLAS_NATIVE_ACTIVATION_DMA", "full")
     if activation_dma not in ("full", "live-rows", "live-rows-fixed-groups", "live-rows-and-results"):
         raise ValueError("ATLAS_NATIVE_ACTIVATION_DMA must be full, live-rows, live-rows-fixed-groups, or live-rows-and-results")
+    input_layout = os.environ.get("ATLAS_NATIVE_INPUT_SLOTS", "bf16-stride")
+    if input_layout not in ("bf16-stride", "packed-fp8"):
+        raise ValueError("ATLAS_NATIVE_INPUT_SLOTS must be bf16-stride or packed-fp8")
     compact_priority = os.environ.get("ATLAS_NATIVE_COMPACT_GROUP_PRIORITY", "traffic")
     if compact_priority not in ("traffic", "dispatches"):
         raise ValueError("ATLAS_NATIVE_COMPACT_GROUP_PRIORITY must be traffic or dispatches")
@@ -643,7 +653,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                                           onchip=onchip, cache=tile_cache, enabled=grouping == "bounded",
                                           max_groups=int(group_limit), uniform_continuations=segment_policy == "uniform-continuations",
                                           activation_rows=activation_rows, fixed_groups=activation_dma == "live-rows-fixed-groups",
-                                          compact_results=activation_dma == "live-rows-and-results", compact_priority=compact_priority)
+                                          compact_results=activation_dma == "live-rows-and-results", compact_priority=compact_priority,
+                                          packed_inputs=input_layout == "packed-fp8")
             panels = [key[0] for key in tiles]
             if isinstance(operation, (QKMatmulOp, PVMatmulOp)):
                 sources.append(_attention(geometry, shape, selected, panels, entry, groups=plan.groups))
@@ -691,6 +702,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     select_imem(placement, images, image_schedules, enabled=imem_policy == 'auto')
     placement['native_optimization_policy'] = dict(grouping=grouping, max_output_groups=int(group_limit),
                                                   instruction_residency=imem_policy)
+    if input_layout == "packed-fp8":
+        placement["native_optimization_policy"]["input_slots"] = input_layout
     if activation_dma != "full":
         placement["native_optimization_policy"]["activation_dma"] = activation_dma
     if activation_dma == "live-rows-and-results" and compact_priority != "traffic":

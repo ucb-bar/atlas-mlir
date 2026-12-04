@@ -94,6 +94,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
     image_policy = context.get("atlas_image_policy")
     if image_policy not in (None, IMAGE_POLICY):
         raise ValueError("unsupported Atlas native image policy")
+    packed_inputs = context.get("atlas_packed_inputs", False)
+    if type(packed_inputs) is not bool or (packed_inputs and image_policy != IMAGE_POLICY):
+        raise ValueError("packed FP8 ports require the grouped explicit-DMA image policy")
     text, design, policy, products = checked_input(source, context)
     geometry = TileABI.selected(design, binaries)
     if context.get("atlas_placement") == "onchip":
@@ -118,11 +121,15 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
 
         lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
               ["--allow-unregistered-dialect"])
-        lower("tile.mlir", "virtual.mlir",
-              [f"lower-atlas-tile-to-virtual=abi-report=abi.json window-base={geometry.input_base}"])
+        boundary_options = f"abi-report=abi.json window-base={geometry.input_base}"
+        if packed_inputs:
+            boundary_options += " pack-fp8-inputs=true"
+        lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={boundary_options}"])
         abi_path = work / "abi.json"
         abi = json.loads(abi_path.read_text())
-        if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:
+        # Bound the entire input window before specializing any short transfers.
+        reserved = sum(p["bytes"] if packed_inputs else geometry.result_bytes for p in abi["inputs"])
+        if reserved > geometry.input_slots * geometry.result_bytes or len(abi["outputs"]) > geometry.output_slots:
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         prefix = context.get("atlas_activation_prefix")
         compact_results = context.get("atlas_compact_results", False)

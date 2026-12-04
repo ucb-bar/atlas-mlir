@@ -38,6 +38,7 @@ def main():
     parser.add_argument("--activation-rows", type=int, choices=range(1, 32),
                         help="qualify zero-padded activation prefixes with poisoned input tails")
     parser.add_argument("--compact-results", action="store_true", help="qualify packed BF16 outputs and short seeds")
+    parser.add_argument("--packed-inputs", action="store_true", help="qualify packed FP8 input slots")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if any(p < 1 or p > MAX_PANELS for p in args.panels):
@@ -62,26 +63,33 @@ def main():
         report["activation_rows"] = args.activation_rows
     if args.compact_results:
         report["compact_results"] = True
+    if args.packed_inputs:
+        report["input_slots"] = "packed-fp8"
+
+    def fits(groups, panels, seeded):
+        fp8_stride = geometry.register_bytes if args.packed_inputs else geometry.result_bytes
+        reserved = (groups + 1) * panels * fp8_stride + groups * int(seeded) * geometry.result_bytes
+        return groups <= geometry.output_slots and reserved <= geometry.input_slots * geometry.result_bytes
+
     live_rows = args.activation_rows or 2
     # Probe both physical column halves with independent weights and seeds.
     columns = (0, 1, 2, 16, 23, 31) if args.compact_results else (0, 1, 2)
     for groups in args.groups:
         for panels in args.panels:
             for seeded in (False, True):
-                if ((groups + 1) * panels + groups * int(seeded) > geometry.input_slots
-                        or groups > geometry.output_slots):
+                if not fits(groups, panels, seeded):
                     continue
                 name = f"g{groups}-p{panels}-seed{int(seeded)}"
                 folder = root / name
                 _compile(design, geometry, panels, seeded, folder, groups=groups, activation_rows=args.activation_rows,
-                         compact_results=args.compact_results)
+                         compact_results=args.compact_results, packed_inputs=args.packed_inputs)
                 compiled = folder / "compiled"
                 record = json.loads((compiled / "compile.json").read_text())
                 if (record["atlas_image_policy"] != IMAGE_POLICY
                         or record["immutable_fp8_loads"] != (groups + 1) * panels):
                     raise ValueError(f"{name}: grouped policy or required reuse missing")
                 abi = json.loads((compiled / "abi.json").read_text())
-                inputs, outputs = _tile_ports(abi, geometry, panels, seeded, groups, args.activation_rows, args.compact_results)
+                inputs, outputs = _tile_ports(abi, geometry, panels, seeded, groups, args.activation_rows, args.compact_results, args.packed_inputs)
                 image = (compiled / "program.bin").read_bytes()
                 physical = {"instructions": [{"word_u32": int.from_bytes(image[i:i+4], "little")}
                                                for i in range(0, len(image), 4)]}
@@ -142,8 +150,7 @@ def main():
     report['complete_group_coverage'] = {}
     for groups in args.groups:
         allowed = {(panels, seeded) for panels in range(1, MAX_PANELS + 1) for seeded in (False, True)
-                   if groups <= geometry.output_slots
-                   and (groups + 1) * panels + groups * int(seeded) <= geometry.input_slots}
+                   if fits(groups, panels, seeded)}
         actual = {(row['panels'], row['seeded']) for row in report['cases'] if row['groups'] == groups}
         report['complete_group_coverage'][str(groups)] = bool(allowed) and actual == allowed
     report['max_output_groups'] = max(args.groups)

@@ -90,6 +90,23 @@ class VirtualBoundaryToDMATest(unittest.TestCase):
         for value in (1056, OUTPUT_BASE, OUTPUT_BASE + 32):
             self.assertRegex(converted, rf"arith.constant {signed(value)} : i32")
 
+    def test_packed_fp8_ports_are_typed_disjoint_and_use_explicit_dma(self):
+        src = function("mixed", [start(), inp("io0", "io1", "a", 0, "fp8"),
+                                 inp("io1", "io2", "b", 1, "fp8"), inp("io2", "io3", "seed", 2),
+                                 outp("io3", "io4", "seed", 0), "return %io4 : !atlas.virtual_state"])
+        attrs = ABI + ", atlas.packed_fp8_inputs = 2 : i64"
+        packed = src.replace(ABI, attrs)
+        converted = self.checked(packed, PASS, "--verify-atlas-virtual-stream")
+        for offset in (0, 1024, 2048):
+            self.assertRegex(converted, rf"arith.constant {signed(INPUT_BASE + offset)} : i32")
+        self.assertNotIn("atlas.packed_fp8_inputs", converted)
+        for invalid in (attrs.replace("2 : i64", "3 : i64"), attrs.replace("2 : i64", "0 : i64"),
+                        attrs.replace("2415984640", str(INPUT_BASE + 32))):
+            self.assertNotEqual(run("atlas-opt", src.replace(ABI, invalid), PASS).returncode, 0)
+        raw = run("atlas-opt", packed, "--lower-atlas-virtual-to-machine")
+        self.assertNotEqual(raw.returncode, 0)
+        self.assertIn("explicit DMA", raw.stderr)
+
     def test_invalid_boundary_abi_cannot_be_hidden_by_conversion(self):
         source = function("bad", [start(), inp("io0", "io1", "a", 0),
                                   outp("io1", "io2", "a", 0),
