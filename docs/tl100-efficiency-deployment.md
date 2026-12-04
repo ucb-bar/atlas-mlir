@@ -642,3 +642,41 @@ python tools/compare_native_session_groups.py --compare-forwarded-seeds out/forw
 
 The paired comparator checks the observed read and write reductions against
 the sizes and counts in the published contraction plans for both runs.
+
+## Forwarding a full-row reduction chain
+
+With bounded grouping, packed FP8 inputs and a uniform continuation width,
+`ATLAS_NATIVE_CONTINUATION_IO=forward-chain` can keep each private prefill
+partial in device DRAM until its next consumer. Two input frames alternate.
+Each seeded program writes exactly the BF16 range that the other program
+declares as seed input. Frame bases are one configured input window apart.
+The compiler checks each port's byte extent and representation and verifies
+that uploads for the following launch cannot overwrite the partial.
+The final launch returns the completed result to the host. Short-row packed
+results use the existing host conversion between result and seed layouts.
+
+The compact IMEM planner also evaluates reserving one slot per distinct
+program when the complete working set fits in both IMEM and the host shadow.
+It counts body uploads and entry jumps over the actual launch order. A smaller
+differentially patched table can still win when programs change few words.
+The deployment record names the chosen runtime and every installed entry.
+
+From the atlascc checkout with the qualified CPU environment active, point
+`session` at the authenticated TinyLlama export and `runs` at a directory
+with room for both publications. Each policy requires a fresh compile directory.
+
+```sh
+for policy in forward-reset forward-chain; do
+  scripts/tl100-optimized env ATLAS_NATIVE_CONTINUATION_IO="$policy" \
+    python sources/atlas-mlir/tools/profile_native_session.py "$session" "$runs/$policy" --grouping bounded --compile-only || exit 1
+  scripts/tl100-optimized env ATLAS_NATIVE_CONTINUATION_IO="$policy" \
+    python sources/atlas-mlir/tools/profile_native_session.py "$session" "$runs/$policy" --grouping bounded --replay-existing || exit 1
+done
+python sources/atlas-mlir/tools/compare_native_session_chain.py \
+  "$runs/forward-reset" "$runs/forward-chain" "$runs/chain-comparison.json"
+```
+
+The comparator checks both sets of 90 hashes, the checkpoint, mutation,
+immutable buffers, contraction schedules, device DMA and issued MACs.
+It reconciles the predicted saved bytes and callback counts with the
+observed host read and write callbacks for each input.

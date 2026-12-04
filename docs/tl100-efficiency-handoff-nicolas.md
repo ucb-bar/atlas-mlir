@@ -1,8 +1,37 @@
 # Handoff for Nicolas — TinyLlama / TL100 efficiency
 
-## Atlascc main rebase
+## Traffic-branch ports on the atlascc main rebase
 
-Use the opt-in `scripts/tl100-optimized` launcher on the integration branch. On the PR #4 compiler base, the full 22-layer TinyLlama prefill plus one decode ran in 11,176 launches and 1,655,929,396 modeled device cycles. It transferred 2,257,666,048 device DMA bytes and uploaded 70,200 instruction bytes. The earlier qualified singleton used 35,904 launches, 3,266,193,216 modeled device cycles, 3,983,671,296 DMA bytes, and 40,391,824 instruction bytes. Its independent checkpoint snapshot hashes match the freshly computed references.
+Use `scripts/tl100-optimized` for the opt-in preset. On full TinyLlama prefill
+plus one decode, forwarding across the entire eligible BF16 reduction chain
+removed 2,244 additional host reads and 2,244 writes. Bytes read fell from
+70,670,336 to 33,904,640 (52.02%). Bytes written fell from 2,136,532,992 to
+2,099,767,296 (1.72%). The additional device window was 245,760 bytes. Both
+publications used 11,176 launches, 1,655,929,396 modeled device cycles and
+2,257,666,048 device DMA bytes. Host CPU and bus time are outside this interval.
+
+The two equal-sized continuation programs fit in separate IMEM slots. Keeping
+all nine programs resident reduced measured instruction uploads from 1,946,568
+bytes in the first chain implementation to 88,468 bytes. The previous
+`forward-reset` preset used eight programs and 70,200 upload bytes. Each of
+the original and one-byte mutation cases matched all 90 corresponding output
+hashes across the publications. The first chain replay attempt stopped at the
+source-hash guard on the prefill archive. The retry used the original publication
+and passed that guard against the same source hashes. The preserved failure
+log has SHA-256 `f90e2f62b7ee00ec6f9bb9d94d7f975645ef8de880138ea4f1fab5969f3a2490`.
+[Paired full-session receipt](measurements/tl100-efficiency-forward-chain.json)
+
+Merlin traffic donor `719dbbd04` also supplies the bounded repeated-read proof.
+The Atlas port accepts shared KV operands whose input omits the singleton
+repeat axis. The 16-head decode-shaped fixture went from four to two launches.
+The eight-head full-row fixture kept two launches and halved its device reads.
+Each fixture used a grouped control and passed the original and mutated checks.
+A fresh full TinyLlama compilation at `7ede446` reproduced all 907 stage
+artifacts of the replayed application byte for byte. [Fixture receipts](measurements/tl100-efficiency-repeated-dense-kv.json)
+
+## Earlier atlascc main rebase with forwarded reset results
+
+The earlier opt-in preset forwarded only the first partial. On the PR #4 compiler base, the full 22-layer TinyLlama prefill plus one decode ran in 11,176 launches and 1,655,929,396 modeled device cycles. It transferred 2,257,666,048 device DMA bytes and uploaded 70,200 instruction bytes. The earlier qualified singleton used 35,904 launches, 3,266,193,216 modeled device cycles, 3,983,671,296 DMA bytes, and 40,391,824 instruction bytes. Its independent checkpoint snapshot hashes match the freshly computed references.
 
 The original matched all 90 reference outputs. Changing one input byte changed all 90 outputs. All 180 original and mutated output hashes match the previous optimized tip. The measured preset combines grouped outputs, compact instruction residency, packed live rows, shared KV, banked staging and forwarded reset partials. Keep the default policy available for controls. The pre-refactor counted-region runtime, unqualified output-slice prototype and experimental device token quantizer are outside the preset. The first rebase compilation detected a changing compiler source tree; its log digest is preserved in the receipt.
 

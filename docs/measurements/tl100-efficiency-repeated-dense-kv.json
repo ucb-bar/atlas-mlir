@@ -1,0 +1,191 @@
+{
+  "schema": "atlas.repeated-dense-kv-port.v1",
+  "scope": "Grouped-query attention fixtures on pinned Penguin. Each public RHS has rank four and no explicit repeat axis.",
+  "donor_merlin": "719dbbd04e6ac2019cfb242506912174287c0090",
+  "merlin_revision": "7bfdd73e5df7bcb2af79778fa029c84707e8d844",
+  "atlas_revision": "7ede446",
+  "fixtures": [
+    {
+      "batch_heads_m_n_k": [
+        1,
+        16,
+        1,
+        64,
+        65
+      ],
+      "source_mlir_sha256": "997b30e54a51aff61ebe4596172a11676e7ce295d225a43fa1a0d4f2e215d0cd",
+      "policies": {
+        "grouped": {
+          "tile_grouping": {
+            "axis": "batch+n",
+            "dma_read_bytes_per_m_tile": 24960,
+            "dma_write_bytes_per_m_tile": 512,
+            "groups": 2,
+            "launches_per_m_tile": 1,
+            "matrices_per_launch": 4,
+            "outputs_per_image": 8,
+            "policy": "bounded-n-v1",
+            "segments": [
+              {
+                "panels": 3,
+                "seeded": false
+              }
+            ]
+          },
+          "replay_sha256": "6d11f3d7a1cdb3fe92c8f2f1cf7be4fbf272cb01863564295b3d56d605999658",
+          "cases": {
+            "original": {
+              "launches": 4,
+              "cycles": 75512,
+              "dram_read_bytes": 99840,
+              "dram_write_bytes": 2048,
+              "total_instructions": 2236,
+              "public_output_sha256": "6ca7b3ec936764e7befbe5dcf89a02e17f34dab1fe53ef9eca7ee32b9bcbc5d8",
+              "exact_against_original": true
+            },
+            "mutated": {
+              "launches": 4,
+              "cycles": 75512,
+              "dram_read_bytes": 99840,
+              "dram_write_bytes": 2048,
+              "total_instructions": 2236,
+              "public_output_sha256": "03aa1cf4b9529319aaed3b3bc98f8e86863b411a7601ca27027297b67992224f",
+              "exact_against_original": false
+            }
+          }
+        },
+        "shared-kv": {
+          "tile_grouping": {
+            "axis": "batch-m+n",
+            "dma_read_bytes_per_m_tile": 6912,
+            "dma_write_bytes_per_m_tile": 1024,
+            "groups": 2,
+            "heads_per_m_tile": 8,
+            "launches_per_m_tile": 1,
+            "policy": "bounded-n-v1",
+            "segments": [
+              {
+                "panels": 3,
+                "seeded": false
+              }
+            ]
+          },
+          "replay_sha256": "527dd7d8af8abd8e6fee17809810a78466c954acc7e61a0caa4dd8002361877c",
+          "cases": {
+            "original": {
+              "launches": 2,
+              "cycles": 11656,
+              "dram_read_bytes": 13824,
+              "dram_write_bytes": 2048,
+              "total_instructions": 294,
+              "public_output_sha256": "6ca7b3ec936764e7befbe5dcf89a02e17f34dab1fe53ef9eca7ee32b9bcbc5d8",
+              "exact_against_original": true
+            },
+            "mutated": {
+              "launches": 2,
+              "cycles": 11656,
+              "dram_read_bytes": 13824,
+              "dram_write_bytes": 2048,
+              "total_instructions": 294,
+              "public_output_sha256": "03aa1cf4b9529319aaed3b3bc98f8e86863b411a7601ca27027297b67992224f",
+              "exact_against_original": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "batch_heads_m_n_k": [
+        1,
+        8,
+        32,
+        64,
+        65
+      ],
+      "source_mlir_sha256": "300df46b19fa008dc425329edff24c972d3623eba5347da8a62a6890bfac7c42",
+      "policies": {
+        "grouped": {
+          "tile_grouping": {
+            "axis": "batch+n",
+            "dma_read_bytes_per_m_tile": 36864,
+            "dma_write_bytes_per_m_tile": 16384,
+            "groups": 2,
+            "launches_per_m_tile": 1,
+            "matrices_per_launch": 4,
+            "outputs_per_image": 8,
+            "policy": "bounded-n-v1",
+            "segments": [
+              {
+                "panels": 3,
+                "seeded": false
+              }
+            ]
+          },
+          "replay_sha256": "8d5a8db1a49365ee9d3291d01d1383ea4c6a2b4157280335c287c30bd7be4f14",
+          "cases": {
+            "original": {
+              "launches": 2,
+              "cycles": 76454,
+              "dram_read_bytes": 73728,
+              "dram_write_bytes": 32768,
+              "total_instructions": 1014,
+              "public_output_sha256": "7861eb5ee2cf125fe7822c018ff33e36367ff9e6e5a78798394cf0b5e8383cdf",
+              "exact_against_original": true
+            },
+            "mutated": {
+              "launches": 2,
+              "cycles": 76454,
+              "dram_read_bytes": 73728,
+              "dram_write_bytes": 32768,
+              "total_instructions": 1014,
+              "public_output_sha256": "25bb5a7752a236080102305b8ae86b08c160d9d31a2d16ac496ed1dd6ee85eb2",
+              "exact_against_original": false
+            }
+          }
+        },
+        "shared-kv": {
+          "tile_grouping": {
+            "axis": "batch+n",
+            "dma_read_bytes_per_m_tile": 18432,
+            "dma_write_bytes_per_m_tile": 16384,
+            "groups": 2,
+            "launches_per_m_tile": 1,
+            "matrices_per_launch": 4,
+            "outputs_per_image": 8,
+            "policy": "bounded-n-v1",
+            "segments": [
+              {
+                "panels": 3,
+                "seeded": false
+              }
+            ],
+            "shared_rhs": true
+          },
+          "replay_sha256": "356e793a376378d1e9a04957592185ee7f70bdee204b01c7ad62e9ba90980a8e",
+          "cases": {
+            "original": {
+              "launches": 2,
+              "cycles": 49384,
+              "dram_read_bytes": 36864,
+              "dram_write_bytes": 32768,
+              "total_instructions": 696,
+              "public_output_sha256": "7861eb5ee2cf125fe7822c018ff33e36367ff9e6e5a78798394cf0b5e8383cdf",
+              "exact_against_original": true
+            },
+            "mutated": {
+              "launches": 2,
+              "cycles": 49384,
+              "dram_read_bytes": 36864,
+              "dram_write_bytes": 32768,
+              "total_instructions": 696,
+              "public_output_sha256": "25bb5a7752a236080102305b8ae86b08c160d9d31a2d16ac496ed1dd6ee85eb2",
+              "exact_against_original": false
+            }
+          }
+        }
+      }
+    }
+  ],
+  "penguin_revision": "8781c5940ef08d3f6243208c319c60042227e69b",
+  "runner_sha256": "6c13a7ee04d8633b5152bf188ba227425a54efbc4650af7eb0c21eabb1b443fb"
+}

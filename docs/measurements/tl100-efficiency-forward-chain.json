@@ -1,0 +1,145 @@
+{
+  "schema": "atlas.tl100-forward-chain.v1",
+  "status": "PASS",
+  "scope": "Full TinyLlama prefill and one decode. Penguin device intervals and observed host I/O callbacks.",
+  "additional_private_edges": 2244,
+  "saved_host_bytes_per_direction": 36765696,
+  "publications": [
+    {
+      "policy": "forward-reset",
+      "atlas_revision": "55fd7ac2f0b3e94d83776527eec3e29e80b46203",
+      "forwarded_edges": 1540,
+      "forwarded_bytes_per_direction": 25231360,
+      "window_bytes": 1386518784,
+      "images": 8,
+      "cases": {
+        "original": {
+          "outputs": 90,
+          "exact_against_original": 90,
+          "output_hash_list_sha256": "21dd81a4de9839f6592f2e143a1f34731b453f1c1ae06b5f1fde976a10c1a4cf",
+          "launches": 11176,
+          "cycles": 1655929396,
+          "dram_read_bytes": 2161764352,
+          "dram_write_bytes": 95901696,
+          "total_instructions": 22667568,
+          "host_transfers": {
+            "write_bytes": 2136532992,
+            "write_calls": 166100,
+            "read_bytes": 70670336,
+            "read_calls": 47080
+          },
+          "instruction_upload_bytes": 70200,
+          "trace_sha256": "aa330aff629e8955ba8c3834a0438d25e4cb89f9a5f5a3d5d836b15e52dfc5a7"
+        },
+        "mutated": {
+          "outputs": 90,
+          "exact_against_original": 0,
+          "output_hash_list_sha256": "a139d5f7c2466e071204aa3927b934cb2f7765d2dc9042a70c33ffc0e2aadd62",
+          "launches": 11176,
+          "cycles": 1655929396,
+          "dram_read_bytes": 2161764352,
+          "dram_write_bytes": 95901696,
+          "total_instructions": 22667568,
+          "host_transfers": {
+            "write_bytes": 2136532992,
+            "write_calls": 166100,
+            "read_bytes": 70670336,
+            "read_calls": 47080
+          },
+          "instruction_upload_bytes": 70200,
+          "trace_sha256": "a9d0d3f27cf599afa577b65ade13987a01c6b90a9e2b3132b274118e6e4835bc"
+        }
+      },
+      "imem_runtime": "atlas_host_ensure_compact_image",
+      "image_loads": 8,
+      "imem_shadow_bytes": 45388,
+      "phase_cycles": {
+        "prefill": 912977912,
+        "decode": 742951484
+      },
+      "penguin_revision": "8781c5940ef08d3f6243208c319c60042227e69b",
+      "runner_sha256": "6c13a7ee04d8633b5152bf188ba227425a54efbc4650af7eb0c21eabb1b443fb",
+      "checkpoint_sha256": "6e6001da2106d4757498752a021df6c2bdc332c650aae4bae6b0c004dcf14933",
+      "preparation_sha256": "a1fbdb475b3e899907313b545f67fd9a78e5278ffd0b89477376fa4013240440",
+      "replay_sha256": "e27775a27ae0269a3b0da0e0e81c6250ecf4be76bff337497f9d598970567a7a"
+    },
+    {
+      "policy": "forward-chain",
+      "atlas_revision": "14b503c9a1e0e48b92d5ae6e99379d8e25020078",
+      "forwarded_edges": 3784,
+      "forwarded_bytes_per_direction": 61997056,
+      "window_bytes": 1386764544,
+      "images": 9,
+      "cases": {
+        "original": {
+          "outputs": 90,
+          "exact_against_original": 90,
+          "output_hash_list_sha256": "21dd81a4de9839f6592f2e143a1f34731b453f1c1ae06b5f1fde976a10c1a4cf",
+          "launches": 11176,
+          "cycles": 1655929396,
+          "dram_read_bytes": 2161764352,
+          "dram_write_bytes": 95901696,
+          "total_instructions": 22667568,
+          "host_transfers": {
+            "write_bytes": 2099767296,
+            "write_calls": 163856,
+            "read_bytes": 33904640,
+            "read_calls": 44836
+          },
+          "instruction_upload_bytes": 88468,
+          "trace_sha256": "1332987cc5f6c6a62a5708f0df47d1457669205044a66e9fcbe947250e71f5fa"
+        },
+        "mutated": {
+          "outputs": 90,
+          "exact_against_original": 0,
+          "output_hash_list_sha256": "a139d5f7c2466e071204aa3927b934cb2f7765d2dc9042a70c33ffc0e2aadd62",
+          "launches": 11176,
+          "cycles": 1655929396,
+          "dram_read_bytes": 2161764352,
+          "dram_write_bytes": 95901696,
+          "total_instructions": 22667568,
+          "host_transfers": {
+            "write_bytes": 2099767296,
+            "write_calls": 163856,
+            "read_bytes": 33904640,
+            "read_calls": 44836
+          },
+          "instruction_upload_bytes": 88468,
+          "trace_sha256": "be3e707b47da4912b5370bcf5d19078a96a639256b73de350e012e4525885371"
+        }
+      },
+      "imem_runtime": "atlas_host_ensure_distinct_image",
+      "image_loads": 9,
+      "imem_shadow_bytes": 54680,
+      "phase_cycles": {
+        "prefill": 912977912,
+        "decode": 742951484
+      },
+      "penguin_revision": "8781c5940ef08d3f6243208c319c60042227e69b",
+      "runner_sha256": "6c13a7ee04d8633b5152bf188ba227425a54efbc4650af7eb0c21eabb1b443fb",
+      "checkpoint_sha256": "6e6001da2106d4757498752a021df6c2bdc332c650aae4bae6b0c004dcf14933",
+      "preparation_sha256": "4b500e8187c5b65ce8fc3d9b61711a14dd1decaa0bdc16ecdd6b03f10f795297",
+      "replay_sha256": "fe1521b2171797ebfed4128c0a2f80f51f276993968e218506ded6327c181585"
+    }
+  ],
+  "imem_comparison": {
+    "original": {
+      "identical_device_memory_transitions": 11176,
+      "control_trace_sha256": "e521c65c8988cd26a17befc521f0eb27e1158769f9e595c923911046f358f264",
+      "control_image_loads": 3791,
+      "control_instruction_upload_bytes": 1946568
+    },
+    "mutated": {
+      "identical_device_memory_transitions": 11176,
+      "control_trace_sha256": "1233fecf588f5ddcf8e8fc4720105bb83ea86d2342f7873aa16517e4cc615aa4",
+      "control_image_loads": 3791,
+      "control_instruction_upload_bytes": 1946568
+    }
+  },
+  "identical_rebuild": {
+    "atlas_revision": "7ede4463e256946fdb7684824c927799e923cff7",
+    "preparation_sha256": "620465cf8651bab6f6f473d6505b14aef29a050956f1af87a31b9f299f7b31c8",
+    "stage_artifacts": 907,
+    "manifest_sha256": "d73348ea6e6e75dd974f6dd9353d0ef50f2c54b8aa33eb28a9ba412bbb60bc3a"
+  }
+}
