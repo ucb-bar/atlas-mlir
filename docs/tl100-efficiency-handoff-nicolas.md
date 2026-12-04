@@ -7,6 +7,42 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Packed FP8 inputs
+
+Packing grouped FP8 operands at their 1,024-byte width lets more K32 panels
+share one image. For K=2,048 with eight outputs, the schedule goes from five
+segments to three. Both prefill and decode can use eight outputs for the
+K=5,632 down projections. The input-window budget and 24-panel limit are
+the same for both publications.
+
+| Full TinyLlama session on pinned Penguin | BF16-stride control | Packed FP8 |
+| --- | ---: | ---: |
+| Prefill dispatches | 11,044 | 6,908 |
+| Decode dispatches | 12,408 | 6,908 |
+| Total dispatches | 23,452 | 13,816 |
+| Prefill device cycles | 1,007,904,128 | 920,320,940 |
+| Decode device cycles | 760,378,256 | 751,305,984 |
+| Total device cycles | 1,768,282,384 | 1,671,626,924 |
+| Device DMA reads (bytes) | 2,255,706,112 | 2,175,506,432 |
+| Device DMA writes (bytes) | 143,570,944 | 98,875,392 |
+| Instruction uploads (bytes) | 107,044 | 91,360 |
+| Host payload write calls | 2,380,224 | 2,209,152 |
+| Host payload read calls | 115,456 | 93,632 |
+
+Relative to the compact traffic-priority control, packed inputs removed
+9,636 dispatches (41.09%), 96,655,460 modeled cycles (5.47%) and 124,895,232
+device DMA bytes (5.21%). Both clean builds at `7df0df4` used eight-output
+grouping, uniform continuations, compact BF16 results and automatic IMEM
+residency. Both reproduced the 90 checkpoint outputs and all 90 changed
+hashes from the one-byte mutation. The prefill and decode image sweeps each
+verified 144 signatures against the independent K32 arithmetic oracle and
+whole-memory guard. All figures are Penguin development evidence. FireSim
+validation remains pending.
+[Session comparison](measurements/tl100-efficiency-packed-inputs.json) ·
+[Prefill images](measurements/tl100-efficiency-packed-inputs-prefill-images.json) ·
+[Decode images](measurements/tl100-efficiency-packed-inputs-decode-images.json) ·
+[Reproduction](tl100-efficiency-deployment.md#packed-fp8-input-slots)
+
 ## Compact BF16 results and continuation seeds
 
 TinyLlama decode now packs the two live BF16 column halves into 64 bytes per
