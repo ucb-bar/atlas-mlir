@@ -41,10 +41,13 @@ def main():
                         help="qualify zero-padded activation prefixes with poisoned input tails")
     parser.add_argument("--compact-results", action="store_true", help="qualify packed BF16 outputs and short seeds")
     parser.add_argument("--extended-continuations", action="store_true", help="include larger packed-input K images")
+    parser.add_argument("--shared-weights", action="store_true", help="qualify one common set of RHS tiles across query matrices")
     parser.add_argument("--relative-literals", action="store_true", help="form scalar setup constants from nearby known values")
     parser.add_argument("--packed-inputs", action="store_true", help="qualify packed FP8 input slots")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.shared_weights and args.matrices == 1:
+        parser.error("--shared-weights requires multiple query matrices")
     if args.matrices > 1 and any(g < 2 * args.matrices or g % args.matrices for g in args.groups):
         parser.error("each independent matrix requires at least two outputs")
     if args.extended_continuations and not args.packed_inputs:
@@ -74,6 +77,9 @@ def main():
         report["activation_rows"] = args.activation_rows
     if args.compact_results:
         report["compact_results"] = True
+    if args.shared_weights:
+        report["shared_rhs"] = True
+        report["unretained"] = []
     if args.relative_literals:
         report["scalar_literals"] = "relative"
     if args.matrices > 1:
@@ -94,6 +100,7 @@ def main():
     # Probe both physical column halves with independent weights and seeds.
     columns = (0, 1, 2, 16, 23, 31) if args.compact_results else (0, 1, 2)
     for groups in args.groups:
+        weight_tiles = groups // args.matrices if args.shared_weights else groups
         for panels in args.panels:
             for seeded in (False, True):
                 if not fits(groups, panels, seeded):
@@ -102,22 +109,31 @@ def main():
                 folder = root / name
                 _compile(design, geometry, panels, seeded, folder, groups=groups, activation_rows=args.activation_rows,
                          compact_results=args.compact_results, packed_inputs=args.packed_inputs, matrices=args.matrices,
-                         relative_literals=args.relative_literals)
+                         relative_literals=args.relative_literals, shared_weights=args.shared_weights)
                 compiled = folder / "compiled"
                 record = json.loads((compiled / "compile.json").read_text())
-                if (record["atlas_image_policy"] != IMAGE_POLICY
-                        or record["immutable_fp8_loads"] != (groups + args.matrices) * panels):
-                    raise ValueError(f"{name}: grouped policy or required reuse missing")
+                if record["atlas_image_policy"] != IMAGE_POLICY:
+                    raise ValueError(f"{name}: grouped image policy missing")
+                if record["immutable_fp8_loads"] != (weight_tiles + args.matrices) * panels:
+                    if not args.shared_weights:
+                        raise ValueError(f"{name}: required operand reuse missing")
+                    # The publication selector rejects this image before it reaches the driver.
+                    report["unretained"].append(dict(name=name, groups=groups, panels=panels, seeded=seeded,
+                        loads=record["immutable_fp8_loads"], required=(weight_tiles + args.matrices) * panels,
+                        compile_sha256=sha256((compiled / "compile.json").read_bytes()).hexdigest()))
+                    (root / "qualification.partial.json").write_text(json.dumps(report, indent=2) + "\n")
+                    print(name, "UNRETAINED", flush=True)
+                    continue
                 abi = json.loads((compiled / "abi.json").read_text())
-                inputs, outputs = _tile_ports(abi, geometry, panels, seeded, groups, args.activation_rows, args.compact_results, args.packed_inputs, args.matrices)
+                inputs, outputs = _tile_ports(abi, geometry, panels, seeded, groups, args.activation_rows, args.compact_results, args.packed_inputs, args.matrices, args.shared_weights)
                 image = (compiled / "program.bin").read_bytes()
                 physical = {"instructions": [{"word_u32": int.from_bytes(image[i:i+4], "little")}
                                                for i in range(0, len(image), 4)]}
                 rng = np.random.default_rng(20261202 + (args.matrices - 1) * 10000 + groups * 1000 + panels * 2 + seeded)
                 activation = np.zeros((args.matrices, panels, 32, 32), np.uint8)
-                weight = np.zeros((groups, panels, 32, 32), np.uint8)
+                weight = np.zeros((weight_tiles, panels, 32, 32), np.uint8)
                 activation[:, :, :live_rows] = rng.choice(codes, (args.matrices, panels, live_rows, 32))
-                weight[:, :, columns, :] = rng.choice(codes, (groups, panels, len(columns), 32))
+                weight[:, :, columns, :] = rng.choice(codes, (weight_tiles, panels, len(columns), 32))
                 # A K tail and zero-contribution last row exercise padding and
                 # live seeded state without relying on all-zero inputs.
                 activation[:, -1, :, -1] = 0
@@ -148,7 +164,7 @@ def main():
                             word = int(result[row, col])
                             for panel in range(panels):
                                 word = mxu1_cap448_lane(activation[matrix, panel, row].tolist(),
-                                                       weight[group, panel, col].tolist(), word)
+                                                       weight[group % weight_tiles, panel, col].tolist(), word)
                             result[row, col] = word
                     start = port["address"] - base
                     wanted[start:start + port["bytes"]] = halves(result[:live_rows] if args.compact_results else result)
@@ -156,7 +172,7 @@ def main():
                     raise ValueError(f"{name}: full output or protected DRAM differs from independent oracle")
                 seed_bytes = 1024 + live_rows * 32 if args.compact_results else 2048
                 result_bytes = live_rows * 64 if args.compact_results else 2048
-                if (stats["dram_read_bytes"] != (groups * panels * 1024 + args.matrices * panels * (args.activation_rows or 32) * 32
+                if (stats["dram_read_bytes"] != (weight_tiles * panels * 1024 + args.matrices * panels * (args.activation_rows or 32) * 32
                                                 + (groups * seed_bytes if seeded else 0))
                         or stats["dram_write_bytes"] != groups * result_bytes):
                     raise ValueError(f"{name}: unexpected DMA traffic or spills")
@@ -179,6 +195,12 @@ def main():
     required_groups = {g for g in required_groups if g >= 2 * args.matrices}
     report['complete_policy_coverage'] = (required_groups <= set(args.groups)
                                         and all(report['complete_group_coverage'].values()))
+    if args.shared_weights:
+        report["complete_admission_coverage"] = all(
+            {(p, seeded) for p in range(1, cap + 1) for seeded in (False, True) if fits(g, p, seeded)}
+            == {(row["panels"], row["seeded"]) for row in report["cases"] + report["unretained"] if row["groups"] == g}
+            for g in required_groups
+        )
     if _compiler_inputs() != compiler:
         raise ValueError("compiler inputs changed during qualification")
     (root / "qualification.json").write_text(json.dumps(report, indent=2) + "\n")

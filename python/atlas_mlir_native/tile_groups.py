@@ -55,6 +55,7 @@ class GroupPlan:
     read_bytes: int
     write_bytes: int
     matrices: int = 1
+    shared_weights: bool = False
 
     def record(self):
         record = dict(policy=POLICY, axis="n", groups=self.groups,
@@ -65,6 +66,8 @@ class GroupPlan:
         if self.matrices > 1:
             record.update(axis="batch+n", matrices_per_launch=self.matrices,
                           outputs_per_image=self.groups * self.matrices)
+        if self.shared_weights:
+            record["shared_rhs"] = True
         return record
 
 
