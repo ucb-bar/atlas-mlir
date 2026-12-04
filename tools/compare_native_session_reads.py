@@ -8,7 +8,7 @@ from atlas_mlir.deploy import digest
 from report_native_session_phases import report
 
 
-def comparison(before, after, *, compare_writes=False):
+def comparison(before, after, *, compare_writes=False, adjacent_reads=False):
     direction = "write" if compare_writes else "read"
     counter = f"{direction}_calls"
     records, identities = [], []
@@ -24,6 +24,11 @@ def comparison(before, after, *, compare_writes=False):
             if policy.get("input_slots") != "packed-fp8" or policy.get("host_writes", "per-port") != ("per-port", "adjacent")[index]:
                 raise ValueError("host write comparison requires packed FP8 with per-port then adjacent writes")
             policy = {k: v for k, v in policy.items() if k != "host_writes"}
+            deployment["native_optimization_policy"] = policy
+        if adjacent_reads:
+            if policy.get("host_reads", "per-port") != ("per-port", "adjacent")[index]:
+                raise ValueError("host read comparison requires per-port then adjacent reads")
+            policy = {k: v for k, v in policy.items() if k != "host_reads"}
             deployment["native_optimization_policy"] = policy
         identity = dict(policy=policy, source=prepared["sources"], compiler_inputs=prepared["compiler_inputs"],
                         inputs=digest(root / "inputs.npz"), expected=digest(root / "expected.npz"),
@@ -64,9 +69,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("before", "after", "out"):
         parser.add_argument(arg, type=Path)
-    parser.add_argument("--compare-writes", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--adjacent-reads", action="store_true",
+                      help="verify coalesced reads of consecutive full BF16 output ports")
+    mode.add_argument("--compare-writes", action="store_true",
                         help="verify the same launch logs and host bytes under adjacent input writes")
     args = parser.parse_args()
-    data = comparison(args.before, args.after, compare_writes=args.compare_writes)
+    data = comparison(args.before, args.after, compare_writes=args.compare_writes, adjacent_reads=args.adjacent_reads)
     with args.out.open("x") as output:
         output.write(json.dumps(data, indent=2) + "\n")
