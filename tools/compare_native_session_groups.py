@@ -16,6 +16,7 @@ from report_native_session_phases import report
 def comparison(before, after, *, compare_segments=False, compare_activation_dma=None, compare_compact_priority=False):
     records = []
     identities = []
+    launch_counts = []
     evidence = {}
     labels = ("greedy", "uniform") if compare_segments else ("four", "eight")
     if compare_compact_priority:
@@ -49,6 +50,8 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             raise ValueError(f"unexpected policy for {root}")
         calls = [row for row in deployment["calls"] if row["placement"] == "accelerator"]
         groups = Counter(row["tile_grouping"]["groups"] for row in calls)
+        if compare_compact_priority:
+            launch_counts.append([c["launches_per_invocation"] for c in calls])
         if max(groups) != limit:
             raise ValueError(f"no selected {limit}-output call")
         identity = dict(
@@ -111,6 +114,16 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
     for key in identities[0]:
         if identities[0][key] != identities[1][key]:
             raise ValueError(f"paired replays differ in {key}")
+    details = {}
+    if compare_results:
+        details["compiler_commit"] = identities[0]["revision"]
+        details["tracked_diff_sha256"] = identities[0]["tracked_diff"]
+        details["penguin"] = identities[0]["original"][1]
+    if compare_compact_priority:
+        pairs = list(zip(*launch_counts, strict=True))
+        if any(new > old for old, new in pairs):
+            raise ValueError("dispatch priority increased a contraction's launches")
+        details["calls_with_fewer_launches"] = sum(new < old for old, new in pairs)
     evidence[str(Path(__file__).resolve())] = digest(Path(__file__))
     schema = "atlas.penguin-tinyllama-uniform-continuations.v1" if compare_segments else "atlas.penguin-tinyllama-output-groups.v1"
     if compare_activation_dma:
@@ -121,7 +134,7 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         schema = "atlas.penguin-tinyllama-compact-group-priority.v1"
     return dict(schema=schema, status="PASS",
                 scope="Penguin development replay. Device intervals exclude host execution, uploads and launch gaps.",
-                **dict(zip(labels, records, strict=True)), evidence=evidence)
+                **dict(zip(labels, records, strict=True)), **details, evidence=evidence)
 
 
 if __name__ == "__main__":

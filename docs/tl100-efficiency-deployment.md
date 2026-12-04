@@ -275,13 +275,14 @@ number of zero-padded rows. Publication verifies both against the contraction
 and includes the extent in the image cache key. Singleton images and contractions
 spanning a full M tile use the full activation port.
 
-`ATLAS_NATIVE_ACTIVATION_DMA` selects one of three modes.
+`ATLAS_NATIVE_ACTIVATION_DMA` selects the transfer policy.
 
 | Value | Group selection and transfer |
 | --- | --- |
 | `full` (default) | Rank candidates and transfer activations using a full panel. |
 | `live-rows-fixed-groups` | Keep the full-panel candidate order, including fallbacks. Transfer the live prefix on eligible grouped images. |
 | `live-rows` | Rank candidates by actual transfer bytes, then dispatch count. Transfer the live prefix on eligible grouped images. |
+| `live-rows-and-results` | Also pack live BF16 result rows and trim continuation seeds, as described below. |
 
 The one-row sweep covered all 123 legal initial and seeded signatures across
 group widths 2, 4, and 8. Each test poisoned the bytes following the prefix,
@@ -319,3 +320,54 @@ export ATLAS_NATIVE_K_SEGMENTS=uniform-continuations
 
 To regenerate the image sweep, use a fresh output path with
 `tools/qualify_native_groups.py --groups 2 4 8 --activation-rows 1 --out <path>`.
+
+## Compact BF16 result rows
+
+`ATLAS_NATIVE_ACTIVATION_DMA=live-rows-and-results` applies to grouped linear
+and attention images whose contraction has one partial M tile. It uses the
+existing short FP8 activation load. For R live rows it also stores the first
+R × 32 bytes of each BF16 column half. The second store follows the first
+in DRAM, so the packed output occupies R × 64 bytes inside the original slot.
+For one-token decode this changes a 2,048-byte store to two 32-byte stores.
+The image ABI and execution plan expose the packed output extent, which also
+bounds the memory the replay checker allows each image to modify.
+
+The callback reads each packed output in one transfer and moves the second
+half to its original host offset. The local move supports overlap for more
+than 16 live rows. A final tile with at most 16 live columns needs only the
+first half. For a continuation it zeros the unused part of
+the first half and writes a single seed prefix of 1,024 + R × 32 bytes.
+The compiled BF16 load zero-fills the unused tail of the second half.
+Each MXU still consumes a complete BF16 seed in ascending K32 order.
+
+`ATLAS_NATIVE_COMPACT_GROUP_PRIORITY` defaults to `traffic`. With `dispatches`,
+the compiler tries eligible compact groups in order of increasing launch
+count, breaking ties by DMA bytes. Both settings retain the existing group
+admission checks and singleton fallback. Full M tiles use the existing
+schedule. The original `ATLAS_NATIVE_ACTIVATION_DMA` default is `full`.
+
+To reproduce the full-session runs, use the CPU guard, pinned environment,
+eight-output limit, IMEM residency and uniform K settings in the preceding
+section. Use a fresh publication for each row and separate compile-only and
+replay-existing processes.
+
+| Publication | `ATLAS_NATIVE_ACTIVATION_DMA` | `ATLAS_NATIVE_COMPACT_GROUP_PRIORITY` |
+| --- | --- | --- |
+| `out/compact-packed-control` | `live-rows` | `traffic` |
+| `out/compact-packed-traffic` | `live-rows-and-results` | `traffic` |
+| `out/compact-packed-dispatch` | `live-rows-and-results` | `dispatches` |
+
+From those completed publications, write both comparisons to fresh paths.
+
+```sh
+python tools/compare_native_session_groups.py --compare-result-dma \
+  out/compact-packed-control out/compact-packed-traffic out/compact-results.json
+python tools/compare_native_session_groups.py --compare-compact-priority \
+  out/compact-packed-traffic out/compact-packed-dispatch out/compact-priority.json
+```
+
+All 123 legal one-row images passed the K32 oracle and whole-memory check.
+The fixture exercises distinct weights and seeds in both column halves.
+To repeat the sweep, run
+`tools/qualify_native_groups.py --groups 2 4 8 --activation-rows 1 --compact-results --out <fresh-directory>`.
+[Image qualification](measurements/tl100-efficiency-compact-result-images.json)
