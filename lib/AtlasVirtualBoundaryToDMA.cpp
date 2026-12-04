@@ -62,6 +62,13 @@ void replaceWithDMA(Operation *op, uint64_t address, int64_t bytes) {
 struct LowerAtlasVirtualBoundaryToDMAPass
     : PassWrapper<LowerAtlasVirtualBoundaryToDMAPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerAtlasVirtualBoundaryToDMAPass)
+  LowerAtlasVirtualBoundaryToDMAPass() = default;
+  LowerAtlasVirtualBoundaryToDMAPass(const LowerAtlasVirtualBoundaryToDMAPass &other)
+      : PassWrapper(other) {}
+  Option<unsigned> prefixSlots{*this, "fp8-prefix-slots", llvm::cl::init(0),
+      llvm::cl::desc("Number of leading FP8 inputs whose ABI supplies a zero-padded prefix")};
+  Option<unsigned> prefixBytes{*this, "fp8-prefix-bytes", llvm::cl::init(0),
+      llvm::cl::desc("Live bytes in each such input; slot addresses retain the full ABI stride")};
   StringRef getArgument() const final { return "lower-atlas-virtual-boundary-to-dma"; }
   StringRef getDescription() const final {
     return "Expose boundary input and output transfers as schedulable virtual DMA";
@@ -79,10 +86,22 @@ struct LowerAtlasVirtualBoundaryToDMAPass
       FailureOr<Boundary> boundary = readBoundary(function);
       if (failed(boundary))
         return signalPassFailure();
+      if ((prefixSlots == 0) != (prefixBytes == 0) ||
+          prefixSlots > boundary->abi.inputSlots || prefixBytes > kAtlasRegisterBytes ||
+          prefixBytes % 32 != 0) {
+        function.emitError("invalid FP8 boundary prefix");
+        return signalPassFailure();
+      }
       for (Operation *input : boundary->inputs) {
         uint64_t address = boundary->abi.inputAddress(slotIndex(input));
+        bool shortInput = slotIndex(input) < prefixSlots;
+        if (shortInput && !isa<VirtualInputFP8Op>(input)) {
+          input->emitError("a zero-padded FP8 prefix requires an FP8 input");
+          return signalPassFailure();
+        }
         if (isa<VirtualInputFP8Op>(input))
-          replaceWithDMA<VirtualDMALoadFP8Op>(input, address, kAtlasRegisterBytes);
+          replaceWithDMA<VirtualDMALoadFP8Op>(input, address,
+              shortInput ? unsigned(prefixBytes) : kAtlasRegisterBytes);
         else
           replaceWithDMA<VirtualDMALoadBF16Op>(input, address, kAtlasBF16TileBytes);
       }

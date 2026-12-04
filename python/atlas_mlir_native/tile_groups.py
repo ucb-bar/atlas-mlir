@@ -61,7 +61,9 @@ class GroupPlan:
                     dma_write_bytes_per_m_tile=self.write_bytes)
 
 
-def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS, uniform_continuations=False):
+def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS, uniform_continuations=False, activation_rows=None):
+    if activation_rows is not None and not 0 < activation_rows < geometry.tile_m:
+        raise ValueError("activation prefix must contain a positive, partial M tile")
     if min(n, k) < 1:
         raise ValueError("positive contraction extents required")
     if max_groups not in (4, 8):
@@ -71,7 +73,9 @@ def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS, u
     def plan(groups):
         parts = segments(geometry, k, groups, uniform_continuations=uniform_continuations)
         batches = tiles // groups
-        reads = sum((groups + 1) * p * geometry.register_bytes
+        activation_bytes = (activation_rows * geometry.tile_k if groups > 1 and activation_rows is not None
+                            else geometry.register_bytes)
+        reads = sum((groups * geometry.register_bytes + activation_bytes) * p
                     + (groups * geometry.result_bytes if seeded else 0)
                     for p, seeded in parts)
         writes = len(parts) * groups * geometry.result_bytes

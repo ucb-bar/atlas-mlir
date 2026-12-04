@@ -35,6 +35,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--groups", nargs="+", type=int, choices=(2, 4, 8), default=(2, 4))
     parser.add_argument("--panels", nargs="+", type=int, default=range(1, MAX_PANELS + 1))
+    parser.add_argument("--activation-rows", type=int, choices=range(1, 32),
+                        help="qualify zero-padded activation prefixes with poisoned input tails")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if any(p < 1 or p > MAX_PANELS for p in args.panels):
@@ -53,6 +55,9 @@ def main():
                   evaluator_sha256=sha256(Path(__file__).read_bytes()).hexdigest(),
                   oracle_sha256=sha256((ROOT / "python/atlas_mlir_native/mxu1_lane.py").read_bytes()).hexdigest(),
                   cases=[])
+    if args.activation_rows is not None:
+        report["activation_rows"] = args.activation_rows
+    live_rows = args.activation_rows or 2
     for groups in args.groups:
         for panels in args.panels:
             for seeded in (False, True):
@@ -61,21 +66,21 @@ def main():
                     continue
                 name = f"g{groups}-p{panels}-seed{int(seeded)}"
                 folder = root / name
-                _compile(design, geometry, panels, seeded, folder, groups=groups)
+                _compile(design, geometry, panels, seeded, folder, groups=groups, activation_rows=args.activation_rows)
                 compiled = folder / "compiled"
                 record = json.loads((compiled / "compile.json").read_text())
                 if (record["atlas_image_policy"] != IMAGE_POLICY
                         or record["immutable_fp8_loads"] != (groups + 1) * panels):
                     raise ValueError(f"{name}: grouped policy or required reuse missing")
                 abi = json.loads((compiled / "abi.json").read_text())
-                inputs, outputs = _tile_ports(abi, geometry, panels, seeded, groups)
+                inputs, outputs = _tile_ports(abi, geometry, panels, seeded, groups, args.activation_rows)
                 image = (compiled / "program.bin").read_bytes()
                 physical = {"instructions": [{"word_u32": int.from_bytes(image[i:i+4], "little")}
                                                for i in range(0, len(image), 4)]}
                 rng = np.random.default_rng(20261202 + groups * 1000 + panels * 2 + seeded)
                 activation = np.zeros((panels, 32, 32), np.uint8)
                 weight = np.zeros((groups, panels, 32, 32), np.uint8)
-                activation[:, :2] = rng.choice(codes, (panels, 2, 32))
+                activation[:, :live_rows] = rng.choice(codes, (panels, live_rows, 32))
                 weight[:, :, :3] = rng.choice(codes, (groups, panels, 3, 32))
                 # A K tail and zero-contribution last row exercise padding and
                 # live seeded state without relying on all-zero inputs.
@@ -95,12 +100,13 @@ def main():
                 memory = bytearray([0xa5]) * ((extent + 8191) // 4096 * 4096)
                 for port, value in zip(inputs, operands, strict=True):
                     start = port["address"] - base
-                    memory[start:start + len(value)] = value
+                    # Transfer only the live prefix; unread payload tails retain poison.
+                    memory[start:start + port["bytes"]] = value[:port["bytes"]]
                 actual, stats = execute(physical, memory, base, folder / "execution")
                 wanted = bytearray(memory)
                 for group, port in enumerate(outputs):
                     result = seed[group].copy()
-                    for row in range(2):
+                    for row in range(live_rows):
                         for col in range(3):
                             word = int(result[row, col])
                             for panel in range(panels):
@@ -111,7 +117,8 @@ def main():
                     wanted[start:start + port["bytes"]] = halves(result)
                 if actual != wanted:
                     raise ValueError(f"{name}: full output or protected DRAM differs from independent oracle")
-                if (stats["dram_read_bytes"] != ((groups + 1) * panels * 1024 + (groups * 2048 if seeded else 0))
+                if (stats["dram_read_bytes"] != (groups * panels * 1024 + panels * (args.activation_rows or 32) * 32
+                                                + (groups * 2048 if seeded else 0))
                         or stats["dram_write_bytes"] != groups * 2048):
                     raise ValueError(f"{name}: unexpected DMA traffic or spills")
                 report["cases"].append(dict(name=name, groups=groups, panels=panels, seeded=seeded,

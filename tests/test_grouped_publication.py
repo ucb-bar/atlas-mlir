@@ -89,9 +89,11 @@ def fixture(path, linear, k, *, n=100):
 
 @pytest.mark.parametrize("linear", [False, True])
 @pytest.mark.parametrize("k", [33, 803])
-def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_path, monkeypatch, linear, k):
+@pytest.mark.parametrize("activation_dma", ["full", "live-rows"])
+def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_path, monkeypatch, linear, k, activation_dma):
     mixed, values, expected = fixture(tmp_path / "source.mlir", linear, k)
     monkeypatch.setenv("ATLAS_NATIVE_GROUPING", "bounded")
+    monkeypatch.setenv("ATLAS_NATIVE_ACTIVATION_DMA", activation_dma)
     appdir = tmp_path / "application"
     publish_application(mixed, load_design(os.environ["MERLIN_OOT_DESIGN"]), appdir,
                         clock=500_000_000, binaries=Path(os.environ["ATLAS_OOT_BIN_DIR"]), runtime=ROOT / "runtime")
@@ -103,6 +105,7 @@ def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_pa
     assert call["launches_per_invocation"] == (1 if linear else 2) * (1 if k == 33 else 2)
     plan = json.loads((appdir / "tiles/0/execution_plan.json").read_text())
     assert len(plan["output_addresses"]) == 4
+    assert plan["input_payload_bytes"][0] == (3 * 32 if activation_dma == "live-rows" else 1024)
     from atlas_mlir.exactness.model_runtime import active_dram_prefix, output_ranges
     base = deployment["window"]["address"]
     extent = deployment["window_required_bytes"]
@@ -144,6 +147,8 @@ int profile_run(profile_context *ctx, const void *const *inputs, void *const *ou
     assert bytes(result) == expected.tobytes()
     assert raw.raw[:8] == raw.raw[-9:-1] == b"\xa5" * 8
     assert len(app.stats) == call["launches_per_invocation"]
+    assert sum(obs["dram_read_bytes"] for obs in app.stats) == (
+        (1 if linear else 2) * call["tile_grouping"]["dma_read_bytes_per_m_tile"])
     assert (appdir / "handoff/parameters.bin").read_bytes() == parameters
     # A second call with mutated live input must recompute every group, rather
     # than reuse stale state. The unchanged expected output must fail equality.
