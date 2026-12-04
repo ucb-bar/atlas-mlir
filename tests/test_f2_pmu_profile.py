@@ -62,3 +62,26 @@ def test_f2_requires_a_stage_for_an_explicit_profile(tmp_path, monkeypatch):
     monkeypatch.setenv("ATLAS_F2_PMU_PLATFORM", str(tmp_path / "external.json"))
     with pytest.raises(Refusal, match="requires a staged platform"):
         export_profile(tmp_path)
+
+
+def test_cycles_only_keeps_staged_f2_memory_and_clock(tmp_path):
+    from unittest.mock import Mock
+    from atlas_mlir.deploy import board_settings, deploy
+    from merlin.oot import designs
+
+    catalog = json.loads((designs.root() / "atlas/sims/fpga-sim.json").read_bytes())
+    selected, = [row for row in catalog["options"] if row["name"] == "firesim-atlas-tl100"]
+    source = tmp_path / "input"
+    (source / "platform").mkdir(parents=True)
+    profile = source / "platform/platform.json"
+    profile.write_text(json.dumps(selected))
+    stages = Mock()
+    def check(context, arguments):
+        assert context["profile"] == profile
+        assert context["f2_cycles_only"] and not context["f2_pmu"]
+        assert context["settings"] == board_settings("ddr", f2_pmu=True)
+        raise RuntimeError("checked staged context")
+    stages.measure.side_effect = check
+    with pytest.raises(RuntimeError, match="checked staged context"):
+        deploy(source, out=tmp_path / "out", cycles_only=True, stages=stages)
+    stages.build.assert_called_once()

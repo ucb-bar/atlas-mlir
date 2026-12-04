@@ -322,6 +322,11 @@ def package(context, *, runner_tools: Mapping[str, Path] | None = None):
         manifest['runner']['target'] = F2_PMU_TARGET
         if pmu := context.get('pmu_profile'):
             manifest['runner']['pmu'] = pmu
+    if context.get('f2_cycles_only'):
+        profile = safe_path(context['profile'])
+        selected = json.loads(profile.read_bytes())
+        manifest['runner'].update(target='f2-cycles-only', platform={
+            'profile': selected['name'], 'agfi': selected['remote']['agfi'], 'profile_sha256': digest(profile)})
     manifest.setdefault('sizes', {})['chip'] = dict(loads=record['loads'], sha256=record['sha256'])
     manifest['bench_facts'] = dict(core_clock_hz=settings['clock_hz'], receiver_baud=settings['receiver_baud'],
                                  uart_divisor=settings['uart_divisor'], requested_uart_baud=settings['receiver_baud'],
@@ -369,9 +374,9 @@ def package(context, *, runner_tools: Mapping[str, Path] | None = None):
         _, _, soc_bytes = deployment_ddr(deployment)
         soc_path = kit / 'bench/soc.json'
         if memory := deployment.get('target_memory'):
-            pmu = manifest['runner'].get('pmu', {})
-            if any(memory[key] != pmu.get(key) for key in ('agfi', 'profile_sha256')):
-                raise Refusal('kit memory and PMU profiles select different FireSim images')
+            identity = manifest['runner'].get('platform') or manifest['runner'].get('pmu', {})
+            if any(memory[key] != identity.get(key) for key in ('agfi', 'profile_sha256')):
+                raise Refusal('kit memory and runner profiles select different FireSim images')
             soc_path.write_bytes(soc_bytes)
         elif digest(soc_path) != DECLARATION_SHA256:
             raise Refusal('kit SoC declaration differs from the declaration the deployment was placed against')

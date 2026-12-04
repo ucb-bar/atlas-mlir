@@ -91,7 +91,7 @@ class Gate:
             raise Refusal('bound positive EXACT and executed output-changing mutation required')
 
 
-def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None, f2_pmu=False,
+def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None, f2_pmu=False, cycles_only=False,
            runner_tools: Mapping[str, Path] | None = None) -> Path:
     from .deployment_pmu import export_profile
 
@@ -101,6 +101,8 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
     selection = export_profile(export)
     profile = selection[0] if selection else None
     f2_pmu = f2_pmu or selection is not None
+    if cycles_only and profile is None:
+        raise Refusal('cycles-only requires the staged TL100 FireSim DDR profile')
     if profile is not None and jtag:
         raise Refusal('the staged FireSim platform requires a DDR deployment')
     profile_hashes = {str(profile): selection[1]} if selection else {}
@@ -116,7 +118,8 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
         authored = AuthoredStages(jtag=jtag, f2_pmu=f2_pmu, profile=profile)
     out.mkdir(parents=True)
     context = dict(export=export, out=out, settings=settings,
-                   transport='jtag' if jtag else 'spi', board='sophialake', f2_pmu=f2_pmu, profile=profile)
+                   transport='jtag' if jtag else 'spi', board='sophialake', f2_pmu=f2_pmu and not cycles_only,
+                   f2_cycles_only=cycles_only, profile=profile)
     status = dict(status='INCOMPLETE', completed=[], settings=settings, transport=context['transport'])
     if allow_host_vector:
         settings['allow_host_vector'] = True
