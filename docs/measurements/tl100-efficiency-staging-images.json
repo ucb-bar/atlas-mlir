@@ -1,0 +1,159 @@
+{
+  "schema": "atlas.penguin-short-activation-images.v1",
+  "penguin": "8781c5940ef08d3f6243208c319c60042227e69b",
+  "scope": "Strict image replay, independent lane arithmetic and full DRAM checks. The stacked decode fixture covers the two-panel image at eight live rows. Groups with unretained shared weights fall back.",
+  "accepted_per_policy": 262,
+  "fallback_per_policy": 40,
+  "families": [
+    {
+      "family": "linear",
+      "live_rows": 1,
+      "input_and_output_payload_digest": "785646a2731a6634782c883e86efae76e52eca7d2d5e8c4d11733872a3d2c2ee",
+      "runs": [
+        {
+          "policy": "banked",
+          "compiler_sha256": "1e79f280c382a6f5573d8e8dd3ad880952b1b67f453ad05981caf58919b183dd",
+          "evaluator_sha256": "7677bd74ce9281600b8908e0357cb12024baf3ea599fddf8a279a8eaacb0f16b",
+          "qualified": 156,
+          "fallback": 0,
+          "qualification": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/banked-linear-decode-images/qualification.json",
+          "sha256": "0415f4a7ab3850f906738c267bc81324b70eb7141c7c9567a75b698e33e469c9"
+        },
+        {
+          "policy": "trimmed",
+          "compiler_sha256": "21744b03a0df572fd327638979a50f5f85c2d1cbb3578f1f8833b54781848283",
+          "evaluator_sha256": "2f7a9fae3eff07545fef2e2615acddffce1c7ab3e029196d44900f68efce3d5f",
+          "qualified": 156,
+          "fallback": 0,
+          "qualification": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/trim-resumed-linear-images/qualification.json",
+          "sha256": "7196091c52ac8ad2dc37c87a683e2597e0046dc4fd07538fc3b00f9df0fc12df"
+        }
+      ]
+    },
+    {
+      "family": "independent 2 matrices",
+      "live_rows": 1,
+      "input_and_output_payload_digest": "235d1e4a403bbaee1259ad1dfd93903ca0a6e5296affc3a73b3cf296ed5935ea",
+      "runs": [
+        {
+          "policy": "banked",
+          "compiler_sha256": "1e79f280c382a6f5573d8e8dd3ad880952b1b67f453ad05981caf58919b183dd",
+          "evaluator_sha256": "7677bd74ce9281600b8908e0357cb12024baf3ea599fddf8a279a8eaacb0f16b",
+          "qualified": 51,
+          "fallback": 0,
+          "qualification": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/banked-independent-m2-decode/qualification.json",
+          "sha256": "300894457173847016cf8796a63f8cec8a10bfa82411ab6f69702104929dc7aa"
+        },
+        {
+          "policy": "trimmed",
+          "compiler_sha256": "21744b03a0df572fd327638979a50f5f85c2d1cbb3578f1f8833b54781848283",
+          "evaluator_sha256": "2f7a9fae3eff07545fef2e2615acddffce1c7ab3e029196d44900f68efce3d5f",
+          "qualified": 51,
+          "fallback": 0,
+          "qualification": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/trim-resumed-independent-m2-images/qualification.json",
+          "sha256": "42b4228a8447a56f37eea980fc056a9da312c2ff52f08e8ccd3e3e52e6de5cc7"
+        }
+      ]
+    },
+    {
+      "family": "independent 4 matrices",
+      "live_rows": 1,
+      "input_and_output_payload_digest": "91024aa6b35ef97208e6600faf1349111422102f3fae7fbfd9f17f420c8d1c08",
+      "runs": [
+        {
+          "policy": "banked",
+          "compiler_sha256": "1e79f280c382a6f5573d8e8dd3ad880952b1b67f453ad05981caf58919b183dd",
+          "evaluator_sha256": "7677bd74ce9281600b8908e0357cb12024baf3ea599fddf8a279a8eaacb0f16b",
+          "qualified": 21,
+          "fallback": 0,
+          "qualification": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/banked-independent-m4-decode/qualification.json",
+          "sha256": "d84a1f9f9385c3c07629af613717b4e2d2f959cbf7d3c5bd73732e38ff66a077"
+        },
+        {
+          "policy": "trimmed",
+          "compiler_sha256": "21744b03a0df572fd327638979a50f5f85c2d1cbb3578f1f8833b54781848283",
+          "evaluator_sha256": "2f7a9fae3eff07545fef2e2615acddffce1c7ab3e029196d44900f68efce3d5f",
+          "qualified": 21,
+          "fallback": 0,
+          "qualification": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/trim-resumed-independent-m4-images/qualification.json",
+          "sha256": "4e6b6d8d5fd24f3c4d46ac846760639d1e7e0d91497ae0154adf6b53132d4f65"
+        }
+      ]
+    },
+    {
+      "family": "shared 2 matrices",
+      "live_rows": 17,
+      "input_and_output_payload_digest": "891e70e0a82beaf7b14c1a9aa1a00782cf15d2efa384fb5bdaf082f7f4c5b0b0",
+      "runs": [
+        {
+          "policy": "banked",
+          "compiler_sha256": "1e79f280c382a6f5573d8e8dd3ad880952b1b67f453ad05981caf58919b183dd",
+          "evaluator_sha256": "7677bd74ce9281600b8908e0357cb12024baf3ea599fddf8a279a8eaacb0f16b",
+          "qualified": 22,
+          "fallback": 29,
+          "qualification": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/banked-shared-m2-decode/qualification.json",
+          "sha256": "626ed59a58dbebf292e59064d7c7aeadeff44e1cae35458c3da539f00c97fc59"
+        },
+        {
+          "policy": "trimmed",
+          "compiler_sha256": "21744b03a0df572fd327638979a50f5f85c2d1cbb3578f1f8833b54781848283",
+          "evaluator_sha256": "2f7a9fae3eff07545fef2e2615acddffce1c7ab3e029196d44900f68efce3d5f",
+          "qualified": 22,
+          "fallback": 29,
+          "qualification": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/trim-resumed-shared-m2-images/qualification.json",
+          "sha256": "869edef1e7bef0004a54c263bb9c8277530b734ffb796ab21a94c434782e1668"
+        }
+      ]
+    },
+    {
+      "family": "shared 4 matrices",
+      "live_rows": 17,
+      "input_and_output_payload_digest": "846c17bf4a9bee78b07950c29e4eba4f3203904c42864d2aaa5caf29b7a34b6c",
+      "runs": [
+        {
+          "policy": "banked",
+          "compiler_sha256": "1e79f280c382a6f5573d8e8dd3ad880952b1b67f453ad05981caf58919b183dd",
+          "evaluator_sha256": "7677bd74ce9281600b8908e0357cb12024baf3ea599fddf8a279a8eaacb0f16b",
+          "qualified": 10,
+          "fallback": 11,
+          "qualification": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/banked-shared-m4-decode/qualification.json",
+          "sha256": "16d027ea83d307aaf518cda90fa1e2d671ccc6460ed5ca4ba0d1268f76840f16"
+        },
+        {
+          "policy": "trimmed",
+          "compiler_sha256": "21744b03a0df572fd327638979a50f5f85c2d1cbb3578f1f8833b54781848283",
+          "evaluator_sha256": "2f7a9fae3eff07545fef2e2615acddffce1c7ab3e029196d44900f68efce3d5f",
+          "qualified": 10,
+          "fallback": 11,
+          "qualification": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/trim-resumed-shared-m4-images/qualification.json",
+          "sha256": "d7493299521ac708409f569648f844fa59067387f3e4640252b7f497a07d9c09"
+        }
+      ]
+    },
+    {
+      "family": "stacked decode",
+      "live_rows": 8,
+      "input_and_output_payload_digest": "2b313c2fcd98f7f5ed3feb643552faef7bee2b076be0b9c25818ebfac082997f",
+      "runs": [
+        {
+          "policy": "banked",
+          "compiler_sha256": "1e79f280c382a6f5573d8e8dd3ad880952b1b67f453ad05981caf58919b183dd",
+          "evaluator_sha256": "7677bd74ce9281600b8908e0357cb12024baf3ea599fddf8a279a8eaacb0f16b",
+          "qualified": 2,
+          "fallback": 0,
+          "qualification": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/banked-stacked-decode-images/qualification.json",
+          "sha256": "6c3e5dd40b222e96afabdb726d9cde67e3cc111ec8c7eab35f1682037df45ba7"
+        },
+        {
+          "policy": "trimmed",
+          "compiler_sha256": "21744b03a0df572fd327638979a50f5f85c2d1cbb3578f1f8833b54781848283",
+          "evaluator_sha256": "2f7a9fae3eff07545fef2e2615acddffce1c7ab3e029196d44900f68efce3d5f",
+          "qualified": 2,
+          "fallback": 0,
+          "qualification": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/trimmed-stacked-images/qualification.json",
+          "sha256": "caadfa64d9196602e40a6646254ea4dc2caf15573faa1f37f515a6785effbd5b"
+        }
+      ]
+    }
+  ]
+}

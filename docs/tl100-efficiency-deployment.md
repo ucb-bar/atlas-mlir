@@ -584,3 +584,24 @@ For the four-query prefill oracle, run
 --packed-inputs --relative-literals --extended-continuations --out out/weights-m4`.
 The two-query sweep uses `--matrices 2 --groups 4 8`. To exercise partial
 tiles, repeat each in a fresh directory with `--activation-rows 17 --compact-results`.
+
+## Decode DMA staging
+
+Use the common-KV, uniform-26 settings with compact instruction residency,
+packed FP8 input slots, adjacent host reads and writes, relative scalar
+literals and live-row/result DMA. Set `ATLAS_NATIVE_DMA_STAGING` to
+`single-bank`, `banked-live-rows` or `banked-live-suffix`. Single-bank
+is the default. The latter two qualify explicit-DMA, single-block grouped
+images with partial M. Placement uses idle VMEM banks, subject to the
+allocator's register-only admission check. Suffix trimming additionally
+tracks zero padding per staging window. Unknown writes and block boundaries
+invalidate that information.
+
+Use fresh output directories, the qualified CPU guard and separate
+compile-only and replay-existing processes as above. Compare the completed
+publications from each matched compiler revision.
+
+```sh
+python tools/compare_native_session_groups.py --compare-banked-staging out/banked-staging-control out/banked-staging-candidate out/banked-result.json
+python tools/compare_native_session_groups.py --compare-prefills out/trim-prefills-resumed-control out/trim-prefills-resumed-candidate out/trimmed-result.json
+```
