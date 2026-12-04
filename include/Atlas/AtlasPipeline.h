@@ -14,6 +14,8 @@ struct AtlasCompileOptions : PassPipelineOptions<AtlasCompileOptions> {
       *this, "allocation-report",
       llvm::cl::desc("Write the allocation plan as JSON to this file, also "
                      "when it does not fit")};
+  Option<bool> vmemOffsets{*this, "vmem-offsets", llvm::cl::init(false),
+      llvm::cl::desc("Use a known staging pointer and an LSU displacement for vector transfers")};
   Option<bool> trimDMAPrefills{*this, "trim-dma-prefills", llvm::cl::init(false),
       llvm::cl::desc("Clear only uncovered halves and reuse proven zero suffixes across register-only MXU work")};
   Option<bool> bankedDMAStaging{*this, "banked-dma-staging", llvm::cl::init(false),

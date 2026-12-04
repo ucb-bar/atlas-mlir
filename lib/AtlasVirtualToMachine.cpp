@@ -98,9 +98,11 @@ LogicalResult retainBF16Accumulators(ModuleOp module, func::FuncOp function) {
 
 class VirtualPlanner {
 public:
-  VirtualPlanner(ModuleOp module, func::FuncOp function, bool relativeLiterals, bool trimDMAPrefills)
+  VirtualPlanner(ModuleOp module, func::FuncOp function, bool relativeLiterals,
+                 bool trimDMAPrefills, bool vmemOffsets)
       : module(module), function(function), attrs(module.getContext()),
-        emitter(module.getContext()), relativeLiterals(relativeLiterals), trimDMAPrefills(trimDMAPrefills) {}
+        emitter(module.getContext()), relativeLiterals(relativeLiterals),
+        trimDMAPrefills(trimDMAPrefills), vmemOffsets(vmemOffsets) {}
 
   LogicalResult plan(bool bankedDMAStaging) {
     auto limit = atlasProgramWordLimit(function);
@@ -565,6 +567,17 @@ private:
     scalarLiterals[dst] = value;
   }
 
+  // LSU displacements are signed 12-bit counts of 32 VMEM words.
+  int32_t stagingOffset(unsigned reg, uint32_t word, Location loc) {
+    if (vmemOffsets && scalarLiterals[reg]) {
+      int64_t delta = int64_t(word) - int64_t(*scalarLiterals[reg]);
+      if (delta % 32 == 0 && llvm::isInt<12>(delta / 32))
+        return int32_t(delta / 32);
+    }
+    materializeScalar(reg, word, loc);
+    return 0;
+  }
+
   void stageScalarArguments(Location loc) {
     // The first 1-KiB VMEM window is a temporary mailbox. Tensor input DMA
     // may reuse it only after every asynchronous scalar LW has completed.
@@ -692,10 +705,10 @@ private:
       if (!zeroTemporary)
         emit<VLIOp>(loc, "all", fixed().tensorTemporary, 0);
       for (unsigned half = placement.halves - count; half < placement.halves; ++half) {
-        materializeScalar(placement.stagingReg,
-                          placement.stagingWord + half * kAtlasRegisterWords, loc);
+        int32_t offset = stagingOffset(placement.stagingReg,
+                                       placement.stagingWord + half * kAtlasRegisterWords, loc);
         emit<VStoreOp>(loc, fixed().tensorTemporary + half,
-                       placement.stagingReg, 0, "raw");
+                       placement.stagingReg, offset, "raw");
       }
       materializeScalar(placement.stagingReg, placement.stagingWord, loc);
     }
@@ -704,11 +717,9 @@ private:
       // be copied into private staging for a short store.
       unsigned storeHalves = (bytes + kAtlasRegisterBytes - 1) / kAtlasRegisterBytes;
       for (unsigned half = 0; half < storeHalves; ++half) {
-        if (half)
-          materializeScalar(placement.stagingReg,
-                            placement.stagingWord + half * kAtlasRegisterWords, loc);
-        emit<VStoreOp>(loc, /*src=*/*src + half, /*base=*/placement.stagingReg,
-            /*offset=*/0, "raw");
+        int32_t offset = stagingOffset(placement.stagingReg,
+                                       placement.stagingWord + half * kAtlasRegisterWords, loc);
+        emit<VStoreOp>(loc, /*src=*/*src + half, /*base=*/placement.stagingReg, offset, "raw");
       }
       if (storeHalves > 1)
         materializeScalar(placement.stagingReg, placement.stagingWord, loc);
@@ -753,10 +764,11 @@ private:
     // VLOAD, as every scratch register is set where it is read.
     const DMATransferPlacement &placement = *load.placement;
     for (unsigned half = 0; half < placement.halves; ++half) {
-      materializeScalar(placement.stagingReg, placement.stagingWord + half * kAtlasRegisterWords, loc);
+      int32_t offset = stagingOffset(placement.stagingReg,
+                                     placement.stagingWord + half * kAtlasRegisterWords, loc);
       // Its tile command was reserved at the launch.
       record(VLoadOp::create(emitter, loc, stateType(), state, load.dst + half,
-                             placement.stagingReg, /*offset=*/0, "raw"),
+                             placement.stagingReg, offset, "raw"),
              load.firstVLoad + half);
     }
     for (size_t n = first; n < planned.size(); ++n)
@@ -1264,6 +1276,7 @@ private:
   unsigned nextTileCommand = 0;
   bool relativeLiterals;
   bool trimDMAPrefills;
+  bool vmemOffsets;
   bool zeroTemporary = false;
   std::array<std::optional<uint32_t>, 32> scalarLiterals{};
   llvm::DenseMap<Operation *, unsigned> prefills;
@@ -1292,6 +1305,8 @@ struct LowerAtlasVirtualToMachinePass
            "or schedule-atlas-stream then times it";
   }
 
+  Option<bool> vmemOffsets{*this, "vmem-offsets", llvm::cl::init(false),
+      llvm::cl::desc("Use a known staging pointer and an LSU displacement for vector transfers")};
   Option<bool> trimDMAPrefills{*this, "trim-dma-prefills", llvm::cl::init(false),
       llvm::cl::desc("Clear only uncovered halves and reuse proven zero suffixes across register-only MXU work")};
   Option<bool> bankedDMAStaging{*this, "banked-dma-staging", llvm::cl::init(false),
@@ -1344,7 +1359,8 @@ struct LowerAtlasVirtualToMachinePass
     if (function->getAttrOfType<UnitAttr>("atlas.retain_bf16_accumulators") &&
         failed(retainBF16Accumulators(module, function)))
       return signalPassFailure();
-    VirtualPlanner planner(module, function, relativeScalarLiterals, trimDMAPrefills);
+    VirtualPlanner planner(module, function, relativeScalarLiterals,
+                           trimDMAPrefills, vmemOffsets);
     if (allocationReport.empty() && resourcePlanningReport.empty()) {
       if (failed(planner.plan(bankedDMAStaging)) || failed(planner.materialize()))
         signalPassFailure();
@@ -1411,12 +1427,16 @@ void mlir::atlas::registerLowerAtlasVirtualToMachinePass() {
 std::unique_ptr<Pass>
 mlir::atlas::createLowerAtlasVirtualToMachinePass(StringRef allocationReport,
                                                 unsigned programSizeLimit,
-                                                bool relativeScalarLiterals, bool bankedDMAStaging, bool trimDMAPrefills) {
+                                                bool relativeScalarLiterals,
+                                                bool bankedDMAStaging,
+                                                bool trimDMAPrefills,
+                                                bool vmemOffsets) {
   auto pass = std::make_unique<LowerAtlasVirtualToMachinePass>();
   pass->allocationReport = allocationReport.str();
   pass->programSizeLimit = programSizeLimit;
   pass->relativeScalarLiterals = relativeScalarLiterals;
   pass->bankedDMAStaging = bankedDMAStaging;
   pass->trimDMAPrefills = trimDMAPrefills;
+  pass->vmemOffsets = vmemOffsets;
   return pass;
 }

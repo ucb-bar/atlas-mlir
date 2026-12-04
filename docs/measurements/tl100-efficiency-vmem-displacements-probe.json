@@ -1,0 +1,132 @@
+{
+  "schema": "atlas.penguin-vmem-displacements.v1",
+  "status": "PASS",
+  "scope": "One recorded original-input launch per distinct TinyLlama image, standalone at IMEM word zero. Image pairs used identical DRAM inputs. Full-session timing and mutation were outside this experiment.",
+  "baseline_deployment": "d21513f",
+  "penguin": "8781c5940ef08d3f6243208c319c60042227e69b",
+  "checks": [
+    "reference program SHA reproduced",
+    "entire DRAM output matched the recorded run",
+    "identical DRAM bytes, DMA command counts, issued MACs, interlock mode and cycles in all eight pairs"
+  ],
+  "images": [
+    {
+      "image": "tile-0",
+      "publication_launch_count": 1364,
+      "control": {
+        "sha256": "21668c06af769279054badc1a7e1df5e3adf89681f78e81751b70d774f676ba8",
+        "cycles": 92546,
+        "words": 1096
+      },
+      "candidate": {
+        "sha256": "e97423a81bf18d161f5c9c6d59ad521925d7bc45394b030d40f0a06a8fbaf0d6",
+        "cycles": 92546,
+        "words": 1078
+      }
+    },
+    {
+      "image": "tile-1",
+      "publication_launch_count": 3784,
+      "control": {
+        "sha256": "9360ecaf9d8a85cfe07ef5f993aa28be17ffab9d98bd73b4643d24752fb04add",
+        "cycles": 199213,
+        "words": 2323
+      },
+      "candidate": {
+        "sha256": "1b3d8737a72484d0224713dd04b89c71946909294675c2f1043c1a53911726ba",
+        "cycles": 199213,
+        "words": 2296
+      }
+    },
+    {
+      "image": "tile-2",
+      "publication_launch_count": 352,
+      "control": {
+        "sha256": "b2466dd33b7bf210cffc882b22ecdb988d32836f92b90ed0ddc3290a5e1340ad",
+        "cycles": 20185,
+        "words": 243
+      },
+      "candidate": {
+        "sha256": "b3a7ec9ccfd6b5b560e8c786ddee95548a35f8539b4f5b8c0ae8eb53d5792273",
+        "cycles": 20185,
+        "words": 227
+      }
+    },
+    {
+      "image": "tile-3",
+      "publication_launch_count": 176,
+      "control": {
+        "sha256": "c6ba973b5c364d609d00ae104ecb427f57c154c791b0723236185f4bc527a001",
+        "cycles": 146629,
+        "words": 1732
+      },
+      "candidate": {
+        "sha256": "b7c0c3fb702133b16e34bd49fa8a0d18c1596c2a746dd9a26efe9fadb2d463e6",
+        "cycles": 146629,
+        "words": 1714
+      }
+    },
+    {
+      "image": "tile-4",
+      "publication_launch_count": 1364,
+      "control": {
+        "sha256": "c085e949c82c5429c287307ccaa8e6c82e5e2f0ab48db03d6de36fec50de2509",
+        "cycles": 73153,
+        "words": 1228
+      },
+      "candidate": {
+        "sha256": "07f3e41e1028de4ee808ea9d2ac1f1918b8628a232520268f969db9613de1fd7",
+        "cycles": 73153,
+        "words": 1217
+      }
+    },
+    {
+      "image": "tile-5",
+      "publication_launch_count": 3784,
+      "control": {
+        "sha256": "97f8cc7779d85ece3f2b867bb37b6d39e856e0d9167e41d8d6f8ee66da586a46",
+        "cycles": 164124,
+        "words": 2626
+      },
+      "candidate": {
+        "sha256": "4ccec5b977a14cb46f72121067538c1173b60958e2afceae859a4073c1dc559e",
+        "cycles": 164124,
+        "words": 2555
+      }
+    },
+    {
+      "image": "tile-6",
+      "publication_launch_count": 176,
+      "control": {
+        "sha256": "6e4fa41b6fca569d847e4917bf6a2522a718db535bb60bc0a703a2ba36b30db2",
+        "cycles": 4138,
+        "words": 110
+      },
+      "candidate": {
+        "sha256": "6cdb7069d7eed1d8b1db2cbde5f7649bd22d573948acd96da6ac78502e6ab48e",
+        "cycles": 4138,
+        "words": 106
+      }
+    },
+    {
+      "image": "tile-7",
+      "publication_launch_count": 176,
+      "control": {
+        "sha256": "bf84e11a33edcf8c19bdd57b8f1319a398012ab1d1fc8ebb4af96f0c9320f8e9",
+        "cycles": 121513,
+        "words": 1987
+      },
+      "candidate": {
+        "sha256": "597b1e46125e2174a0592fb69dc3c4afbe84b0137d998a998d4e90479ecfd243",
+        "cycles": 121513,
+        "words": 1946
+      }
+    }
+  ],
+  "source_deployment_sha256": "36d1b0fa067e3a731c09ba6b9ce13bb268d1cfc522f91fb724ed0d7fa1c2d093",
+  "method": "Recompile each saved boundary.mlir or optimized.mlir with schedule=true and relative-scalar-literals=true, plus banked-dma-staging=true and trim-dma-prefills=true for boundary images. Enable vmem-offsets only in the candidate. Match the first original launch by the control program SHA and run both programs with its saved DRAM bytes.",
+  "rejected_trials": {
+    "missing_wait_on_padded_half": "76bd649bd8dd7d4505e6d19c2571ba6f957373b939ddf1d7aaa5ceb4acd3c77f",
+    "overbroad_wait_changed_control_image": "af2e870bc6762eb80971358014c4ae662bf0bd1e29f47e506b2f65550c63a8a3"
+  }
+}
