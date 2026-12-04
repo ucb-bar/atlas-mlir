@@ -368,10 +368,11 @@ def _tile_input_writes(geometry, inputs, count, scratch_bytes, adjacent, matrice
     return calls
 
 
-def _tile_source(geometry, images, ports, *, adjacent_writes=False, matrix_counts=None):
+def _tile_source(geometry, images, ports, *, adjacent_writes=False, matrix_counts=None, compact_imem=False):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
     group = cols // geometry.result_registers
     max_outputs = max(len(_outputs(output)) for _, output in ports)
+    load_image = "atlas_host_ensure_compact_image" if compact_imem else "atlas_host_ensure_loaded"
     operand_field = "" if adjacent_writes else f"  uint8_t operand[{geometry.register_bytes}];\n"
     parts = [f"""
 typedef struct {{
@@ -442,7 +443,7 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
                              size_t stride, size_t offset, size_t activation_rows, size_t weight_rows,
                              int final_segment) {{
 {chr(10).join(calls)}
-  int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
+  int status = {load_image}(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs)+count}u);
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
   if (status) return status;
@@ -668,8 +669,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     if segment_policy not in ("greedy", "uniform-continuations", "extended-continuations"):
         raise ValueError("ATLAS_NATIVE_K_SEGMENTS must be greedy, uniform-continuations, or extended-continuations")
     imem_policy = os.environ.get('ATLAS_NATIVE_IMEM_RESIDENCY', 'off')
-    if imem_policy not in ('off', 'auto'):
-        raise ValueError('ATLAS_NATIVE_IMEM_RESIDENCY must be off or auto')
+    if imem_policy not in ('off', 'auto', 'compact'):
+        raise ValueError('ATLAS_NATIVE_IMEM_RESIDENCY must be off, auto, or compact')
     calls = [dict(placement="accelerator" if step.target == "device" else "host") for step in mixed.graph.steps]
     for index, (region, step) in enumerate(zip(manifest["regions"], mixed.graph.steps, strict=True)):
         ops = [adapter.nodes[key] for key in region["operations"]]
@@ -758,7 +759,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                                                          workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
                                                          target_memory=target_memory, development_memory=development_memory)
     from .authored_imem import select as select_imem
-    select_imem(placement, images, image_schedules, enabled=imem_policy == 'auto')
+    residency = select_imem(placement, images, image_schedules, enabled=imem_policy != 'off',
+                            compact=imem_policy == 'compact')
     placement['native_optimization_policy'] = dict(grouping=grouping, max_output_groups=int(group_limit),
                                                   instruction_residency=imem_policy)
     if literal_policy == "relative":
@@ -782,7 +784,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     combined_h = (headers["atlas_host_layout.h"] + headers["atlas_host.h"].replace('#include "atlas_host_layout.h"', ""))
     source = '#include "deployment_adapter.h"\n' + (runtime / "atlas_host.c").read_text().replace('#include "atlas_host.h"', "")
     callbacks = _tile_source(geometry, images, ports, adjacent_writes=write_policy == "adjacent",
-                             matrix_counts=[key[3] for key in tiles])
+                             matrix_counts=[key[3] for key in tiles],
+                             compact_imem=residency is not None and imem_policy == "compact")
     source += driver.source + callbacks + "\n".join(sources) + binding
     members.update({
         "deployment.json": placement, "application-c.json": {},

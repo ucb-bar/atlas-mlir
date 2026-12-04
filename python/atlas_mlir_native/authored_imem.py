@@ -22,7 +22,7 @@ def pc_independent(words):
         for word in words[:-1])
 
 
-def select(deployment, images, schedules, *, enabled):
+def select(deployment, images, schedules, *, enabled, compact=False):
     """Publish exact call/image order and select a cheaper, bounded IMEM policy."""
     if not enabled or deployment['placement'] == 'onchip':
         return None
@@ -46,7 +46,7 @@ def select(deployment, images, schedules, *, enabled):
         region['device_launch_schedule'] = dict(images=[digests[i] for i in selected],
             groups=[dict(repeat=repeat, runs=[dict(image=i, count=1) for i in range(len(selected))])])
     capacity = provider['host_map']['imem_bytes'] // 4
-    selected = choose(order, words, (), {key: pc_independent(value) for key, value in words.items()}, capacity)
+    selected = choose(order, words, (), {key: pc_independent(value) for key, value in words.items()}, capacity, compact=compact)
     if selected is None:
         return None
     # Both the native and RV64 ABI use three 64-bit fields per image slot. The

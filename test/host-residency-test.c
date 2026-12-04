@@ -180,6 +180,23 @@ static void keep_images_test(void) {
   assert(!atlas_host_ensure_loaded(&h, c, 2) && d.writes == before + 4 && !memcmp(copy + 2, c, sizeof c));
   launch(&h, &d, 9);
   assert(!atlas_host_keep_images(&h, 0, 0, 0, 0) && !h.imem_copy);
+  assert(atlas_host_ensure_compact_image(&h, a, 2) == ATLAS_HOST_INVALID);
+  assert(!atlas_host_keep_images(&h, copy, 9, table, 2));
+  before = d.writes;
+  assert(!atlas_host_ensure_compact_image(&h, a, 2) && d.writes == before + 4);
+  launch(&h, &d, 42);
+  assert(!atlas_host_ensure_compact_image(&h, delay, 5) && d.writes == before + 10);
+  launch(&h, &d, 2);
+  assert(!atlas_host_ensure_compact_image(&h, a, 2) && d.writes == before + 11);
+  launch(&h, &d, 42);
+  /* A new slot cannot fit. Its first selection must reinstall both words. */
+  assert(!atlas_host_ensure_compact_image(&h, six, 6) && d.writes == before + 19);
+  launch(&h, &d, 5);
+  assert(!atlas_host_reset_completed(&h));
+  d.words[1] = 0; /* Device IMEM contents after external reset are unknown. */
+  assert(!atlas_host_ensure_compact_image(&h, b, 2) && d.writes == before + 23);
+  launch(&h, &d, 7);
+  assert(!atlas_host_keep_images(&h, 0, 0, 0, 0));
   puts("atlas-host-resident-images: PASS");
 }
 
