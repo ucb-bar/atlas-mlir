@@ -89,7 +89,7 @@ def test_batch_attention_preserves_each_matrix_and_dma(tmp_path, monkeypatch, m,
     memory = dict(backend="penguin-perfmodel", model_commit=model["simulator_commit"],
                   model_binary_sha256=model["binary_sha256"], capacity_bytes=2 << 30)
     cases = []
-    for mode in ("separate", "grouped"):
+    for mode in ("separate", "shared-kv-rows" if m == 3 else "grouped"):
         monkeypatch.setenv("ATLAS_NATIVE_ATTENTION_BATCHES", mode)
         root = tmp_path / mode
         publish_application(mixed, load_design(os.environ["MERLIN_OOT_DESIGN"]), root / "application",
@@ -97,8 +97,9 @@ def test_batch_attention_preserves_each_matrix_and_dma(tmp_path, monkeypatch, m,
                             runtime=ROOT / "runtime", development_memory=memory)
         dep = json.loads((root / "application/deployment.json").read_text())
         call = next(c for c in dep["calls"] if c["placement"] == "accelerator")
-        copies = (4 if batch == 4 else 2) if mode == "grouped" else 1
+        copies = (4 if batch == 4 else 2) if mode != "separate" else 1
         assert call["tile_grouping"].get("matrices_per_launch", 1) == copies
+        assert "heads_per_m_tile" not in call["tile_grouping"]
         assert call["launches_per_invocation"] == batch // copies
         result = replay(root / "application", inputs, wanted, root / "replay", mutation_mask=0x40)
         assert result["status"] == "PASS"

@@ -9,6 +9,7 @@ from pathlib import Path
 from xdsl.dialects.math import FmaOp
 
 import numpy as np
+from xdsl.ir.affine import AffineExpr, AffineMap
 
 from merlin.runtime.abi import Param
 from merlin.runtime.artifact import llvm_tool, link_input
@@ -487,11 +488,12 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
     return "\n".join(parts)
 
 
-def _tile_calls(geometry, k, selected, panels, matrices=1):
+def _tile_calls(geometry, k, selected, panels, matrices=1, stacked_heads=1):
+    live_rows = "mr" if stacked_heads == 1 else f"mr * {stacked_heads}u"
     calls, offset = [], 0
     for position, index in enumerate(selected):
         calls.append(f"""      status = atlas_tile_{index}(ctx, activation + row * {k}u, weight + col * {k}u,
-                            {k}u, {offset}u, mr, nr * {matrices}u, {int(position == len(selected) - 1)});
+                            {k}u, {offset}u, {live_rows}, nr * {matrices}u, {int(position == len(selected) - 1)});
       if (status) return status;""")
         offset += panels[index] * geometry.tile_k
     return "\n".join(calls)
@@ -541,6 +543,55 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
+def _shared_kv_heads(op, row_capacity):
+    """Prove consecutive RHS matrices are identical from the typed broadcast."""
+    m = op.lhs_codes.type.get_shape()[-2]
+    if m >= row_capacity:
+        return 1
+    value = op.rhs_codes
+    owner = value.owner
+    if getattr(owner, "name", None) == "linalg.transpose":
+        if tuple(owner.permutation.get_values()) != (0, 1, 3, 2) or not _yields_first_input(owner):
+            return 1
+        value = owner.inputs[0]
+    quantizer = value.owner
+    if (not isinstance(quantizer, QuantizeActOp) or value is not quantizer.codes
+            or op.rhs_exp is not quantizer.exponent or _literals(quantizer).get("reduce") != "head"):
+        return 1
+    # The host reference quantizer is deterministic and reduces each head independently.
+    _quantizer_contract(quantizer)
+    expand = quantizer.input.owner
+    if getattr(expand, "name", None) != "tensor.expand_shape":
+        return 1
+    collapse = expand.src.owner
+    if getattr(collapse, "name", None) != "tensor.collapse_shape" or len(expand.src.type.get_shape()) != 1:
+        return 1
+    broadcast = collapse.src.owner
+    if getattr(broadcast, "name", None) != "linalg.generic" or not _yields_first_input(broadcast):
+        return 1
+    shape = collapse.src.type.get_shape()
+    if len(shape) != 5:
+        return 1
+    batch, kv_heads, repeat, rows, cols = shape
+    if (expand.result.type.get_shape() != (batch, kv_heads * repeat, rows, cols)
+            or broadcast.inputs[0].type.get_shape() != (batch, kv_heads, 1, rows, cols)
+            or any(it.data.value != "parallel" for it in broadcast.iterator_types)):
+        return 1
+    # The projection must broadcast the repeat axis and preserve both matrix axes.
+    dim = AffineExpr.dimension
+    projection = AffineMap(5, 0, (dim(0), dim(1), AffineExpr.constant(0), dim(3), dim(4)))
+    if tuple(a.data for a in broadcast.indexing_maps) != (projection, AffineMap.identity(5)):
+        return 1
+    return next(h for h in range(min(repeat, row_capacity // m), 0, -1) if repeat % h == 0)
+
+
+def _yields_first_input(op):
+    block = op.body.block
+    return (len(op.inputs) == len(op.outputs) == len(op.results) == 1
+            and len(block.ops) == 1 and block.last_op.name == "linalg.yield"
+            and tuple(block.last_op.operands) == (block.args[0],))
+
+
 def _attention_contract(op):
     _, lhs = _dtype(op.lhs_codes)
     _, rhs = _dtype(op.rhs_codes)
@@ -559,7 +610,7 @@ def _attention_contract(op):
     return prod(batch), m, n, k, shift, tuple(not shape for _, shape in exponents)
 
 
-def _attention(geometry, shape, selected, panels, entry, *, groups=1, matrices=1):
+def _attention(geometry, shape, selected, panels, entry, *, groups=1, matrices=1, stacked_heads=1):
     batch, m, n, k, shift, *exponents = shape
     shared, = exponents or [(False, False)]
     lhs_index, rhs_index = ("0" if scalar else "matrix + head" for scalar in shared)
@@ -567,18 +618,23 @@ def _attention(geometry, shape, selected, panels, entry, *, groups=1, matrices=1
     group = cols // geometry.result_registers
     if matrices > 1 and (batch % matrices or m > rows or n != groups * cols or len(selected) != 1):
         raise ValueError("batched attention requires complete matrices in one N group and K segment")
-    calls = _tile_calls(geometry, k, selected, panels, matrices)
+    if stacked_heads > 1 and (matrices != 1 or m * stacked_heads > rows or batch % stacked_heads):
+        raise ValueError("shared attention heads must fit one M tile in complete batches")
+    heads = matrices * stacked_heads
+    calls = _tile_calls(geometry, k, selected, panels, matrices, stacked_heads)
+    output_tile = f"head * {groups}u + j / {cols}u" if stacked_heads == 1 else f"j / {cols}u"
+    output_row = "i" if stacked_heads == 1 else f"head * {m}u + i"
     return f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
   const uint8_t *lhs = inputs[0], *rhs = inputs[2];
   const int32_t *lhs_exp = inputs[1], *rhs_exp = inputs[3];
   float *result = outputs[0];
-  for (size_t matrix = 0; matrix < {batch}u; matrix += {matrices}u) {{
+  for (size_t matrix = 0; matrix < {batch}u; matrix += {heads}u) {{
     const uint8_t *activation = lhs + matrix * {m * k}u;
     const uint8_t *weight = rhs + matrix * {n * k}u;
-    float scale[{matrices}];
-    for (size_t head = 0; head < {matrices}u; ++head) {{
+    float scale[{heads}];
+    for (size_t head = 0; head < {heads}u; ++head) {{
       const int64_t exponent = (int64_t)lhs_exp[{lhs_index}] + rhs_exp[{rhs_index}] + ({shift});
       if (exponent < -126 || exponent > 127) return -3;
       scale[head] = atlas_float((uint32_t)(exponent + 127) << 23);
@@ -589,11 +645,11 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
         const size_t nr = {n}u - col < {cols * groups}u ? {n}u - col : {cols * groups}u;
         int status;
 {calls}
-        for (size_t head = 0; head < {matrices}u; ++head) {{
+        for (size_t head = 0; head < {heads}u; ++head) {{
           for (size_t i = 0; i < mr; ++i) {{
             for (size_t j = 0; j < nr; ++j) {{
-              const size_t physical = (head * {groups}u + j / {cols}u) * {rows * cols}u
-                  + (j % {cols}u / {group}u) * {rows * group}u + i * {group}u + j % {group}u;
+              const size_t physical = ({output_tile}) * {rows * cols}u
+                  + (j % {cols}u / {group}u) * {rows * group}u + ({output_row}) * {group}u + j % {group}u;
               const float accumulator = atlas_float((uint32_t)ctx->result[physical] << 16);
               result[((matrix + head) * {m}u + row + i) * {n}u + col + j] = accumulator * scale[head];
             }}
@@ -691,8 +747,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     if literal_policy not in ("absolute", "relative"):
         raise ValueError("ATLAS_NATIVE_SCALAR_LITERALS must be absolute or relative")
     batch_policy = os.environ.get("ATLAS_NATIVE_ATTENTION_BATCHES", "separate")
-    if batch_policy not in ("separate", "grouped"):
-        raise ValueError("ATLAS_NATIVE_ATTENTION_BATCHES must be separate or grouped")
+    if batch_policy not in ("separate", "grouped", "shared-kv-rows"):
+        raise ValueError("ATLAS_NATIVE_ATTENTION_BATCHES must be separate, grouped, or shared-kv-rows")
     write_policy = os.environ.get("ATLAS_NATIVE_HOST_WRITES", "per-port")
     if write_policy not in ("per-port", "adjacent"):
         raise ValueError("ATLAS_NATIVE_HOST_WRITES must be per-port or adjacent")
@@ -740,9 +796,12 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                 raise ValueError("the Atlas device phase requires one typed contraction")
             # A single partial M tile gives every callback in this region the
             # same number of live activation rows, including K continuations.
-            activation_rows = m if activation_dma != "full" and m < geometry.tile_m else None
-            batchable = (batch_policy == "grouped" and isinstance(operation, (QKMatmulOp, PVMatmulOp))
-                         and m <= geometry.tile_m)
+            attention = isinstance(operation, (QKMatmulOp, PVMatmulOp))
+            stacked = (_shared_kv_heads(operation, geometry.tile_m)
+                       if attention and grouping == "bounded" and batch_policy == "shared-kv-rows" else 1)
+            live_rows = m * stacked
+            activation_rows = live_rows if activation_dma != "full" and live_rows < geometry.tile_m else None
+            batchable = (batch_policy != "separate" and attention and m <= geometry.tile_m and stacked == 1)
             plan, selected = _select_tiles(design, geometry, n, k, out.parent / "oot", tiles,
                                           onchip=onchip, cache=tile_cache, enabled=grouping == "bounded",
                                           max_groups=int(group_limit), uniform_continuations=segment_policy != "greedy",
@@ -754,11 +813,14 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                                           relative_literals=literal_policy == "relative")
             panels = [key[0] for key in tiles]
             if isinstance(operation, (QKMatmulOp, PVMatmulOp)):
-                sources.append(_attention(geometry, shape, selected, panels, entry, groups=plan.groups, matrices=plan.matrices))
+                sources.append(_attention(geometry, shape, selected, panels, entry, groups=plan.groups,
+                                          matrices=plan.matrices, stacked_heads=stacked))
             else:
                 sources.append(_linear(geometry, shape, operation, selected, panels, entry, groups=plan.groups))
             calls[index]["tile_grouping"] = plan.record()
-            m_tiles = (batch // plan.matrices) * -(-m // geometry.tile_m)
+            if stacked > 1:
+                calls[index]["tile_grouping"].update(axis="batch-m+n", heads_per_m_tile=stacked)
+            m_tiles = (batch // (plan.matrices * stacked)) * -(-m // geometry.tile_m)
             calls[index]["launches_per_invocation"] = m_tiles * plan.launches
             image_schedules[index] = (selected, m_tiles * -(-n // (geometry.tile_n * plan.groups)))
             if isinstance(operation, (QLinearOp, QKMatmulOp, PVMatmulOp)):
@@ -803,7 +865,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                                                   instruction_residency=imem_policy)
     if literal_policy == "relative":
         placement["native_optimization_policy"]["scalar_literals"] = literal_policy
-    if batch_policy == "grouped":
+    if batch_policy != "separate":
         placement["native_optimization_policy"]["attention_batches"] = batch_policy
     if write_policy == "adjacent":
         placement["native_optimization_policy"]["host_writes"] = write_policy
