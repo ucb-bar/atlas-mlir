@@ -152,9 +152,10 @@ def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=No
 
 
 def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled, max_groups=4,
-                  uniform_continuations=False, activation_rows=None):
+                  uniform_continuations=False, activation_rows=None, fixed_groups=False):
     for plan in group_candidates(geometry, n, k, enabled=enabled, max_groups=max_groups,
-                                 uniform_continuations=uniform_continuations, activation_rows=activation_rows):
+                                 uniform_continuations=uniform_continuations, activation_rows=activation_rows,
+                                 fixed_groups=fixed_groups):
         trial = dict(tiles)
         try:
             selected = _tiles(design, geometry, plan.segments, out, trial, onchip=onchip,
@@ -547,8 +548,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     if group_limit not in ('4', '8'):
         raise ValueError('ATLAS_NATIVE_OUTPUT_GROUP_LIMIT must be 4 or 8')
     activation_dma = os.environ.get("ATLAS_NATIVE_ACTIVATION_DMA", "full")
-    if activation_dma not in ("full", "live-rows"):
-        raise ValueError("ATLAS_NATIVE_ACTIVATION_DMA must be full or live-rows")
+    if activation_dma not in ("full", "live-rows", "live-rows-fixed-groups"):
+        raise ValueError("ATLAS_NATIVE_ACTIVATION_DMA must be full, live-rows, or live-rows-fixed-groups")
     segment_policy = os.environ.get("ATLAS_NATIVE_K_SEGMENTS", "greedy")
     if segment_policy not in ("greedy", "uniform-continuations"):
         raise ValueError("ATLAS_NATIVE_K_SEGMENTS must be greedy or uniform-continuations")
@@ -587,11 +588,11 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                 raise ValueError("the Atlas device phase requires one typed contraction")
             # A single partial M tile gives every callback in this region the
             # same number of live activation rows, including K continuations.
-            activation_rows = m if activation_dma == "live-rows" and m < geometry.tile_m else None
+            activation_rows = m if activation_dma != "full" and m < geometry.tile_m else None
             plan, selected = _select_tiles(design, geometry, n, k, out.parent / "oot", tiles,
                                           onchip=onchip, cache=tile_cache, enabled=grouping == "bounded",
                                           max_groups=int(group_limit), uniform_continuations=segment_policy == "uniform-continuations",
-                                          activation_rows=activation_rows)
+                                          activation_rows=activation_rows, fixed_groups=activation_dma == "live-rows-fixed-groups")
             panels = [key[0] for key in tiles]
             if isinstance(operation, (QKMatmulOp, PVMatmulOp)):
                 sources.append(_attention(geometry, shape, selected, panels, entry, groups=plan.groups))

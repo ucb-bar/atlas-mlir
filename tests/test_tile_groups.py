@@ -123,3 +123,15 @@ def test_partial_activation_cost_selects_decode_group_and_preserves_full_slots()
     batches = 2048 // (32 * decode.groups)
     assert decode.read_bytes == batches * (64 * (4 * 1024 + 32) + 2 * 4 * 2048)
     assert candidates(GEOMETRY, 32, 2048, activation_rows=1) == candidates(GEOMETRY, 32, 2048)
+
+
+@pytest.mark.parametrize("n,k", [(5632, 2048), (2048, 5632), (65, 803), (249, 2051)])
+def test_fixed_group_prefix_preserves_full_candidate_order(n, k):
+    full = candidates(GEOMETRY, n, k, max_groups=8)
+    fixed = candidates(GEOMETRY, n, k, max_groups=8, activation_rows=1, fixed_groups=True)
+    for before, after in zip(full, fixed, strict=True):
+        assert (before.groups, before.segments, before.launches, before.write_bytes) == (
+            after.groups, after.segments, after.launches, after.write_bytes)
+        batches = ((n + 31) // 32) // before.groups
+        saved = batches * ((k + 31) // 32) * (1024 - 32) if before.groups > 1 else 0
+        assert after.read_bytes == before.read_bytes - saved

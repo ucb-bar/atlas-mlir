@@ -61,7 +61,8 @@ class GroupPlan:
                     dma_write_bytes_per_m_tile=self.write_bytes)
 
 
-def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS, uniform_continuations=False, activation_rows=None):
+def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS,
+               uniform_continuations=False, activation_rows=None, fixed_groups=False):
     if activation_rows is not None and not 0 < activation_rows < geometry.tile_m:
         raise ValueError("activation prefix must contain a positive, partial M tile")
     if min(n, k) < 1:
@@ -70,10 +71,10 @@ def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS, u
         raise ValueError('native output group limit must be 4 or 8')
     tiles = (n + geometry.tile_n - 1) // geometry.tile_n
 
-    def plan(groups):
+    def plan(groups, rows):
         parts = segments(geometry, k, groups, uniform_continuations=uniform_continuations)
         batches = tiles // groups
-        activation_bytes = (activation_rows * geometry.tile_k if groups > 1 and activation_rows is not None
+        activation_bytes = (rows * geometry.tile_k if groups > 1 and rows is not None
                             else geometry.register_bytes)
         reads = sum((groups * geometry.register_bytes + activation_bytes) * p
                     + (groups * geometry.result_bytes if seeded else 0)
@@ -81,7 +82,8 @@ def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS, u
         writes = len(parts) * groups * geometry.result_bytes
         return GroupPlan(groups, parts, batches * len(parts), batches * reads, batches * writes)
 
-    baseline = plan(1)
+    rank_rows = None if fixed_groups else activation_rows
+    baseline = plan(1, rank_rows)
     choices = []
     if enabled:
         for groups in GROUPS[:-1]:
@@ -90,10 +92,15 @@ def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS, u
             if groups > max_groups or tiles % groups or groups > geometry.output_slots:
                 continue
             try:
-                choice = plan(groups)
+                choice = plan(groups, rank_rows)
             except ValueError:
                 continue
             if (choice.launches <= baseline.launches
                     and choice.read_bytes + choice.write_bytes < baseline.read_bytes + baseline.write_bytes):
                 choices.append(choice)
-    return tuple(sorted(choices, key=lambda p: (p.read_bytes + p.write_bytes, p.launches, p.groups))) + (baseline,)
+    ranked = tuple(sorted(choices, key=lambda p: (p.read_bytes + p.write_bytes, p.launches, p.groups))) + (baseline,)
+    if fixed_groups and activation_rows is not None:
+        # Keep the full-payload preference and fallback order. Publish the
+        # actual transfer sizes of the specialized images for every choice.
+        return tuple(plan(choice.groups, activation_rows) for choice in ranked)
+    return ranked
