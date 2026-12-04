@@ -348,7 +348,7 @@ static inline uint16_t atlas_bf16(float value) {{
                 calls.append(f"  if (ctx->io.write(ctx->io.context, {seed['address']}u, (const uint8_t *)(ctx->result + {tile_index * rows * cols}u), {seed['bytes']}u)) return -2;")
         reads = []
         for tile_index, output in enumerate(outputs):
-            if output["layout"] == "bf16_compact_column_halves":
+            if output.get("layout") == "bf16_compact_column_halves":
                 half_bytes = output["bytes"] // 2
                 # Restore the physical column-half stride for the host epilogue and seed.
                 # The seed DMA supplies zeros for the omitted tail of the second half.
