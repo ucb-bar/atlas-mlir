@@ -21,6 +21,15 @@ class AtlasTileTests(unittest.TestCase):
         return subprocess.run([BIN / "atlas-opt", *flags, "-"], input=source, text=True,
                               capture_output=True, check=check)
 
+    def test_explicit_output_offset_checks_all_input_spans(self):
+        source = EXAMPLE.read_text()
+        option = "--lower-atlas-tile-to-virtual=pack-fp8-inputs=true output-offset="
+        for offset in (1024, 8193, 0xffffffe0):
+            self.assertNotEqual(self.opt(source, option + str(offset), check=False).returncode, 0)
+        moved = self.opt(source, option + "8192").stdout
+        self.assertIn(f"atlas.output_dram_base = {0x90000000 + 8192}", moved)
+        self.opt(moved, "--verify-atlas-virtual-stream")
+
     def test_shared_weight_and_ordered_continuation(self):
         virtual = self.opt(EXAMPLE.read_text(), "--lower-atlas-tile-to-virtual").stdout
         self.assertEqual(virtual.count('"atlas.virtual_input_fp8"'), 4)

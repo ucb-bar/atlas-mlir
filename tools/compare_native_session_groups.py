@@ -16,8 +16,8 @@ from report_native_session_phases import report
 
 def comparison(before, after, *, compare_segments=False, compare_activation_dma=None, compare_compact_priority=False,
                compare_input_slots=False, compare_panel_limit=False, compare_attention_batches=False, compare_scalar_literals=False,
-               compare_uniform_extended=False, compare_shared_kv=False, compare_shared_weights=False, compare_banked_staging=False, compare_prefills=False, compare_live_ports=False):
-    staging_policy = compare_banked_staging or compare_prefills or compare_live_ports
+               compare_uniform_extended=False, compare_shared_kv=False, compare_shared_weights=False, compare_banked_staging=False, compare_prefills=False, compare_live_ports=False, compare_forwarded=False):
+    staging_policy = compare_banked_staging or compare_prefills or compare_live_ports or compare_forwarded
     kv_policy = compare_shared_kv or compare_shared_weights
     unchanged_io = compare_scalar_literals or compare_banked_staging or compare_prefills
     compact_residency = compare_uniform_extended or kv_policy or staging_policy
@@ -56,6 +56,8 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         labels = ("banked_live_rows", "banked_live_suffix")
     if compare_live_ports:
         labels = ("strided_activations", "consecutive_activations")
+    if compare_forwarded:
+        labels = ("host_seeds", "device_seeds")
     check_launch_counts = compare_compact_priority or compare_input_slots or packed_schedule
     for label, root in zip(labels, (before, after), strict=True):
         limit = 4 if label == "four" else 8
@@ -96,6 +98,10 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             expected_policy["dma_staging"] = "banked-live-suffix"
             if label == "consecutive_activations":
                 expected_policy["input_slots"] = "packed-live-rows"
+        if compare_forwarded:
+            expected_policy.update(input_slots="packed-live-rows", dma_staging="banked-live-suffix")
+            if label == "device_seeds":
+                expected_policy["continuation_io"] = "forward-reset"
         root = root.resolve()
         phases = report(root)
         evidence.update(phases["evidence"])
@@ -147,7 +153,24 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
                     raise ValueError("inconsistent grouped M tile count")
                 for direction in ("read", "write"):
                     predicted[f"dram_{direction}_bytes"] += tiles * call["tile_grouping"][f"dma_{direction}_bytes_per_m_tile"]
-        if staging_policy:
+        if compare_forwarded:
+            identity["decode"] = phases["phases"]["decode"]
+            identity["plans"] = [{k: v for k, v in c["tile_grouping"].items() if k != "forward_first_seed"} for c in calls]
+            transitions = transferred = 0
+            for c in calls:
+                plan = c["tile_grouping"]
+                seg = plan["segments"]
+                wanted = (label == "device_seeds" and c["source_contraction"]["m"] == 32
+                          and plan["groups"] > 1 and len(seg) >= 2 and seg[0]["panels"] <= seg[1]["panels"])
+                if plan.get("forward_first_seed", False) != wanted:
+                    raise ValueError("forwarded edge selection differs from the full-row schedule")
+                if wanted:
+                    groups, tail = divmod(c["launches_per_invocation"], len(seg))
+                    if tail:
+                        raise ValueError("forwarded schedule contains a partial segment group")
+                    transitions += groups
+                    transferred += groups * plan["groups"] * 2048
+        elif staging_policy:
             identity["prefill"] = phases["phases"]["prefill"]
         if unchanged_io or compare_live_ports:
             identity["plans"] = [c["tile_grouping"] for c in calls]
@@ -237,6 +260,8 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         if compare_attention_batches:
             records[-1]["calls_by_matrices_per_launch"] = dict(Counter(
                 c["tile_grouping"].get("matrices_per_launch", 1) for c in calls))
+        if compare_forwarded:
+            records[-1].update(forwarded_transitions=transitions, forwarded_bytes_per_direction=transferred)
         if kv_policy:
             records[-1]["stacked_attention_calls"] = stacked_calls
         if compare_shared_weights:
@@ -295,6 +320,15 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             before, after = (r["cases"][name]["host_transfers"]["write_calls"] for r in records)
             if after >= before:
                 raise ValueError("consecutive activation slots did not reduce host writes")
+    if compare_forwarded:
+        schema = "atlas.penguin-tinyllama-forwarded-reset-seeds.v1"
+        for name in ("original", "mutated"):
+            left, right = (r["cases"][name]["host_transfers"] for r in records)
+            if not records[1]["forwarded_transitions"] or any(
+                    left[f"{direction}_{unit}"] - right[f"{direction}_{unit}"] != records[1][field]
+                    for direction in ("read", "write")
+                    for unit, field in (("bytes", "forwarded_bytes_per_direction"), ("calls", "forwarded_transitions"))):
+                raise ValueError("observed host traffic differs from the forwarded result spans")
     return dict(schema=schema, status="PASS",
                 scope="Penguin development replay. Device intervals exclude host execution, uploads and launch gaps.",
                 **dict(zip(labels, records, strict=True)), **details, evidence=evidence)
@@ -336,6 +370,8 @@ if __name__ == "__main__":
                         help="compare prefix clearing with identical schedules, DMA and per-launch memory")
     choice.add_argument("--compare-live-ports", action="store_true",
                         help="compare consecutive live activation slots with identical schedules and transfer payloads")
+    choice.add_argument("--compare-forwarded-seeds", action="store_true",
+                        help="verify directly forwarded BF16 results and their corresponding host transfer reductions")
     args = parser.parse_args()
     result = comparison(args.before, args.after, compare_segments=args.compare_segments,
                         compare_activation_dma=args.compare_activation_dma, compare_compact_priority=args.compare_compact_priority,
@@ -343,6 +379,6 @@ if __name__ == "__main__":
                         compare_attention_batches=args.compare_attention_batches, compare_scalar_literals=args.compare_scalar_literals,
                         compare_uniform_extended=args.compare_uniform_26, compare_shared_kv=args.compare_shared_kv,
                         compare_shared_weights=args.compare_shared_weights, compare_banked_staging=args.compare_banked_staging,
-                        compare_prefills=args.compare_prefills, compare_live_ports=args.compare_live_ports)
+                        compare_prefills=args.compare_prefills, compare_live_ports=args.compare_live_ports, compare_forwarded=args.compare_forwarded_seeds)
     with args.out.open("x") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")

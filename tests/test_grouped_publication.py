@@ -99,6 +99,17 @@ def fixture(path, linear, k, *, n=100, m=3, batch=2):
     ("live-rows-and-results", 1, "packed-live-rows"), ("live-rows-and-results", 31, "packed-live-rows"),
 ])
 def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_path, monkeypatch, linear, k, activation_dma, m, write_layout):
+    check_publication(tmp_path, monkeypatch, linear, k, activation_dma, m, write_layout)
+
+
+@pytest.mark.parametrize("linear", [False, True])
+def test_first_seed_stays_in_dram_through_the_next_start(tmp_path, monkeypatch, linear):
+    monkeypatch.setenv("ATLAS_NATIVE_K_SEGMENTS", "uniform-26")
+    monkeypatch.setenv("ATLAS_NATIVE_CONTINUATION_IO", "forward-reset")
+    check_publication(tmp_path, monkeypatch, linear, 2048, "full", 32, "packed-fp8", forwarded=True)
+
+
+def check_publication(tmp_path, monkeypatch, linear, k, activation_dma, m, write_layout, forwarded=False):
     mixed, values, expected = fixture(tmp_path / "source.mlir", linear, k, m=m)
     monkeypatch.setenv("ATLAS_NATIVE_GROUPING", "bounded")
     monkeypatch.setenv("ATLAS_NATIVE_ACTIVATION_DMA", activation_dma)
@@ -115,7 +126,8 @@ def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_pa
     deployment = json.loads((appdir / "deployment.json").read_text())
     (call,) = [c for c in deployment["calls"] if c["placement"] == "accelerator"]
     assert call["tile_grouping"]["groups"] == 4
-    assert call["launches_per_invocation"] == (1 if linear else 2) * (1 if k == 33 else 2)
+    assert call["launches_per_invocation"] == (1 if linear else 2) * {33: 1, 803: 2, 2048: 3}[k]
+    assert call["tile_grouping"].get("forward_first_seed", False) == forwarded
     plan = json.loads((appdir / "tiles/0/execution_plan.json").read_text())
     assert len(plan["output_addresses"]) == 4
     assert plan["input_payload_bytes"][0] == (1024 if activation_dma == "full" else m * 32)
@@ -173,14 +185,14 @@ int profile_run(profile_context *ctx, const void *const *inputs, void *const *ou
                 writes += panels + (4 * panels + 7) // 8 if compact else (5 * panels + 7) // 8
             if part["seeded"]:
                 writes += 4 if compact else 1
-        assert app.upload_calls == (1 if linear else 2) * writes
-        assert app.upload_bytes == (1 if linear else 2) * call["tile_grouping"]["dma_read_bytes_per_m_tile"]
+        assert app.upload_calls == (1 if linear else 2) * (writes - int(forwarded))
+        assert app.upload_bytes == (1 if linear else 2) * (call["tile_grouping"]["dma_read_bytes_per_m_tile"] - 8192 * forwarded)
         if activation_dma == "full":
             segments = len(call["tile_grouping"]["segments"])
             # N=100 has three complete tiles and four columns in the final tile.
             per_matrix = segments if m == 32 else segments - 1 + 7
-            assert app.download_calls == (1 if linear else 2) * per_matrix
-            assert app.download_bytes == (1 if linear else 2) * ((segments - 1) * 8192 + 7 * m * 32)
+            assert app.download_calls == (1 if linear else 2) * (per_matrix - int(forwarded))
+            assert app.download_bytes == (1 if linear else 2) * ((segments - 1 - int(forwarded)) * 8192 + 7 * m * 32)
     assert raw.raw[:8] == raw.raw[-9:-1] == b"\xa5" * 8
     assert len(app.stats) == call["launches_per_invocation"]
     if activation_dma == "live-rows-and-results":
