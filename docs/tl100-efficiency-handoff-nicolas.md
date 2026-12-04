@@ -7,6 +7,27 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Relative scalar literals
+
+The compiler can form a nearby DMA address or length with a single ADDI from
+the last known value in the same scalar helper register. In both full replays
+at `714ff48`, every launch reproduced the control's input/output DRAM hashes,
+and all 90 original and 90 mutated output hashes matched the previous session.
+
+| Full session on pinned Penguin | Absolute literals | Relative literals |
+| --- | ---: | ---: |
+| Executed instructions | 24,979,856 | 22,282,568 |
+| Instruction uploads (bytes) | 123,896 | 115,936 |
+| Prefill device cycles | 916,151,676 | 916,151,676 |
+| Decode device cycles | 749,740,640 | 749,734,964 |
+| Dispatches | 11,352 | 11,352 |
+
+Across 456 full-row and one-row signatures, emitted image sizes totaled
+1,897,736 and 1,711,756 bytes respectively for absolute and relative literals.
+Device DMA traffic matched for each signature and both full sessions.
+[Session comparison](measurements/tl100-efficiency-relative-literals.json) ·
+[Image comparison](measurements/tl100-efficiency-relative-literal-images.json)
+
 ## Batched attention heads
 
 All 88 attention contractions in this session have 32 independent matrices.

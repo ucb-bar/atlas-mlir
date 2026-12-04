@@ -479,3 +479,19 @@ python tools/qualify_native_groups.py --matrices 4 --groups 8 --packed-inputs \
 
 Repeat each image sweep in another fresh directory with
 `--activation-rows 1 --compact-results` for one-token decode.
+
+## Relative address materialization
+
+`ATLAS_NATIVE_SCALAR_LITERALS=relative` enables a signed 12-bit ADDI when a
+scalar helper register already contains a nearby literal. The machine planner
+invalidates its known value on register writes and control-flow boundaries.
+The default remains `absolute`. With the grouped attention settings above,
+compile and replay each setting into a fresh publication. Then run
+
+```sh
+python tools/compare_native_session_groups.py --compare-scalar-literals \
+  out/relative-literals-control out/relative-literals-candidate out/relative-literals.json
+```
+
+Add `--relative-literals` to each packed single- and multiple-matrix
+image sweep for both full rows and compact decode.
