@@ -527,3 +527,16 @@ grouped attention enabled, compile and replay `extended-continuations` and
 python tools/compare_native_session_groups.py --compare-uniform-26 \
   out/shared-k-control out/shared-k-candidate out/uniform-26.json
 ```
+
+## Adjacent host reads
+
+`ATLAS_NATIVE_HOST_READS=adjacent` reads consecutive full BF16 output ports
+into the existing host result buffer. A final tile with at most 16 live
+columns omits its unused half. Partial-row outputs with gaps preserve their
+individual reads. The default remains `per-port`. Use identical uniform-26
+settings for both publications, compile and replay each, then run
+
+```sh
+python tools/compare_native_session_reads.py --adjacent-reads \
+  out/adjacent-reads-control out/adjacent-reads-candidate out/adjacent-reads.json
+```

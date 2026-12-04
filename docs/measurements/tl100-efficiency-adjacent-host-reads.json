@@ -1,0 +1,57 @@
+{
+  "schema": "atlas.penguin-tinyllama-packed-host-reads.v1",
+  "status": "PASS",
+  "scope": "Penguin development replay. Host callback counts exclude elapsed host time.",
+  "policy": {
+    "activation_dma": "live-rows-and-results",
+    "attention_batches": "grouped",
+    "grouping": "bounded",
+    "host_writes": "adjacent",
+    "input_slots": "packed-fp8",
+    "instruction_residency": "compact",
+    "k_segments": "uniform-26",
+    "max_output_groups": 8,
+    "scalar_literals": "relative"
+  },
+  "penguin_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+  "separate_reads": {
+    "compiler_commit": "621e06c070385ea0246307ab19c04e478252116e",
+    "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "qualified_session_sha256": "83499fc201419a343ef49e574a85fe2acdddcbfd81613abf14a64a6ad13e00fc",
+    "replay_sha256": "744e065480bbcff2015013a1f2d1556caec748f4ec6725c327bd93ebe20ae0c2",
+    "cases": {
+      "original": {
+        "launches": 11352,
+        "launch_log_sha256": "f75181101a709de5a583d19c098a97bd260eeaa3dc65d2e65c7d63502de8220f",
+        "host_read_calls": 90816,
+        "host_read_bytes": 95901696
+      },
+      "mutated": {
+        "launches": 11352,
+        "launch_log_sha256": "7763a55f6087f5bef662bc230e16ef6678e45c3a4692f8bf5b084dc04ec52d79",
+        "host_read_calls": 90816,
+        "host_read_bytes": 95901696
+      }
+    }
+  },
+  "packed_reads": {
+    "compiler_commit": "621e06c070385ea0246307ab19c04e478252116e",
+    "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "qualified_session_sha256": "5e01f5b3254112b0409345495d272eaada6459ead7168833ff5f09d3b5b18a8b",
+    "replay_sha256": "bab82945968f8f0b7c0aceaaa042e32672c44180f167a001d63e1f8fc8f2e0d2",
+    "cases": {
+      "original": {
+        "launches": 11352,
+        "launch_log_sha256": "f75181101a709de5a583d19c098a97bd260eeaa3dc65d2e65c7d63502de8220f",
+        "host_read_calls": 51084,
+        "host_read_bytes": 95901696
+      },
+      "mutated": {
+        "launches": 11352,
+        "launch_log_sha256": "7763a55f6087f5bef662bc230e16ef6678e45c3a4692f8bf5b084dc04ec52d79",
+        "host_read_calls": 51084,
+        "host_read_bytes": 95901696
+      }
+    }
+  }
+}

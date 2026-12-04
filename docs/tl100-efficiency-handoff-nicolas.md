@@ -7,6 +7,16 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Adjacent full-result reads
+
+Full-width grouped BF16 results occupy consecutive DRAM ports. Reading the
+group in one host callback reduced reads from 90,816 to 51,084 (43.75%)
+per session at `621e06c`. Both runs transferred 95,901,696 result bytes
+and produced byte-identical device launch logs for the original and the
+mutation. The 90 output hashes in each case also matched the uniform-26
+session. Host time is outside the Penguin device interval.
+[Session comparison](measurements/tl100-efficiency-adjacent-host-reads.json)
+
 ## Sharing the same seeded image across K lengths
 
 With `uniform-26`, K=2,048 uses a 12-panel reset followed by two 26-panel
