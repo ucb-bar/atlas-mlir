@@ -1,0 +1,260 @@
+{
+  "schema": "atlas.tl100.authored-quantizer-reuse.v1",
+  "scope": "Full 22-layer TinyLlama, 32 prefill tokens and one teacher-forced decode. Penguin development device intervals. Quantizer element and workspace counts come from the compiled programs. Spike executes an isolated host callback.",
+  "publication_variants": [
+    {
+      "variant": "forward-chain-v2",
+      "atlas_revision_at_publication": "14b503c9a1e0e48b92d5ae6e99379d8e25020078",
+      "preparation_sha256": "4b500e8187c5b65ce8fc3d9b61711a14dd1decaa0bdc16ecdd6b03f10f795297",
+      "replay_sha256": "fe1521b2171797ebfed4128c0a2f80f51f276993968e218506ded6327c181585",
+      "application_manifest_sha256": "d73348ea6e6e75dd974f6dd9353d0ef50f2c54b8aa33eb28a9ba412bbb60bc3a",
+      "host_source_sha256": "8a188eff6db54f66bd2f21900e27a6d4838562b74395f482e3cccaf54cd35815",
+      "host_calls": 925,
+      "quantizer_calls": 484,
+      "quantizer_elements_encoded": 27517952,
+      "duplicate_quantizers_removed": 0,
+      "duplicate_quantizer_elements_removed": 0,
+      "private_bf16_broadcasts_folded": 0,
+      "bf16_expanded_result_bytes_elided": 0,
+      "private_code_transposes_folded": 0,
+      "private_rhs_pairs": 0,
+      "replicated_code_bytes_elided": 0,
+      "workspace_bytes": 150557504,
+      "device_window_required_bytes": 1386764544
+    },
+    {
+      "variant": "quantizer-reuse-v1",
+      "atlas_revision_at_publication": "deb32d4a80f1f65566c2972f35ef935fecbd1b23",
+      "preparation_sha256": "733ec80a00accf6515a92a515f631d3efce4352bfead3f937c57ffc094489939",
+      "replay_sha256": "d9bb2c40bb495e6bfd6dba0f6c6062d0eb89f5bd03a9019f3fedc29d279a975b",
+      "application_manifest_sha256": "57005dbaf417429dcb2887bdd794e7526afab20cba52daa942f67019a63a8f37",
+      "host_source_sha256": "9a3ab625e1fc5d8a76f892914ea59f00bc67e8d68cd26df56685721d8650854b",
+      "host_calls": 793,
+      "quantizer_calls": 352,
+      "quantizer_elements_encoded": 12964864,
+      "duplicate_quantizers_removed": 132,
+      "duplicate_quantizer_elements_removed": 4460544,
+      "private_bf16_broadcasts_folded": 88,
+      "bf16_expanded_result_bytes_elided": 23068672,
+      "private_code_transposes_folded": 0,
+      "private_rhs_pairs": 0,
+      "replicated_code_bytes_elided": 0,
+      "workspace_bytes": 145392448,
+      "device_window_required_bytes": 1381599488
+    },
+    {
+      "variant": "quantizer-reuse-v2",
+      "atlas_revision_at_publication": "deb32d4a80f1f65566c2972f35ef935fecbd1b23",
+      "preparation_sha256": "c40f366df06c1bf588976dcf7c7e8be0d99c2c14fb6fb9455188b495166e80b2",
+      "replay_sha256": "ebde501e11283af41c56c7075a1aa3f73dd23032491d5bed8e54aefc6fe26e89",
+      "application_manifest_sha256": "eb4fc5b1c68e67d8d98f1e89256e6aa4a6043d6dd049a55994d77117c050bff1",
+      "host_source_sha256": "2526033aeb695a97df220b6d07a207fe3d5dc4ad88dfeca48bfe16eb493d1fb1",
+      "host_calls": 749,
+      "quantizer_calls": 352,
+      "quantizer_elements_encoded": 12964864,
+      "duplicate_quantizers_removed": 132,
+      "duplicate_quantizer_elements_removed": 4460544,
+      "private_bf16_broadcasts_folded": 88,
+      "bf16_expanded_result_bytes_elided": 23068672,
+      "private_code_transposes_folded": 44,
+      "private_rhs_pairs": 0,
+      "replicated_code_bytes_elided": 0,
+      "workspace_bytes": 143692608,
+      "device_window_required_bytes": 1379899648
+    },
+    {
+      "variant": "quantizer-reuse-v3",
+      "atlas_revision_at_publication": "43be2e65efc92c122704d10cb50b2186c899ca57",
+      "preparation_sha256": "fe2fd6e37e2273d46ca7547c010e0649c39771fec2e022426c431f929a39a347",
+      "replay_sha256": "416561cbe7bc67b8d8c70f8849b9fa1880358dc4fd0142e193b90e68bd918350",
+      "application_manifest_sha256": "19b59bc5859868eb5902e385916b72c615d6232c3b38908a51f2c0c1219dd89a",
+      "host_source_sha256": "fd07de974e1dcf561f974381b62cb844b82a8179367320b37aa7d0558ac5c323",
+      "host_calls": 749,
+      "quantizer_calls": 352,
+      "quantizer_elements_encoded": 12964864,
+      "duplicate_quantizers_removed": 132,
+      "duplicate_quantizer_elements_removed": 4460544,
+      "private_bf16_broadcasts_folded": 88,
+      "bf16_expanded_result_bytes_elided": 23068672,
+      "private_code_transposes_folded": 44,
+      "private_rhs_pairs": 88,
+      "replicated_code_bytes_elided": 10092544,
+      "workspace_bytes": 145068864,
+      "device_window_required_bytes": 1381275904
+    },
+    {
+      "variant": "quantizer-reuse-v4",
+      "atlas_revision_at_publication": "b6bad751ae8b0c3d729c60a7fac906df91575fa3",
+      "preparation_sha256": "e71a0dffb54eb22bf35827b6fa20fa40a247077dde1a275d34cbd913d4346b2d",
+      "replay_sha256": "07ae8b87520aa2160921038f6f1d820bd6d401ab428accbad55bc2cf0b6daec3",
+      "application_manifest_sha256": "44edad77a93695d11a8c72b8311d40aee2a064026c79457997c91018e8a30cc2",
+      "host_source_sha256": "e7838f8f201769405251bd6c0c490e6d73660c1ece855e554f460b580eb3994e",
+      "host_calls": 749,
+      "quantizer_calls": 352,
+      "quantizer_elements_encoded": 12964864,
+      "duplicate_quantizers_removed": 132,
+      "duplicate_quantizer_elements_removed": 4460544,
+      "private_bf16_broadcasts_folded": 88,
+      "bf16_expanded_result_bytes_elided": 23068672,
+      "private_code_transposes_folded": 44,
+      "private_rhs_pairs": 88,
+      "replicated_code_bytes_elided": 10092544,
+      "workspace_bytes": 14950464,
+      "device_window_required_bytes": 1251157504
+    },
+    {
+      "variant": "quantizer-reuse-v5",
+      "atlas_revision_at_publication": "62be1bdc8fd311caa05b8979d277285ca5b6595d",
+      "preparation_sha256": "32a7001d79de79b13729c11dc0dc328377d22e668454c12f6c9045c5a82eeb7d",
+      "replay_sha256": "40b2856e1344f7be528a45d13f57a56ec75bb12f2657ef03ec2a933ddc437187",
+      "application_manifest_sha256": "1249624a2b0cc632948e894ebf4d5f7dbc34629e146190250d9d05db50b3395d",
+      "host_source_sha256": "445581200c0657741f0c94243c22fd2887508c4b92b9aff1b06faa5f87003c32",
+      "host_calls": 749,
+      "quantizer_calls": 352,
+      "quantizer_elements_encoded": 12964864,
+      "duplicate_quantizers_removed": 132,
+      "duplicate_quantizer_elements_removed": 4460544,
+      "private_bf16_broadcasts_folded": 88,
+      "bf16_expanded_result_bytes_elided": 23068672,
+      "private_code_transposes_folded": 44,
+      "private_rhs_pairs": 88,
+      "replicated_code_bytes_elided": 10092544,
+      "workspace_bytes": 5204992,
+      "device_window_required_bytes": 1241412032
+    }
+  ],
+  "shared_replay": {
+    "original": {
+      "outputs": 90,
+      "exact_against_control": 90,
+      "matches_original_checkpoint": 90,
+      "trace_sha256": "1332987cc5f6c6a62a5708f0df47d1457669205044a66e9fcbe947250e71f5fa",
+      "output_hash_list_sha256": "21dd81a4de9839f6592f2e143a1f34731b453f1c1ae06b5f1fde976a10c1a4cf",
+      "launches": 11176,
+      "cycles": 1655929396,
+      "dram_read_bytes": 2161764352,
+      "dram_write_bytes": 95901696,
+      "total_instructions": 22667568,
+      "host_transfers": {
+        "write_bytes": 2099767296,
+        "write_calls": 163856,
+        "read_bytes": 33904640,
+        "read_calls": 44836
+      },
+      "imem_upload_bytes": 88468
+    },
+    "mutated": {
+      "outputs": 90,
+      "exact_against_control": 90,
+      "matches_original_checkpoint": 0,
+      "trace_sha256": "be3e707b47da4912b5370bcf5d19078a96a639256b73de350e012e4525885371",
+      "output_hash_list_sha256": "a139d5f7c2466e071204aa3927b934cb2f7765d2dc9042a70c33ffc0e2aadd62",
+      "launches": 11176,
+      "cycles": 1655929396,
+      "dram_read_bytes": 2161764352,
+      "dram_write_bytes": 95901696,
+      "total_instructions": 22667568,
+      "host_transfers": {
+        "write_bytes": 2099767296,
+        "write_calls": 163856,
+        "read_bytes": 33904640,
+        "read_calls": 44836
+      },
+      "imem_upload_bytes": 88468
+    }
+  },
+  "penguin_revision": "8781c5940ef08d3f6243208c319c60042227e69b",
+  "penguin_binary_sha256": "6c13a7ee04d8633b5152bf188ba227425a54efbc4650af7eb0c21eabb1b443fb",
+  "merlin_revision": "04662eead58b9bcd5dda4cb755993f0682301426",
+  "cpu_profile": {
+    "ATEN_CPU_CAPABILITY": "default",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1"
+  },
+  "checkpoint_revision": "fe8a4ea1ffedaf415f4da2f062534de366a451e6",
+  "structural_census": {
+    "quantizers": 484,
+    "logical_elements": 27517952,
+    "source_device_regions": 396
+  },
+  "disabled_rebuild_identical_stage_artifacts": 907,
+  "host_operand_permutations": {
+    "affected_host_regions": [
+      "host-1144",
+      "host-572"
+    ],
+    "eliminated_transposes": [
+      {
+        "shape": [
+          2048,
+          32000
+        ],
+        "count": 2
+      }
+    ],
+    "materialized_bf16_bytes_elided_per_session": 262144000
+  },
+  "workspace_placement": {
+    "slots": 1850,
+    "current_driver_slot_bytes": 12787776,
+    "live_bytes_lower_bound": 3042304,
+    "donor_proposal_bytes": 3042304,
+    "maximum_saving_bytes": 9745472,
+    "shared_host_temporary_bytes": 2162688,
+    "final_total_workspace_bytes": 5204992
+  },
+  "host_microbenchmark": {
+    "scope": "Spike RV64 retired instructions, host quantizer callback only",
+    "shape": [
+      1,
+      32,
+      64,
+      64
+    ],
+    "identical_heads": 8,
+    "equal_code_bytes": 131072,
+    "equal_exponents": 32,
+    "baseline_instructions": 8098731,
+    "folded_dense_instructions": 1049340,
+    "private_rhs_instructions": 1012384,
+    "compiler_flags": [
+      "-O2",
+      "-march=rv64gc",
+      "-mabi=lp64d",
+      "-mcmodel=medany",
+      "-msmall-data-limit=0",
+      "-mno-relax",
+      "-nostartfiles",
+      "-T",
+      "measure.ld"
+    ],
+    "compiler": "riscv64-unknown-elf-gcc (gc891d8dc23e) 13.2.0",
+    "elf_sha256": "c8c65d41883326a8343064b512fd48e607be2615574bb52a7e0d1d5e1d4c22f9",
+    "spike_binary_sha256": "2879ff6c4b645d2a0a4c73174eb9a838bc4318cd6ff3dbc5686eab28dfb16497"
+  },
+  "remaining_workload": {
+    "device_contractions": 396,
+    "m_extent": {
+      "32": 198,
+      "1": 198
+    },
+    "batch_one_single_k_segment": 0,
+    "batch_one_long_k_segment": 308,
+    "host_quantizer_contracts": {
+      "dynamic.tensor.ref": 308,
+      "dynamic.head.ref": 176
+    }
+  },
+  "host_regression_checks": {
+    "special_bf16_patterns": 65536,
+    "asymmetric_transpose_shape": [
+      65,
+      64
+    ],
+    "initial_fixture_log_sha256": "b6363ef887514ca3b80ebb985c3589bad5c5a3e8f17be6ca4a4a4fa643d9f49d",
+    "initial_fixture_correction": "The non-square fixture initially used i32 for the xDSL transpose permutation. Rebuilt it with the required i64 attribute and reran both policies.",
+    "final_atlas_tests_sha256": "2f2d3f97316b211f0525dd417c9c1e1df3cf1200e03bb01322c95d4fe4952c47",
+    "final_atlascc_tests_sha256": "2a6cdbf6d37d4355b7f3e01952583a2238eefafc71ae9d553550bb320579b45e",
+    "final_merlin_tests_sha256": "fb4912145c4e9055b55070ccb80a69a39251329fe663a8b7864eb97ba5fb0737"
+  }
+}

@@ -1,5 +1,17 @@
 # Handoff for Nicolas — TinyLlama / TL100 efficiency
 
+## Host quantizer, layout and workspace ports
+
+The atlascc performance preset eliminates 132 of 484 host quantizer calls in the full 22-layer TinyLlama prefill and decode session. Projection sites can reuse both results when the input SSA value, result types, numerical attributes and verifier anchors agree. The compiler also folds 88 private BF16 head broadcasts. Each has four distinct matrices and eight copies per matrix. It quantizes each distinct matrix once. For 44 value projections it writes the private codes in the order the consumer reads. When the selected attention program shares the RHS, only the four distinct matrices and their exponents need storage. The number of host elements encoded per session falls from 27,517,952 to 12,964,864 (52.89%). A separate RV64 Spike microbenchmark for a single 32-head pack retired 8,098,731 instructions in the dense control and 1,012,384 in the private-RHS case. It checked all 131,072 logical codes and all 32 exponents.
+
+Merlin also folds private host operand transposes into scalar tensor reads. Both vocabulary projections can read the stored BF16 weight with reversed indices, preserving the exact accumulation order. This removes two 131,072,000-byte transpose results per session. Lifetime-aware placement then fits the 1,850 nonempty SSA slots into 3,042,304 bytes. That equals the largest total live size at a call boundary. Another 2,162,688 bytes of scratch are shared by the outlined host phases. The total workspace goes from 150,557,504 to 5,204,992 bytes.
+
+The new controls are `ATLAS_NATIVE_QUANTIZER_REUSE=proven`, `ATLAS_NATIVE_HOST_LAYOUTS=fold-extracts` and `ATLAS_NATIVE_WORKSPACE=lifetime`. To reproduce the control with the atlascc preset, pass `env ATLAS_NATIVE_QUANTIZER_REUSE=off ATLAS_NATIVE_HOST_LAYOUTS=dense ATLAS_NATIVE_WORKSPACE=released` after `scripts/tl100-optimized`. Use a new directory for each publication and separate processes for `--compile-only` and `--replay-existing`. For the host instruction measurement, run `python tools/measure_repeated_head_pack.py --spike /path/to/spike --out /fresh/directory` with the RV64 GCC toolchain and dtc on PATH.
+
+After both publications pass, compare `replay/original/execution/launches.jsonl` and `replay/mutated/execution/launches.jsonl` with `cmp` between the directories. Compare each case’s `outputs` array in `replay/replay.json` to check the 90 public hashes. The workspace is the `allocations` entry named `workspace` in `application/deployment.json`.
+
+All 90 original outputs match the checkpoint. The one-byte input mutation changes all 90 outputs and every mutated hash matches the prior qualified control. Both complete Penguin device launch traces are byte-identical to that control. They report 11,176 launches, 1,655,929,396 cycles and 2,257,666,048 DMA bytes per case. These are modeled device intervals. The host instruction count is from a standalone Spike callback. [Full-session receipt and intermediate variants](measurements/tl100-efficiency-host-layout-reuse.json)
+
 ## Traffic-branch ports on the atlascc main rebase
 
 Use `scripts/tl100-optimized` for the opt-in preset. On full TinyLlama prefill
