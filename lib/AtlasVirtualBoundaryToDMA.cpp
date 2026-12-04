@@ -85,6 +85,8 @@ struct LowerAtlasVirtualBoundaryToDMAPass
       llvm::cl::desc("Number of leading FP8 inputs whose ABI supplies a zero-padded prefix")};
   Option<unsigned> prefixBytes{*this, "fp8-prefix-bytes", llvm::cl::init(0),
       llvm::cl::desc("Live bytes in each such input; slot addresses retain the full ABI stride")};
+  Option<bool> packPrefix{*this, "pack-fp8-prefix", llvm::cl::init(false),
+      llvm::cl::desc("Place leading short FP8 inputs consecutively from the input base")};
   Option<bool> compactResults{*this, "compact-bf16-rows", llvm::cl::init(false),
       llvm::cl::desc("Pack the live rows of both result halves and trim the final seed half")};
   StringRef getArgument() const final { return "lower-atlas-virtual-boundary-to-dma"; }
@@ -107,6 +109,8 @@ struct LowerAtlasVirtualBoundaryToDMAPass
       if ((prefixSlots == 0) != (prefixBytes == 0) ||
           prefixSlots > boundary->abi.inputSlots || prefixBytes > kAtlasRegisterBytes ||
           prefixBytes % 32 != 0 ||
+          (packPrefix && (!prefixSlots || prefixSlots > boundary->abi.packedFP8Inputs ||
+                          prefixBytes >= kAtlasRegisterBytes)) ||
           (compactResults && (prefixBytes == 0 || prefixBytes >= kAtlasRegisterBytes))) {
         function.emitError("invalid FP8 boundary prefix");
         return signalPassFailure();
@@ -118,6 +122,10 @@ struct LowerAtlasVirtualBoundaryToDMAPass
           input->emitError("a zero-padded FP8 prefix requires an FP8 input");
           return signalPassFailure();
         }
+        // A shorter stride only moves these inputs inside their reserved prefix.
+        // Weight and seed addresses keep their published alignment and ordering.
+        if (packPrefix && shortInput)
+          address = boundary->abi.inputBase + slotIndex(input) * uint64_t(prefixBytes);
         if (isa<VirtualInputFP8Op>(input))
           replaceWithDMA<VirtualDMALoadFP8Op>(input, address,
               shortInput ? unsigned(prefixBytes) : kAtlasRegisterBytes);

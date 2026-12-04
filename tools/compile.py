@@ -141,6 +141,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         if reserved > geometry.input_slots * geometry.result_bytes or len(abi["outputs"]) > geometry.output_slots:
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         prefix = context.get("atlas_activation_prefix")
+        pack_rows = context.get("atlas_pack_activation_rows", False)
+        if type(pack_rows) is not bool or (pack_rows and (not packed_inputs or prefix is None)):
+            raise ValueError("packed activation rows require a grouped prefix with packed FP8 inputs")
         compact_results = context.get("atlas_compact_results", False)
         if type(compact_results) is not bool or (compact_results and prefix is None):
             raise ValueError("compact result rows require a grouped activation prefix")
@@ -150,9 +153,11 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
                     or not 0 < prefix["rows"] < geometry.tile_m or not 0 < prefix["slots"] <= len(abi["inputs"])):
                 raise ValueError("invalid grouped activation prefix")
             prefix_bytes = prefix["rows"] * geometry.tile_k
-            for port in abi["inputs"][:prefix["slots"]]:
+            for index, port in enumerate(abi["inputs"][:prefix["slots"]]):
                 if port["dtype"] != "fp8_e4m3fn" or port["layout"] != "row_major" or port["bytes"] != geometry.register_bytes:
                     raise ValueError("activation prefix requires full row-major FP8 input slots")
+                if pack_rows:
+                    port["address"] = geometry.input_base + index * prefix_bytes
                 port["bytes"] = prefix_bytes
                 port["zero_padded_rows"] = geometry.tile_m - prefix["rows"]
             if compact_results:
@@ -175,6 +180,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         if prefix is not None:
             scheduled_input = "boundary.mlir"
             options = f"fp8-prefix-slots={prefix['slots']} fp8-prefix-bytes={prefix_bytes}"
+            if pack_rows:
+                options += " pack-fp8-prefix=true"
             if compact_results:
                 options += " compact-bf16-rows=true"
             lower("optimized.mlir", scheduled_input, [f"lower-atlas-virtual-boundary-to-dma={options}"])

@@ -41,6 +41,7 @@ def main():
                         help="qualify zero-padded activation prefixes with poisoned input tails")
     parser.add_argument("--compact-results", action="store_true", help="qualify packed BF16 outputs and short seeds")
     parser.add_argument("--extended-continuations", action="store_true", help="include larger packed-input K images")
+    parser.add_argument("--pack-activation-rows", action="store_true", help="place the live FP8 activation prefixes in consecutive DRAM addresses")
     parser.add_argument("--trim-prefills", action="store_true", help="zero only the needed register halves before prefix loads")
     parser.add_argument("--banked-staging", action="store_true", help="rotate explicit DMA staging across three free VMEM banks")
     parser.add_argument("--shared-weights", action="store_true", help="qualify one common set of RHS tiles across query matrices")
@@ -79,6 +80,8 @@ def main():
         report["activation_rows"] = args.activation_rows
     if args.compact_results:
         report["compact_results"] = True
+    if args.pack_activation_rows:
+        report["activation_slots"] = "consecutive"
     if args.trim_prefills:
         report["trim_dma_prefills"] = True
     if args.banked_staging:
@@ -116,7 +119,7 @@ def main():
                 _compile(design, geometry, panels, seeded, folder, groups=groups, activation_rows=args.activation_rows,
                          compact_results=args.compact_results, packed_inputs=args.packed_inputs, matrices=args.matrices,
                          relative_literals=args.relative_literals, shared_weights=args.shared_weights, banked_staging=args.banked_staging,
-                         trim_prefills=args.trim_prefills)
+                         trim_prefills=args.trim_prefills, pack_activation_rows=args.pack_activation_rows)
                 compiled = folder / "compiled"
                 record = json.loads((compiled / "compile.json").read_text())
                 if record["atlas_image_policy"] != IMAGE_POLICY:
@@ -132,7 +135,7 @@ def main():
                     print(name, "UNRETAINED", flush=True)
                     continue
                 abi = json.loads((compiled / "abi.json").read_text())
-                inputs, outputs = _tile_ports(abi, geometry, panels, seeded, groups, args.activation_rows, args.compact_results, args.packed_inputs, args.matrices, args.shared_weights)
+                inputs, outputs = _tile_ports(abi, geometry, panels, seeded, groups, args.activation_rows, args.compact_results, args.packed_inputs, args.matrices, args.shared_weights, args.pack_activation_rows)
                 image = (compiled / "program.bin").read_bytes()
                 physical = {"instructions": [{"word_u32": int.from_bytes(image[i:i+4], "little")}
                                                for i in range(0, len(image), 4)]}

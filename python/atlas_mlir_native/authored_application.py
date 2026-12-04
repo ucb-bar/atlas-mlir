@@ -100,7 +100,7 @@ def _linear_contract(adapter, quantizer, linear):
     return prod(shape[:-1]), n, k, spatial
 
 
-def _tile_ports(abi, geometry, panels, seeded, groups=1, activation_rows=None, compact_results=False, packed_inputs=False, matrices=1, shared_weights=False):
+def _tile_ports(abi, geometry, panels, seeded, groups=1, activation_rows=None, compact_results=False, packed_inputs=False, matrices=1, shared_weights=False, pack_activation_rows=False):
     inputs, outputs = abi["inputs"], abi["outputs"]
     fp8 = ("fp8_e4m3fn", "row_major", geometry.register_bytes)
     bf16 = ("bf16", "bf16_column_halves", geometry.result_bytes)
@@ -127,8 +127,11 @@ def _tile_ports(abi, geometry, panels, seeded, groups=1, activation_rows=None, c
     base = geometry.input_base
     input_rows = []
     address = base
+    if pack_activation_rows and (not packed_inputs or activation_rows is None):
+        raise ValueError("packed activation rows require short packed FP8 inputs")
     for i, port in enumerate(expected_inputs):
-        input_rows.append((i, address, *port))
+        port_address = base + i * port[2] if pack_activation_rows and i < activation_panels else address
+        input_rows.append((i, port_address, *port))
         address += geometry.register_bytes if packed_inputs and port[0] == fp8[0] else stride
     output_rows = [(i, address + i * stride, *result_format) for i in range(groups)]
     if (abi.get("schema") != "atlas.oot.tile-abi.v1" or abi.get("entry") != "forward"
@@ -141,7 +144,7 @@ def _tile_ports(abi, geometry, panels, seeded, groups=1, activation_rows=None, c
 
 
 def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=None, activation_rows=None,
-           compact_results=False, packed_inputs=False, matrices=1, relative_literals=False, shared_weights=False, banked_staging=False, trim_prefills=False):
+           compact_results=False, packed_inputs=False, matrices=1, relative_literals=False, shared_weights=False, banked_staging=False, trim_prefills=False, pack_activation_rows=False):
     from .model_executor import _compile
 
     selected, cache = [], {} if cache is None else cache
@@ -151,6 +154,8 @@ def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=No
             key += (activation_rows, compact_results)
         if packed_inputs:
             key += ("packed-fp8",)
+        if pack_activation_rows:
+            key += ("packed-activation-rows",)
         if banked_staging:
             key += ("banked-staging",)
         if trim_prefills:
@@ -164,12 +169,13 @@ def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=No
                 job = out / f"tile-{len(cache)}"
                 _compile(design, geometry, panels, seeded, job, root=data_root(), onchip=onchip, groups=groups,
                          activation_rows=activation_rows, compact_results=compact_results, packed_inputs=packed_inputs, matrices=matrices,
-                         relative_literals=relative_literals, shared_weights=shared_weights, banked_staging=banked_staging, trim_prefills=trim_prefills)
+                         relative_literals=relative_literals, shared_weights=shared_weights, banked_staging=banked_staging, trim_prefills=trim_prefills,
+                         pack_activation_rows=pack_activation_rows)
                 root = job / "compiled"
                 abi = json.loads((root / "abi.json").read_text())
                 raw = (root / "program.bin").read_bytes()
                 record = json.loads((root / "compile.json").read_text())
-                cache[key] = raw, _tile_ports(abi, geometry, panels, seeded, groups, activation_rows, compact_results, packed_inputs, matrices, shared_weights), record
+                cache[key] = raw, _tile_ports(abi, geometry, panels, seeded, groups, activation_rows, compact_results, packed_inputs, matrices, shared_weights, pack_activation_rows), record
             raw, ports, record = cache[key]
             weight_tiles = groups // matrices if shared_weights else groups
             if groups > 1 and record["immutable_fp8_loads"] != (weight_tiles + matrices) * panels:
@@ -182,7 +188,7 @@ def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=No
 def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled, max_groups=4,
                   uniform_continuations=False, activation_rows=None, fixed_groups=False, compact_results=False,
                   compact_priority="traffic", packed_inputs=False, extended_continuations=False, uniform_extended=False,
-                  attention_matrices=1, relative_literals=False, kv_repeat=1, banked_staging=False, trim_prefills=False):
+                  attention_matrices=1, relative_literals=False, kv_repeat=1, banked_staging=False, trim_prefills=False, pack_activation_rows=False):
     choices = group_candidates(geometry, n, k, enabled=enabled, max_groups=max_groups,
                                uniform_continuations=uniform_continuations, activation_rows=activation_rows,
                                fixed_groups=fixed_groups, compact_results=compact_results, packed_inputs=packed_inputs,
@@ -212,6 +218,7 @@ def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled,
                                   activation_rows=activation_rows if plan.groups > 1 else None,
                                   compact_results=compact_results and plan.groups > 1 and activation_rows is not None,
                                   packed_inputs=packed_inputs and plan.groups > 1, matrices=matrices,
+                                  pack_activation_rows=pack_activation_rows and activation_rows is not None and plan.groups > 1,
                                   relative_literals=relative_literals and plan.groups > 1, shared_weights=shared,
                                   banked_staging=banked_staging and plan.groups > 1 and activation_rows is not None,
                                   trim_prefills=trim_prefills and plan.groups > 1 and activation_rows is not None)
@@ -736,8 +743,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     if activation_dma not in ("full", "live-rows", "live-rows-fixed-groups", "live-rows-and-results"):
         raise ValueError("ATLAS_NATIVE_ACTIVATION_DMA must be full, live-rows, live-rows-fixed-groups, or live-rows-and-results")
     input_layout = os.environ.get("ATLAS_NATIVE_INPUT_SLOTS", "bf16-stride")
-    if input_layout not in ("bf16-stride", "packed-fp8"):
-        raise ValueError("ATLAS_NATIVE_INPUT_SLOTS must be bf16-stride or packed-fp8")
+    if input_layout not in ("bf16-stride", "packed-fp8", "packed-live-rows"):
+        raise ValueError("ATLAS_NATIVE_INPUT_SLOTS must be bf16-stride, packed-fp8, or packed-live-rows")
     staging_policy = os.environ.get("ATLAS_NATIVE_DMA_STAGING", "single-bank")
     if staging_policy not in ("single-bank", "banked-live-rows", "banked-live-suffix"):
         raise ValueError("ATLAS_NATIVE_DMA_STAGING must be single-bank, banked-live-rows, or banked-live-suffix")
@@ -808,7 +815,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                                           uniform_extended=segment_policy == "uniform-26",
                                           activation_rows=activation_rows, fixed_groups=activation_dma == "live-rows-fixed-groups",
                                           compact_results=activation_dma == "live-rows-and-results", compact_priority=compact_priority,
-                                          packed_inputs=input_layout == "packed-fp8", attention_matrices=batch if batchable else 1,
+                                          packed_inputs=input_layout != "bf16-stride", attention_matrices=batch if batchable else 1,
+                                          pack_activation_rows=input_layout == "packed-live-rows",
                                           relative_literals=literal_policy == "relative",
                                           kv_repeat=repeat if batch_policy == "shared-kv" else 1,
                                           banked_staging=staging_policy != "single-bank", trim_prefills=staging_policy == "banked-live-suffix")
@@ -874,7 +882,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         placement["native_optimization_policy"]["host_writes"] = write_policy
     if read_policy == "adjacent":
         placement["native_optimization_policy"]["host_reads"] = read_policy
-    if input_layout == "packed-fp8":
+    if input_layout != "bf16-stride":
         placement["native_optimization_policy"]["input_slots"] = input_layout
     if activation_dma != "full":
         placement["native_optimization_policy"]["activation_dma"] = activation_dma

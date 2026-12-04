@@ -107,6 +107,19 @@ class VirtualBoundaryToDMATest(unittest.TestCase):
         self.assertNotEqual(raw.returncode, 0)
         self.assertIn("explicit DMA", raw.stderr)
 
+    def test_consecutive_activation_prefixes_keep_weight_and_output_slots(self):
+        src = function("packed_rows", [start(), inp("io0", "io1", "a", 0, "fp8"),
+                       inp("io1", "io2", "b", 1, "fp8"), inp("io2", "io3", "w", 2, "fp8"),
+                       inp("io3", "io4", "seed", 3), outp("io4", "io5", "seed", 0),
+                       "return %io5 : !atlas.virtual_state"])
+        packed = src.replace(ABI, ABI + ", atlas.packed_fp8_inputs = 3 : i64")
+        options = f"{PASS}=fp8-prefix-slots=2 fp8-prefix-bytes=96 pack-fp8-prefix=true"
+        converted = self.checked(packed, options)
+        for address in (INPUT_BASE, INPUT_BASE + 96, INPUT_BASE + 2048, INPUT_BASE + 3072, OUTPUT_BASE):
+            self.assertRegex(converted, rf"arith.constant {signed(address)} : i32")
+        self.assertNotEqual(run("atlas-opt", src, options).returncode, 0)
+        self.assertNotEqual(run("atlas-opt", packed, options.replace("slots=2", "slots=4")).returncode, 0)
+
     def test_invalid_boundary_abi_cannot_be_hidden_by_conversion(self):
         source = function("bad", [start(), inp("io0", "io1", "a", 0),
                                   outp("io1", "io2", "a", 0),
