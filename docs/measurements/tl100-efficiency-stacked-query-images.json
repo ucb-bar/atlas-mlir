@@ -1,0 +1,91 @@
+{
+  "schema": "atlas.native-group-qualification.v1",
+  "image_policy": "grouped-n-v1",
+  "geometry": {
+    "tile_m": 32,
+    "tile_n": 32,
+    "tile_k": 32,
+    "register_bytes": 1024,
+    "result_registers": 2,
+    "input_slots": 128,
+    "output_slots": 128,
+    "imem_bytes": 131072,
+    "input_base": 2415919104
+  },
+  "compiler": {
+    "torch": "2.10.0+cpu",
+    "xdsl": "0.72.0",
+    "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+    "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+    "atlas-opt": "bbb95733cc7be7320d9e99c425c2f86dacabb4937e8a296c0dcfa4cbe8305ef6",
+    "atlas-emit": "25b97a4af7dc9bab2a1afd5e5c328d6711f9e8eb107e78d65c9a3380380bbacd",
+    "python/atlas_mlir_native/model_executor.py": "5294a2ae5dcf8f32af1fe977d531a232bce56eb6991f1ceb17f9f0ccc22eaace",
+    "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+    "python/atlas_mlir_native/tile_abi.py": "651d9639b388abe2963b54755a8e39a32fd98329bddb07867fc2ece6b615dc35",
+    "python/atlas_mlir_native/tile_groups.py": "ccfb9c251a3b99cd9d84595f4d54d3a46eb40e852bfe90189a7cb6fa61c8c90c",
+    "tools/compile.py": "7a9e65bb3a6d95e90f2c05ed4205a55025ddf73c65c7a8e12583a6ed4e187e28",
+    "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+    "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+    "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+    "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+    "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+  },
+  "penguin": {
+    "schema": "atlas.penguin-runner-build.v1",
+    "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+    "simulator_source": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/deps/penguin",
+    "hardware": "atlas",
+    "numerics": "rtl",
+    "interlocks": "none",
+    "adapter_sha256": "70964f6dd3293c5ff8c48535bb77711a0d969846589417640154d597fe1539e7",
+    "binary_sha256": "6c13a7ee04d8633b5152bf188ba227425a54efbc4650af7eb0c21eabb1b443fb",
+    "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+    "libtorch_version": "2.15.0+cpu",
+    "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01) (Arch Linux rust 1:1.98.1-1)"
+  },
+  "evaluator_sha256": "62884de899b63fb4278c26a6dbb81952f7cadbe05cb9d573a223e4864dddc524",
+  "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+  "cases": [
+    {
+      "name": "g2-p2-seed0",
+      "groups": 2,
+      "panels": 2,
+      "seeded": false,
+      "exact": true,
+      "program_sha256": "6411ce1519e65349f651fc1dcc8aebcd45d277ecaa1cde22370b22f5f1b21196",
+      "abi_sha256": "06799bcb6bc0bcbb420341431ad9155b0d02161edb598bb532bf9eeafe44617f",
+      "input_sha256": "985413ac276bb862dd538268bce489742798b23749dab63962715c106f7bbcf2",
+      "output_sha256": "1483b36b223ede397a3762dbd0111fd85405169d7109dbbdf750d8b62d420cd4",
+      "compile_sha256": "401e8e467d06eb8f4879c1e04cec6e607142f0b16761ffd219dda20051e2bc3d",
+      "cycles": 4138,
+      "dma_read_bytes": 4608,
+      "dma_write_bytes": 1024
+    },
+    {
+      "name": "g2-p2-seed1",
+      "groups": 2,
+      "panels": 2,
+      "seeded": true,
+      "exact": true,
+      "program_sha256": "9ed7e74c4a6927a60b3a0180f9aee75acfec6eda186ff7f2580b92bf19300e01",
+      "abi_sha256": "99561a00a08ab03974dbe884b73c9d0512bccab650c6030223e2f8b027d4c79b",
+      "input_sha256": "5f420ed2d25d0a523000075cfb77ae9d4fcf1e2d17373ab4f30e8b972be1c595",
+      "output_sha256": "9a9fd367cae1ca5063e1f4ea9d6d24e6a7972441967019b76725d7a9652ed39c",
+      "compile_sha256": "cd581c1214055a756f58325867b20af244fddd32a5ed0c2c8927ed30f972288f",
+      "cycles": 6145,
+      "dma_read_bytes": 7168,
+      "dma_write_bytes": 1024
+    }
+  ],
+  "activation_rows": 8,
+  "compact_results": true,
+  "scalar_literals": "relative",
+  "panel_limit": 26,
+  "input_slots": "packed-fp8",
+  "complete_group_coverage": {
+    "2": false
+  },
+  "max_output_groups": 2,
+  "complete_policy_coverage": false
+}

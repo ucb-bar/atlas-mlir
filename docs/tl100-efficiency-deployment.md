@@ -540,3 +540,23 @@ settings for both publications, compile and replay each, then run
 python tools/compare_native_session_reads.py --adjacent-reads \
   out/adjacent-reads-control out/adjacent-reads-candidate out/adjacent-reads.json
 ```
+
+## Grouped-query decode
+
+`ATLAS_NATIVE_ATTENTION_BATCHES=shared-kv-rows` recognizes identical adjacent
+KV matrices from the source broadcast, reshape and head-wise quantization.
+The selected number of heads divides each repeated group and its query rows
+fit one M tile. The callback packs live query rows and indexes each head's
+scale and output separately. Independent heads use the grouped attention path.
+
+With adjacent host reads and the uniform-26 settings above, compile and replay
+`grouped` and `shared-kv-rows` into fresh directories. Compare them and check
+the selected eight-row image against the arithmetic oracle with
+
+```sh
+python tools/compare_native_session_groups.py --compare-shared-kv \
+  out/kv-rows-control out/kv-rows-candidate out/kv-rows.json
+python tools/qualify_native_groups.py --groups 2 --panels 2 --activation-rows 8 \
+  --compact-results --packed-inputs --relative-literals --extended-continuations \
+  --out out/stacked-query-images
+```

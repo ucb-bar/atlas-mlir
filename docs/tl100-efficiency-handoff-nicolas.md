@@ -7,6 +7,30 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Shared KV weights across decode rows
+
+All 44 decode attention contractions broadcast each of four KV matrices to
+eight consecutive query heads. The compiler proves the five-dimensional
+broadcast, the flattening of the head axes, the head-wise quantizer and, for
+PV, the transpose of the matrix dimensions. Eight single-row queries then
+use one two-output image. Each query retains its own exponent and output.
+
+| Full session on pinned Penguin | Independent grouped heads | Shared KV rows |
+| --- | ---: | ---: |
+| Launches | 11,352 | 11,176 |
+| Device cycles | 1,665,892,096 | 1,662,051,776 |
+| Device DMA reads (bytes) | 2,171,136,000 | 2,166,089,728 |
+| Device DMA writes (bytes) | 95,901,696 | 95,901,696 |
+| Issued MACs | 62,377,689,088 | 62,216,208,384 |
+| Instruction uploads (bytes) | 70,484 | 69,336 |
+
+This removes 176 launches, 5,046,272 read bytes and 161,480,704 padded MACs
+on the same source workload. Prefill and linear schedules match the control.
+Both publications at `6d45953` reproduced all 90 original and 90 mutation
+hashes. The strict eight-row image oracle also passed with reset and seeded
+inputs. [Session comparison](measurements/tl100-efficiency-shared-kv-rows.json) ·
+[Image qualification](measurements/tl100-efficiency-stacked-query-images.json)
+
 ## Adjacent full-result reads
 
 Full-width grouped BF16 results occupy consecutive DRAM ports. Reading the
