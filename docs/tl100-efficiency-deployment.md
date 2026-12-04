@@ -438,3 +438,20 @@ python tools/compare_native_session_reads.py --compare-writes \
 The comparison verifies the two complete launch logs byte for byte, including
 image identity, input/output DRAM hashes, guard checks and device counters.
 The host write callback count is measured separately from the device interval.
+
+## Extended K continuations
+
+Set `ATLAS_NATIVE_K_SEGMENTS=extended-continuations` with packed FP8 inputs
+to admit up to 26 K32 panels when this eliminates a segment. The ordinary
+24-panel plan remains eligible if the larger image cannot retain its shared
+activations. The K32 reduction order is preserved. With the other settings
+from the adjacent-host-write comparison, compile and replay fresh publications
+for `uniform-continuations` and `extended-continuations`, then run
+
+```sh
+python tools/compare_native_session_groups.py --compare-panel-limit \
+  out/extended-k-control out/extended-k-candidate out/extended-comparison.json
+```
+
+Add `--extended-continuations` to either packed FP8 image sweep command to
+exercise the complete 26-panel policy at widths two, four and eight.

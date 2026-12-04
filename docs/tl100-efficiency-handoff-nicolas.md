@@ -7,6 +7,31 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Longer K continuations for down projections
+
+The opt-in `extended-continuations` schedule permits two extra K32 panels in
+packed images when that removes a launch. All 44 K=5,632 down projections
+use seven segments per output group, down from eight. All 90 original outputs
+and all 90 mutation hashes matched the qualified control. Both publications
+used compiler `c33e913` and adjacent host writes.
+
+| Full TinyLlama session on pinned Penguin | 24-panel control | Extended schedule |
+| --- | ---: | ---: |
+| Dispatches | 13,816 | 13,464 |
+| Prefill device cycles | 920,320,940 | 916,212,572 |
+| Decode device cycles | 751,305,984 | 750,013,440 |
+| Total device cycles | 1,671,626,924 | 1,666,226,012 |
+| Device DMA reads (bytes) | 2,175,506,432 | 2,171,136,000 |
+| Device DMA writes (bytes) | 98,875,392 | 95,901,696 |
+| Instruction uploads (bytes) | 91,360 | 121,492 |
+
+This removes 352 dispatches and 7,344,128 device DMA bytes. The extra reset
+and seeded images increase the publication from eight images to ten and add
+30,132 instruction-upload bytes. The modeled device interval saves 5,400,912
+cycles (0.32%). FireSim will be needed to resolve the end-to-end tradeoff.
+[Session comparison](measurements/tl100-efficiency-extended-continuations.json) ·
+[Image qualification](measurements/tl100-efficiency-extended-images.json)
+
 ## Adjacent host input writes
 
 The generated host callback now has an opt-in mode to stage consecutive FP8
