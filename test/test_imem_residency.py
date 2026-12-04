@@ -35,7 +35,7 @@ int main(void) {
                       (atlas_host_mmio){read32, write32, 0}, (atlas_host_memory){1, 0, 0})) return 1;
   if (%(resident)d && atlas_host_keep_images(&h, copy, %(capacity)du, slots, %(slots)du)) return 2;
   for (size_t i = 0; i < sizeof order / sizeof order[0]; ++i) {
-    if (atlas_host_ensure_loaded(&h, order[i], counts[i])) return 3;
+    if (%(ensure)s(&h, order[i], counts[i])) return 3;
     size_t entry = 0;
     if (%(resident)d) {
       if (imem[1] != 0x13u || (imem[0] & 0xfffu) != 0x6fu || imem[0] != atlas_host_entry_jump(h.image_selected)) return 4;
@@ -68,11 +68,12 @@ def images_and_order(seed):
 
 
 class ImemResidencyTest(unittest.TestCase):
-    def run_runtime(self, words, order, capacity, resident):
+    def run_runtime(self, words, order, capacity, resident, *, compact=False):
         compiler = shutil.which("cc")
         self.assertIsNotNone(compiler, "a C compiler is required")
         names = {key: f"image_{i}" for i, key in enumerate(words)}
         source = HARNESS % dict(
+            ensure="atlas_host_ensure_compact_image" if compact else "atlas_host_ensure_loaded",
             capacity=capacity, slots=max(1, resident_words(order, words, capacity)[1]), resident=int(resident),
             images="\n".join(f"static const uint32_t {names[key]}[] = {{{','.join(f'{w}u' for w in image)}}};"
                              for key, image in words.items()),
@@ -104,6 +105,22 @@ class ImemResidencyTest(unittest.TestCase):
         # The published schedule names each start's image and the entry word the runtime selects.
         self.assertEqual([record["images"][image] for image, _ in record["starts"]], order)
         self.assertEqual([entry for _, entry in record["starts"]], resident_words(order, words, 48)[3])
+
+    def test_compact_residency_sizes_the_shadow_and_predicts_each_real_write(self):
+        words, order = images_and_order(17)
+        evicted, _, _, entries = resident_words(order, words, 32, compact=True)
+        self.assertEqual(self.run_runtime(words, order, 32, True, compact=True), (evicted, entries))
+        self.assertIsNone(choose(order, words, (), dict.fromkeys(words, True), 32, compact=True))
+        for capacity in (40, 48, 128):
+            compact = choose(order, words, (), dict.fromkeys(words, True), capacity, compact=True)
+            self.assertEqual(compact["schema"], "atlas.imem_residency.v2")
+            entries = [entry for _, entry in compact["starts"]]
+            self.assertEqual(compact["copy_words"], max(entry + len(words[key]) for key, entry in zip(order, entries)))
+            self.assertLessEqual(compact["copy_words"], capacity)
+            self.assertEqual(self.run_runtime(words, order, compact["copy_words"], True, compact=True),
+                             (compact["imem_words"]["resident"], entries))
+            self.assertEqual(entries, resident_words(order, words, capacity)[3])
+        self.assertLess(compact["copy_words"], 128)
 
     def test_rule_keeps_one_image_unless_it_writes_fewer_words(self):
         words, order = images_and_order(2)

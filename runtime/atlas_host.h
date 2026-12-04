@@ -121,6 +121,10 @@ atlas_host_result atlas_host_load(atlas_host *host, const uint32_t *words,
  * words, so separately exported identical arrays can share residency. */
 atlas_host_result atlas_host_ensure_loaded(atlas_host *host,
                                          const uint32_t *words, size_t word_count);
+/* Select an image from a configured resident table, retaining the entry NOP
+ * while the host owns an installed trampoline. */
+atlas_host_result atlas_host_ensure_compact_image(atlas_host *host,
+                                                  const uint32_t *words, size_t count);
 /* Keep several images resident in IMEM, each at its own offset from word 2, and
  * start the selected one through word 0: JAL x0 to its offset, with a NOP in the
  * delay slot. Images must be position independent (branches relative and inside

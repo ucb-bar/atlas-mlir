@@ -64,7 +64,7 @@ def one_image_words(order, words, always_loaded):
     return written
 
 
-def resident_words(order, words, capacity_words):
+def resident_words(order, words, capacity_words, *, compact=False):
     """IMEM words, peak resident images, image loads, and each start's entry word under atlas_host_keep_images."""
     copy = [None] * capacity_words
     slots, end, selected, written, loads, peak, entries = [], 2, None, 0, 0, 0, []
@@ -88,26 +88,34 @@ def resident_words(order, words, capacity_words):
             copy[slot[0]:slot[0] + count] = image
         slot[2] = use
         if selected != slot[0]:
-            written, selected = written + 2, slot[0]
+            written += 1 if compact and selected is not None else 2
+            selected = slot[0]
         peak = max(peak, len(slots))
         entries.append(slot[0])
     return written, peak, loads, entries
 
 
-def choose(order, words, always_loaded, relocatable, capacity_words):
+def choose(order, words, always_loaded, relocatable, capacity_words, *, compact=False):
     """The resident record when every launched image is relocatable and it writes fewer words."""
     if (not order or capacity_words > 0x7ffff
             or any(not relocatable[digest] or len(words[digest]) > capacity_words - 2 for digest in order)):
         return None
     today = one_image_words(order, words, always_loaded)
-    written, slots, loads, entries = resident_words(order, words, capacity_words)
+    written, slots, loads, entries = resident_words(order, words, capacity_words, compact=compact)
+    if compact:
+        # Every allocation in this launch order ends within this prefix.
+        # Re-evaluate the actual smaller runtime capacity, including evictions.
+        capacity_words = max(entry + len(words[digest]) for entry, digest in zip(entries, order, strict=True))
+        written, slots, loads, entries = resident_words(order, words, capacity_words, compact=True)
     if written >= today:
         return None
     # The checker binds every start to its compiled image and entry word: word 0 holds JAL x0 to the entry,
     # word 1 a NOP, and the image's words follow from the entry.
     images = list(dict.fromkeys(order))
     index = {digest: i for i, digest in enumerate(images)}
-    return dict(schema="atlas.imem_residency.v1", runtime="atlas_host_keep_images",
+    schema = "atlas.imem_residency.v2" if compact else "atlas.imem_residency.v1"
+    runtime = "atlas_host_ensure_compact_image" if compact else "atlas_host_keep_images"
+    return dict(schema=schema, runtime=runtime,
                 copy_words=capacity_words, slots=slots, launches=len(order), image_loads=loads,
                 imem_words=dict(one_image=today, resident=written),
                 images=images, starts=[[index[digest], entry] for digest, entry in zip(order, entries)])

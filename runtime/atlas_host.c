@@ -123,7 +123,7 @@ static int same_words(const uint32_t *lhs, const uint32_t *rhs, size_t count) {
 
 /* The host copy holds every word written since the image was placed, so it
  * proves the slot's IMEM words without reading IMEM back. */
-static atlas_host_result place_image(atlas_host *host, const uint32_t *words, size_t count) {
+static atlas_host_result place_image(atlas_host *host, const uint32_t *words, size_t count, int retain_nop) {
   if (host->active)
     return ATLAS_HOST_BUSY;
   host->program_loaded = 0;
@@ -161,7 +161,10 @@ static atlas_host_result place_image(atlas_host *host, const uint32_t *words, si
   }
   slot->last_use = use;
   if (host->image_selected != slot->offset) {
-    write_word(host, 1, 0x00000013u);
+    /* A nonzero selection proves that word 1 is already the entry NOP.
+     * Invalidation, reset, raw loads and slot eviction clear the selection. */
+    if (!retain_nop || !host->image_selected)
+      write_word(host, 1, 0x00000013u);
     write_word(host, 0, atlas_host_entry_jump(slot->offset));
     host->image_selected = slot->offset;
   }
@@ -176,7 +179,7 @@ static atlas_host_result load_program(atlas_host *host, const uint32_t *words,
   if (host->active)
     return ATLAS_HOST_BUSY;
   if (host->image_slots)
-    return place_image(host, words, word_count);
+    return place_image(host, words, word_count, 0);
   /* A failed replacement must not leave the previous program launchable. */
   host->program_loaded = 0;
   host->resident_words = 0;
@@ -200,6 +203,16 @@ atlas_host_result atlas_host_load(atlas_host *host, const uint32_t *words,
   uint64_t begin = clock_now(host);
   atlas_host_result result = load_program(host, words, word_count);
   if (host && host->clock) host->timings.load_ticks += clock_now(host) - begin;
+  return result;
+}
+
+atlas_host_result atlas_host_ensure_compact_image(atlas_host *host,
+                                                  const uint32_t *words, size_t count) {
+  if (!host || !host->image_slots)
+    return ATLAS_HOST_INVALID;
+  uint64_t begin = clock_now(host);
+  atlas_host_result result = place_image(host, words, count, 1);
+  if (host->clock) host->timings.load_ticks += clock_now(host) - begin;
   return result;
 }
 
