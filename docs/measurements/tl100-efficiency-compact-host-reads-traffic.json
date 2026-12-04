@@ -1,0 +1,53 @@
+{
+  "schema": "atlas.penguin-tinyllama-packed-host-reads.v1",
+  "status": "PASS",
+  "scope": "Penguin development replay. Host callback counts exclude elapsed host time.",
+  "policy": {
+    "activation_dma": "live-rows-and-results",
+    "grouping": "bounded",
+    "instruction_residency": "auto",
+    "k_segments": "uniform-continuations",
+    "max_output_groups": 8
+  },
+  "penguin_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+  "separate_reads": {
+    "compiler_commit": "c06071aa76f8108e18aec0bfd9b1bc15b0fb5374",
+    "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "qualified_session_sha256": "e27a832e68ddd38540fd282fc09ce51f7bdda01428434485ed184a70c34d586e",
+    "replay_sha256": "48149b1eecd7388933f229f55d240e0c3af943120617a89e244549f490560d07",
+    "cases": {
+      "original": {
+        "launches": 23452,
+        "launch_log_sha256": "140bc04995825eac004746320b9661a39d50b5b90c5d224fdc260b3826ba2949",
+        "host_read_calls": 162272,
+        "host_read_bytes": 143570944
+      },
+      "mutated": {
+        "launches": 23452,
+        "launch_log_sha256": "3db2a09cf808a3b1d908a7d1d4424cb51f8ccd75c46682b49d4384fe0d8a7b93",
+        "host_read_calls": 162272,
+        "host_read_bytes": 143570944
+      }
+    }
+  },
+  "packed_reads": {
+    "compiler_commit": "49cc504d5dd320e66a8f27ba443a5802fedf4cf6",
+    "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "qualified_session_sha256": "421a0387f58c10c26d956da04ca76f89afa21a5de776501af8b75e37b5260ef1",
+    "replay_sha256": "255a22b27cbafb48a14efe69475bc1d3c9b9d865579713dbadba88fd2cab27ce",
+    "cases": {
+      "original": {
+        "launches": 23452,
+        "launch_log_sha256": "140bc04995825eac004746320b9661a39d50b5b90c5d224fdc260b3826ba2949",
+        "host_read_calls": 115456,
+        "host_read_bytes": 143570944
+      },
+      "mutated": {
+        "launches": 23452,
+        "launch_log_sha256": "3db2a09cf808a3b1d908a7d1d4424cb51f8ccd75c46682b49d4384fe0d8a7b93",
+        "host_read_calls": 115456,
+        "host_read_bytes": 143570944
+      }
+    }
+  }
+}
