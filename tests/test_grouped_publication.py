@@ -92,12 +92,18 @@ def fixture(path, linear, k, *, n=100, m=3):
 
 @pytest.mark.parametrize("linear", [False, True])
 @pytest.mark.parametrize("k", [33, 803])
-@pytest.mark.parametrize("activation_dma,m", [("full", 3), ("live-rows", 3),
-                                            ("live-rows-and-results", 3), ("live-rows-and-results", 31)])
-def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_path, monkeypatch, linear, k, activation_dma, m):
+@pytest.mark.parametrize("activation_dma,m,adjacent", [
+    ("full", 3, False), ("live-rows", 3, False),
+    ("live-rows-and-results", 3, False), ("live-rows-and-results", 31, False),
+    ("full", 3, True), ("live-rows-and-results", 31, True),
+])
+def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_path, monkeypatch, linear, k, activation_dma, m, adjacent):
     mixed, values, expected = fixture(tmp_path / "source.mlir", linear, k, m=m)
     monkeypatch.setenv("ATLAS_NATIVE_GROUPING", "bounded")
     monkeypatch.setenv("ATLAS_NATIVE_ACTIVATION_DMA", activation_dma)
+    if adjacent:
+        monkeypatch.setenv("ATLAS_NATIVE_INPUT_SLOTS", "packed-fp8")
+        monkeypatch.setenv("ATLAS_NATIVE_HOST_WRITES", "adjacent")
     appdir = tmp_path / "application"
     publish_application(mixed, load_design(os.environ["MERLIN_OOT_DESIGN"]), appdir,
                         clock=500_000_000, binaries=Path(os.environ["ATLAS_OOT_BIN_DIR"]), runtime=ROOT / "runtime")
@@ -150,6 +156,18 @@ int profile_run(profile_context *ctx, const void *const *inputs, void *const *ou
     result = (ctypes.c_uint8 * expected.nbytes).from_buffer(raw, 8)
     app.invoke(args, [result])
     assert bytes(result) == expected.tobytes()
+    if adjacent:
+        # Four full BF16 results provide eight FP8 tiles of scratch. Compact
+        # activations and seeds are individually separated by unowned bytes.
+        compact = activation_dma == "live-rows-and-results"
+        writes = 0
+        for part in call["tile_grouping"]["segments"]:
+            panels = part["panels"]
+            writes += panels + (4 * panels + 7) // 8 if compact else (5 * panels + 7) // 8
+            if part["seeded"]:
+                writes += 4 if compact else 1
+        assert app.upload_calls == (1 if linear else 2) * writes
+        assert app.upload_bytes == (1 if linear else 2) * call["tile_grouping"]["dma_read_bytes_per_m_tile"]
     assert raw.raw[:8] == raw.raw[-9:-1] == b"\xa5" * 8
     assert len(app.stats) == call["launches_per_invocation"]
     if activation_dma == "live-rows-and-results":
