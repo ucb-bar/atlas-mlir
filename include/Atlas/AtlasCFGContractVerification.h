@@ -10,7 +10,7 @@ struct AtlasVerificationContext;
 // register placements, never from planned words.
 FailureOr<DictionaryAttr> buildAtlasCFGContract(
     func::FuncOp function, llvm::ArrayRef<VirtualRegisterAssignment> registers,
-    llvm::ArrayRef<VirtualDMAAssignment> dmaAssignments = {});
+    llvm::ArrayRef<VirtualDMAAssignment> dmaAssignments = {}, bool trimDMAPrefills = false);
 
 // Checks a generated artifact's emitted paths against its CFG contract.
 // See docs/dialect-reference.md.

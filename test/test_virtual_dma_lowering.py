@@ -163,6 +163,18 @@ class VirtualDMALoweringTest(unittest.TestCase):
         for lhs, rhs in zip(resources[first], resources[second]):
             self.assertNotEqual(lhs, rhs)
 
+    def test_trimmed_bf16_prefills_cover_only_the_unwritten_halves(self) -> None:
+        for size, expected in ((32, 2), (992, 2), (1024, 1), (1056, 1), (2016, 1), (2048, 0)):
+            for trim in (False, True):
+                with self.subTest(size=size, trim=trim):
+                    source = copy("bf16", size=size)
+                    output = run("atlas-opt", source, f"--atlas-compile-deployment=schedule=true trim-dma-prefills={str(trim).lower()}")
+                    self.assertEqual(output.returncode, 0, output.stderr)
+                    # Each final DMA store also stages one or two halves.
+                    stores = [entry for entry in instructions(output.stdout) if entry["operation"] == "atlas.vstore"]
+                    self.assertEqual(len(stores) - (size + 1023) // 1024,
+                                     expected if trim else (2 if size < 2048 else 0))
+
     def test_banked_staging_preserves_dram_operands_and_reserves_pack_scratch(self) -> None:
         for source, eligible in ((MXU_EXAMPLES["bf16"].read_text(), True), (pack_beside_load(), False)):
             captures, windows = [], []

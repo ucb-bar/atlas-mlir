@@ -216,23 +216,37 @@ LogicalResult checkDependencies(const AtlasStream &s, ArrayRef<Record> records,
 }
 } // namespace
 
-llvm::DenseSet<Operation *> mlir::atlas::findAtlasReusedDMAPrefills(
-    func::FuncOp function, ArrayRef<VirtualDMAAssignment> dmaAssignments) {
+llvm::DenseMap<Operation *, unsigned> mlir::atlas::atlasDMAPrefillHalves(
+    func::FuncOp function, ArrayRef<VirtualDMAAssignment> dmaAssignments, bool trimDMAPrefills) {
   llvm::DenseMap<Value, const DMATransferPlacement *> placements;
   for (const auto &assignment : dmaAssignments)
     placements[assignment.transfer] = &assignment.placement;
-  llvm::DenseSet<Operation *> reused;
+  llvm::DenseMap<Operation *, unsigned> prefills;
   for (Block &block : function.getBody()) {
     // Each allocator-owned staging window has a fixed, disjoint 2 KiB span.
     // Track its tile width and the prefix most recently overwritten by DMA.
     llvm::DenseMap<uint32_t, std::pair<unsigned, unsigned>> suffixes;
     for (Operation &op : block) {
-      if (!isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualSaveOp,
-               VirtualRestoreOp, VirtualSlotOp>(op) &&
-          op.getName().getDialectNamespace() != "arith")
+      if (!isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op)) {
+        if (isa<VirtualSaveOp, VirtualRestoreOp, VirtualSlotOp>(op) ||
+            op.getName().getDialectNamespace() == "arith")
+          continue;
+        if (trimDMAPrefills) {
+          if (isa<VirtualMXULoadWeightOp, VirtualMXULoadAccBF16Op, VirtualMXULoadAccFP8Op,
+                  VirtualMXUResetOp, VirtualMXUAccumulateOp, VirtualMXUReadoutBF16Op,
+                  VirtualMXUReadoutFP8Op, VirtualMXUMatmulOp>(op))
+            continue;
+          if (isa<VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) {
+            auto found = placements.find(op.getResult(0));
+            if (found != placements.end()) {
+              suffixes.erase(found->second->stagingWord);
+              continue;
+            }
+          }
+        }
         suffixes.clear();
-      if (!isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op))
         continue;
+      }
       auto found = placements.find(op.getResult(0));
       auto bytes = provenI32(virtualDMATransfer(&op)->size->get());
       if (found == placements.end() || !bytes) {
@@ -246,13 +260,15 @@ llvm::DenseSet<Operation *> mlir::atlas::findAtlasReusedDMAPrefills(
         continue;
       }
       auto suffix = suffixes.find(placement.stagingWord);
-      if (suffix != suffixes.end() && suffix->second.first == tileBytes &&
-          suffix->second.second <= *bytes)
-        reused.insert(&op);
+      if (suffix == suffixes.end() || suffix->second.first != tileBytes ||
+          suffix->second.second > *bytes) {
+        unsigned coveredHalves = trimDMAPrefills ? *bytes / kAtlasRegisterBytes : 0;
+        prefills[&op] = placement.halves - coveredHalves;
+      }
       suffixes[placement.stagingWord] = {tileBytes, *bytes};
     }
   }
-  return reused;
+  return prefills;
 }
 
 AtlasTileExpansion mlir::atlas::atlasTileExpansion(StringRef sourceOp) {
@@ -275,7 +291,7 @@ AtlasTileExpansion mlir::atlas::atlasTileExpansion(StringRef sourceOp) {
       .Default({0, 0});
 }
 
-AtlasTileExpansion mlir::atlas::atlasTileExpansion(Operation *op) {
+AtlasTileExpansion mlir::atlas::atlasTileExpansion(Operation *op, unsigned prefillHalves) {
   if (isa<VirtualControlOp, VirtualSlotLoadOp, VirtualSlotStoreOp>(op)) return {1, 0};
   if (auto transfer = virtualDMATransfer(op); transfer && transfer->store) {
     if (auto bytes = provenI32(transfer->size->get()))
@@ -283,10 +299,7 @@ AtlasTileExpansion mlir::atlas::atlasTileExpansion(Operation *op) {
   }
   if (auto transfer = virtualDMATransfer(op); transfer && !transfer->store) {
     auto expansion = atlasTileExpansion(op->getName().getStringRef());
-    unsigned halves = isa<VirtualBF16Type>(transfer->tile.getType()) ? 2 : 1;
-    auto constant = transfer->size->get().getDefiningOp<arith::ConstantOp>();
-    if (constant && cast<IntegerAttr>(constant.getValue()).getInt() < halves * kAtlasRegisterBytes)
-      expansion.commands += halves;
+    expansion.commands += prefillHalves;
     return expansion;
   }
   if (isAtlasSlotAccess(op)) {
@@ -301,7 +314,7 @@ FailureOr<ArrayAttr> mlir::atlas::buildAtlasTileContract(
     func::FuncOp function, ArrayRef<VirtualRegisterAssignment> tensorRegisters,
     ArrayRef<VirtualDMAAssignment> dmaAssignments,
     const FixedResourcePlacement &fixed, ArrayRef<int32_t> scalarArgumentRegs,
-    ArrayRef<VirtualRegisterAssignment> scalarRegisters) {
+    ArrayRef<VirtualRegisterAssignment> scalarRegisters, bool trimDMAPrefills) {
   auto sourceDMA = buildAtlasDMAContract(function, dmaAssignments);
   if (failed(sourceDMA))
     return failure();
@@ -388,7 +401,7 @@ FailureOr<ArrayAttr> mlir::atlas::buildAtlasTileContract(
           return function.emitOpError("tile contract has invalid scalar argument placement");
   }
   llvm::DenseMap<Value, SmallVector<int32_t, 2>> spillStores;
-  auto reusedPrefills = findAtlasReusedDMAPrefills(function, dmaAssignments);
+  auto prefills = atlasDMAPrefillHalves(function, dmaAssignments, trimDMAPrefills);
   for (Block &block : function.getBody()) {
     for (Operation &op : block) {
       auto tensorReg = [&](Value value) -> FailureOr<unsigned> {
@@ -438,9 +451,8 @@ FailureOr<ArrayAttr> mlir::atlas::buildAtlasTileContract(
         DictionaryAttr source = dmaRecords.find(p.id)->second;
         bool store = isa<VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op);
         SmallVector<int32_t, 2> after;
-        if (!store && !reusedPrefills.contains(&op) &&
-            uint32_t(source.getAs<IntegerAttr>("size_bytes").getInt()) < p.halves * kAtlasRegisterBytes) {
-          for (unsigned half = 0; half < p.halves; ++half)
+        if (unsigned count = prefills.lookup(&op)) {
+          for (unsigned half = p.halves - count; half < p.halves; ++half)
             if (failed(add("vstore", fixed.tensorTemporary + half,
                 (uint64_t(p.stagingWord) + half * kAtlasRegisterWords) * 4,
                 0, kAtlasRegisterBytes, -1, p.id))) return failure();

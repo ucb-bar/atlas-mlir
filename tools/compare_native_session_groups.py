@@ -16,10 +16,11 @@ from report_native_session_phases import report
 
 def comparison(before, after, *, compare_segments=False, compare_activation_dma=None, compare_compact_priority=False,
                compare_input_slots=False, compare_panel_limit=False, compare_attention_batches=False, compare_scalar_literals=False,
-               compare_uniform_extended=False, compare_shared_kv=False, compare_shared_weights=False, compare_banked_staging=False):
+               compare_uniform_extended=False, compare_shared_kv=False, compare_shared_weights=False, compare_banked_staging=False, compare_prefills=False):
+    staging_policy = compare_banked_staging or compare_prefills
     kv_policy = compare_shared_kv or compare_shared_weights
-    unchanged_io = compare_scalar_literals or compare_banked_staging
-    compact_residency = compare_uniform_extended or kv_policy or compare_banked_staging
+    unchanged_io = compare_scalar_literals or staging_policy
+    compact_residency = compare_uniform_extended or kv_policy or staging_policy
     packed_schedule = compare_panel_limit or compare_attention_batches or compare_scalar_literals or compact_residency
     records = []
     identities = []
@@ -51,6 +52,8 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         labels = ("stacked_queries", "shared_weights")
     if compare_banked_staging:
         labels = ("single_bank", "banked_live_rows")
+    if compare_prefills:
+        labels = ("banked_live_rows", "banked_live_suffix")
     check_launch_counts = compare_compact_priority or compare_input_slots or packed_schedule
     for label, root in zip(labels, (before, after), strict=True):
         limit = 4 if label == "four" else 8
@@ -71,18 +74,20 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             expected_policy["host_writes"] = "adjacent"
             if label == "extended_packed" or compare_attention_batches or compare_scalar_literals or compact_residency:
                 expected_policy["k_segments"] = "extended-continuations"
-        if label == "uniform_26" or kv_policy or compare_banked_staging:
+        if label == "uniform_26" or kv_policy or staging_policy:
             expected_policy["k_segments"] = "uniform-26"
         if label == "grouped_matrices" or compare_scalar_literals or compact_residency:
             expected_policy["attention_batches"] = "grouped"
         if label == "relative_literals" or compact_residency:
             expected_policy["scalar_literals"] = "relative"
-        if kv_policy or compare_banked_staging:
+        if kv_policy or staging_policy:
             expected_policy["host_reads"] = "adjacent"
             if label in ("stacked_queries", "shared_kv_rows"):
                 expected_policy["attention_batches"] = "shared-kv-rows"
-            if label == "shared_weights" or compare_banked_staging:
+            if label == "shared_weights" or staging_policy:
                 expected_policy["attention_batches"] = "shared-kv"
+        if label == "banked_live_suffix":
+            expected_policy["dma_staging"] = "banked-live-suffix"
         if label == "banked_live_rows":
             expected_policy["dma_staging"] = "banked-live-rows"
         root = root.resolve()
@@ -136,7 +141,7 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
                     raise ValueError("inconsistent grouped M tile count")
                 for direction in ("read", "write"):
                     predicted[f"dram_{direction}_bytes"] += tiles * call["tile_grouping"][f"dma_{direction}_bytes_per_m_tile"]
-        if compare_banked_staging:
+        if staging_policy:
             identity["prefill"] = phases["phases"]["prefill"]
         if unchanged_io:
             identity["plans"] = [c["tile_grouping"] for c in calls]
@@ -274,6 +279,8 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             raise ValueError("relative scalar materialization did not shrink the images")
     if compare_banked_staging:
         schema = "atlas.penguin-tinyllama-banked-dma-staging.v1"
+    if compare_prefills:
+        schema = "atlas.penguin-tinyllama-trim-dma-prefills.v1"
     return dict(schema=schema, status="PASS",
                 scope="Penguin development replay. Device intervals exclude host execution, uploads and launch gaps.",
                 **dict(zip(labels, records, strict=True)), **details, evidence=evidence)
@@ -311,12 +318,15 @@ if __name__ == "__main__":
                         help="verify common KV operands in prefill while preserving stacked decode rows")
     choice.add_argument("--compare-banked-staging", action="store_true",
                         help="compare live-row DMA staging with identical plans, prefill counters and per-launch memory")
+    choice.add_argument("--compare-prefills", action="store_true",
+                        help="compare prefix clearing with identical schedules, DMA and per-launch memory")
     args = parser.parse_args()
     result = comparison(args.before, args.after, compare_segments=args.compare_segments,
                         compare_activation_dma=args.compare_activation_dma, compare_compact_priority=args.compare_compact_priority,
                         compare_input_slots=args.compare_input_slots, compare_panel_limit=args.compare_panel_limit,
                         compare_attention_batches=args.compare_attention_batches, compare_scalar_literals=args.compare_scalar_literals,
                         compare_uniform_extended=args.compare_uniform_26, compare_shared_kv=args.compare_shared_kv,
-                        compare_shared_weights=args.compare_shared_weights, compare_banked_staging=args.compare_banked_staging)
+                        compare_shared_weights=args.compare_shared_weights, compare_banked_staging=args.compare_banked_staging,
+                        compare_prefills=args.compare_prefills)
     with args.out.open("x") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")

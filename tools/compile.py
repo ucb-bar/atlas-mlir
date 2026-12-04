@@ -100,6 +100,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
     banked_staging = context.get("atlas_banked_dma_staging", False)
     if type(banked_staging) is not bool or (banked_staging and image_policy != IMAGE_POLICY):
         raise ValueError("banked DMA staging requires a grouped scheduled image")
+    trim_prefills = context.get("atlas_trim_dma_prefills", False)
+    if type(trim_prefills) is not bool or (trim_prefills and image_policy != IMAGE_POLICY):
+        raise ValueError("partial DMA prefill trimming requires a grouped scheduled image")
     relative_literals = context.get("atlas_relative_scalar_literals", False)
     if type(relative_literals) is not bool or (relative_literals and image_policy != IMAGE_POLICY):
         raise ValueError("relative scalar literals require a grouped scheduled image")
@@ -176,6 +179,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
                 options += " compact-bf16-rows=true"
             lower("optimized.mlir", scheduled_input, [f"lower-atlas-virtual-boundary-to-dma={options}"])
         scheduling = f"schedule={'true' if image_policy == IMAGE_POLICY else 'false'}"
+        if trim_prefills:
+            scheduling += " trim-dma-prefills=true"
         if banked_staging:
             scheduling += " banked-dma-staging=true"
         if relative_literals:
