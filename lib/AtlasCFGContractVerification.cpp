@@ -211,10 +211,10 @@ bool merge(State &to, const State &from) {
 
 FailureOr<DictionaryAttr> mlir::atlas::buildAtlasCFGContract(
     func::FuncOp function, ArrayRef<VirtualRegisterAssignment> registers,
-    ArrayRef<VirtualDMAAssignment> dmaAssignments) {
+    ArrayRef<VirtualDMAAssignment> dmaAssignments, bool trimDMAPrefills) {
   AtlasWorkBudget budget(function, "cfg-contract-liveness");
   Builder b(function.getContext());
-  auto reusedPrefills = findAtlasReusedDMAPrefills(function, dmaAssignments);
+  auto prefills = atlasDMAPrefillHalves(function, dmaAssignments, trimDMAPrefills);
   DenseMap<Value, int32_t> ids, regs;
   DenseMap<Block *, int32_t> blocks;
   DenseMap<Operation *, int32_t> operations;
@@ -274,9 +274,7 @@ FailureOr<DictionaryAttr> mlir::atlas::buildAtlasCFGContract(
         for (Value v : op.getResults()) if (tracked(v)) results.push_back(ids.lookup(v));
         // Source format and lifecycle determine command expansion counts;
         // neither planned instructions nor issued tags supply these facts.
-        unsigned tileCount = atlasTileExpansion(&op).commands;
-        if (reusedPrefills.contains(&op))
-          tileCount -= isa<VirtualDMALoadBF16Op>(op) ? 2 : 1;
+        unsigned tileCount = atlasTileExpansion(&op, prefills.lookup(&op)).commands;
         unsigned mxuCount = isa<VirtualMXUMatmulOp>(op) ? 3 :
             isa<VirtualMXULoadWeightOp,VirtualMXULoadAccFP8Op,VirtualMXULoadAccBF16Op,
                 VirtualMXUResetOp,VirtualMXUAccumulateOp,VirtualMXUReadoutBF16Op,

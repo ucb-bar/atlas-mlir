@@ -98,9 +98,9 @@ LogicalResult retainBF16Accumulators(ModuleOp module, func::FuncOp function) {
 
 class VirtualPlanner {
 public:
-  VirtualPlanner(ModuleOp module, func::FuncOp function, bool relativeLiterals)
+  VirtualPlanner(ModuleOp module, func::FuncOp function, bool relativeLiterals, bool trimDMAPrefills)
       : module(module), function(function), attrs(module.getContext()),
-        emitter(module.getContext()), relativeLiterals(relativeLiterals) {}
+        emitter(module.getContext()), relativeLiterals(relativeLiterals), trimDMAPrefills(trimDMAPrefills) {}
 
   LogicalResult plan(bool bankedDMAStaging) {
     auto limit = atlasProgramWordLimit(function);
@@ -114,7 +114,7 @@ public:
     allocated = true;
     if (failed(allocation.allocate(function, bankedDMAStaging)) || failed(allocation.verify()))
       return failure();
-    reusedPrefills = findAtlasReusedDMAPrefills(function, dmaPlacements());
+    prefills = atlasDMAPrefillHalves(function, dmaPlacements(), trimDMAPrefills);
     for (Block &block : function.getBody())
       for (Value argument : block.getArguments())
         if (isa<VirtualFP8Type>(argument.getType()))
@@ -217,10 +217,10 @@ public:
         }
       }
     }
-    auto cfgContract = buildAtlasCFGContract(function, cfgRegisters, dmaAssignments);
+    auto cfgContract = buildAtlasCFGContract(function, cfgRegisters, dmaAssignments, trimDMAPrefills);
     auto dmaContract = buildAtlasDMAContract(function, dmaAssignments);
     auto mxuContract = buildAtlasMXUContract(function, registers, mxuAssignments, fixed());
-    auto tileContract = buildAtlasTileContract(function, registers, dmaAssignments, fixed(), allocation.scalarArguments(), scalarRegisters);
+    auto tileContract = buildAtlasTileContract(function, registers, dmaAssignments, fixed(), allocation.scalarArguments(), scalarRegisters, trimDMAPrefills);
     if (failed(cfgContract) || failed(dmaContract) || failed(mxuContract) || failed(tileContract))
       return failure();
     auto sourceMemoryContract = buildAtlasSourceMemoryEffectContract(function, *cfgContract, *tileContract);
@@ -305,7 +305,7 @@ public:
       for (Operation &operation : block)
         for (Value value : operation.getResults()) placement(value);
     }
-    auto contract = buildAtlasCFGContract(function, registers, dmaPlacements());
+    auto contract = buildAtlasCFGContract(function, registers, dmaPlacements(), trimDMAPrefills);
     if (failed(contract)) return failure();
     std::string text;
     llvm::raw_string_ostream stream(text);
@@ -688,12 +688,10 @@ private:
     // A prefix load defines the complete virtual tile: private staging tail
     // is zeroed by ordinary scheduled vector writes before DMA overlays it.
     unsigned bytes = *provenI32(sizeBytes);
-    unsigned tileBytes = placement.halves * kAtlasRegisterBytes;
-    bool retainedZeros = reusedPrefills.contains(transfer.getDefiningOp());
-    if (!src && bytes < tileBytes && !retainedZeros) {
+    if (unsigned count = prefills.lookup(transfer.getDefiningOp())) {
       if (!zeroTemporary)
         emit<VLIOp>(loc, "all", fixed().tensorTemporary, 0);
-      for (unsigned half = 0; half < placement.halves; ++half) {
+      for (unsigned half = placement.halves - count; half < placement.halves; ++half) {
         materializeScalar(placement.stagingReg,
                           placement.stagingWord + half * kAtlasRegisterWords, loc);
         emit<VStoreOp>(loc, fixed().tensorTemporary + half,
@@ -1265,9 +1263,10 @@ private:
   unsigned nextMXUCommand = 0;
   unsigned nextTileCommand = 0;
   bool relativeLiterals;
+  bool trimDMAPrefills;
   bool zeroTemporary = false;
   std::array<std::optional<uint32_t>, 32> scalarLiterals{};
-  llvm::DenseSet<Operation *> reusedPrefills;
+  llvm::DenseMap<Operation *, unsigned> prefills;
   std::array<std::optional<uint32_t>, 2> scalarSlotBases{};
   llvm::DenseMap<Value, PendingLoad> pendingLoads;
   SmallVector<Value> pendingOrder;
@@ -1293,6 +1292,8 @@ struct LowerAtlasVirtualToMachinePass
            "or schedule-atlas-stream then times it";
   }
 
+  Option<bool> trimDMAPrefills{*this, "trim-dma-prefills", llvm::cl::init(false),
+      llvm::cl::desc("Clear only uncovered halves and reuse proven zero suffixes across register-only MXU work")};
   Option<bool> bankedDMAStaging{*this, "banked-dma-staging", llvm::cl::init(false),
       llvm::cl::desc("Rotate tile-only explicit DMA transfers through free staging windows in three VMEM banks")};
   Option<bool> relativeScalarLiterals{*this, "relative-scalar-literals", llvm::cl::init(false),
@@ -1343,7 +1344,7 @@ struct LowerAtlasVirtualToMachinePass
     if (function->getAttrOfType<UnitAttr>("atlas.retain_bf16_accumulators") &&
         failed(retainBF16Accumulators(module, function)))
       return signalPassFailure();
-    VirtualPlanner planner(module, function, relativeScalarLiterals);
+    VirtualPlanner planner(module, function, relativeScalarLiterals, trimDMAPrefills);
     if (allocationReport.empty() && resourcePlanningReport.empty()) {
       if (failed(planner.plan(bankedDMAStaging)) || failed(planner.materialize()))
         signalPassFailure();
@@ -1410,11 +1411,12 @@ void mlir::atlas::registerLowerAtlasVirtualToMachinePass() {
 std::unique_ptr<Pass>
 mlir::atlas::createLowerAtlasVirtualToMachinePass(StringRef allocationReport,
                                                 unsigned programSizeLimit,
-                                                bool relativeScalarLiterals, bool bankedDMAStaging) {
+                                                bool relativeScalarLiterals, bool bankedDMAStaging, bool trimDMAPrefills) {
   auto pass = std::make_unique<LowerAtlasVirtualToMachinePass>();
   pass->allocationReport = allocationReport.str();
   pass->programSizeLimit = programSizeLimit;
   pass->relativeScalarLiterals = relativeScalarLiterals;
   pass->bankedDMAStaging = bankedDMAStaging;
+  pass->trimDMAPrefills = trimDMAPrefills;
   return pass;
 }

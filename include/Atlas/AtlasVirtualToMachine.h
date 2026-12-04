@@ -9,7 +9,7 @@ std::unique_ptr<Pass>
 createLowerAtlasVirtualToMachinePass(llvm::StringRef allocationReport = "",
                                     unsigned programSizeLimit = 0,
                                     bool relativeScalarLiterals = false,
-                                    bool bankedDMAStaging = false);
+                                    bool bankedDMAStaging = false, bool trimDMAPrefills = false);
 }
 
 #endif
