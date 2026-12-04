@@ -1,5 +1,13 @@
 # Handoff for Nicolas — TinyLlama / TL100 efficiency
 
+## Atlascc main rebase
+
+Use the opt-in `scripts/tl100-optimized` launcher on the integration branch. On the PR #4 compiler base, the full 22-layer TinyLlama prefill plus one decode ran in 11,176 launches and 1,655,929,396 modeled device cycles. It transferred 2,257,666,048 device DMA bytes and uploaded 70,200 instruction bytes. The earlier qualified singleton used 35,904 launches, 3,266,193,216 modeled device cycles, 3,983,671,296 DMA bytes, and 40,391,824 instruction bytes. Its independent checkpoint snapshot hashes match the freshly computed references.
+
+The original matched all 90 reference outputs. Changing one input byte changed all 90 outputs. All 180 original and mutated output hashes match the previous optimized tip. The measured preset combines grouped outputs, compact instruction residency, packed live rows, shared KV, banked staging and forwarded reset partials. Keep the default policy available for controls. The pre-refactor counted-region runtime, unqualified output-slice prototype and experimental device token quantizer are outside the preset. The first rebase compilation detected a changing compiler source tree; its log digest is preserved in the receipt.
+
+These are Penguin development measurements. Host CPU and bus cycles are outside the measured interval. [Rebased measurement](measurements/tl100-efficiency-atlascc-main.json) · [Atlascc integration PR](https://github.com/ucb-bar/atlascc/pull/5)
+
 The December 3 PC reproduction qualified **instruction residency and eight-output
 grouping** on the full 22-layer TinyLlama session. Each of three independent
 publications passed all 90 exact original outputs. Flipping one input byte

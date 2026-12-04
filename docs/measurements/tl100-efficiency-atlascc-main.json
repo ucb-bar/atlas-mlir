@@ -1,0 +1,118 @@
+{
+  "schema": "atlas.tl100-rebased-session.v1",
+  "status": "PASS",
+  "scope": "Penguin modeled device intervals across 22-layer prefill plus one decode. Host CPU execution and bus time are excluded.",
+  "atlas_commit": "55fd7ac2f0b3e94d83776527eec3e29e80b46203",
+  "merlin_commit": "08d8522d9c5272bd4e6b8ad394f11bda611b007f",
+  "model2mlir_commit": "2893209d5ec6f24633faf8b16ca1a0d4a2ffe9a3",
+  "penguin_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+  "qualified_cpu": {
+    "capability": "default",
+    "omp_threads": 1,
+    "mkl_threads": 1
+  },
+  "policy": {
+    "activation_dma": "live-rows-and-results",
+    "attention_batches": "shared-kv",
+    "continuation_io": "forward-reset",
+    "dma_staging": "banked-live-suffix",
+    "grouping": "bounded",
+    "host_reads": "adjacent",
+    "host_writes": "adjacent",
+    "input_slots": "packed-live-rows",
+    "instruction_residency": "compact",
+    "k_segments": "uniform-26",
+    "max_output_groups": 8,
+    "scalar_literals": "relative"
+  },
+  "checkpoint_sha256": "6e6001da2106d4757498752a021df6c2bdc332c650aae4bae6b0c004dcf14933",
+  "snapshots_sha256": {
+    "prefill": "e27b47b9f868c7bf377b5132afc138aabce8ce64080508e8fdcaaf63725cf8a5",
+    "decode": "b5abc68647a153f7323b08c5905d74629185be58606400bb3db3e942c228f64c"
+  },
+  "mutation": {
+    "input_index": 0,
+    "byte_offset": 0,
+    "xor_mask": 1
+  },
+  "cases": {
+    "original": {
+      "outputs": 90,
+      "exact_against_original": 90,
+      "matching_previous_tip_hashes": 90,
+      "output_hash_list_sha256": "3e67f2f63577a3a83413f2016018355abee25735c16abfd52dfa623f76708f59",
+      "launches": 11176,
+      "cycles": 1655929396,
+      "dram_read_bytes": 2161764352,
+      "dram_write_bytes": 95901696,
+      "total_instructions": 22667568,
+      "host_transfers": {
+        "write_bytes": 2136532992,
+        "write_calls": 166100,
+        "read_bytes": 70670336,
+        "read_calls": 47080
+      },
+      "instruction_upload_bytes": 70200,
+      "runner_binary_sha256": "6c13a7ee04d8633b5152bf188ba227425a54efbc4650af7eb0c21eabb1b443fb"
+    },
+    "mutated": {
+      "outputs": 90,
+      "exact_against_original": 0,
+      "matching_previous_tip_hashes": 90,
+      "output_hash_list_sha256": "cf11c67bf1e283432e56f2cc4eca0b5cef0fa052efe760a91617041a7fd55138",
+      "launches": 11176,
+      "cycles": 1655929396,
+      "dram_read_bytes": 2161764352,
+      "dram_write_bytes": 95901696,
+      "total_instructions": 22667568,
+      "host_transfers": {
+        "write_bytes": 2136532992,
+        "write_calls": 166100,
+        "read_bytes": 70670336,
+        "read_calls": 47080
+      },
+      "instruction_upload_bytes": 70200,
+      "runner_binary_sha256": "6c13a7ee04d8633b5152bf188ba227425a54efbc4650af7eb0c21eabb1b443fb"
+    }
+  },
+  "comparison_with_prior_singleton": {
+    "launches": {
+      "earlier_singleton": 35904,
+      "rebased_optimized": 11176,
+      "reduction_percent": 68.873
+    },
+    "device_cycles": {
+      "earlier_singleton": 3266193216,
+      "rebased_optimized": 1655929396,
+      "reduction_percent": 49.301
+    },
+    "dram_read_bytes": {
+      "earlier_singleton": 3910139904,
+      "rebased_optimized": 2161764352,
+      "reduction_percent": 44.714
+    },
+    "dram_write_bytes": {
+      "earlier_singleton": 73531392,
+      "rebased_optimized": 95901696,
+      "reduction_percent": -30.423
+    },
+    "total_dma_bytes": {
+      "earlier_singleton": 3983671296,
+      "rebased_optimized": 2257666048,
+      "reduction_percent": 43.327
+    },
+    "instruction_upload_bytes": {
+      "earlier_singleton": 40391824,
+      "rebased_optimized": 70200,
+      "reduction_percent": 99.826
+    }
+  },
+  "comparison_scope": "The earlier qualified singleton ran on the same Penguin revision and has the same independent snapshot hashes. Only the optimized publication was rerun on the atlascc main base.",
+  "sha256": {
+    "preparation": "a1fbdb475b3e899907313b545f67fd9a78e5278ffd0b89477376fa4013240440",
+    "replay": "e27775a27ae0269a3b0da0e0e81c6250ecf4be76bff337497f9d598970567a7a",
+    "earlier_replay": "c9004a22f04b2e9f90b7a3f9718beef21c891ffa041a5cfe11f5c603ba162c0f",
+    "singleton_receipt": "ddeacb8c7b6573e66850f5bb00e027925173ceed7693c50ee868b9f539fee382",
+    "interrupted_compile_log": "745991b9741651e516e509a14da5092b8353485226497d1e50680bb89a1291c5"
+  }
+}
