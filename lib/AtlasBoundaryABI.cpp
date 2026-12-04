@@ -43,6 +43,14 @@ FailureOr<AtlasBoundaryABI> AtlasBoundaryABI::read(func::FuncOp function,
   AtlasBoundaryABI abi;
   abi.inputBase = uint64_t(in);
   abi.outputBase = uint64_t(out);
+  if (Attribute raw = function->getAttr("atlas.packed_fp8_inputs")) {
+    auto count = dyn_cast<IntegerAttr>(raw);
+    if (!count || !count.getType().isSignlessInteger(64) || count.getInt() <= 0 ||
+        uint64_t(count.getInt()) > (1ULL << 32) / kAtlasRegisterBytes)
+      return error("packed FP8 input count must describe a bounded positive prefix");
+    abi.packedFP8Inputs = count.getInt();
+    abi.inputSlots = abi.packedFP8Inputs;
+  }
   if (Attribute raw = function->getAttr("atlas.output_dram_bytes")) {
     auto bytes = dyn_cast<IntegerAttr>(raw);
     if (!bytes || !bytes.getType().isSignlessInteger(64) ||
@@ -53,12 +61,17 @@ FailureOr<AtlasBoundaryABI> AtlasBoundaryABI::read(func::FuncOp function,
     // they have no implicit indexed input tile reserving a complete 2 KiB.
     if (!hasAtlasBoundaryTiles(function)) abi.inputSlots = 0;
   }
+  bool typeMismatch = false;
   function.walk([&](Operation *op) {
+    if (abi.packedFP8Inputs && isa<VirtualInputFP8Op, VirtualInputBF16Op>(op))
+      typeMismatch |= (slotIndex(op) < abi.packedFP8Inputs) != isa<VirtualInputFP8Op>(op);
     if (isa<VirtualInputFP8Op, VirtualInputBF16Op>(op))
       abi.inputSlots = std::max(abi.inputSlots, slotIndex(op) + 1);
     else if (isa<VirtualOutputBF16Op>(op))
       abi.outputSlots = std::max(abi.outputSlots, slotIndex(op) + 1);
   });
+  if (typeMismatch)
+    return error("packed boundary requires leading FP8 ports followed by BF16 ports");
   return abi;
 }
 

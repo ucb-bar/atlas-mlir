@@ -20,7 +20,7 @@ class GroupReuseUnavailable(ValueError):
     """A successfully compiled group did not retain its repeated operands."""
 
 
-def segments(geometry, k, groups, *, uniform_continuations=False):
+def segments(geometry, k, groups, *, uniform_continuations=False, packed_inputs=False):
     if groups == 1:
         return tuple(geometry.segments(k))
     if groups not in GROUPS or groups > geometry.output_slots or k < 1:
@@ -29,7 +29,7 @@ def segments(geometry, k, groups, *, uniform_continuations=False):
     result = []
     while remaining:
         seeded = bool(result)
-        capacity = (geometry.input_slots - (groups if seeded else 0)) // (groups + 1)
+        capacity = geometry.group_panel_capacity(groups, seeded, packed_inputs)
         panels = min(remaining, capacity, MAX_PANELS)
         if panels < 1:
             raise ValueError("ABI cannot hold a grouped continuation")
@@ -62,7 +62,7 @@ class GroupPlan:
 
 
 def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS,
-               uniform_continuations=False, activation_rows=None, fixed_groups=False, compact_results=False):
+               uniform_continuations=False, activation_rows=None, fixed_groups=False, compact_results=False, packed_inputs=False):
     if activation_rows is not None and not 0 < activation_rows < geometry.tile_m:
         raise ValueError("activation prefix must contain a positive, partial M tile")
     if min(n, k) < 1:
@@ -72,7 +72,7 @@ def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS,
     tiles = (n + geometry.tile_n - 1) // geometry.tile_n
 
     def plan(groups, rows):
-        parts = segments(geometry, k, groups, uniform_continuations=uniform_continuations)
+        parts = segments(geometry, k, groups, uniform_continuations=uniform_continuations, packed_inputs=packed_inputs)
         batches = tiles // groups
         activation_bytes = (rows * geometry.tile_k if groups > 1 and rows is not None
                             else geometry.register_bytes)

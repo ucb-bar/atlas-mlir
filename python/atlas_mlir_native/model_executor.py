@@ -65,7 +65,7 @@ def _compiler_inputs():
     return inputs
 
 
-def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, activation_rows=None, compact_results=False):
+def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, activation_rows=None, compact_results=False, packed_inputs=False):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -76,7 +76,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     from atlas_mlir_native.tile_groups import GROUPS, IMAGE_POLICY, MAX_PANELS
 
     if (groups not in GROUPS or panels < 1 or groups > geometry.output_slots
-            or (groups + 1) * panels + groups * int(seeded) > geometry.input_slots
+            or (packed_inputs and groups == 1) or panels > geometry.group_panel_capacity(groups, seeded, packed_inputs)
             or groups > 1 and panels > MAX_PANELS):
         raise ValueError("tile group exceeds the bounded native ABI")
 
@@ -171,6 +171,8 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
             record["atlas_placement"] = "onchip"
         if groups > 1:
             record["atlas_image_policy"] = IMAGE_POLICY
+            if packed_inputs:
+                record["atlas_packed_inputs"] = True
             if activation_rows is not None:
                 record["atlas_activation_prefix"] = dict(slots=panels, rows=activation_rows)
                 if compact_results:

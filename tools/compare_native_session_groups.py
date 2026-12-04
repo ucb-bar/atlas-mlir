@@ -13,13 +13,14 @@ from atlas_mlir.deploy import digest
 from report_native_session_phases import report
 
 
-def comparison(before, after, *, compare_segments=False, compare_activation_dma=None, compare_compact_priority=False):
+def comparison(before, after, *, compare_segments=False, compare_activation_dma=None, compare_compact_priority=False,
+               compare_input_slots=False):
     records = []
     identities = []
     launch_counts = []
     evidence = {}
     labels = ("greedy", "uniform") if compare_segments else ("four", "eight")
-    if compare_compact_priority:
+    if compare_compact_priority or compare_input_slots:
         compare_activation_dma = "live-rows-and-results"
     compare_results = compare_activation_dma == "live-rows-and-results"
     if compare_activation_dma:
@@ -28,6 +29,9 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         labels = ("live_rows", "compact_results") if compare_results else ("full", "live_rows")
     if compare_compact_priority:
         labels = ("compact_traffic", "compact_dispatches")
+    if compare_input_slots:
+        labels = ("bf16_stride", "packed_fp8")
+    check_launch_counts = compare_compact_priority or compare_input_slots
     for label, root in zip(labels, (before, after), strict=True):
         limit = 4 if label == "four" else 8
         expected_policy = dict(grouping="bounded", max_output_groups=limit, instruction_residency="auto")
@@ -39,6 +43,8 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             expected_policy["activation_dma"] = compare_activation_dma
         if label == "compact_dispatches":
             expected_policy["compact_group_priority"] = "dispatches"
+        if label == "packed_fp8":
+            expected_policy["input_slots"] = "packed-fp8"
         root = root.resolve()
         phases = report(root)
         evidence.update(phases["evidence"])
@@ -50,7 +56,7 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             raise ValueError(f"unexpected policy for {root}")
         calls = [row for row in deployment["calls"] if row["placement"] == "accelerator"]
         groups = Counter(row["tile_grouping"]["groups"] for row in calls)
-        if compare_compact_priority:
+        if check_launch_counts:
             launch_counts.append([c["launches_per_invocation"] for c in calls])
         if max(groups) != limit:
             raise ValueError(f"no selected {limit}-output call")
@@ -74,8 +80,9 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             ]
         if compare_activation_dma:
             # TinyLlama prefill fills the M tile. Only decode may specialize.
-            identity["prefill"] = phases["phases"]["prefill"]
-            if compare_activation_dma == "live-rows-fixed-groups" or (compare_results and not compare_compact_priority):
+            if not compare_input_slots:
+                identity["prefill"] = phases["phases"]["prefill"]
+            if compare_activation_dma == "live-rows-fixed-groups" or (compare_results and not check_launch_counts):
                 identity["schedules"] = [
                     (c["tile_grouping"]["groups"], c["tile_grouping"]["segments"], c["launches_per_invocation"])
                     for c in calls
@@ -119,10 +126,10 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         details["compiler_commit"] = identities[0]["revision"]
         details["tracked_diff_sha256"] = identities[0]["tracked_diff"]
         details["penguin"] = identities[0]["original"][1]
-    if compare_compact_priority:
+    if check_launch_counts:
         pairs = list(zip(*launch_counts, strict=True))
         if any(new > old for old, new in pairs):
-            raise ValueError("dispatch priority increased a contraction's launches")
+            raise ValueError("candidate increased a contraction's launches")
         details["calls_with_fewer_launches"] = sum(new < old for old, new in pairs)
     evidence[str(Path(__file__).resolve())] = digest(Path(__file__))
     schema = "atlas.penguin-tinyllama-uniform-continuations.v1" if compare_segments else "atlas.penguin-tinyllama-output-groups.v1"
@@ -132,6 +139,8 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         schema = "atlas.penguin-tinyllama-compact-result-dma.v1"
     if compare_compact_priority:
         schema = "atlas.penguin-tinyllama-compact-group-priority.v1"
+    if compare_input_slots:
+        schema = "atlas.penguin-tinyllama-packed-fp8-slots.v1"
     return dict(schema=schema, status="PASS",
                 scope="Penguin development replay. Device intervals exclude host execution, uploads and launch gaps.",
                 **dict(zip(labels, records, strict=True)), **details, evidence=evidence)
@@ -153,8 +162,11 @@ if __name__ == "__main__":
                         const="live-rows-and-results", help="compare compact results against live-row activations")
     choice.add_argument("--compare-compact-priority", action="store_true",
                         help="compare traffic and dispatch priorities for compact grouped results")
+    choice.add_argument("--compare-input-slots", action="store_true",
+                        help="compare BF16-stride and packed FP8 inputs with compact results and traffic priority")
     args = parser.parse_args()
     result = comparison(args.before, args.after, compare_segments=args.compare_segments,
-                        compare_activation_dma=args.compare_activation_dma, compare_compact_priority=args.compare_compact_priority)
+                        compare_activation_dma=args.compare_activation_dma, compare_compact_priority=args.compare_compact_priority,
+                        compare_input_slots=args.compare_input_slots)
     with args.out.open("x") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")

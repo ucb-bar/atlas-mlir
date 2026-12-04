@@ -132,6 +132,8 @@ struct LowerAtlasVirtualBoundaryToDMAPass
         else
           replaceWithDMA<VirtualDMAStoreBF16Op>(output, address, kAtlasBF16TileBytes);
       }
+      // All packed ports are now explicit addresses in verified DMA operations.
+      function->removeAttr("atlas.packed_fp8_inputs");
     }
     if (failed(verifyAtlasVirtualModule(module)))
       signalPassFailure();
