@@ -66,7 +66,7 @@ deployment checker and linker. The source directory must also contain the
 independent checkpoint outputs from `checkpoint_oracle.py`.
 
 ```sh
-python "$model/deploy_f2.py" "$out" "$out/tl100-kit"
+atlascc deploy "$out" -o "$out/tl100-kit"
 ```
 
 The command publishes `tl100-kit/kit/chip.elf` after checking both the original

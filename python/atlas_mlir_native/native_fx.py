@@ -7,6 +7,8 @@ from pathlib import Path
 
 import torch
 
+from .export_loader import _json, _member
+
 
 DEVICE_OPS = {'atlas.qlinear.default', 'atlas.qconv2d.default', 'atlas.qk_matmul.default', 'atlas.pv_matmul.default'}
 
@@ -16,21 +18,32 @@ def _file_hash(path):
         return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
+def verify_phase(path, bundle_sha, policy_sha, *, phase=None):
+    record = _json(_member(path, 'fx_manifest.json'))
+    provenance = record.get('provenance')
+    if (record.get('schema') != 'atlas_torchao.fx_bundle.v1' or not isinstance(provenance, dict)
+            or provenance.get('model2mlir_bundle_sha256') != bundle_sha
+            or provenance.get('source_export_sha256') != policy_sha
+            or (phase is not None and provenance.get('phase') != phase)):
+        raise ValueError(f"upstream phase is unrelated to requested model data: {path}")
+    files = record.get('files')
+    if not isinstance(files, dict) or not {'model.pt2', 'fixtures.safetensors', 'parity.json'} <= files.keys():
+        raise ValueError(f"missing upstream phase inventory: {path}")
+    for name, expected in files.items():
+        if Path(name).name != name or _file_hash(_member(path, name)) != expected['sha256']:
+            raise ValueError(f"upstream phase hash mismatch: {name}")
+    verification = _json(_member(path, 'verification.json'))
+    if (verification.get('status') != 'passed'
+            or verification.get('model_pt2_sha256') != files['model.pt2']['sha256']
+            or record.get('native_fp8', {}).get('outputs_identical_to_decode_graph') is not True):
+        raise ValueError(f"upstream verification failed: {path}")
+
+
 def load_phase(path, bundle_sha, policy_sha):
     from exporter import atlas_fx_ops  # register upstream PT2 schemas
     from safetensors.torch import load_file
 
-    record = json.loads((path / 'fx_manifest.json').read_text())
-    provenance = record['provenance']
-    if (record['schema'] != 'atlas_torchao.fx_bundle.v1' or
-            provenance['model2mlir_bundle_sha256'] != bundle_sha or provenance['source_export_sha256'] != policy_sha):
-        raise ValueError(f"upstream phase is unrelated to requested model data: {path}")
-    for name, expected in record['files'].items():
-        if Path(name).name != name or _file_hash(path / name) != expected['sha256']:
-            raise ValueError(f"upstream phase hash mismatch: {name}")
-    verification = json.loads((path / 'verification.json').read_text())
-    if verification['status'] != 'passed' or not record['native_fp8']['outputs_identical_to_decode_graph']:
-        raise ValueError(f"upstream verification failed: {path}")
+    verify_phase(path, bundle_sha, policy_sha)
     graph = torch.export.load(path / 'model.pt2')
     examples = load_file(str(path / 'fixtures.safetensors'))
     case = json.loads((path / 'parity.json').read_text())['cases'][0]

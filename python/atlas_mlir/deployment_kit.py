@@ -92,10 +92,13 @@ PT_LOAD segment at its physical address, verify the chunks, clear zero-fill tail
 When the declared board host ends a run on tohost (`board_program` in `bench/soc.json`), `main` returning (0 after
 `ATLAS COMPLETE`, 1 after a nonzero STATUS) waits for the UART to drain and writes `(code << 1) | 1` to `tohost`;
 a 0 code does not mean the hashes match.
-`negative/chip.elf` is the expected-fail mutation of input zero. `reference/output_NNN.bin` and
+`negative/chip.elf` is the expected-fail mutation of one bound input. `reference/output_NNN.bin` and
 `negative/negative-evidence/output_NNN.bin` are the bytes each must produce. `atlascc run OUT --simulate` loads
 and runs both on the simulated board. `atlascc run OUT` refuses until the board's SPI loader exists, and the kit has
 no bench runner.
+
+Packaged simulator qualification requires an atlascc runner that passes the verified kit manifest digest.
+Older DDR kits without packaged qualification use the legacy simulator arithmetic.
 '''
 
 
@@ -126,7 +129,7 @@ def _negative_elf(elf, deployment, window, offset, input_end, expected_sha256):
         backing = [load for load in backing if load[0] == 1
                    and load[3] == load[4] == section[3] and load[2] == section[4]
                    and load[5] >= section[5]]
-        # Read-only parameters, when declared, are the window's tail in their own load; input zero precedes them.
+        # Read-only parameters, when declared, are the window's tail in their own load; public inputs precede them.
         if (section[1] != 1 or not section[2] & 2 or len(backing) != 1
                 or section[3] != deployment['window']['address'] or not input_end <= section[5] <= len(window)
                 or (section[5] < len(window) and not read_only_parameters(deployment))
@@ -139,26 +142,24 @@ def _negative_elf(elf, deployment, window, offset, input_end, expected_sha256):
     return patched
 
 
-def _negative(kit, deployment, gate, settings, record, sim_record=None):
+def _negative(kit, manifest, gate, settings, record, sim_record=None):
     """Apply the executed checker mutation to precisely the linked data backing."""
+    from .deployment_gate import mutation_input
     from .deployment_link import _elf_record
 
+    deployment, row = manifest['deployment'], mutation_input(manifest)
     receipt = json.loads(gate.receipt.read_text())
     flip = receipt.get('byte_flip', {})
     window = (kit / 'window.bin').read_bytes()
     offset = flip.get('window_byte_offset', -1)
-    inputs = [row for row in deployment.get('inputs', []) if row['index'] == 0]
-    if len(inputs) != 1:
-        raise Refusal('negative requires bound input zero')
-    row = inputs[0]
     begin = row['address'] - deployment['window']['address']
     input_end = begin + row['bytes']
     if (not isinstance(offset, int) or not begin <= offset < input_end
             or not 0 <= offset < len(window) or flip.get('xor_mask') != 128
-            or flip.get('input_index') != 0 or flip.get('input_name') != row['id']
+            or flip.get('input_index') != row['index'] or flip.get('input_name') != row['id']
             or flip.get('input_byte_offset') != offset - begin
             or flip.get('address') != deployment['window']['address'] + offset):
-        raise Refusal('negative mutation differs from bound input zero')
+        raise Refusal('negative mutation differs from the bound input')
     changed = bytearray(window)
     changed[offset] ^= 128
     sha = lambda data: hashlib.sha256(data).hexdigest()
@@ -314,7 +315,7 @@ def package(context, *, runner_tools: Mapping[str, Path] | None = None):
         sim_elf, sim_record = simulation
         (kit / 'simulation').mkdir()
         shutil.copyfile(sim_elf, kit / 'simulation/chip.elf')
-    negative_record, negative_members = _negative(kit, deployment, gate, settings, record, sim_record)
+    negative_record, negative_members = _negative(kit, manifest, gate, settings, record, sim_record)
     manifest['bench'] = dict(entry_address=record['entry'])
     manifest['runner'] = dict(schema='atlas.kit.v1', record_tag=RECORD_TAG)
     if context.get('f2_pmu'):
@@ -329,6 +330,18 @@ def package(context, *, runner_tools: Mapping[str, Path] | None = None):
                                  carriers=settings['carriers'])
     manifest['platform_assumptions'] = dict(timeout_cycles=BOARD_TIMEOUT_CYCLES,
                                             timeout_seconds=BOARD_TIMEOUT_CYCLES / settings['clock_hz'])
+    if not jtag:
+        qualification = json.loads(gate.receipt.read_bytes())['qualification_sha256']
+        for name in ('qualification.json', 'memory-qualification.json'):
+            source = context['checker_qualification'] / name
+            member = f'qualification/{name}'
+            destination = kit / member
+            destination.parent.mkdir(exist_ok=True)
+            shutil.copyfile(source, destination)
+            if digest(destination) != qualification[name] or qualification[name] != gate.hashes[str(source)]:
+                raise Refusal('packaged simulator qualification differs from the exactness checker')
+            copied.add(member)
+        manifest['simulation_qualification'] = qualification
     (kit / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     (kit / 'bench').mkdir(exist_ok=True)
     for name, source in tools.items():

@@ -1,16 +1,10 @@
 """Compare the entire imported source before binding same-typed lifted state."""
 from dataclasses import replace
 import json
-from pathlib import Path
-import sys
-
 import pytest
 import torch
+from atlas_mlir_native import prepare_native as native
 from xdsl.dialects.func import FuncOp
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from examples.merlin_models.tiny_llama import prepare_native as native
-
 
 class Affine(torch.nn.Module):
     def __init__(self):

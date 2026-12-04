@@ -25,8 +25,17 @@ native tools, and compile driver named by the manifest. The [complete workload
 examples](../examples/merlin_models/README.md) list their model, exporter, and
 numerical checker dependencies. The NPU model runs in its own subprocess environment.
 
-Install `atlas-mlir[oot]` for the authored deployment stack. It pins Merlin,
-model2MLIR and xDSL 0.72.0. The standalone capture API uses
+Install `atlas-mlir[oot]` for the authored deployment stack in a clean
+Python 3.12 environment. model2MLIR requires PyTorch 2.10:
+
+```sh
+python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+  'torch==2.10.0+cpu' 'atlas-mlir[oot]'
+python -m pip check
+```
+
+The extra pins Merlin, model2MLIR, and xDSL 0.72.0. Keep the Torch 2.11 exporter
+and the Python 3.14 numerical checker in their own environments. The standalone capture API uses
 `atlas-mlir[capture]` in a separate environment with xDSL 0.68.0. The manifest's build command uses CMake and
 the native OOT tools.
 
@@ -100,3 +109,13 @@ Operand and accumulator reuse derive from the native resource and alias checks.
 [Operand reuse](https://github.com/ucb-bar/atlas-mlir/pull/44)
 The timed stream is checked against the integrated issue-rule table.
 [Issue-rule integration](https://github.com/ucb-bar/atlas-mlir/pull/48)
+
+## Authored host math
+
+Authored deployments that call host math require an x86-64-v3 CPU. Merlin
+builds its native and RV64 suppliers from the pinned CORE-MATH sources and
+checks the required functions against committed IEEE result bits. The RV64
+probe runs on the deployment's Spike simulator, selected through `SPIKE`
+or `PATH`, using Spike's bare-metal exit protocol without a proxy kernel.
+The deployment records the actual archive digests for subsequent link and
+manifest checks.

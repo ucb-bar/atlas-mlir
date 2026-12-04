@@ -1,9 +1,10 @@
 """Exercise cache wiring, immutable bindings, and teacher-forced token selection."""
-from pathlib import Path
-import sys
-
+import json
 import numpy as np
 import pytest
+from atlas_mlir.deploy_session import EVALUATOR, session_root
+from atlas_mlir_native import compose_native as native
+from atlas_mlir_native.export_loader import SESSION_BUNDLE, SESSION_EXPORT, SESSION_PHASES, SESSION_SOURCES
 from atlas_mlir_native.mixed import MixedProgram, _describe
 from m2m.ir.text import module_to_text, parse_module
 from merlin.verification.reference import evaluate, storage_dtype
@@ -12,8 +13,44 @@ from xdsl.dialects.func import FuncOp, ReturnOp
 from xdsl.dialects.tensor import ExtractSliceOp
 from xdsl.ir import Block, Region
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples/merlin_models/tiny_llama"))
-import compose_native as native
+
+def test_dispatch_binds_both_verified_phases_and_the_checkpoint_snapshots(tmp_path):
+    def write(name, value):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+        return native.digest(path)
+
+    checkpoint = 'checkpoint digest'
+    export = write(SESSION_EXPORT, {'model': {'checkpoint': {'files': {'model.safetensors': {'sha256': checkpoint}}}}})
+    bundle = write(SESSION_BUNDLE, {})
+    snapshots, captures = {}, {}
+    for phase in SESSION_PHASES:
+        inventory = {name: {'sha256': write(f'{phase}/{name}', phase)}
+                     for name in ('model.pt2', 'fixtures.safetensors', 'parity.json')}
+        write(f'{phase}/verification.json', dict(status='passed', model_pt2_sha256=inventory['model.pt2']['sha256']))
+        captures[phase] = dict(schema='atlas_torchao.fx_bundle.v1', files=inventory,
+                               native_fp8={'outputs_identical_to_decode_graph': True}, provenance={
+                                   'phase': phase, 'model2mlir_bundle_sha256': bundle, 'source_export_sha256': export})
+        write(f'{phase}/fx_manifest.json', captures[phase])
+        write(f'{phase}/model2mlir/model.mlir', {})
+        write(f'{phase}/model2mlir/import.json', {})
+        write(f'model2mlir/programs/{phase}/inputs.npz', {})
+        snapshots[phase] = write(f'reference/{phase}.safetensors', phase)
+        if phase == 'prefill':
+            assert session_root(tmp_path) is None
+    receipt = dict(checkpoint_sha256=checkpoint, snapshot_sha256=snapshots, evaluator_sha256=native.digest(EVALUATOR),
+                   source_sha256={name: native.digest(tmp_path / name) for name in SESSION_SOURCES})
+    write('reference/reference.json', receipt)
+    assert session_root(tmp_path)[0] == tmp_path
+
+    write('decode/verification.json', dict(status='passed', model_pt2_sha256='another capture'))
+    with pytest.raises(ValueError, match='upstream verification failed'):
+        session_root(tmp_path)
+    write('decode/verification.json', dict(status='passed', model_pt2_sha256=captures['decode']['files']['model.pt2']['sha256']))
+    write('reference/decode.safetensors', 'another snapshot')
+    with pytest.raises(ValueError, match='checkpoint reference differs from the authenticated session'):
+        session_root(tmp_path)
 
 
 def phase_fixture(path, *, decode=False, changed_weight=False):
@@ -64,8 +101,11 @@ def test_two_phase_session(tmp_path, change):
         with pytest.raises(ValueError, match="immutable phase arguments differ|decode slot differs"):
             native.compose(prefill, decode, **kwargs)
         return
-    adapter = native.compose(prefill, decode, **kwargs).adapter
+    composed = native.compose(prefill, decode, **kwargs)
+    adapter = composed.adapter
     assert len(adapter.constants) == 2 and len(adapter.inputs) == 11
+    assert composed.manifest["mutation_input"] == adapter.inputs[6]
+    assert composed.manifest["phase_outputs"] == {"prefill": [0, 1, 2], "decode": [3, 4, 5]}
     args = dict(zip(adapter.inputs, adapter.fixture, strict=True)) | adapter.constants
     program = parse_module((tmp_path / "program.mlir").read_text())
     results = evaluate(program, [args[f"arg{i}"] for i in range(len(args))])

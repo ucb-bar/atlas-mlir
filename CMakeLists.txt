@@ -103,7 +103,9 @@ if(SKBUILD)
   install(DIRECTORY global-opt DESTINATION ${share} ${wheel}
     FILES_MATCHING PATTERN "*.json" PATTERN "*.py")
   install(DIRECTORY tools/ DESTINATION ${share}/tools ${wheel}
-    FILES_MATCHING PATTERN "*.py")
+    FILES_MATCHING PATTERN "*.py"
+    PATTERN "profile_partial_output_dma.py" EXCLUDE
+    PATTERN "profile_quantized_panels.py" EXCLUDE)
   install(FILES docs/selected-variant-inventory.json DESTINATION ${share}/docs ${wheel})
   install(DIRECTORY runtime/ DESTINATION ${share}/runtime ${wheel}
     FILES_MATCHING PATTERN "*.c" PATTERN "*.h" PATTERN "*.json"

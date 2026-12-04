@@ -2,7 +2,7 @@
 
 NumPy supplies storage and individual IEEE binary32 arithmetic instructions;
 no framework kernel, BLAS, or NumPy transcendental participates. Reductions
-and host matmul require an explicit lexicographic binary32 order. Transcendentals
+and host matmul require a declared or capture-bound binary32 order. Transcendentals
 use merlin.runtime.host_math's authenticated fixed ABI and shared policy.
 """
 from __future__ import annotations
@@ -15,7 +15,10 @@ from pathlib import Path
 import numpy as np
 
 from .evaluator import Tensor, _axis, _convert, _cpu_options, _dtype, _round_f32_to_bf16, _tensor
-from .source_io import checked_path
+from .source_io import (
+    AVX512_BF16_MATVEC, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN, DEFAULT_X86_F32_MEAN,
+    HOST_ORDER_TARGETS, MATMUL_TARGETS, checked_path,
+)
 from ..export_loader import _safe_path
 
 _CONSTRUCTORS = {"aten.arange.default", "aten.arange.start", "aten.arange.start_step",
@@ -37,7 +40,7 @@ _REDUCTIONS = {"aten.sum.default", "aten.sum.dim_IntList", "aten.mean.default",
 _COMPOSITES = {"aten.softmax.int", "aten._softmax.default", "aten.silu.default", "aten.sigmoid.default",
                "aten.gelu.default", "aten.rms_norm.default", "aten.layer_norm.default",
                "aten.native_layer_norm.default"}
-_MATMUL = {"aten.matmul.default", "aten.mm.default", "aten.bmm.default", "aten.linear.default"}
+CAPTURE_ORDER_REQUIRED = _REDUCTIONS | MATMUL_TARGETS
 _CONVOLUTIONS = {"aten.conv2d.default", "aten.conv2d.padding"}
 _ANTIALIAS = {"aten._upsample_bilinear2d_aa.vec", "aten._upsample_bilinear2d_aa.default"}
 _OTHER = {"aten.where.self", "aten.masked_fill.Scalar", "aten.clamp.default",
@@ -55,7 +58,7 @@ _EXTRA = {"aten.rsub.Scalar", "aten.reciprocal.default", "aten.flatten.using_int
 
 def handles(target):
     return target in (_CONSTRUCTORS | _BINARY.keys() | _UNARY.keys() | _MATH.keys()
-                      | _REDUCTIONS | _COMPOSITES | _MATMUL | _CONVOLUTIONS | _ANTIALIAS | _OTHER | _EXTRA)
+                      | _REDUCTIONS | _COMPOSITES | MATMUL_TARGETS | _CONVOLUTIONS | _ANTIALIAS | _OTHER | _EXTRA)
 
 
 def _signature(args, kwargs, lo, hi=None, allowed=()):
@@ -189,6 +192,57 @@ def _torch_f32_sum(numbers):
     for lane in lanes[1:]:
         total = np.add(total, lane)
     return total.reshape(outer)
+
+
+def _left_sum(terms, total):
+    for term in terms:
+        total = np.add(total, term, dtype=np.float32)
+    return total
+
+
+def _captured_mean_sum(numbers):
+    outer, width = numbers.shape[:-1], numbers.shape[-1]
+    vectors, tail = divmod(width, 8)
+    groups, remaining = divmod(vectors, 4)
+    radix = 1 << max(4, (max(groups, 1) - 1).bit_length() // 4)
+    blocks = numbers[..., :groups * 32].reshape(outer + (groups, 4, 8))
+    chains = None
+    for level in range(4):
+        count = blocks.shape[-3]
+        prefix = count - count % radix if level < 3 else 0
+        suffix = _left_sum(np.moveaxis(blocks[..., prefix:, :, :], -3, 0),
+                           np.zeros(outer + (4, 8), np.float32))
+        chains = suffix if chains is None else np.add(chains, suffix)
+        if level < 3:
+            parents = blocks[..., :prefix, :, :].reshape(outer + (prefix // radix, radix, 4, 8))
+            blocks = _left_sum(np.moveaxis(parents, -3, 0),
+                               np.zeros(outer + (prefix // radix, 4, 8), np.float32))
+    leftover = numbers[..., groups * 32:vectors * 8].reshape(outer + (remaining, 8))
+    lanes = _left_sum(np.moveaxis(leftover, -2, 0), chains[..., 0, :])
+    lanes = _left_sum(np.moveaxis(chains[..., 1:, :], -2, 0), lanes)
+    total = _left_sum(np.moveaxis(numbers[..., width - tail:], -1, 0), np.zeros(outer, np.float32))
+    return _left_sum(np.moveaxis(lanes, -1, 0), total)
+
+
+def _flush_f32_subnormals(values):
+    bits = values.view(np.uint32)
+    return np.where(bits & np.uint32(0x7f800000), bits, bits & np.uint32(0x80000000)).view(np.float32)
+
+
+def _captured_matvec(left, right):
+    lhs = _flush_f32_subnormals(left).astype(np.float64)
+    result = np.zeros(right.shape[1], np.float32)
+    with np.errstate(all="ignore"):
+        for start in range(0, left.shape[1], 512):
+            partial = np.zeros_like(result)
+            for low in range(start, start + 512, 2):
+                for k in (low + 1, low):
+                    product = np.multiply(lhs[0, k], _flush_f32_subnormals(right[k]), dtype=np.float64)
+                    partial = _flush_f32_subnormals(np.add(product, partial).astype(np.float32))
+            result = np.add(result, partial)
+    if np.isnan(result).any():
+        raise ValueError("reference cannot reproduce the captured BF16 matvec NaN payload")
+    return _pack(_flush_f32_subnormals(result)[None, :], "bf16")
 
 
 def _sleef_expf(x):
@@ -327,13 +381,15 @@ def _binary(target, args, kwargs):
     return _pack(result, "bool" if op in {"eq", "ne", "lt", "le", "gt", "ge"} else dtype)
 
 
-def _reduce(value, dims, keepdim, kind, rules, target, dtype=None):
+def _reduce(value, dims, keepdim, kind, rules, target, dtype=None, *, capture_order=None):
     value = _tensor(value)
     if value.dtype not in {"bf16", "f32"}:
         raise ValueError("ordered host reduction requires BF16 or F32 input")
     if dtype is not None and dtype not in {"f32", "bf16"}:
         raise ValueError("floating host reduction to integer dtype is not qualified")
-    order = _ordered(rules, target)
+    if capture_order == CAPTURED_F32_MEAN and (value.dtype != "f32" or dtype not in {None, "f32"}):
+        raise ValueError("captured left-to-right mean requires F32 input and output")
+    order = capture_order if capture_order is not None else _ordered(rules, target)
     dims = tuple(range(value.raw.ndim)) if dims is None or dims == [] else tuple(dims) if isinstance(dims, (list, tuple)) else (dims,)
     axes = tuple(_axis(x, value.raw.ndim) for x in dims)
     if len(set(axes)) != len(axes):
@@ -348,7 +404,15 @@ def _reduce(value, dims, keepdim, kind, rules, target, dtype=None):
     if kind in {"min", "max"} and count == 0:
         raise ValueError("extrema reduction of empty source dimension")
     result = np.zeros(outer, np.float32)
-    if order == TORCH_F32_SUM:
+    if order == DEFAULT_X86_F32_MEAN:
+        if (value.dtype != "f32" or dtype not in {None, "f32"}
+                or axes != (value.raw.ndim - 1,) or count < 8):
+            raise ValueError("reference cannot reproduce the captured order outside an F32 inner-axis mean")
+        with np.errstate(all="ignore"):
+            result = _captured_mean_sum(numbers)
+        if np.isnan(result).any():
+            raise ValueError("reference cannot reproduce the captured F32 mean NaN payload")
+    elif order == TORCH_F32_SUM:
         if value.dtype != "f32" or kind not in {"sum", "mean"} or axes != (value.raw.ndim - 1,) or not outer or not count:
             raise ValueError("the torch f32 sum order is qualified for a nonempty f32 last axis")
         if int(np.prod(outer, dtype=np.int64)) == 1 and count >= 1 << 15:
@@ -372,7 +436,7 @@ def _reduce(value, dims, keepdim, kind, rules, target, dtype=None):
     return _pack(result, dtype or value.dtype)
 
 
-def _matmul(target, args, kwargs, rules):
+def _matmul(target, args, kwargs, rules, *, capture_order=None):
     _signature(args, kwargs, 2, 3 if target == "aten.linear.default" else 2)
     a, b = map(_tensor, args[:2])
     if a.dtype != b.dtype or a.dtype not in {"f32", "bf16"}:
@@ -394,7 +458,20 @@ def _matmul(target, args, kwargs, rules):
     if left.shape[-1] != right.shape[-2]:
         raise ValueError("matmul contracting dimensions differ")
     k_size = left.shape[-1]
-    if k_size != 1:
+    if capture_order is not None:
+        if target == "aten.linear.default" and len(args) == 3 and args[2] is not None:
+            raise ValueError("captured matmul order requires a bias-free linear")
+        if (rules or {}).get("execution") != "host":
+            raise ValueError("captured matmul requires an explicitly declared host execution path")
+    if capture_order == AVX512_BF16_MATVEC:
+        n = right.shape[-1]
+        if (a.dtype != "bf16" or left.ndim != 2 or right.ndim != 2 or av or bv or left.shape[0] != 1
+                or not 1024 <= k_size <= 4096 or k_size % 512 or not 4096 <= n <= 32768 or n % 64):
+            raise ValueError("reference cannot reproduce the captured BF16 matvec order for these operands")
+        return _captured_matvec(left, right)
+    if capture_order == CAPTURED_F32_MATMUL and (av or bv):
+        raise ValueError("captured matmul requires matrix operands")
+    if capture_order is None and k_size != 1:
         if (rules or {}).get("execution") != "host":
             raise ValueError("matmul requires an explicitly declared host execution path; device matmul needs the qualified RTL adapter")
         _ordered(rules, target)
@@ -404,7 +481,7 @@ def _matmul(target, args, kwargs, rules):
     result = np.zeros(batch + (left.shape[-2], right.shape[-1]), np.float32)
     for k in range(k_size):
         product = np.multiply(left[..., :, k, None], right[..., None, k, :], dtype=np.float32)
-        result = product if k_size == 1 else np.add(result, product, dtype=np.float32)
+        result = product if capture_order is None and k_size == 1 else np.add(result, product, dtype=np.float32)
     if av: result = np.squeeze(result, axis=-2)
     if bv: result = np.squeeze(result, axis=-1)
     output = _pack(result, a.dtype)
@@ -418,9 +495,11 @@ def _matmul(target, args, kwargs, rules):
     return output
 
 
-def call(target, args, kwargs, target_rules=None):
+def call(target, args, kwargs, target_rules=None, *, capture_order=None):
     """Evaluate one source host op, refusing unavailable math or undeclared order."""
     rules = target_rules or {}
+    if capture_order is not None and target not in HOST_ORDER_TARGETS.get(capture_order, ()):
+        raise ValueError(f"reference cannot reproduce captured host order {capture_order!r} for {target}")
     if not handles(target):
         raise ValueError(f"no independent host handler for {target}")
     kwargs = dict(kwargs)
@@ -430,8 +509,8 @@ def call(target, args, kwargs, target_rules=None):
         return _constructor(target, args, kwargs)
     if target in _BINARY:
         return _binary(target, args, kwargs)
-    if target in _MATMUL:
-        return _matmul(target, args, kwargs, rules)
+    if target in MATMUL_TARGETS:
+        return _matmul(target, args, kwargs, rules, capture_order=capture_order)
     if target in _ANTIALIAS:
         return _antialias(target, args, kwargs, rules)
     if target in _CONVOLUTIONS:
@@ -467,7 +546,8 @@ def call(target, args, kwargs, target_rules=None):
         if type(keep) is not bool:
             raise ValueError("reduction keepdim must be Boolean")
         kind = "mean" if "mean" in target else "max" if "amax" in target else "min" if "amin" in target else "sum"
-        return _reduce(args[0], dims, keep, kind, rules, target, _dtype(kwargs["dtype"]) if kwargs.get("dtype") else None)
+        return _reduce(args[0], dims, keep, kind, rules, target, _dtype(kwargs["dtype"]) if kwargs.get("dtype") else None,
+                       capture_order=capture_order)
     if target in _COMPOSITES:
         return _composite(target, args, kwargs, rules)
     if target == "aten.where.self":
@@ -974,12 +1054,23 @@ def _antialias(target, args, kwargs, rules):
     options.update(kwargs)
     source = _tensor(args[0])
     extents = options.get("output_size")
+    if target.endswith(".vec"):
+        scales = options.get("scale_factors")
+        if scales is None:
+            scales = (None, None)
+    else:
+        scales = (options.get("scales_h"), options.get("scales_w"))
     if (source.dtype != "f32" or source.raw.ndim != 4 or not all(source.raw.shape)
-            or not isinstance(extents, (tuple, list)) or len(extents) != 2
-            or any(type(extent) is not int or extent <= 0 for extent in extents)
             or options.get("align_corners") is not False
-            or any(options.get(name) is not None for name in names[2:])):
-        raise ValueError("antialias resize needs NCHW F32, half-pixel coordinates and no explicit scales")
+            or not isinstance(scales, (tuple, list)) or len(scales) != 2
+            or any(scale is not None and (type(scale) not in (float, int) or scale not in (1., .5))
+                   for scale in scales)):
+        raise ValueError("antialias resize needs NCHW F32, half-pixel coordinates and unchanged or factor-two dimensions")
+    if extents is None and target.endswith(".vec") and None not in scales:
+        extents = [int(length * scale) for length, scale in zip(source.raw.shape[2:], scales, strict=True)]
+    if (not isinstance(extents, (tuple, list)) or len(extents) != 2
+            or any(type(extent) is not int or extent <= 0 for extent in extents)):
+        raise ValueError("antialias resize requires positive output dimensions")
     if extents[1] == 1 and tuple(extents) != source.raw.shape[2:]:
         raise ValueError("antialias resize to width one is unqualified")
     capability = rules.get("source_cpu_capability")
@@ -991,7 +1082,9 @@ def _antialias(target, args, kwargs, rules):
     for axis in (3, 2):
         length, extent = values.shape[axis], extents[axis - 2]
         scale, remainder = divmod(length, extent)
-        if remainder or scale not in (1, 2) or length > 1 << 23:
+        explicit = scales[axis - 2]
+        if (remainder or scale not in (1, 2) or length > 1 << 23
+                or explicit is not None and explicit != extent / length):
             raise ValueError("antialias resize requires unchanged or factor-two dimensions")
         if scale == 1:
             continue
@@ -1120,9 +1213,16 @@ def _composite(target, args, kwargs, rules):
         value = _tensor(args[0]); x = _numbers(value)
         if value.dtype not in {"f32", "bf16"}: raise ValueError("activation requires floating input")
         if "silu" in target:
-            # The pinned wheel's kernel: SLEEF expf in binary32, x/(1+e), one rounding to a BF16 result.
             if not np.isfinite(x).all(): raise ValueError("source SiLU is qualified for finite inputs")
-            return _pack(np.divide(x, np.add(np.float32(1), _sleef_expf(np.negative(x)))), value.dtype)
+            neg = np.negative(x)
+            contract = (rules or {}).get("silu", "torch-cpu-sleef")
+            if contract == "merlin-host-math-v1":
+                exp = _host_math("expf", neg.view(np.uint32), rules)
+            elif contract == "torch-cpu-sleef":
+                exp = _sleef_expf(neg)
+            else:
+                raise ValueError("unsupported SiLU contract")
+            return _pack(np.divide(x, np.add(np.float32(1), exp)), value.dtype)
         approximate = args[1] if len(args) > 1 else kwargs.get("approximate", "none")
         if approximate == "none":
             erf = _host_math("erff", np.multiply(x, np.float32(0.7071067811865476)).view(np.uint32), rules)
@@ -1158,7 +1258,9 @@ def _composite(target, args, kwargs, rules):
     if value.dtype not in {"f32", "bf16"}: raise ValueError("normalization requires floating input")
     x = _pack(_numbers(value), "f32"); dims = list(range(rank-len(shape), rank))
     rms = target == "aten.rms_norm.default"
-    if not rms and value.dtype == "bf16":
+    order = (rules or {}).get("host_order")
+    ordered_norm = not rms and isinstance(order, Mapping) and order.get(target) == "lexicographic-f32"
+    if not rms and value.dtype == "bf16" and not ordered_norm:
         return _torch_bf16_layer_norm(target, value, shape, options)
     weight = options.get("weight")
     bias = None if rms else options.get("bias")
@@ -1167,7 +1269,9 @@ def _composite(target, args, kwargs, rules):
     mean = _pack(np.zeros(tuple(1 if i in dims else n for i,n in enumerate(value.raw.shape)), np.float32), "f32") if rms else _reduce(x, dims, True, "mean", rules, target)
     centered = np.subtract(_numbers(x), _numbers(mean))
     variance = _reduce(_pack(np.multiply(centered, centered), "f32"), dims, True, "mean", rules, target)
-    inv = _host_math("rsqrtf", np.add(_numbers(variance), np.float32(eps)).view(np.uint32), rules)
+    radicand = np.add(_numbers(variance), np.float32(eps))
+    inv = (np.divide(np.float32(1), np.sqrt(radicand)) if ordered_norm
+           else _host_math("rsqrtf", radicand.view(np.uint32), rules))
     result = np.multiply(centered, inv)
     for affine, operation in ((weight, np.multiply), (bias, np.add)):
         if affine is not None:
@@ -1175,4 +1279,6 @@ def _composite(target, args, kwargs, rules):
             if affine.raw.shape != shape or affine.dtype != value.dtype: raise ValueError("normalization affine source dtype/shape differs")
             result = operation(result, _numbers(affine))
     output = _pack(result, value.dtype)
-    return (output, mean, _pack(inv, "f32")) if target == "aten.native_layer_norm.default" else output
+    if target == "aten.native_layer_norm.default":
+        return output, _pack(_numbers(mean), value.dtype), _pack(inv, value.dtype)
+    return output

@@ -156,6 +156,27 @@ def _tuple_source(value):
     return value, 0
 
 
+def _authored_operand_source(value):
+    producer, result = _tuple_source(value)
+    while result == 0 and not producer.kwargs:
+        produced = producer.meta.get("val")
+        if not isinstance(produced, torch.Tensor):
+            break
+        if producer.target is torch.ops.aten.alias.default and len(producer.args) == 1:
+            original, = producer.args
+        elif producer.target is torch.ops.aten.to.dtype and len(producer.args) == 2:
+            original, dtype = producer.args
+            if dtype != produced.dtype:
+                break
+        else:
+            break
+        if (not isinstance(original, torch.fx.Node)
+                or _value_abi(original.meta.get("val")) != _value_abi(produced)):
+            break
+        producer, result = _tuple_source(original)
+    return producer, result
+
+
 def _native_name(node):
     target = str(node.target)
     if node.op == "call_function" and target.startswith("atlas."):
@@ -229,14 +250,7 @@ def _calls(program, policy, buffers, *, allow_no_native_calls=False, authored=Fa
         operands, literals = [], {}
         for role, value in _bound_arguments(node):
             if isinstance(value, torch.fx.Node):
-                producer, result = _tuple_source(value)
-                if (authored and producer.target is torch.ops.aten.to.dtype and result == 0
-                        and len(producer.args) == 2 and not producer.kwargs):
-                    original, dtype = producer.args
-                    if (isinstance(original, torch.fx.Node) and original.name in inputs
-                            and dtype == original.meta["val"].dtype == producer.meta["val"].dtype
-                            and _value_abi(original.meta["val"]) == _value_abi(producer.meta["val"])):
-                        producer = original
+                producer, result = _authored_operand_source(value) if authored else _tuple_source(value)
                 input_index, target = inputs.get(producer.name, (None, None))
                 operands.append({"role": role, "node_id": node_id(producer),
                                  "result_index": result, "buffer": target if target in buffers else None,

@@ -93,10 +93,18 @@ class Gate:
 
 def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None, f2_pmu=False,
            runner_tools: Mapping[str, Path] | None = None) -> Path:
-    settings = board_settings('onchip' if jtag else 'ddr', f2_pmu=f2_pmu)
+    from .deployment_pmu import export_profile
+
     export = safe_path(export)
     if not export.is_dir():
         raise Refusal('EXPORT must be an export directory')
+    selection = export_profile(export)
+    profile = selection[0] if selection else None
+    f2_pmu = f2_pmu or selection is not None
+    if profile is not None and jtag:
+        raise Refusal('the staged FireSim platform requires a DDR deployment')
+    profile_hashes = {str(profile): selection[1]} if selection else {}
+    settings = board_settings('onchip' if jtag else 'ddr', f2_pmu=f2_pmu)
     out = safe_path(out or (export.name + '-deployment'))
     if out.exists() or out.is_symlink():
         raise Refusal(f'output must be fresh: {out}')
@@ -105,21 +113,41 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
     if stages is None:
         from .deploy_authored import AuthoredStages
 
-        stages = AuthoredStages(jtag=jtag, f2_pmu=f2_pmu)
+        authored = AuthoredStages(jtag=jtag, f2_pmu=f2_pmu, profile=profile)
     out.mkdir(parents=True)
     context = dict(export=export, out=out, settings=settings,
-                   transport='jtag' if jtag else 'spi', board='sophialake', f2_pmu=f2_pmu)
+                   transport='jtag' if jtag else 'spi', board='sophialake', f2_pmu=f2_pmu, profile=profile)
     status = dict(status='INCOMPLETE', completed=[], settings=settings, transport=context['transport'])
     if allow_host_vector:
         settings['allow_host_vector'] = True
         status['host_vector_qualification'] = HOST_VECTOR_UNCHECKED
 
     def step(name, action):
+        if profile_hashes:
+            check_hashes(profile_hashes)
         result = action()
+        if profile_hashes:
+            check_hashes(profile_hashes)
         status['completed'].append(name)
         return result
+
+    def admit():
+        nonlocal stages
+        if stages is None:
+            from .deploy_session import SessionStages, session_root
+
+            if session := session_root(export):
+                root, hashes = session
+                if jtag or profile is None:
+                    raise Refusal('composed sessions require a staged FireSim DDR platform')
+                stages = SessionStages(profile, authored.design, hashes)
+                context['export'] = root
+            else:
+                stages = authored
+        return stages.admit(context['export'], out)
+
     try:
-        arguments = step('admit', lambda: stages.admit(export, out))
+        arguments = step('admit', admit)
         archive = out / 'host-math' / 'rv64' / 'libmerlin-host-math.a'
         context['host_archives'] = [archive] if archive.is_file() else []
         step('compile Atlas OOT application', lambda: stages.build(arguments))

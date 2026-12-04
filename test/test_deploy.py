@@ -185,10 +185,12 @@ class DeployTests(unittest.TestCase):
         self.assertEqual((settings['receiver_baud'], settings['uart_divisor']), (57600, 1735))
 
     def test_authored_oot_refusals_allow_retry_at_same_output(self):
-        with patch.dict(os.environ, {"MERLIN_OOT_DESIGN": ""}):
-            with self.assertRaisesRegex(b.Refusal, "set MERLIN_OOT_DESIGN"):
+        with patch.dict(os.environ, {"MERLIN_OOT_DESIGN": ""}), \
+                patch('merlin.oot.designs.find', return_value=(None, [])):
+            with self.assertRaisesRegex(b.Refusal, "design catalog is missing"):
                 b.deploy(self.export, out=self.out)
         self.assertFalse(self.out.exists())
+        self.assertEqual(b.deploy(self.export, out=self.out, stages=Stub()), self.out)
 
     def test_symlinks_refuse_without_following_targets(self):
         target = self.root / 'missing'

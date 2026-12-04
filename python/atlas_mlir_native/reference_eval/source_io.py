@@ -10,6 +10,21 @@ import zipfile
 import numpy as np
 
 
+MEAN_TARGETS = {"aten.mean.default", "aten.mean.dim"}
+MATVEC_TARGETS = {"aten.mm.default", "aten.linear.default"}
+MATMUL_TARGETS = MATVEC_TARGETS | {"aten.matmul.default", "aten.bmm.default"}
+DEFAULT_X86_F32_MEAN = "torch-default-x86-f32-inner-mean-v1"
+AVX512_BF16_MATVEC = "onednn-avx512-bf16-matvec-v1"
+CAPTURED_F32_MEAN = "captured-left-to-right-f32-mean-v1"
+CAPTURED_F32_MATMUL = "captured-zero-initialized-f32-matmul-v1"
+HOST_ORDER_TARGETS = {
+    DEFAULT_X86_F32_MEAN: MEAN_TARGETS,
+    AVX512_BF16_MATVEC: MATVEC_TARGETS,
+    CAPTURED_F32_MEAN: MEAN_TARGETS,
+    CAPTURED_F32_MATMUL: MATMUL_TARGETS,
+}
+
+
 def checked_path(path):
     path = Path(path)
     if ".." in path.parts:
@@ -28,6 +43,28 @@ def digest(path):
         for block in iter(lambda: stream.read(1 << 20), b""):
             result.update(block)
     return result.hexdigest()
+
+
+def export_capture_rules(path, binding_sha256, inventory, nodes):
+    binding = checked_path(path)
+    raw = binding.read_bytes()
+    if sha256(raw).hexdigest() != binding_sha256:
+        raise ValueError("authored capture binding differs from trusted digest")
+    record = json.loads(raw)
+    if record.get("schema") != "atlas.authored_capture.v1" or record.get("source_files") != inventory:
+        raise ValueError("authored capture binding differs from the authenticated export")
+    bundle = checked_path(binding.parent / "bundle/bundle.json").read_bytes()
+    if sha256(bundle).hexdigest() != record["bundle_sha256"]:
+        raise ValueError("authored capture bundle differs from its verified binding")
+    orders = record.get("host_orders")
+    if not isinstance(orders, dict):
+        raise ValueError("authored capture has no authenticated host orders")
+    targets = {node["id"]: node["target"] for node in nodes if node["op"] == "call_function"}
+    for site, order in orders.items():
+        target = targets.get(site)
+        if target not in HOST_ORDER_TARGETS.get(order, ()):
+            raise ValueError(f"reference cannot reproduce captured host order {order!r} at {site} ({target})")
+    return json.loads(bundle)["environment"]["cpu_capability"], orders
 
 
 def capture_sources(path, *, receipt_sha256):
