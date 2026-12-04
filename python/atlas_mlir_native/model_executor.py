@@ -65,7 +65,7 @@ def _compiler_inputs():
     return inputs
 
 
-def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, activation_rows=None, compact_results=False, packed_inputs=False, matrices=1, relative_literals=False, shared_weights=False, banked_staging=False, trim_prefills=False, pack_activation_rows=False, reset_output_offset=0):
+def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, activation_rows=None, compact_results=False, packed_inputs=False, matrices=1, relative_literals=False, shared_weights=False, banked_staging=False, trim_prefills=False, pack_activation_rows=False, reset_output_offset=0, continuation_frame=None):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -75,6 +75,10 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     from atlas_mlir_native.mxu1_capture import recipe, register_tile
     from atlas_mlir_native.tile_groups import EXTENDED_MAX_PANELS, GROUPS, IMAGE_POLICY, MAX_PANELS
 
+    if continuation_frame is not None and (
+            type(continuation_frame) is not int or continuation_frame not in (0, 1) or not seeded
+            or not packed_inputs or groups <= 1 or matrices != 1 or activation_rows is not None or onchip):
+        raise ValueError("continuation frames require packed, full-row, single-matrix grouped seeds in DDR")
     if shared_weights and matrices == 1:
         raise ValueError("shared attention weights require multiple query matrices")
     if matrices != 1 and (matrices not in (2, 4) or groups % matrices or groups // matrices < 2 or seeded):
@@ -188,6 +192,9 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
                 record["atlas_relative_scalar_literals"] = True
             if reset_output_offset:
                 record["atlas_reset_output_offset"] = reset_output_offset
+            if continuation_frame is not None:
+                record["atlas_continuation_frame"] = dict(index=continuation_frame,
+                                                         seed_offset=(groups + matrices) * panels * geometry.register_bytes)
             if pack_activation_rows:
                 record["atlas_pack_activation_rows"] = True
             if packed_inputs:

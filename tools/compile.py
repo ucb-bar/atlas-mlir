@@ -130,7 +130,21 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
 
         lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
               ["--allow-unregistered-dialect"])
-        boundary_options = f"abi-report=abi.json window-base={geometry.input_base}"
+        frame = context.get("atlas_continuation_frame")
+        frame_bytes = geometry.input_slots * geometry.result_bytes
+        input_base = geometry.input_base
+        if frame is not None:
+            if (not packed_inputs or context.get("atlas_activation_prefix") is not None
+                    or context.get("atlas_reset_output_offset", 0) or context.get("atlas_placement") == "onchip"
+                    or not isinstance(frame, dict) or set(frame) != {"index", "seed_offset"}
+                    or type(frame["index"]) is not int or frame["index"] not in (0, 1)
+                    or type(frame["seed_offset"]) is not int or not 0 < frame["seed_offset"] < frame_bytes):
+                raise ValueError("invalid packed full-row continuation frame")
+            input_base += frame["index"] * frame_bytes
+        boundary_options = f"abi-report=abi.json window-base={input_base}"
+        if frame is not None:
+            other_base = geometry.input_base + (1 - frame["index"]) * frame_bytes
+            boundary_options += f" output-base={other_base + frame['seed_offset']}"
         output_offset = context.get("atlas_reset_output_offset", 0)
         if (type(output_offset) is not int or output_offset < 0 or output_offset % geometry.register_bytes
                 or output_offset > geometry.input_slots * geometry.result_bytes
@@ -151,6 +165,13 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
                               or output_offset < reserved
                               or output_offset + len(abi["outputs"]) * geometry.result_bytes > geometry.input_slots * geometry.result_bytes):
             raise ValueError("reset outputs must fit the consumer seed window beyond all producer inputs")
+        if frame is not None:
+            count = len(abi["outputs"])
+            args = abi["inputs"]
+            if (count < 2 or len(args) <= count or any(p["dtype"] != "fp8_e4m3fn" for p in args[:-count])
+                    or any(p["dtype"] != "bf16" for p in args[-count:])
+                    or sum(p["bytes"] for p in args[:-count]) != frame["seed_offset"]):
+                raise ValueError("continuation frames require matching packed operands and trailing BF16 seeds")
         prefix = context.get("atlas_activation_prefix")
         pack_rows = context.get("atlas_pack_activation_rows", False)
         if type(pack_rows) is not bool or (pack_rows and (not packed_inputs or prefix is None)):

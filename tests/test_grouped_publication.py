@@ -103,13 +103,14 @@ def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_pa
 
 
 @pytest.mark.parametrize("linear", [False, True])
-def test_first_seed_stays_in_dram_through_the_next_start(tmp_path, monkeypatch, linear):
+@pytest.mark.parametrize("policy,forwarded", [("forward-reset", 1), ("forward-chain", 2)])
+def test_private_seeds_stay_in_dram_through_the_next_start(tmp_path, monkeypatch, linear, policy, forwarded):
     monkeypatch.setenv("ATLAS_NATIVE_K_SEGMENTS", "uniform-26")
-    monkeypatch.setenv("ATLAS_NATIVE_CONTINUATION_IO", "forward-reset")
-    check_publication(tmp_path, monkeypatch, linear, 2048, "full", 32, "packed-fp8", forwarded=True)
+    monkeypatch.setenv("ATLAS_NATIVE_CONTINUATION_IO", policy)
+    check_publication(tmp_path, monkeypatch, linear, 2048, "full", 32, "packed-fp8", forwarded=forwarded)
 
 
-def check_publication(tmp_path, monkeypatch, linear, k, activation_dma, m, write_layout, forwarded=False):
+def check_publication(tmp_path, monkeypatch, linear, k, activation_dma, m, write_layout, forwarded=0):
     mixed, values, expected = fixture(tmp_path / "source.mlir", linear, k, m=m)
     monkeypatch.setenv("ATLAS_NATIVE_GROUPING", "bounded")
     monkeypatch.setenv("ATLAS_NATIVE_ACTIVATION_DMA", activation_dma)
@@ -127,7 +128,9 @@ def check_publication(tmp_path, monkeypatch, linear, k, activation_dma, m, write
     (call,) = [c for c in deployment["calls"] if c["placement"] == "accelerator"]
     assert call["tile_grouping"]["groups"] == 4
     assert call["launches_per_invocation"] == (1 if linear else 2) * {33: 1, 803: 2, 2048: 3}[k]
-    assert call["tile_grouping"].get("forward_first_seed", False) == forwarded
+    assert call["tile_grouping"].get("forward_first_seed", False) == bool(forwarded)
+    if forwarded > 1:
+        assert call["tile_grouping"]["forwarded_seed_edges"] == list(range(forwarded))
     plan = json.loads((appdir / "tiles/0/execution_plan.json").read_text())
     assert len(plan["output_addresses"]) == 4
     assert plan["input_payload_bytes"][0] == (1024 if activation_dma == "full" else m * 32)
