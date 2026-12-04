@@ -59,11 +59,13 @@ def prepare_source(source):
     return x,codes,exponent,attrs['static_exp']
 
 
-def emit_pack(name, *, count, fixed, dtype, code_index=0, exponent_index=1, groups=1):
+def emit_pack(name, *, count, fixed, dtype, code_index=0, exponent_index=1, groups=1, group_repeat=1, transpose=None):
     """Pack dense activations with a fixed exponent or a live reference exponent per group."""
     if count <= 0 or groups <= 0 or count % groups or (fixed is not None and groups != 1):
         raise ValueError("invalid activation exponent grouping")
-    source_bytes = count * (2 if dtype == 'bf16' else 4)
+    if type(group_repeat) is not int or group_repeat < 1 or groups % group_repeat:
+        raise ValueError("invalid dense head repetition")
+    source_bytes = count // group_repeat * (2 if dtype == 'bf16' else 4)
     read=("uint16_t value; __builtin_memcpy(&value,x+2u*i,2u); uint32_t b=value;" if dtype=='bf16' else
         "uint32_t value; __builtin_memcpy(&value,x+4u*i,4u); uint32_t b=((value&0x7f800000u)==0x7f800000u)?((value&0x007fffffu)?0x7fc0u:(value>>16)):((value+0x7fffu+((value>>16)&1u))>>16);")
     group_size = count // groups
@@ -85,6 +87,21 @@ def emit_pack(name, *, count, fixed, dtype, code_index=0, exponent_index=1, grou
 """
     else:
         observe = f"int32_t scale = {fixed};"
+    group_index, code_index_expr, copies = "group", "i", ""
+    if group_repeat > 1:
+        group_index = f"(group * {group_repeat}u)"
+        code_index_expr = f"(i + begin * {group_repeat - 1}u)"
+        copies = f"""
+    for (size_t replica = 1; replica < {group_repeat}u; ++replica) {{
+      const size_t first = begin * {group_repeat}u;
+      __builtin_memcpy(codes + first + replica * {group_size}u, codes + first, {group_size}u);
+      __builtin_memcpy((uint8_t *)exponent + 4u * ({group_index} + replica), &scale, 4u);
+    }}"""
+    if transpose is not None:
+        rows, cols = transpose
+        if rows <= 0 or cols <= 0 or rows * cols != group_size:
+            raise ValueError("invalid quantizer output transpose")
+        code_index_expr = f"(begin * {group_repeat}u + (i - begin) % {cols}u * {rows}u + (i - begin) / {cols}u)"
     exponent_bytes = 4 * groups
     return f"""
 #include <stddef.h>
@@ -98,10 +115,10 @@ int {name}(void *context,const void *const *inputs,void *const *outputs) {{
   if (!{name}_range(x,{source_bytes}u) || !{name}_range(codes,{count}u) || !{name}_range(exponent,{exponent_bytes}u) ||
       {name}_overlap(x,{source_bytes}u,codes,{count}u) || {name}_overlap(x,{source_bytes}u,exponent,{exponent_bytes}u) ||
       {name}_overlap(codes,{count}u,exponent,{exponent_bytes}u)) return 1;
-  for (size_t group = 0; group < {groups}u; ++group) {{
+  for (size_t group = 0; group < {groups // group_repeat}u; ++group) {{
     const size_t begin = group * {group_size}u;
     {observe}
-    __builtin_memcpy((uint8_t *)exponent + 4u * group, &scale, 4u);
+    __builtin_memcpy((uint8_t *)exponent + 4u * {group_index}, &scale, 4u);
     const int32_t shift = scale < -127 ? -127 : scale > 127 ? 127 : scale;
     for (size_t i = begin; i < begin + {group_size}u; ++i) {{
       {read}
@@ -114,8 +131,8 @@ int {name}(void *context,const void *const *inputs,void *const *outputs) {{
       if (final>8) code=sat; else if (final< -6) code=0u;
       if (e==255u && !mant) code=sat;
       if (!e || (e==255u && mant)) code=0u;
-      codes[i]=(uint8_t)code;
-    }}
+      codes[{code_index_expr}]=(uint8_t)code;
+    }}{copies}
   }}
   return 0;
 }}

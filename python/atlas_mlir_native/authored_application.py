@@ -9,10 +9,7 @@ from pathlib import Path
 from xdsl.dialects.math import FmaOp
 
 import numpy as np
-from xdsl.dialects.builtin import NoneAttr
-from xdsl.ir.affine import AffineMap
 
-from merlin.compiler.schedule.dense_reads import repeated_dense_read_period
 from merlin.compiler.schedule.operand_reuse import OperandReuse, can_forward_private_ports, shared_rhs_heads
 from merlin.runtime.abi import Param
 from merlin.runtime.artifact import llvm_tool, link_input
@@ -23,6 +20,7 @@ from merlin.runtime.static import static_driver
 from atlas_mlir.toolchain import data_root
 
 from .authored_host import compile_region
+from .authored_quantizers import _quantizer_contract, _shared_kv_repeat, deployment_quantizers, private_rhs_consumer
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
@@ -62,27 +60,6 @@ def _write(root, name, value):
 def _dtype(value):
     typ = value.type
     return str(typ.element_type), list(typ.get_shape())
-
-
-def _quantizer_contract(op):
-    attrs = _literals(op)
-    mode, reduction, rule, code = (attrs.get(key) for key in ("mode", "reduce", "rule", "code_dtype"))
-    dtype, shape = _dtype(op.input)
-    exponent = attrs.get("static_exp")
-    if (rule, code) != ("ref", "uint8") or dtype != "bf16" or any(size <= 0 for size in shape):
-        raise ValueError("the Atlas host pack requires nonempty BF16 reference FP8 operands")
-    if mode == "static" and reduction == "tensor" and type(exponent) is int and -127 <= exponent <= 127:
-        exponent_shape, groups = [], 1
-    elif mode == "dynamic" and exponent is None and reduction in ("tensor", "head"):
-        if reduction == "head" and len(shape) < 2:
-            raise ValueError("head-wise quantization requires matrix dimensions")
-        exponent_shape = shape[:-2] + [1, 1] if reduction == "head" else []
-        groups = prod(exponent_shape)
-    else:
-        raise ValueError("unsupported Atlas host quantization granularity")
-    if _dtype(op.exponent) != ("i32", exponent_shape):
-        raise ValueError("quantizer exponent shape disagrees with its reduction")
-    return exponent, groups
 
 
 def _linear_contract(adapter, quantizer, linear):
@@ -630,56 +607,6 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _shared_kv_repeat(op):
-    """Prove consecutive RHS matrices are identical from the typed broadcast."""
-    value = op.rhs_codes
-    owner = value.owner
-    if getattr(owner, "name", None) == "linalg.transpose":
-        if tuple(owner.permutation.get_values()) != (0, 1, 3, 2) or not _yields_first_input(owner):
-            return 1
-        value = owner.inputs[0]
-    quantizer = value.owner
-    if (not isinstance(quantizer, QuantizeActOp) or value is not quantizer.codes
-            or op.rhs_exp is not quantizer.exponent or _literals(quantizer).get("reduce") != "head"):
-        return 1
-    # The host reference quantizer is deterministic and reduces each head independently.
-    _quantizer_contract(quantizer)
-    expand = quantizer.input.owner
-    if getattr(expand, "name", None) != "tensor.expand_shape":
-        return 1
-    collapse = expand.src.owner
-    if getattr(collapse, "name", None) != "tensor.collapse_shape" or len(expand.src.type.get_shape()) != 1:
-        return 1
-    broadcast = collapse.src.owner
-    if getattr(broadcast, "name", None) != "linalg.generic" or not _yields_first_input(broadcast):
-        return 1
-    shape = collapse.src.type.get_shape()
-    if len(shape) != 5:
-        return 1
-    batch, kv_heads, repeat, rows, cols = shape
-    operand = broadcast.inputs[0].type
-    if (expand.result.type.get_shape() != (batch, kv_heads * repeat, rows, cols)
-            or not all(isinstance(t.encoding, NoneAttr) for t in (operand, collapse.src.type))
-            or any(it.data.value != "parallel" for it in broadcast.iterator_types)):
-        return 1
-    maps = tuple(a.data for a in broadcast.indexing_maps)
-    if len(maps) != 2 or maps[1] != AffineMap.identity(5):
-        return 1
-    # Each (batch, KV head) must contain complete identical matrices, including
-    # the common export form that omits a unit repeat dimension in the input.
-    period = repeated_dense_read_period(operand.get_shape(), shape, maps[0], group_rank=2)
-    if period != rows * cols:
-        return 1
-    return repeat
-
-
-def _yields_first_input(op):
-    block = op.body.block
-    return (len(op.inputs) == len(op.outputs) == len(op.results) == 1
-            and len(block.ops) == 1 and block.last_op.name == "linalg.yield"
-            and tuple(block.last_op.operands) == (block.args[0],))
-
-
 def _attention_contract(op):
     _, lhs = _dtype(op.lhs_codes)
     _, rhs = _dtype(op.rhs_codes)
@@ -698,7 +625,8 @@ def _attention_contract(op):
     return prod(batch), m, n, k, shift, tuple(not shape for _, shape in exponents)
 
 
-def _attention(geometry, shape, selected, panels, entry, *, groups=1, matrices=1, stacked_heads=1, forwarded=None):
+def _attention(geometry, shape, selected, panels, entry, *, groups=1, matrices=1, stacked_heads=1, forwarded=None,
+               rhs_repeat=1):
     batch, m, n, k, shift, *exponents = shape
     shared, = exponents or [(False, False)]
     lhs_index, rhs_index = ("0" if scalar else "matrix + head" for scalar in shared)
@@ -709,6 +637,12 @@ def _attention(geometry, shape, selected, panels, entry, *, groups=1, matrices=1
     if stacked_heads > 1 and (matrices != 1 or m * stacked_heads > rows or batch % stacked_heads):
         raise ValueError("shared attention heads must fit one M tile in complete batches")
     heads = matrices * stacked_heads
+    rhs_matrix = "matrix"
+    if rhs_repeat > 1:
+        if shared[1] or rhs_repeat % heads:
+            raise ValueError("compact attention RHS must contain complete groups with per-head exponents")
+        rhs_matrix = f"(matrix / {rhs_repeat}u)"
+        rhs_index = f"((matrix + head) / {rhs_repeat}u)"
     calls = _tile_calls(geometry, k, selected, panels, matrices, stacked_heads, forwarded)
     output_tile = f"head * {groups}u + j / {cols}u" if stacked_heads == 1 else f"j / {cols}u"
     output_row = "i" if stacked_heads == 1 else f"head * {m}u + i"
@@ -720,7 +654,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   float *result = outputs[0];
   for (size_t matrix = 0; matrix < {batch}u; matrix += {heads}u) {{
     const uint8_t *activation = lhs + matrix * {m * k}u;
-    const uint8_t *weight = rhs + matrix * {n * k}u;
+    const uint8_t *weight = rhs + {rhs_matrix} * {n * k}u;
     float scale[{heads}];
     for (size_t head = 0; head < {heads}u; ++head) {{
       const int64_t exponent = (int64_t)lhs_exp[{lhs_index}] + rhs_exp[{rhs_index}] + ({shift});
@@ -858,21 +792,40 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     imem_policy = os.environ.get('ATLAS_NATIVE_IMEM_RESIDENCY', 'off')
     if imem_policy not in ('off', 'auto', 'compact'):
         raise ValueError('ATLAS_NATIVE_IMEM_RESIDENCY must be off, auto, or compact')
-    calls = [dict(placement="accelerator" if step.target == "device" else "host") for step in mixed.graph.steps]
-    for index, (region, step) in enumerate(zip(manifest["regions"], mixed.graph.steps, strict=True)):
+    quantizer_policy = os.environ.get("ATLAS_NATIVE_QUANTIZER_REUSE", "off")
+    if quantizer_policy not in ("off", "proven"):
+        raise ValueError("ATLAS_NATIVE_QUANTIZER_REUSE must be off or proven")
+    regions, graph, returns, folded = manifest["regions"], mixed.graph, adapter.returns, {}
+    if quantizer_policy == "proven":
+        regions, graph, returns, folded, quantizer_stats = deployment_quantizers(mixed, inputs)
+    private_packs = {}
+    calls = [dict(placement="accelerator" if step.target == "device" else "host") for step in graph.steps]
+    for index, region in enumerate(regions):
         ops = [adapter.nodes[key] for key in region["operations"]]
         entry = f"atlas_phase_{index}"
-        reads = [adapter.slots[key] for key in step.inputs]
-        writes = [adapter.slots[key] for key in step.outputs]
+        reads = [adapter.slots[key] for key in region["inputs"]]
+        writes = [adapter.slots[key] for key in region["outputs"]]
         if len(ops) == 1 and isinstance(ops[0], QuantizeActOp):
             quantizer = ops[0]
             fixed, groups = _quantizer_contract(quantizer)
-            sources.append(emit_pack(entry, count=prod(quantizer.input.type.get_shape()),
-                                     fixed=fixed, groups=groups, dtype="bf16",
-                                     code_index=writes.index(quantizer.results[0]),
-                                     exponent_index=writes.index(quantizer.results[1])))
+            count = prod(quantizer.input.type.get_shape())
+            layout = folded.get(quantizer)
+            repeat = layout.repeat if layout else 1
+            transpose = quantizer.input.type.get_shape()[-2:] if layout and layout.transpose else None
+            codes = adapter.slots[layout.codes_slot] if layout else quantizer.codes
+            if repeat > 1:
+                calls[index]["folded_head_broadcast"] = dict(repeat=repeat, logical_elements=count,
+                                                           source_elements=count // repeat,
+                                                           transposed_codes=transpose is not None)
+            pack = dict(name=entry, count=count, group_repeat=repeat, transpose=transpose, fixed=fixed,
+                        groups=groups, dtype="bf16", code_index=writes.index(codes),
+                        exponent_index=writes.index(quantizer.exponent))
+            if layout and (consumer := private_rhs_consumer(codes, quantizer.exponent)) is not None:
+                # The selected accelerator image determines whether it shares this weight.
+                private_packs[consumer] = (len(sources), index, region["outputs"], pack)
+            sources.append(emit_pack(**pack))
             entries.append((entry, None))
-        elif step.target == "device":
+        elif region["target"] == "device":
             if len(ops) != 1 or reads != list(ops[0].operands):
                 raise ValueError("authored contraction differs from placed operand order")
             operation = ops[0]
@@ -913,8 +866,21 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             forwarded = _forwarded_edges(tiles, selected) if continuation_io != "host" else None
             panels = [key[0] for key in tiles]
             if isinstance(operation, (QKMatmulOp, PVMatmulOp)):
+                rhs_repeat = 1
+                if operation in private_packs and repeat > 1 and (plan.matrices == 1 or plan.shared_weights):
+                    position, producer, slots, pack = private_packs[operation]
+                    if pack["group_repeat"] != repeat or repeat % (stacked * plan.matrices):
+                        raise ValueError("inconsistent private quantizer and scheduled head grouping")
+                    rhs_repeat = repeat
+                    sources[position] = emit_pack(**dict(pack, count=pack["count"] // repeat,
+                                                        groups=pack["groups"] // repeat, group_repeat=1))
+                    for slot in slots:
+                        param = types[slot]
+                        types[slot] = replace(param, shape=(param.size // repeat,))
+                    calls[producer]["folded_head_broadcast"]["private_rhs"] = True
                 sources.append(_attention(geometry, shape, selected, panels, entry, groups=plan.groups,
-                                          matrices=plan.matrices, stacked_heads=stacked, forwarded=forwarded))
+                                          matrices=plan.matrices, stacked_heads=stacked, forwarded=forwarded,
+                                          rhs_repeat=rhs_repeat))
             else:
                 sources.append(_linear(geometry, shape, operation, selected, panels, entry, groups=plan.groups, forwarded=forwarded))
             calls[index]["tile_grouping"] = plan.record()
@@ -957,7 +923,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     if not tiles:
         raise ValueError("the authored deployment needs an Atlas device contraction")
     _, images, ports = zip(*tiles.values(), strict=True)
-    driver = static_driver(mixed.graph, inputs=inputs, returns=adapter.returns, types=types, entries=entries,
+    driver = static_driver(graph, inputs=inputs, returns=returns, types=types, entries=entries,
                            host_temporaries=host_temporaries)
     placement, plans, workspace, params, offsets = _layout(adapter, types, images, ports, clock=clock,
                                                          workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
@@ -967,6 +933,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                             compact=imem_policy == 'compact')
     placement['native_optimization_policy'] = dict(grouping=grouping, max_output_groups=int(group_limit),
                                                   instruction_residency=imem_policy)
+    if quantizer_policy == "proven":
+        placement["native_optimization_policy"]["quantizer_reuse"] = quantizer_policy
+        placement["quantizer_reuse"] = quantizer_stats
     if continuation_io != "host":
         placement["native_optimization_policy"]["continuation_io"] = continuation_io
     if staging_policy != "single-bank":
