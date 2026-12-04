@@ -1,0 +1,88 @@
+{
+  "schema": "atlas.penguin-grouped-enhanced-scheduling.v1",
+  "status": "PASS",
+  "scope": "Per-image strict Penguin development replay, complete device memory matched the qualified default schedule.",
+  "penguin_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+  "checks": [
+    {
+      "signature": "relative-literals-m4-prefill-images-g8-p2-seed0",
+      "starts": 352,
+      "baseline_sha256": "3d2156f18f10dc6948d49ea29ede2043671a23934f2b53e0e542108438707dfa",
+      "enhanced_sha256": "3d2156f18f10dc6948d49ea29ede2043671a23934f2b53e0e542108438707dfa",
+      "words": 342,
+      "cycles": 29213
+    },
+    {
+      "signature": "relative-literals-m4-decode-images-g8-p2-seed0",
+      "starts": 352,
+      "baseline_sha256": "b6310d71c43256ba839444572f5c7c3f61c9805a2c9a8d0deeafa409f9307cc2",
+      "enhanced_sha256": "b6310d71c43256ba839444572f5c7c3f61c9805a2c9a8d0deeafa409f9307cc2",
+      "words": 388,
+      "cycles": 12978
+    },
+    {
+      "signature": "relative-literals-m1-prefill-images-g8-p16-seed0",
+      "starts": 1364,
+      "baseline_sha256": "82833110e18cb9edb13bd9de61522eef674d59417f7ce62bbcccbb03d36522c8",
+      "enhanced_sha256": "82833110e18cb9edb13bd9de61522eef674d59417f7ce62bbcccbb03d36522c8",
+      "words": 1414,
+      "cycles": 119587
+    },
+    {
+      "signature": "relative-literals-m1-prefill-images-g8-p20-seed0",
+      "starts": 176,
+      "baseline_sha256": "8f35958dbe508cbf3debfa7e7f26c533b56262b82d61463f5efb205999459489",
+      "enhanced_sha256": "8f35958dbe508cbf3debfa7e7f26c533b56262b82d61463f5efb205999459489",
+      "words": 1732,
+      "cycles": 146629
+    },
+    {
+      "signature": "relative-literals-m1-prefill-images-g8-p24-seed1",
+      "starts": 2728,
+      "baseline_sha256": "fed6f8322bef0b754879045a037a997c6d61fe566ce1831076b461209fd3ea90",
+      "enhanced_sha256": "fed6f8322bef0b754879045a037a997c6d61fe566ce1831076b461209fd3ea90",
+      "words": 2161,
+      "cycles": 185691
+    },
+    {
+      "signature": "relative-literals-m1-prefill-images-g8-p26-seed1",
+      "starts": 1056,
+      "baseline_sha256": "9360ecaf9d8a85cfe07ef5f993aa28be17ffab9d98bd73b4643d24752fb04add",
+      "enhanced_sha256": "9360ecaf9d8a85cfe07ef5f993aa28be17ffab9d98bd73b4643d24752fb04add",
+      "words": 2323,
+      "cycles": 199213
+    },
+    {
+      "signature": "relative-literals-m1-decode-images-g8-p16-seed0",
+      "starts": 1364,
+      "baseline_sha256": "a605c645474cb6b88542b3a92db4792355d3add75b6b986e608e69c183dcfed5",
+      "enhanced_sha256": "a605c645474cb6b88542b3a92db4792355d3add75b6b986e608e69c183dcfed5",
+      "words": 1510,
+      "cycles": 97705
+    },
+    {
+      "signature": "relative-literals-m1-decode-images-g8-p20-seed0",
+      "starts": 176,
+      "baseline_sha256": "4dd0468705ffed1c339aeaae005438389000bc3c1995f99141bed05bb41e4e96",
+      "enhanced_sha256": "4dd0468705ffed1c339aeaae005438389000bc3c1995f99141bed05bb41e4e96",
+      "words": 1848,
+      "cycles": 121977
+    },
+    {
+      "signature": "relative-literals-m1-decode-images-g8-p24-seed1",
+      "starts": 2728,
+      "baseline_sha256": "14fb6e6a42860b93741cc76e5cba646e037e32f2a53b11663b1a4b5d9eed45bb",
+      "enhanced_sha256": "14fb6e6a42860b93741cc76e5cba646e037e32f2a53b11663b1a4b5d9eed45bb",
+      "words": 2343,
+      "cycles": 152643
+    },
+    {
+      "signature": "relative-literals-m1-decode-images-g8-p26-seed1",
+      "starts": 1056,
+      "baseline_sha256": "5c30a59e4cb78873ce5394e797b12e0f61608475a460fa6d697303611e79dc13",
+      "enhanced_sha256": "5c30a59e4cb78873ce5394e797b12e0f61608475a460fa6d697303611e79dc13",
+      "words": 2515,
+      "cycles": 164780
+    }
+  ]
+}

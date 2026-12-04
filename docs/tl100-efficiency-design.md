@@ -75,6 +75,13 @@ image ABI. [Original change](https://github.com/ucb-bar/atlas-mlir/commit/cf6fd3
 | `model-compilation-operand-reuse` at `3281348`, `model-dispatch-reduction` at `ac077e3`, and `model-traffic-reduction` at `5a79b0f` | The counted-loop providers retain operands or readouts and fuse device stages. The authored callbacks stage each physical launch independently. A port of readout retention would need explicit producer/consumer addresses and ownership across starts. |
 | `attention-mlp-bottlenecks` at `95b41de` | This tip is an ancestor of `8b1ca75`. Its PACK-loop and stream scheduling changes are in the branch history. |
 
+The register-aware scheduler in `perf/quantized-model-efficiency` was also
+tested on the ten distinct relative-literal programs used by this session.
+Enabling `enhanced-virtual-scheduling` emitted byte-identical code in all ten
+cases, covering all 11,352 launches. Strict single-image replays reproduced
+the full device memory and cycle counts.
+[Per-image comparison](measurements/tl100-efficiency-enhanced-scheduler.json)
+
 ## What survived migration
 
 Code presence, selection by the active pipeline, and a measured benefit are three

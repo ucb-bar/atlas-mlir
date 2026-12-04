@@ -1,0 +1,143 @@
+{
+  "schema": "atlas.penguin-relative-scalar-image-differential.v1",
+  "status": "PASS",
+  "scope": "Strict pinned Penguin image execution with per-signature K32 oracle and whole-DRAM comparison.",
+  "runs": [
+    {
+      "phase": "prefill",
+      "matrices": 1,
+      "cases": 156,
+      "changed_images": 156,
+      "image_bytes": {
+        "absolute": 551736,
+        "relative": 491304
+      },
+      "cycle_delta_min": 0,
+      "cycle_delta_max": 0,
+      "complete_report_sha256": {
+        "absolute": "17c8443513e9709ad1711efd367ba5e475e9c0cc1427a17f631e5bf86e43c9e5",
+        "relative": "b04781c9ce3668bef0799ba0cc402d2781b6a146cc4594b4ee4383bdfc5cc735"
+      },
+      "ordered_abi_input_output_sha256": "c12efa48e942083b8f9801ca59250f96bcd55060732451a9bb9db9fb4e479ea1"
+    },
+    {
+      "phase": "prefill",
+      "matrices": 2,
+      "cases": 51,
+      "changed_images": 51,
+      "image_bytes": {
+        "absolute": 229484,
+        "relative": 206548
+      },
+      "cycle_delta_min": 0,
+      "cycle_delta_max": 0,
+      "complete_report_sha256": {
+        "absolute": "e286d7d5dbee0b425c8de9e6c766cbe8954ac30378f57104c95b2619f62a82a2",
+        "relative": "4501b8b939bae71b004f93b72f7d5f8099a34938128804398085d84d794c4d7b"
+      },
+      "ordered_abi_input_output_sha256": "fb55366739eda8d5bca783db4625e4136196fa82d18d651783f631880fe4b576"
+    },
+    {
+      "phase": "prefill",
+      "matrices": 4,
+      "cases": 21,
+      "changed_images": 21,
+      "image_bytes": {
+        "absolute": 116924,
+        "relative": 106032
+      },
+      "cycle_delta_min": 0,
+      "cycle_delta_max": 0,
+      "complete_report_sha256": {
+        "absolute": "2fb3d9d0de50470c0a0c3f17b375217de1aa72d7ed1ea11e4a035873908f87cc",
+        "relative": "e292851abd063f88177ca4e438f8171bd852755ced26c8c27fb13f1365b2d39c"
+      },
+      "ordered_abi_input_output_sha256": "74623b8b94d209de4eedc8b233393e12eb49315c049ee405c5634443eedfea9e"
+    },
+    {
+      "phase": "decode",
+      "matrices": 1,
+      "cases": 156,
+      "changed_images": 156,
+      "image_bytes": {
+        "absolute": 607452,
+        "relative": 547856
+      },
+      "cycle_delta_min": -5,
+      "cycle_delta_max": 0,
+      "complete_report_sha256": {
+        "absolute": "487c8423468c853f3539b0c014fd8b0b94e2297665cfd5eddeaf053d408893b1",
+        "relative": "b49b4759244528f297bfe389b7dac37360aec6463462d95eb695de41ccd3c90b"
+      },
+      "ordered_abi_input_output_sha256": "8c967a2f0cbcce10e6a9e0cda789b0b5b3bbb21c3d40a0e3b8c67f538d30afac"
+    },
+    {
+      "phase": "decode",
+      "matrices": 2,
+      "cases": 51,
+      "changed_images": 51,
+      "image_bytes": {
+        "absolute": 257136,
+        "relative": 235288
+      },
+      "cycle_delta_min": -5,
+      "cycle_delta_max": 0,
+      "complete_report_sha256": {
+        "absolute": "03254aaa96878648e3145d77482a447150925e8a416994328cc5da386e5f1cd8",
+        "relative": "b8adc72d2b40e95012ae180455cb9d5866a2f72d419cef967a828bb4fbae3f93"
+      },
+      "ordered_abi_input_output_sha256": "e7d61c4fcf4d3af77871235eac1cd4c54fe625e963390c3f17e1ab46790da3df"
+    },
+    {
+      "phase": "decode",
+      "matrices": 4,
+      "cases": 21,
+      "changed_images": 21,
+      "image_bytes": {
+        "absolute": 135004,
+        "relative": 124728
+      },
+      "cycle_delta_min": -7,
+      "cycle_delta_max": 0,
+      "complete_report_sha256": {
+        "absolute": "028bf26961e3b1324b6ee26251e3fe7ead03d7b3dcf8557e4490c884db46216b",
+        "relative": "6f16ed89ee1d525d3496e53a6726e43d94eec952baa4213a60315524df54f1e2"
+      },
+      "ordered_abi_input_output_sha256": "f806b2f4488c56a5aa6a373f0154798ec60e8600ea1c22a8a6c7be63981bc2f0"
+    }
+  ],
+  "penguin": {
+    "schema": "atlas.penguin-runner-build.v1",
+    "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+    "simulator_source": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/deps/penguin",
+    "hardware": "atlas",
+    "numerics": "rtl",
+    "interlocks": "none",
+    "adapter_sha256": "70964f6dd3293c5ff8c48535bb77711a0d969846589417640154d597fe1539e7",
+    "binary_sha256": "6c13a7ee04d8633b5152bf188ba227425a54efbc4650af7eb0c21eabb1b443fb",
+    "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+    "libtorch_version": "2.15.0+cpu",
+    "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01) (Arch Linux rust 1:1.98.1-1)"
+  },
+  "compiler": {
+    "torch": "2.10.0+cpu",
+    "xdsl": "0.72.0",
+    "merlin": "8484019f4969990264deb9b41fd9197adc9adb20a5e54f48181cd197dc676894",
+    "m2m": "18670da77096416a78e48c22aa50e4537686947ba9307a25b1b47d2250be767f",
+    "atlas-opt": "bbb95733cc7be7320d9e99c425c2f86dacabb4937e8a296c0dcfa4cbe8305ef6",
+    "atlas-emit": "25b97a4af7dc9bab2a1afd5e5c328d6711f9e8eb107e78d65c9a3380380bbacd",
+    "python/atlas_mlir_native/model_executor.py": "5294a2ae5dcf8f32af1fe977d531a232bce56eb6991f1ceb17f9f0ccc22eaace",
+    "python/atlas_mlir_native/mxu1_capture.py": "9f7a809ecd6262b948f69807bfeb933b8002f7e1aeb73fae7afcb0954a70769c",
+    "python/atlas_mlir_native/tile_abi.py": "651d9639b388abe2963b54755a8e39a32fd98329bddb07867fc2ece6b615dc35",
+    "python/atlas_mlir_native/tile_groups.py": "38b53f2b3f531c106607b932e806bc3f32206d6080354f5b0d40c7ce12caabe9",
+    "tools/compile.py": "7a9e65bb3a6d95e90f2c05ed4205a55025ddf73c65c7a8e12583a6ed4e187e28",
+    "merlin-oot.json": "fa529a415c2a0c9d9d3b6f05f9c9f6654520db7b12690945357e9c3fc05200d4",
+    "global-opt/heuristics/knobs.json": "d3471b9d80866ff51ced37a5e47843b73f0f7c3a18186b538f9d38c9f9f042c9",
+    "global-opt/pipeline.json": "b9490b83da037d677f22f0f78b8810f161967fc957fe235c6637b8c9cb0e1156",
+    "global-opt/plan.json": "f1e7820a5ed374d9b27421d4ef0035c7448169bfcb03aa669e251899ca6bafb7",
+    "global-opt/quantization/schemes.json": "970c43d5bca8306cc8119fa457ec002781a6bec21518720e22774ee42277a98b"
+  },
+  "oracle_sha256": "753d22c8d78d9662056ee0c2c9097ca82a896c11acfcacba6a41ab4d7cc43176",
+  "evaluator_sha256": "62884de899b63fb4278c26a6dbb81952f7cadbe05cb9d573a223e4864dddc524"
+}
