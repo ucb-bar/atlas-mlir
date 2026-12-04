@@ -7,6 +7,8 @@ proves allocation, reuse, image capacity, timing, and DMA legality.
 
 from dataclasses import dataclass
 
+from merlin.compiler.schedule.slice_sizes import uniform_slice_elements
+
 POLICY = "bounded-n-v1"
 IMAGE_POLICY = "grouped-n-v1"
 # Bound compile work and retained FP8 lifetimes, rather than filling every ABI
@@ -21,7 +23,7 @@ class GroupReuseUnavailable(ValueError):
     """A successfully compiled group did not retain its repeated operands."""
 
 
-def segments(geometry, k, groups, *, uniform_continuations=False, packed_inputs=False, extended=False):
+def segments(geometry, k, groups, *, uniform_continuations=False, packed_inputs=False, extended=False, balanced=False):
     if groups == 1:
         return tuple(geometry.segments(k))
     if groups not in GROUPS or groups > geometry.output_slots or k < 1:
@@ -37,6 +39,12 @@ def segments(geometry, k, groups, *, uniform_continuations=False, packed_inputs=
             raise ValueError("ABI cannot hold a grouped continuation")
         result.append((panels, seeded))
         remaining -= panels
+    if balanced and len(result) > 1:
+        total = sum(panels for panels, _ in result)
+        limit = min(panel_limit, geometry.group_panel_capacity(groups, True, packed_inputs))
+        width = uniform_slice_elements(total, limit)
+        if total == width * len(result):
+            return tuple((width, seeded) for _, seeded in result)
     if uniform_continuations and len(result) >= 3:
         # Move the short tail into the reset image. The first segment has at
         # least the capacity of a seeded segment, so it remains nonempty.
@@ -73,7 +81,7 @@ class GroupPlan:
 
 def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS,
                uniform_continuations=False, activation_rows=None, fixed_groups=False, compact_results=False, packed_inputs=False,
-               extended_continuations=False, uniform_extended=False):
+               extended_continuations=False, uniform_extended=False, balanced=False):
     if activation_rows is not None and not 0 < activation_rows < geometry.tile_m:
         raise ValueError("activation prefix must contain a positive, partial M tile")
     if min(n, k) < 1:
@@ -84,7 +92,7 @@ def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS,
 
     def plan(groups, rows, parts=None):
         if parts is None:
-            parts = segments(geometry, k, groups, uniform_continuations=uniform_continuations, packed_inputs=packed_inputs)
+            parts = segments(geometry, k, groups, uniform_continuations=uniform_continuations, packed_inputs=packed_inputs, balanced=balanced)
         batches = tiles // groups
         activation_bytes = (rows * geometry.tile_k if groups > 1 and rows is not None
                             else geometry.register_bytes)

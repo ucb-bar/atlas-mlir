@@ -11,6 +11,7 @@ from xdsl.dialects.math import FmaOp
 import numpy as np
 from xdsl.ir.affine import AffineExpr, AffineMap
 
+from merlin.compiler.schedule.operand_reuse import OperandReuse, shared_rhs_heads
 from merlin.runtime.abi import Param
 from merlin.runtime.artifact import llvm_tool, link_input
 from merlin.runtime.host_phase import HostProfile
@@ -217,12 +218,12 @@ def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=No
 
 def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled, max_groups=4,
                   uniform_continuations=False, activation_rows=None, fixed_groups=False, compact_results=False,
-                  compact_priority="traffic", packed_inputs=False, extended_continuations=False, uniform_extended=False,
+                  compact_priority="traffic", packed_inputs=False, extended_continuations=False, uniform_extended=False, balanced=False,
                   attention_matrices=1, relative_literals=False, kv_repeat=1, banked_staging=False, trim_prefills=False, pack_activation_rows=False, forward_seeds=False):
     choices = group_candidates(geometry, n, k, enabled=enabled, max_groups=max_groups,
                                uniform_continuations=uniform_continuations, activation_rows=activation_rows,
                                fixed_groups=fixed_groups, compact_results=compact_results, packed_inputs=packed_inputs,
-                               extended_continuations=extended_continuations, uniform_extended=uniform_extended)
+                               extended_continuations=extended_continuations, uniform_extended=uniform_extended, balanced=balanced)
     if compact_results and activation_rows is not None and compact_priority == "dispatches":
         # Rank only previously admitted groups. Keep singleton as the final fallback.
         choices = (*sorted(choices[:-1], key=lambda p: p.launches), choices[-1])
@@ -258,7 +259,8 @@ def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled,
             tiles.update(trial)
             read_bytes = plan.read_bytes * matrices
             if shared:
-                read_bytes -= (matrices - 1) * plan.groups * plan.segments[0][0] * geometry.register_bytes
+                retained = OperandReuse(plan.groups * plan.segments[0][0], geometry.register_bytes, matrices)
+                read_bytes -= retained.avoided_read_bytes
             return replace(plan, matrices=matrices, shared_weights=shared, read_bytes=read_bytes,
                            write_bytes=plan.write_bytes * matrices), selected
     raise ValueError("no legal native tile image plan")
@@ -830,8 +832,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     if compact_priority not in ("traffic", "dispatches"):
         raise ValueError("ATLAS_NATIVE_COMPACT_GROUP_PRIORITY must be traffic or dispatches")
     segment_policy = os.environ.get("ATLAS_NATIVE_K_SEGMENTS", "greedy")
-    if segment_policy not in ("greedy", "uniform-continuations", "extended-continuations", "uniform-26"):
-        raise ValueError("ATLAS_NATIVE_K_SEGMENTS must be greedy, uniform-continuations, extended-continuations, or uniform-26")
+    if segment_policy not in ("greedy", "uniform-continuations", "extended-continuations", "uniform-26", "balanced"):
+        raise ValueError("ATLAS_NATIVE_K_SEGMENTS must be greedy, uniform-continuations, extended-continuations, uniform-26, or balanced")
     imem_policy = os.environ.get('ATLAS_NATIVE_IMEM_RESIDENCY', 'off')
     if imem_policy not in ('off', 'auto', 'compact'):
         raise ValueError('ATLAS_NATIVE_IMEM_RESIDENCY must be off, auto, or compact')
@@ -870,7 +872,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             attention = isinstance(operation, (QKMatmulOp, PVMatmulOp))
             repeat = (_shared_kv_repeat(operation) if attention and grouping == "bounded"
                       and (batch_policy == "shared-kv" or batch_policy == "shared-kv-rows" and m < geometry.tile_m) else 1)
-            stacked = next((h for h in range(min(repeat, geometry.tile_m // m), 1, -1) if repeat % h == 0), 1)
+            stacked = shared_rhs_heads(repeat, m, geometry.tile_m)
             live_rows = m * stacked
             activation_rows = live_rows if activation_dma != "full" and live_rows < geometry.tile_m else None
             batchable = (batch_policy != "separate" and attention and m <= geometry.tile_m and stacked == 1)
@@ -878,7 +880,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                                           onchip=onchip, cache=tile_cache, enabled=grouping == "bounded",
                                           max_groups=int(group_limit), uniform_continuations=segment_policy != "greedy",
                                           extended_continuations=segment_policy == "extended-continuations",
-                                          uniform_extended=segment_policy == "uniform-26",
+                                          uniform_extended=segment_policy == "uniform-26", balanced=segment_policy == "balanced",
                                           activation_rows=activation_rows, fixed_groups=activation_dma == "live-rows-fixed-groups",
                                           compact_results=activation_dma == "live-rows-and-results", compact_priority=compact_priority,
                                           packed_inputs=input_layout != "bf16-stride", attention_matrices=batch if batchable else 1,

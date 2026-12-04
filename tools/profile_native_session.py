@@ -17,13 +17,13 @@ import sys
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / 'test'), str(ROOT / 'examples/merlin_models/tiny_llama')]
+sys.path.insert(0, str(ROOT / 'test'))
 
 from atlas_mlir.deploy import check_hashes, digest
 from atlas_mlir_native.authored_application import publish_application
 from atlas_mlir_native.model_executor import _compiler_inputs
-from compose_native import prepare_session
-from deploy_f2 import checkpoint_outputs, source_files
+from atlas_mlir_native.compose_native import prepare_session
+from atlas_mlir.deploy_session import checkpoint_outputs, session_root
 from merlin.contracts import load_design
 from penguin_deployment import replay
 from penguin_model import build_record
@@ -38,16 +38,21 @@ def main():
     parser.add_argument('--replay-existing', action='store_true', help='replay a previously compiled directory after checking its source hashes')
     args = parser.parse_args()
     source, out = args.source.resolve(), args.out.resolve()
+    verified = session_root(source)
+    if verified is None:
+        raise ValueError('profiling requires an authenticated checkpoint session')
+    source, hashes = verified
     compiler = _compiler_inputs()
     if args.replay_existing:
         prepared = json.loads((out / 'prepared.json').read_text())
         if prepared['source'] != str(source) or prepared['grouping'] != args.grouping:
             raise ValueError('prepared session source or grouping differs')
+        if prepared['sources'] != hashes or prepared['compiler_inputs'] != compiler:
+            raise ValueError('prepared source or compiler identity differs')
         check_hashes(prepared['sources'])
         check_hashes(prepared['artifacts'])
     else:
         out.mkdir(parents=True, exist_ok=False)
-        hashes = source_files(source)
         mixed, tokens = prepare_session(source, out / 'session')
         reference, expected = checkpoint_outputs(source, tokens)
         if reference.get('layers') != 22 or reference.get('vocab') != 32000 or len(expected) != 90:

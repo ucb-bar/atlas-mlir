@@ -14,7 +14,13 @@ from .stages import CONTRACTS, build, composite_silu_route
 
 
 def _source_provenance(text, *, bindings=False):
-    from merlin.compiler.frontend.linalg_mlir import parse_mlir_text
+    from importlib.util import find_spec
+
+    # The separately pinned capture extra predates the Merlin package move.
+    if find_spec("merlin.compiler.linalg") is not None:
+        from merlin.compiler.linalg.linalg_mlir import parse_mlir_text
+    else:
+        from merlin.compiler.frontend.linalg_mlir import parse_mlir_text
     from xdsl.dialects.builtin import ArrayAttr, StringAttr
 
     module = parse_mlir_text(text)

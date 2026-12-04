@@ -252,3 +252,10 @@ def test_uniform_extended_lengths_share_the_seed_image_across_different_k():
         assert regular in options
         assert (plan.launches, plan.read_bytes, plan.write_bytes) == (regular.launches, regular.read_bytes, regular.write_bytes)
     assert candidates(GEOMETRY, 64, 65, uniform_extended=True, **opts)[0] == candidates(GEOMETRY, 64, 65, **opts)[0]
+
+
+def test_balanced_packed_slices_share_a_width_without_an_extra_launch():
+    args = dict(packed_inputs=True, uniform_continuations=True)
+    assert segments(GEOMETRY, 32 * 60, 4, **args) == ((12, False), (24, True), (24, True))
+    assert segments(GEOMETRY, 32 * 60, 4, balanced=True, **args) == ((20, False), (20, True), (20, True))
+    assert segments(GEOMETRY, 32 * 61, 4, balanced=True, **args) == segments(GEOMETRY, 32 * 61, 4, **args)
