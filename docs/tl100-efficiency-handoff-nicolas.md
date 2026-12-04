@@ -27,6 +27,18 @@ candidate publication passed the same guard.
 [Payload checks and interrupted compile](measurements/tl100-efficiency-forwarded-reset-payloads.json) ·
 [Reproduction](tl100-efficiency-deployment.md#forwarding-bf16-prefill-results)
 
+## VMEM staging displacements in individual images
+
+The lowerer can use a signed LSU displacement when it knows the staging
+pointer. Compile a scheduled image with `vmem-offsets=true` in the
+`atlas-compile-deployment` pipeline to enable it. In a standalone replay
+of the first saved input for each of the eight published TinyLlama images,
+total code size fell from 11,345 to 11,139 words (824 bytes). Every pair
+returned identical DRAM, DMA counts, issued MACs and cycles. This measurement
+covers eight original-input launches. Full-session mutation and IMEM upload
+counts are open for this option.
+[Image measurements](measurements/tl100-efficiency-vmem-displacements-probe.json)
+
 ## Consecutive decode activation slots
 
 With the same 11,176 launches, packing the live activation rows at

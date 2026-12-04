@@ -1,6 +1,8 @@
 #include "Atlas/AtlasScheduling.h"
 #include "Atlas/AtlasWorkBudget.h"
 #include "Atlas/AtlasGeneratedArtifact.h"
+#include "Atlas/AtlasContractAttr.h"
+#include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasGeneratedSchedule.h"
 #include "Atlas/AtlasStream.h"
 #include "Atlas/AtlasVerificationContext.h"
@@ -51,6 +53,16 @@ LogicalResult scheduleBlock(const AtlasStream &s, size_t block, bool generated,
     // stays after every wait before it, as in the source. Commands outside an
     // interval cannot move into it.
     std::vector<int> waits, outside;
+    // A displaced staging load can issue without an intervening scalar
+    // pointer write. Keep all halves of its virtual tile after the DMA wait,
+    // including a prefilled suffix outside the DMA's hardware footprint.
+    llvm::DenseSet<int32_t> displacedLoads;
+    for (size_t pc = begin; pc < end; ++pc) {
+      if (auto load = dyn_cast<VLoadOp>(s.ops[pc]); load && load.getOffset() != 0)
+        if (auto source = contractTag(s.ops[pc], kAtlasTagCFGSource))
+          displacedLoads.insert(*source);
+    }
+    llvm::DenseMap<int32_t, int> waitBySource;
     auto edge = [&](int from, int to) {
       int index = static_cast<int>(g.edges.size());
       g.edges.push_back({from, to, 1, EdgeKind::Order,
@@ -59,7 +71,15 @@ LogicalResult scheduleBlock(const AtlasStream &s, size_t block, bool generated,
       g.in[to].push_back(index);
     };
     for (int i = 0; i < static_cast<int>(end - begin); ++i) {
+      auto source = contractTag(op(i), kAtlasTagCFGSource);
+      if (source && isa<VLoadOp>(op(i))) {
+        auto wait = waitBySource.find(*source);
+        if (wait != waitBySource.end())
+          edge(wait->second, i);
+      }
       if (nodes[i].op->opClass == OpClass::DmaWait) {
+        if (source && displacedLoads.contains(*source) && op(i)->hasAttr(kAtlasTagDMATransfer))
+          waitBySource[*source] = i;
         waits.push_back(i);
       } else if (nodes[i].op->opClass == OpClass::DmaLoad ||
                  nodes[i].op->opClass == OpClass::DmaStore) {

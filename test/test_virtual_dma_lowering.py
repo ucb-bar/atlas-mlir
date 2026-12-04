@@ -175,6 +175,30 @@ class VirtualDMALoweringTest(unittest.TestCase):
                     self.assertEqual(len(stores) - (size + 1023) // 1024,
                                      expected if trim else (2 if size < 2048 else 0))
 
+    def test_staging_displacements_preserve_effective_vector_addresses(self) -> None:
+        for size in (32, 1056, 2048):
+            with self.subTest(size=size):
+                addresses = []
+                offsets = []
+                for enabled in ("false", "true"):
+                    result = run("atlas-opt", copy("bf16", size=size),
+                                 f"--atlas-compile-deployment=schedule=true vmem-offsets={enabled}")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    transfers = []
+                    immediates = []
+                    for row, regs in observed(instructions(result.stdout)):
+                        if row["operation"] in ("atlas.vload", "atlas.vstore"):
+                            fields = row["fields"]
+                            offset = fields["offset"]
+                            address = regs[fields["base"]] + 32 * offset
+                            transfers.append((fields["atlas.virtual_tile_command"], row["operation"], address))
+                            immediates.append(offset)
+                    addresses.append(sorted(transfers))
+                    offsets.append(immediates)
+                self.assertEqual(addresses[0], addresses[1])
+                self.assertFalse(any(offsets[0]))
+                self.assertTrue(any(offsets[1]))
+
     def test_banked_staging_preserves_dram_operands_and_reserves_pack_scratch(self) -> None:
         for source, eligible in ((MXU_EXAMPLES["bf16"].read_text(), True), (pack_beside_load(), False)):
             captures, windows = [], []
