@@ -131,6 +131,13 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
               ["--allow-unregistered-dialect"])
         boundary_options = f"abi-report=abi.json window-base={geometry.input_base}"
+        output_offset = context.get("atlas_reset_output_offset", 0)
+        if (type(output_offset) is not int or output_offset < 0 or output_offset % geometry.register_bytes
+                or output_offset > geometry.input_slots * geometry.result_bytes
+                or output_offset and (not packed_inputs or image_policy != IMAGE_POLICY)):
+            raise ValueError("invalid grouped reset output offset")
+        if output_offset:
+            boundary_options += f" output-offset={output_offset}"
         if packed_inputs:
             boundary_options += " pack-fp8-inputs=true"
         lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={boundary_options}"])
@@ -140,6 +147,10 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         reserved = sum(p["bytes"] if packed_inputs else geometry.result_bytes for p in abi["inputs"])
         if reserved > geometry.input_slots * geometry.result_bytes or len(abi["outputs"]) > geometry.output_slots:
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
+        if output_offset and (any(p["dtype"] != "fp8_e4m3fn" for p in abi["inputs"])
+                              or output_offset < reserved
+                              or output_offset + len(abi["outputs"]) * geometry.result_bytes > geometry.input_slots * geometry.result_bytes):
+            raise ValueError("reset outputs must fit the consumer seed window beyond all producer inputs")
         prefix = context.get("atlas_activation_prefix")
         pack_rows = context.get("atlas_pack_activation_rows", False)
         if type(pack_rows) is not bool or (pack_rows and (not packed_inputs or prefix is None)):

@@ -36,6 +36,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   Option<std::string> abiReport{*this, "abi-report", llvm::cl::desc("Write the entry's DRAM ABI JSON")};
   Option<uint64_t> windowBase{*this, "window-base", llvm::cl::init(AtlasBoundaryABI::kTileInputBase),
                               llvm::cl::desc("Start of the selected device window")};
+  Option<uint32_t> outputOffset{*this, "output-offset", llvm::cl::init(0),
+      llvm::cl::desc("Place outputs at this byte offset from the input base for a chained consumer")};
   Option<bool> packFP8{*this, "pack-fp8-inputs", llvm::cl::init(false),
       llvm::cl::desc("Use one register of DRAM per leading FP8 input")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
@@ -74,10 +76,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         return signalPassFailure();
       }
     }
-    abi.outputBase = abi.inputEnd();
+    abi.outputBase = outputOffset ? abi.inputBase + uint64_t(outputOffset) : abi.inputEnd();
     abi.outputSlots = source.getNumResults();
     if (abi.inputBase >= (uint64_t(1) << 32) ||
-        abi.inputBase % kAtlasBF16TileBytes || failed(abi.verifySpans(source, false))) {
+        abi.inputBase % kAtlasBF16TileBytes || abi.outputBase % 32 || failed(abi.verifySpans(source, false))) {
       source.emitError("tile entry requires an aligned, backed device window");
       return signalPassFailure();
     }
