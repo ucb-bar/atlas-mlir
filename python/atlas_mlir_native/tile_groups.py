@@ -54,13 +54,18 @@ class GroupPlan:
     launches: int
     read_bytes: int
     write_bytes: int
+    matrices: int = 1
 
     def record(self):
-        return dict(policy=POLICY, axis="n", groups=self.groups,
+        record = dict(policy=POLICY, axis="n", groups=self.groups,
                     segments=[dict(panels=p, seeded=s) for p, s in self.segments],
                     launches_per_m_tile=self.launches,
                     dma_read_bytes_per_m_tile=self.read_bytes,
                     dma_write_bytes_per_m_tile=self.write_bytes)
+        if self.matrices > 1:
+            record.update(axis="batch+n", matrices_per_launch=self.matrices,
+                          outputs_per_image=self.groups * self.matrices)
+        return record
 
 
 def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS,

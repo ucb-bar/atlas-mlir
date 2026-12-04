@@ -14,13 +14,14 @@ from report_native_session_phases import report
 
 
 def comparison(before, after, *, compare_segments=False, compare_activation_dma=None, compare_compact_priority=False,
-               compare_input_slots=False, compare_panel_limit=False):
+               compare_input_slots=False, compare_panel_limit=False, compare_attention_batches=False):
+    packed_schedule = compare_panel_limit or compare_attention_batches
     records = []
     identities = []
     launch_counts = []
     evidence = {}
     labels = ("greedy", "uniform") if compare_segments else ("four", "eight")
-    if compare_compact_priority or compare_input_slots or compare_panel_limit:
+    if compare_compact_priority or compare_input_slots or packed_schedule:
         compare_activation_dma = "live-rows-and-results"
     compare_results = compare_activation_dma == "live-rows-and-results"
     if compare_activation_dma:
@@ -33,7 +34,9 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         labels = ("bf16_stride", "packed_fp8")
     if compare_panel_limit:
         labels = ("uniform_packed", "extended_packed")
-    check_launch_counts = compare_compact_priority or compare_input_slots or compare_panel_limit
+    if compare_attention_batches:
+        labels = ("separate_matrices", "grouped_matrices")
+    check_launch_counts = compare_compact_priority or compare_input_slots or packed_schedule
     for label, root in zip(labels, (before, after), strict=True):
         limit = 4 if label == "four" else 8
         expected_policy = dict(grouping="bounded", max_output_groups=limit, instruction_residency="auto")
@@ -45,12 +48,14 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             expected_policy["activation_dma"] = compare_activation_dma
         if label == "compact_dispatches":
             expected_policy["compact_group_priority"] = "dispatches"
-        if label == "packed_fp8" or compare_panel_limit:
+        if label == "packed_fp8" or packed_schedule:
             expected_policy["input_slots"] = "packed-fp8"
-        if compare_panel_limit:
+        if packed_schedule:
             expected_policy["host_writes"] = "adjacent"
-            if label == "extended_packed":
+            if label == "extended_packed" or compare_attention_batches:
                 expected_policy["k_segments"] = "extended-continuations"
+        if label == "grouped_matrices":
+            expected_policy["attention_batches"] = "grouped"
         root = root.resolve()
         phases = report(root)
         evidence.update(phases["evidence"])
@@ -80,7 +85,7 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
                 sizes = {seg["panels"] for seg in plan["segments"] if seg["seeded"]}
                 if plan["groups"] > 1 and len(sizes) > 1:
                     raise ValueError("candidate uses multiple seeded lengths in one grouped call")
-        if compare_panel_limit:
+        if packed_schedule:
             identity["widths"] = [c["tile_grouping"]["groups"] for c in calls]
         if compare_segments:
             identity["plans_except_segments"] = [
@@ -88,7 +93,7 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             ]
         if compare_activation_dma:
             # TinyLlama prefill fills the M tile. Only decode may specialize.
-            if not (compare_input_slots or compare_panel_limit):
+            if not (compare_input_slots or packed_schedule):
                 identity["prefill"] = phases["phases"]["prefill"]
             if compare_activation_dma == "live-rows-fixed-groups" or (compare_results and not check_launch_counts):
                 identity["schedules"] = [
@@ -102,6 +107,16 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
                     raise ValueError("inconsistent grouped M tile count")
                 for direction in ("read", "write"):
                     predicted[f"dram_{direction}_bytes"] += tiles * call["tile_grouping"][f"dma_{direction}_bytes_per_m_tile"]
+        if compare_attention_batches:
+            identity["segments"] = [c["tile_grouping"]["segments"] for c in calls]
+            identity["device_bytes"] = dict(predicted)
+            for call in calls:
+                plan, shape = call["tile_grouping"], call["source_contraction"]
+                matrices = plan.get("matrices_per_launch", 1)
+                if matrices > 1 and (shape["batch"] % matrices or plan["axis"] != "batch+n"
+                        or plan["outputs_per_image"] != matrices * plan["groups"]
+                        or plan["outputs_per_image"] > limit or len(plan["segments"]) != 1):
+                    raise ValueError("invalid batched attention tile schedule")
         cases = {}
         for name in ("original", "mutated"):
             result = replay["cases"][name]
@@ -125,6 +140,9 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             evidence[str(log)] = digest(log)
         records.append(dict(policy=policy, selected_calls_by_width=dict(groups), cases=cases,
                             image_count=len(deployment["provider"]["images"]), phases=phases["phases"]))
+        if compare_attention_batches:
+            records[-1]["calls_by_matrices_per_launch"] = dict(Counter(
+                c["tile_grouping"].get("matrices_per_launch", 1) for c in calls))
         identities.append(identity)
     for key in identities[0]:
         if identities[0][key] != identities[1][key]:
@@ -151,6 +169,10 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         schema = "atlas.penguin-tinyllama-packed-fp8-slots.v1"
     if compare_panel_limit:
         schema = "atlas.penguin-tinyllama-extended-continuations.v1"
+    if compare_attention_batches:
+        schema = "atlas.penguin-tinyllama-batched-attention.v1"
+        if not details["calls_with_fewer_launches"]:
+            raise ValueError("batched attention did not remove any launches")
     return dict(schema=schema, status="PASS",
                 scope="Penguin development replay. Device intervals exclude host execution, uploads and launch gaps.",
                 **dict(zip(labels, records, strict=True)), **details, evidence=evidence)
@@ -176,9 +198,12 @@ if __name__ == "__main__":
                         help="compare BF16-stride and packed FP8 inputs with compact results and traffic priority")
     choice.add_argument("--compare-panel-limit", action="store_true",
                         help="compare uniform and extended packed continuations using adjacent host writes")
+    choice.add_argument("--compare-attention-batches", action="store_true",
+                        help="compare separate and grouped independent matrices under the extended packed schedule")
     args = parser.parse_args()
     result = comparison(args.before, args.after, compare_segments=args.compare_segments,
                         compare_activation_dma=args.compare_activation_dma, compare_compact_priority=args.compare_compact_priority,
-                        compare_input_slots=args.compare_input_slots, compare_panel_limit=args.compare_panel_limit)
+                        compare_input_slots=args.compare_input_slots, compare_panel_limit=args.compare_panel_limit,
+                        compare_attention_batches=args.compare_attention_batches)
     with args.out.open("x") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")

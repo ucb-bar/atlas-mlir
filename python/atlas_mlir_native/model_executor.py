@@ -65,7 +65,7 @@ def _compiler_inputs():
     return inputs
 
 
-def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, activation_rows=None, compact_results=False, packed_inputs=False):
+def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, activation_rows=None, compact_results=False, packed_inputs=False, matrices=1):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -75,8 +75,10 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     from atlas_mlir_native.mxu1_capture import recipe, register_tile
     from atlas_mlir_native.tile_groups import EXTENDED_MAX_PANELS, GROUPS, IMAGE_POLICY, MAX_PANELS
 
+    if matrices != 1 and (matrices not in (2, 4) or groups % matrices or groups // matrices < 2 or seeded):
+        raise ValueError("a batched image requires independent reset matrices with grouped outputs")
     if (groups not in GROUPS or panels < 1 or groups > geometry.output_slots
-            or (packed_inputs and groups == 1) or panels > geometry.group_panel_capacity(groups, seeded, packed_inputs)
+            or (packed_inputs and groups == 1) or panels > geometry.group_panel_capacity(groups, seeded, packed_inputs, matrices)
             or groups > 1 and panels > (EXTENDED_MAX_PANELS if packed_inputs else MAX_PANELS)):
         raise ValueError("tile group exceeds the bounded native ABI")
 
@@ -86,6 +88,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     if compact_results and activation_rows is None:
         raise ValueError("compact result rows require a known partial activation extent")
 
+    activation_panels = matrices * panels
     identity = register_tile(design)
 
     class Block(torch.nn.Module):
@@ -93,9 +96,10 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
             if groups > 1:
                 outputs = []
                 for group in range(groups):
-                    partial = args[(groups + 1) * panels + group] if seeded else None
+                    partial = args[activation_panels + groups * panels + group] if seeded else None
+                    matrix = group // (groups // matrices)
                     for k in range(panels):
-                        partial = tile(args[k], args[panels + group * panels + k], *identity, partial)
+                        partial = tile(args[matrix * panels + k], args[activation_panels + group * panels + k], *identity, partial)
                     outputs.append(partial)
                 return tuple(outputs)
             partial = args[-1] if seeded else None
@@ -109,7 +113,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     rhs = torch.zeros(geometry.tile_n, geometry.tile_k, dtype=torch.float8_e4m3fn)
     zero = torch.zeros(geometry.tile_m, geometry.tile_n, dtype=torch.bfloat16)
     args = (tuple(x.clone() for _ in range(panels) for x in (lhs, rhs))
-            if groups == 1 else tuple(lhs.clone() for _ in range(panels))
+            if groups == 1 else tuple(lhs.clone() for _ in range(activation_panels))
             + tuple(rhs.clone() for _ in range(groups * panels)))
     args += tuple(zero.clone() for _ in range(groups)) if seeded else ()
     ep = torch.export.export(Block(), args)
@@ -174,7 +178,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
             if packed_inputs:
                 record["atlas_packed_inputs"] = True
             if activation_rows is not None:
-                record["atlas_activation_prefix"] = dict(slots=panels, rows=activation_rows)
+                record["atlas_activation_prefix"] = dict(slots=activation_panels, rows=activation_rows)
                 if compact_results:
                     record["atlas_compact_results"] = True
         context.write_text(json.dumps(record, indent=2) + "\n")

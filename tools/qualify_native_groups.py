@@ -34,6 +34,8 @@ def halves(words):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--groups", nargs="+", type=int, choices=(2, 4, 8), default=(2, 4))
+    parser.add_argument("--matrices", type=int, choices=(1, 2, 4), default=1,
+                        help="number of independent attention matrices in the output group")
     parser.add_argument("--panels", nargs="+", type=int)
     parser.add_argument("--activation-rows", type=int, choices=range(1, 32),
                         help="qualify zero-padded activation prefixes with poisoned input tails")
@@ -42,6 +44,8 @@ def main():
     parser.add_argument("--packed-inputs", action="store_true", help="qualify packed FP8 input slots")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.matrices > 1 and any(g < 2 * args.matrices or g % args.matrices for g in args.groups):
+        parser.error("each independent matrix requires at least two outputs")
     if args.extended_continuations and not args.packed_inputs:
         parser.error("--extended-continuations requires --packed-inputs")
     cap = EXTENDED_MAX_PANELS if args.extended_continuations else MAX_PANELS
@@ -69,14 +73,18 @@ def main():
         report["activation_rows"] = args.activation_rows
     if args.compact_results:
         report["compact_results"] = True
+    if args.matrices > 1:
+        report["matrices_per_image"] = args.matrices
     if args.extended_continuations:
         report["panel_limit"] = cap
     if args.packed_inputs:
         report["input_slots"] = "packed-fp8"
 
     def fits(groups, panels, seeded):
+        if args.matrices > 1 and seeded:
+            return False
         fp8_stride = geometry.register_bytes if args.packed_inputs else geometry.result_bytes
-        reserved = (groups + 1) * panels * fp8_stride + groups * int(seeded) * geometry.result_bytes
+        reserved = (groups + args.matrices) * panels * fp8_stride + groups * int(seeded) * geometry.result_bytes
         return groups <= geometry.output_slots and reserved <= geometry.input_slots * geometry.result_bytes
 
     live_rows = args.activation_rows or 2
@@ -90,32 +98,32 @@ def main():
                 name = f"g{groups}-p{panels}-seed{int(seeded)}"
                 folder = root / name
                 _compile(design, geometry, panels, seeded, folder, groups=groups, activation_rows=args.activation_rows,
-                         compact_results=args.compact_results, packed_inputs=args.packed_inputs)
+                         compact_results=args.compact_results, packed_inputs=args.packed_inputs, matrices=args.matrices)
                 compiled = folder / "compiled"
                 record = json.loads((compiled / "compile.json").read_text())
                 if (record["atlas_image_policy"] != IMAGE_POLICY
-                        or record["immutable_fp8_loads"] != (groups + 1) * panels):
+                        or record["immutable_fp8_loads"] != (groups + args.matrices) * panels):
                     raise ValueError(f"{name}: grouped policy or required reuse missing")
                 abi = json.loads((compiled / "abi.json").read_text())
-                inputs, outputs = _tile_ports(abi, geometry, panels, seeded, groups, args.activation_rows, args.compact_results, args.packed_inputs)
+                inputs, outputs = _tile_ports(abi, geometry, panels, seeded, groups, args.activation_rows, args.compact_results, args.packed_inputs, args.matrices)
                 image = (compiled / "program.bin").read_bytes()
                 physical = {"instructions": [{"word_u32": int.from_bytes(image[i:i+4], "little")}
                                                for i in range(0, len(image), 4)]}
-                rng = np.random.default_rng(20261202 + groups * 1000 + panels * 2 + seeded)
-                activation = np.zeros((panels, 32, 32), np.uint8)
+                rng = np.random.default_rng(20261202 + (args.matrices - 1) * 10000 + groups * 1000 + panels * 2 + seeded)
+                activation = np.zeros((args.matrices, panels, 32, 32), np.uint8)
                 weight = np.zeros((groups, panels, 32, 32), np.uint8)
-                activation[:, :live_rows] = rng.choice(codes, (panels, live_rows, 32))
+                activation[:, :, :live_rows] = rng.choice(codes, (args.matrices, panels, live_rows, 32))
                 weight[:, :, columns, :] = rng.choice(codes, (groups, panels, len(columns), 32))
                 # A K tail and zero-contribution last row exercise padding and
                 # live seeded state without relying on all-zero inputs.
-                activation[-1, :, -1] = 0
+                activation[:, -1, :, -1] = 0
                 weight[:, -1, :, -1] = 0
-                activation[-1, 1] = 0
+                activation[:, -1, 1] = 0
                 seed = np.zeros((groups, 32, 32), dtype="<u2")
                 if seeded:
                     floats = rng.choice(np.array([-4., -1., 1., 3.], np.float32), (groups, 2, len(columns)))
                     seed[:, :2, columns] = (floats.view(np.uint32) >> 16).astype("<u2")
-                operands = [v.tobytes() for v in activation]
+                operands = [v.tobytes() for matrix in activation for v in matrix]
                 operands += [v.tobytes() for per_group in weight for v in per_group]
                 if seeded:
                     operands += [halves(words) for words in seed]
@@ -130,11 +138,12 @@ def main():
                 wanted = bytearray(memory)
                 for group, port in enumerate(outputs):
                     result = seed[group].copy()
+                    matrix = group // (groups // args.matrices)
                     for row in range(live_rows):
                         for col in columns:
                             word = int(result[row, col])
                             for panel in range(panels):
-                                word = mxu1_cap448_lane(activation[panel, row].tolist(),
+                                word = mxu1_cap448_lane(activation[matrix, panel, row].tolist(),
                                                        weight[group, panel, col].tolist(), word)
                             result[row, col] = word
                     start = port["address"] - base
@@ -143,7 +152,7 @@ def main():
                     raise ValueError(f"{name}: full output or protected DRAM differs from independent oracle")
                 seed_bytes = 1024 + live_rows * 32 if args.compact_results else 2048
                 result_bytes = live_rows * 64 if args.compact_results else 2048
-                if (stats["dram_read_bytes"] != (groups * panels * 1024 + panels * (args.activation_rows or 32) * 32
+                if (stats["dram_read_bytes"] != (groups * panels * 1024 + args.matrices * panels * (args.activation_rows or 32) * 32
                                                 + (groups * seed_bytes if seeded else 0))
                         or stats["dram_write_bytes"] != groups * result_bytes):
                     raise ValueError(f"{name}: unexpected DMA traffic or spills")
@@ -163,6 +172,7 @@ def main():
         report['complete_group_coverage'][str(groups)] = bool(allowed) and actual == allowed
     report['max_output_groups'] = max(args.groups)
     required_groups = {2, 4} if max(args.groups) == 4 else {2, 4, 8}
+    required_groups = {g for g in required_groups if g >= 2 * args.matrices}
     report['complete_policy_coverage'] = (required_groups <= set(args.groups)
                                         and all(report['complete_group_coverage'].values()))
     if _compiler_inputs() != compiler:
