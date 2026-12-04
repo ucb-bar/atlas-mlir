@@ -100,6 +100,20 @@ def test_grouped_abi_authenticates_each_output_and_seed():
         with pytest.raises(ValueError, match="ordered operand or continuation ABI"):
             application._tile_ports(bad, GEOMETRY, panels, True, g)
 
+    # Both activation slots carry the live extent. Weights and seeds stay full.
+    short = [{**port, "bytes": 32, "zero_padded_rows": 31} if i < panels else port
+             for i, port in enumerate(inputs)]
+    specialized = {**abi, "inputs": short}
+    assert application._tile_ports(specialized, GEOMETRY, panels, True, g, 1) == (short, outputs)
+    with pytest.raises(ValueError, match="differs from the selected activation prefix"):
+        application._tile_ports(specialized, GEOMETRY, panels, True, g)
+    for i, override in [(1, {"zero_padded_rows": 30}), (panels, {"zero_padded_rows": 31}),
+                        (len(short) - 1, {"zero_padded_rows": 31}), (0, {"bytes": 1024})]:
+        altered = short.copy()
+        altered[i] = {**short[i], **override}
+        with pytest.raises(ValueError):
+            application._tile_ports({**abi, "inputs": altered}, GEOMETRY, panels, True, g, 1)
+
 
 @pytest.mark.parametrize("groups,k,expected", [
     (4, 2048, [16, 24, 24]), (4, 5632, [8] + [24] * 7),

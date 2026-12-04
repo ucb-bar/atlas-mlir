@@ -66,6 +66,17 @@ class VirtualBoundaryToDMATest(unittest.TestCase):
         stored = next(region for region in actual.memory if region.address == OUTPUT_BASE)
         self.assertEqual(stored.data, tile_bytes(expected.outputs[0]))
 
+    def test_short_fp8_input_rejects_invalid_extents_and_bf16_slots(self):
+        source = function("mixed", [start(), inp("io0", "io1", "a", 0, "fp8"),
+                                    inp("io1", "io2", "seed", 1),
+                                    outp("io2", "io3", "seed", 0),
+                                    "return %io3 : !atlas.virtual_state"])
+        for slots, size in [(0, 32), (1, 0), (1, 16), (1, 1056), (3, 32), (2, 32)]:
+            with self.subTest(slots=slots, size=size):
+                result = run("atlas-opt", source, f"{PASS}=fp8-prefix-slots={slots} fp8-prefix-bytes={size}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("prefix", result.stderr)
+
     def test_invalid_boundary_abi_cannot_be_hidden_by_conversion(self):
         source = function("bad", [start(), inp("io0", "io1", "a", 0),
                                   outp("io1", "io2", "a", 0),
