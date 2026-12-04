@@ -7,6 +7,25 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Sharing the same seeded image across K lengths
+
+With `uniform-26`, K=2,048 uses a 12-panel reset followed by two 26-panel
+continuations. K=5,632 uses the same continuation length. Both full sessions
+at `d53fb14` reproduced all 90 original and 90 mutation output hashes.
+
+| Full session on pinned Penguin | Extended continuations | Uniform 26 |
+| --- | ---: | ---: |
+| Distinct images | 10 | 8 |
+| Host instruction shadow (bytes) | 66,312 | 45,672 |
+| Instruction uploads (bytes) | 91,124 | 70,484 |
+| Device cycles | 1,665,886,640 | 1,665,892,096 |
+| Dispatches | 11,352 | 11,352 |
+
+This trades 5,456 additional modeled cycles (0.00033%) for 20,640 fewer
+upload bytes. Device DMA bytes and host transfer counts matched in both
+cases. The preferred schedule depends on the cost of the host uploads.
+[Session comparison](measurements/tl100-efficiency-uniform-26.json)
+
 ## Compact instruction residency
 
 The generated host driver sizes its instruction shadow to the highest
