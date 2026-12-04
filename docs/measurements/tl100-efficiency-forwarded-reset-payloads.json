@@ -1,0 +1,80 @@
+{
+  "scope": "Actual first observed launch of each of eight distinct images in each replay, byte comparisons in published port order across both policies.",
+  "evidence": {
+    "original": {
+      "1": {
+        "input_payload_sha256": "8ac575dbe7a961b24075088cf231d29c53b309688cbca40f88ec547c06c64b25",
+        "output_payload_sha256": "32aca29ffd51b48eacb10f58a2fa3c3d4d03ec9acc4504117ad684915e22e1ac"
+      },
+      "2": {
+        "input_payload_sha256": "5eaa93f24982d5c216edb96ee647a209277f9bab3188abee03fc7a8724521ad1",
+        "output_payload_sha256": "64403cbc7085e97e3b06e88ede75205d882196f8de3b3e1c146d668b15793613"
+      },
+      "31": {
+        "input_payload_sha256": "49782bb81e2acd5c58ca184f3233436c018bfb9dff28d399ce74965a010d324b",
+        "output_payload_sha256": "7ab4ac2883dd0fdf0dc39075196cb495991cae7e89ea07b4aaf3bf73d6de5b10"
+      },
+      "203": {
+        "input_payload_sha256": "f1f780933743f0b0547448e7d0997d30e247c91572541447fa4e41b38e22b43c",
+        "output_payload_sha256": "92a8853fbe3780cfc62f93c452f65421fbf1e4db24d791aa6bc458d1b86b7dbd"
+      },
+      "5677": {
+        "input_payload_sha256": "13dab13a26bda50b3060d73d9a6cf01c6ee80fb656daed181e24c04972668819",
+        "output_payload_sha256": "a39e54d596bef8812e2e0b42517617cf0418fbf74f146e9d3ff568036ae3a0c1"
+      },
+      "5678": {
+        "input_payload_sha256": "6d8cd54ca4c0cb01084a582eef016adfa48177c9bd95f13ad75d3c96b3277f8a",
+        "output_payload_sha256": "465c4ba0a813992f1fcfee135a1de6033e0f1d0d03e1f7bc9463a6631aebdab7"
+      },
+      "5707": {
+        "input_payload_sha256": "35e3b7e2ac090c25d5ccd235c54897faeb5c25eb31152e025d73c72ef91ca583",
+        "output_payload_sha256": "b1d0555391405a0ca809bd87338351f4110ddd1dbd2516d46132836914f80603"
+      },
+      "5871": {
+        "input_payload_sha256": "91c17642a3483f675f2eb1ccd4885d0531d859e91026c67936df1156beb1f60b",
+        "output_payload_sha256": "75e57375fc84a12c95f3c265f2b611750fc516db9e0afe9f21bfc33a873ee8c0"
+      }
+    },
+    "mutated": {
+      "1": {
+        "input_payload_sha256": "074d349340786fce1bd49ac5caba91e73736acf0cb1ab60065e7e94f9aa137b2",
+        "output_payload_sha256": "52742bd7fe4cea05c7610cb01b47e5169d247ffabd544d49ed050cb874c0f3b9"
+      },
+      "2": {
+        "input_payload_sha256": "2c876ce6ea9dfc117ada93eed3850d8c30d0720027a0274ac2ed7ea16134f158",
+        "output_payload_sha256": "82791fbd06cf198098b8ebefc602c10b7f7b6e2981364153e0f81108d62e5181"
+      },
+      "31": {
+        "input_payload_sha256": "fd92436854c5e1d24ac1a1b342f1a6426330306d9d645ca4f885daf5d4ce7777",
+        "output_payload_sha256": "a10b151a959595572d27df741f7b68cc44981221ad23f9c5ea01549291d59e98"
+      },
+      "203": {
+        "input_payload_sha256": "76c7d466a9348dfdb14a6526bba1c41aff82ffe508a180fa85f899affa3a3843",
+        "output_payload_sha256": "e504ae9d4b8c91a12d9eb69d277beb84e18641e252482a51dad098c22f9e8eeb"
+      },
+      "5677": {
+        "input_payload_sha256": "13dab13a26bda50b3060d73d9a6cf01c6ee80fb656daed181e24c04972668819",
+        "output_payload_sha256": "a39e54d596bef8812e2e0b42517617cf0418fbf74f146e9d3ff568036ae3a0c1"
+      },
+      "5678": {
+        "input_payload_sha256": "6d8cd54ca4c0cb01084a582eef016adfa48177c9bd95f13ad75d3c96b3277f8a",
+        "output_payload_sha256": "465c4ba0a813992f1fcfee135a1de6033e0f1d0d03e1f7bc9463a6631aebdab7"
+      },
+      "5707": {
+        "input_payload_sha256": "6139d7ef1aae5790c8a4b2d3374863265d0dd141a3b6248e2e4c7c073834c6ff",
+        "output_payload_sha256": "71c77eabcb41753c3184f72feb63292627d94801849512f0486411cf84507ec1"
+      },
+      "5871": {
+        "input_payload_sha256": "df8d7087732aeba3be055679d6013dff43dfeb88b983620e52a328afc1b072dc",
+        "output_payload_sha256": "1136028a788384c65ce396a6268e40e3ace0e65296ac8b121e08481b416f493b"
+      }
+    }
+  },
+  "interrupted_candidate": {
+    "stage": "composition before publication",
+    "error": "immutable phase arguments differ for p_model_model_embed_tokens_weight",
+    "log": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/forwarded-reset-candidate.log",
+    "log_sha256": "cb2125f5247423fefdef7c0caafb3c6903349d1fe3d61e3d44c5fad943bf47a8",
+    "retry": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/forwarded-reset-candidate-v2"
+  }
+}

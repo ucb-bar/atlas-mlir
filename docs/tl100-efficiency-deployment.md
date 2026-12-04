@@ -623,3 +623,22 @@ For a matched pair, use `packed-fp8` for the control and
 ```sh
 python tools/compare_native_session_groups.py --compare-live-ports out/consecutive-activation-control out/consecutive-activation-candidate out/consecutive-activations.json
 ```
+
+## Forwarding BF16 prefill results
+
+Use the consecutive activation configuration above. Compile the control
+with `ATLAS_NATIVE_CONTINUATION_IO=host` (the default) and the candidate with
+`ATLAS_NATIVE_CONTINUATION_IO=forward-reset`. Use a fresh directory and
+separate compile-only and replay-existing processes for each publication.
+For admitted grouped full-row contractions, the compiler places the reset
+result at the next image's BF16 seed addresses after verifying that its FP8
+staging spans are disjoint. The driver skips the intervening host read and
+write. Later continuation steps and partial-row decode use the usual driver
+transfers.
+
+```sh
+python tools/compare_native_session_groups.py --compare-forwarded-seeds out/forwarded-reset-control out/forwarded-reset-candidate-v2 out/forwarded-reset-session.json
+```
+
+The paired comparator checks the observed read and write reductions against
+the sizes and counts in the published contraction plans for both runs.

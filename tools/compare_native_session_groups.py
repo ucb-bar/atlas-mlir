@@ -165,11 +165,11 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
                 if plan.get("forward_first_seed", False) != wanted:
                     raise ValueError("forwarded edge selection differs from the full-row schedule")
                 if wanted:
-                    groups, tail = divmod(c["launches_per_invocation"], len(seg))
+                    chains, tail = divmod(c["launches_per_invocation"], len(seg))
                     if tail:
                         raise ValueError("forwarded schedule contains a partial segment group")
-                    transitions += groups
-                    transferred += groups * plan["groups"] * 2048
+                    transitions += chains
+                    transferred += chains * plan["groups"] * 2048
         elif staging_policy:
             identity["prefill"] = phases["phases"]["prefill"]
         if unchanged_io or compare_live_ports:
