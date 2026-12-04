@@ -373,11 +373,10 @@ static inline uint16_t atlas_bf16(float value) {{
                 # The seed DMA supplies zeros for the omitted tail of the second half.
                 reads.append(f"""  {{
     uint8_t *result = (uint8_t *)(ctx->result + {tile_index * rows * cols}u);
-    if (ctx->io.read(ctx->io.context, {output['address']}u, result, {half_bytes}u)) return -2;
-    if (!final_segment || weight_rows > {tile_index * cols + group}u) {{
-      if (ctx->io.read(ctx->io.context, {output['address'] + half_bytes}u,
-                       result + {geometry.register_bytes}u, {half_bytes}u)) return -2;
-    }}
+    const size_t size = final_segment && weight_rows <= {tile_index * cols + group}u ? {half_bytes}u : {output['bytes']}u;
+    if (ctx->io.read(ctx->io.context, {output['address']}u, result, size)) return -2;
+    if (size > {half_bytes}u)
+      memmove(result + {geometry.register_bytes}u, result + {half_bytes}u, {half_bytes}u);
     if (!final_segment) memset(result + {half_bytes}u, 0, {geometry.register_bytes - half_bytes}u);
   }}""")
                 continue

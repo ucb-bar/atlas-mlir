@@ -45,13 +45,12 @@ def expected_for(values, linear):
                      for a, w, s, t in zip(values[0], values[2], values[1], values[3], strict=True)]).astype(np.float32)
 
 
-def fixture(path, linear, k, *, n=100):
+def fixture(path, linear, k, *, n=100, m=3):
     metadata = {key: StringAttr(value) for key, value in
                 dict(code_dtype="uint8", exponent_dtype="int32", weight_format="atlas_e4m3").items()}
     def literals(**values):
         return {**metadata, **{"m2m.literal." + key: StringAttr(json.dumps(value)) for key, value in values.items()}}
 
-    m = 3
     if linear:
         types = [TensorType(bf16, (m, k)), TensorType(i8, (n, k)),
                  TensorType(i32, (n, 1)), TensorType(bf16, (n,))]
@@ -77,6 +76,10 @@ def fixture(path, linear, k, *, n=100):
         values = [np.full((2, m, k), 0x38, np.uint8), np.array([-2, 1], np.int32).reshape(2, 1, 1),
                   np.full((2, n, k), 0xb8, np.uint8), np.array([1, 0], np.int32).reshape(2, 1, 1)]
         kinds = ["input"] * 4
+    if m == 31:
+        # At this height the packed upper half overlaps its destination during expansion.
+        values[0][..., 1::3, :] = 2 if linear else 0x40
+        values[1 if linear else 2][..., 2::3, :] = 0xb8 if linear else 0x38
     block.add_op(ReturnOp(op.results[0]))
     module = ModuleOp([FuncOp.from_region("forward", types, [op.results[0].type], Region(block))])
     module.verify()
@@ -89,9 +92,10 @@ def fixture(path, linear, k, *, n=100):
 
 @pytest.mark.parametrize("linear", [False, True])
 @pytest.mark.parametrize("k", [33, 803])
-@pytest.mark.parametrize("activation_dma", ["full", "live-rows", "live-rows-and-results"])
-def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_path, monkeypatch, linear, k, activation_dma):
-    mixed, values, expected = fixture(tmp_path / "source.mlir", linear, k)
+@pytest.mark.parametrize("activation_dma,m", [("full", 3), ("live-rows", 3),
+                                            ("live-rows-and-results", 3), ("live-rows-and-results", 31)])
+def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_path, monkeypatch, linear, k, activation_dma, m):
+    mixed, values, expected = fixture(tmp_path / "source.mlir", linear, k, m=m)
     monkeypatch.setenv("ATLAS_NATIVE_GROUPING", "bounded")
     monkeypatch.setenv("ATLAS_NATIVE_ACTIVATION_DMA", activation_dma)
     appdir = tmp_path / "application"
@@ -105,8 +109,8 @@ def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_pa
     assert call["launches_per_invocation"] == (1 if linear else 2) * (1 if k == 33 else 2)
     plan = json.loads((appdir / "tiles/0/execution_plan.json").read_text())
     assert len(plan["output_addresses"]) == 4
-    assert plan["input_payload_bytes"][0] == (1024 if activation_dma == "full" else 3 * 32)
-    assert plan["output_bytes"] == (3 * 64 if activation_dma == "live-rows-and-results" else 2048)
+    assert plan["input_payload_bytes"][0] == (1024 if activation_dma == "full" else m * 32)
+    assert plan["output_bytes"] == (m * 64 if activation_dma == "live-rows-and-results" else 2048)
     from atlas_mlir.exactness.model_runtime import active_dram_prefix, output_ranges
     base = deployment["window"]["address"]
     extent = deployment["window_required_bytes"]
@@ -148,6 +152,8 @@ int profile_run(profile_context *ctx, const void *const *inputs, void *const *ou
     assert bytes(result) == expected.tobytes()
     assert raw.raw[:8] == raw.raw[-9:-1] == b"\xa5" * 8
     assert len(app.stats) == call["launches_per_invocation"]
+    if activation_dma == "live-rows-and-results":
+        assert app.download_calls == call["launches_per_invocation"] * call["tile_grouping"]["groups"]
     assert sum(obs["dram_read_bytes"] for obs in app.stats) == (
         (1 if linear else 2) * call["tile_grouping"]["dma_read_bytes_per_m_tile"])
     assert (appdir / "handoff/parameters.bin").read_bytes() == parameters
