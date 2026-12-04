@@ -7,6 +7,52 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Compact BF16 results and continuation seeds
+
+TinyLlama decode now packs the two live BF16 column halves into 64 bytes per
+output tile. The next K segment reads a 1,056-byte seed. Two opt-in group
+schedules were compared against the previous live-activation policy on pinned
+Penguin. All three publications used an eight-output limit, automatic IMEM
+residency and uniform K continuations.
+
+| Full 22-layer session | Previous live activations | Compact, traffic priority | Compact, dispatch priority |
+| --- | ---: | ---: | ---: |
+| Dispatches | 23,452 | 23,452 | 21,736 |
+| Decode device cycles | 844,902,960 | 760,378,256 | 777,842,780 |
+| Total device cycles | 1,852,807,088 | 1,768,282,384 | 1,785,746,908 |
+| Device DMA reads (bytes) | 2,287,132,672 | 2,255,706,112 | 2,283,888,640 |
+| Device DMA writes (bytes) | 236,453,888 | 143,570,944 | 145,508,352 |
+| Instruction uploads (bytes) | 106,864 | 107,044 | 85,624 |
+| Host payload read calls | 130,592 | 115,456 | 145,728 |
+| Host payload write calls | 2,380,224 | 2,380,224 | 2,292,224 |
+
+Traffic priority saves 84,524,704 modeled device cycles (4.56%) and 124,309,504
+DMA bytes (4.93%) per session at the prior dispatch count. Dispatch priority
+selects eight outputs for 154 decode contractions. It removes 1,716 dispatches
+(7.32%), saves 67,060,180 cycles (3.62%) and cuts instruction uploads by
+21,240 bytes (19.88%) relative to the previous live-activation policy.
+All three prefill intervals are 1,007,904,128 cycles.
+[Layout comparison](measurements/tl100-efficiency-compact-results.json) ·
+[Dispatch comparison](measurements/tl100-efficiency-compact-dispatch.json)
+
+Each final publication passed the 90 exact original outputs and reproduced
+the previous 90 changed hashes for the one-byte mutation. Both comparisons
+used compiler `49cc504` with the qualified CPU guard. The 123 legal
+one-row image signatures passed the independent arithmetic and protected-memory
+checks. Linear and attention fixtures cover K=33/803, partial N and the
+overlapping host copy at 31 live rows.
+[Image qualification](measurements/tl100-efficiency-compact-result-images.json)
+
+Reading the packed halves together removed another 46,816 host read callbacks
+with traffic priority and 77,088 with dispatch priority relative to the first
+compact implementation at `c06071a`. For each original and mutation, the
+paired launch logs matched byte for byte, including device-memory hashes and
+counters. The host read byte totals also matched. The full-system cost of
+the host copies, calls, instruction uploads and dispatch gaps remains for
+FireSim. [Traffic-priority host reads](measurements/tl100-efficiency-compact-host-reads-traffic.json) ·
+[Dispatch-priority host reads](measurements/tl100-efficiency-compact-host-reads-dispatch.json) ·
+[Settings and reproduction commands](tl100-efficiency-deployment.md#compact-bf16-result-rows)
+
 ## Decode activation DMA from the performance-branch review
 
 One-token decode uses one row of a 32-row FP8 activation panel. The grouped

@@ -371,3 +371,13 @@ The fixture exercises distinct weights and seeds in both column halves.
 To repeat the sweep, run
 `tools/qualify_native_groups.py --groups 2 4 8 --activation-rows 1 --compact-results --out <fresh-directory>`.
 [Image qualification](measurements/tl100-efficiency-compact-result-images.json)
+
+To isolate the host read change, compile and replay the same compact policy at
+`c06071a` and `49cc504` with the same source and Penguin environment. The
+comparison authenticates both sessions and checks the full original and
+mutated launch logs, deployment, outputs and host byte counts before reporting
+the change in read calls.
+
+```sh
+python tools/compare_native_session_reads.py out/compact-session-traffic out/compact-packed-traffic out/host-read-comparison.json
+```
