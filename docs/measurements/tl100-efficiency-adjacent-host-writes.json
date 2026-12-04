@@ -1,0 +1,54 @@
+{
+  "schema": "atlas.penguin-tinyllama-packed-host-writes.v1",
+  "status": "PASS",
+  "scope": "Penguin development replay. Host callback counts exclude elapsed host time.",
+  "policy": {
+    "activation_dma": "live-rows-and-results",
+    "grouping": "bounded",
+    "input_slots": "packed-fp8",
+    "instruction_residency": "auto",
+    "k_segments": "uniform-continuations",
+    "max_output_groups": 8
+  },
+  "penguin_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+  "separate_writes": {
+    "compiler_commit": "7df0df473c0172fc778b2a2314134d92f14e8870",
+    "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "qualified_session_sha256": "006ab79f8acc63516631544130dfd08c233b559dda512501f63f9894c384b6c5",
+    "replay_sha256": "d8526ff8b462afe76f4bc3e66e022614139023df6bfaa2a360944c60402eee39",
+    "cases": {
+      "original": {
+        "launches": 13816,
+        "launch_log_sha256": "2aedd0c2b51aac9b716ffd0e147db0f9c9725182b3d380b6039a2969dace27f9",
+        "host_write_calls": 2209152,
+        "host_write_bytes": 2175506432
+      },
+      "mutated": {
+        "launches": 13816,
+        "launch_log_sha256": "a5f2382d46a11037a8e089515170263cf3a09ed26b69d4c31550caaa537b4f81",
+        "host_write_calls": 2209152,
+        "host_write_bytes": 2175506432
+      }
+    }
+  },
+  "packed_writes": {
+    "compiler_commit": "bb7e799113a652b6bb4e9406991702dee65218e8",
+    "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "qualified_session_sha256": "0f50b7e685394a2145c543c5c6f1b3f2332d73a260df0b646e7fc8df150299a2",
+    "replay_sha256": "6a7d7dd7e9cd990434f65e35cbc1fe7d421d8de8fe98796552dd296e958d3ff0",
+    "cases": {
+      "original": {
+        "launches": 13816,
+        "launch_log_sha256": "2aedd0c2b51aac9b716ffd0e147db0f9c9725182b3d380b6039a2969dace27f9",
+        "host_write_calls": 287276,
+        "host_write_bytes": 2175506432
+      },
+      "mutated": {
+        "launches": 13816,
+        "launch_log_sha256": "a5f2382d46a11037a8e089515170263cf3a09ed26b69d4c31550caaa537b4f81",
+        "host_write_calls": 287276,
+        "host_write_bytes": 2175506432
+      }
+    }
+  }
+}

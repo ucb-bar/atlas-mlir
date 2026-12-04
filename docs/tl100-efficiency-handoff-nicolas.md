@@ -7,6 +7,20 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Adjacent host input writes
+
+The generated host callback now has an opt-in mode to stage consecutive FP8
+tiles in its existing result buffer. With packed inputs, the full session made
+**287,276 host write calls**, down from 2,209,152 (87.00%). Each replay wrote
+2,175,506,432 payload bytes and used 93,632 host read calls. The original
+and mutated launch logs each matched their per-port control byte for byte.
+Both cases retained 13,816 dispatches and 1,671,626,924 modeled device cycles.
+The `driver` symbol in the native replay library shrank from 17,448 to
+16,424 bytes because the callback could drop its separate FP8 scratch tile.
+FireSim remains necessary to measure elapsed host and system time.
+[Paired replay](measurements/tl100-efficiency-adjacent-host-writes.json) ·
+[Settings and commands](tl100-efficiency-deployment.md#adjacent-host-writes)
+
 ## Packed FP8 inputs
 
 Packing grouped FP8 operands at their 1,024-byte width lets more K32 panels
