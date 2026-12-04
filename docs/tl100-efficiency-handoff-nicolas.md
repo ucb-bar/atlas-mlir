@@ -7,6 +7,34 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Batched attention heads
+
+All 88 attention contractions in this session have 32 independent matrices.
+Each matrix needs two output tiles. One eight-output image can run four
+matrices, with independent activations, weights and scales for each head.
+This reduces each attention contraction from 32 launches to eight. The 308
+linear contractions retain their schedules. The original and mutated runs
+at `e394363` reproduced the previous 90 hashes in each case.
+
+| Full TinyLlama session on pinned Penguin | Separate matrices | Four matrices per attention launch |
+| --- | ---: | ---: |
+| Dispatches | 13,464 | 11,352 |
+| Prefill device cycles | 916,212,572 | 916,151,676 |
+| Decode device cycles | 750,013,440 | 749,740,640 |
+| Total device cycles | 1,666,226,012 | 1,665,892,316 |
+| Device DMA reads (bytes) | 2,171,136,000 | 2,171,136,000 |
+| Device DMA writes (bytes) | 95,901,696 | 95,901,696 |
+| Instruction uploads (bytes) | 121,492 | 123,896 |
+
+The compiler removes 2,112 dispatches (15.69%) with the same device bytes and
+issued MACs. The modeled interval decreases by 333,696 cycles (0.02%).
+Additional savings from fewer host dispatch gaps require FireSim measurement.
+The 144 packed image signatures passed separate arithmetic and whole-DRAM
+checks. Publication fixtures cover two and four matrices, a six-head batch,
+different scales and operands per head, partial K, and full and partial M tiles.
+[Session comparison](measurements/tl100-efficiency-batched-attention.json) ·
+[Image qualification](measurements/tl100-efficiency-batched-attention-images.json)
+
 ## Longer K continuations for down projections
 
 The opt-in `extended-continuations` schedule permits two extra K32 panels in

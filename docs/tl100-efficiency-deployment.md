@@ -455,3 +455,27 @@ python tools/compare_native_session_groups.py --compare-panel-limit \
 
 Add `--extended-continuations` to either packed FP8 image sweep command to
 exercise the complete 26-panel policy at widths two, four and eight.
+
+## Independent attention matrices
+
+`ATLAS_NATIVE_ATTENTION_BATCHES=grouped` admits two or four independent
+matrices per image when each fits a single M tile, one complete grouped N
+tile span and one K segment. The batch count must divide evenly and the total
+outputs must fit the configured group limit. Each matrix keeps its own FP8
+activations, weights, exponent and output slice. The default is `separate`.
+
+Use the extended K settings above for both fresh publications. Run the CPU
+guard, compile-only and replay-existing for each. Compare the completed sessions
+and reproduce the grouped image coverage with
+
+```sh
+python tools/compare_native_session_groups.py --compare-attention-batches \
+  out/batched-heads-control out/batched-heads-candidate out/batched-comparison.json
+python tools/qualify_native_groups.py --matrices 2 --groups 4 8 --packed-inputs \
+  --extended-continuations --out out/two-matrix-images
+python tools/qualify_native_groups.py --matrices 4 --groups 8 --packed-inputs \
+  --extended-continuations --out out/four-matrix-images
+```
+
+Repeat each image sweep in another fresh directory with
+`--activation-rows 1 --compact-results` for one-token decode.
