@@ -388,7 +388,7 @@ def _tile_input_writes(geometry, inputs, count, scratch_bytes, adjacent, matrice
     return calls
 
 
-def _tile_source(geometry, images, ports, *, adjacent_writes=False, matrix_counts=None, compact_imem=False):
+def _tile_source(geometry, images, ports, *, adjacent_writes=False, adjacent_reads=False, matrix_counts=None, compact_imem=False):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
     group = cols // geometry.result_registers
     max_outputs = max(len(_outputs(output)) for _, output in ports)
@@ -433,6 +433,18 @@ static inline uint16_t atlas_bf16(float value) {{
         parts.append(f"static const atlas_host_buffer tile_buffers_{index}[] = {{{', '.join(access)}}};")
         calls = _tile_input_writes(geometry, inputs, count, max_outputs * geometry.result_bytes, adjacent_writes, matrices)
         reads = []
+        if (adjacent_reads and count > 1 and all(
+            port["bytes"] == geometry.result_bytes and port["address"] == outputs[0]["address"] + i * geometry.result_bytes
+            for i, port in enumerate(outputs)
+        )):
+            # The final N tile may use only its first half. Short M tails can
+            # have a gap in every tile and still follow the per-half path below.
+            last_half_start = count * cols - group
+            reads.append(f"""  if (!final_segment || activation_rows == {rows}u) {{
+    size_t bytes = {count * geometry.result_bytes}u;
+    if (final_segment && weight_rows <= {last_half_start}u) bytes -= {geometry.register_bytes}u;
+    return ctx->io.read(ctx->io.context, {outputs[0]['address']}u, (uint8_t *)ctx->result, bytes) ? -2 : 0;
+  }}""")
         for tile_index, output in enumerate(outputs):
             if output.get("layout") == "bf16_compact_column_halves":
                 half_bytes = output["bytes"] // 2
@@ -684,6 +696,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     write_policy = os.environ.get("ATLAS_NATIVE_HOST_WRITES", "per-port")
     if write_policy not in ("per-port", "adjacent"):
         raise ValueError("ATLAS_NATIVE_HOST_WRITES must be per-port or adjacent")
+    read_policy = os.environ.get("ATLAS_NATIVE_HOST_READS", "per-port")
+    if read_policy not in ("per-port", "adjacent"):
+        raise ValueError("ATLAS_NATIVE_HOST_READS must be per-port or adjacent")
     compact_priority = os.environ.get("ATLAS_NATIVE_COMPACT_GROUP_PRIORITY", "traffic")
     if compact_priority not in ("traffic", "dispatches"):
         raise ValueError("ATLAS_NATIVE_COMPACT_GROUP_PRIORITY must be traffic or dispatches")
@@ -792,6 +807,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         placement["native_optimization_policy"]["attention_batches"] = batch_policy
     if write_policy == "adjacent":
         placement["native_optimization_policy"]["host_writes"] = write_policy
+    if read_policy == "adjacent":
+        placement["native_optimization_policy"]["host_reads"] = read_policy
     if input_layout == "packed-fp8":
         placement["native_optimization_policy"]["input_slots"] = input_layout
     if activation_dma != "full":
@@ -807,7 +824,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     combined_h = (headers["atlas_host_layout.h"] + headers["atlas_host.h"].replace('#include "atlas_host_layout.h"', ""))
     source = '#include "deployment_adapter.h"\n' + (runtime / "atlas_host.c").read_text().replace('#include "atlas_host.h"', "")
     callbacks = _tile_source(geometry, images, ports, adjacent_writes=write_policy == "adjacent",
-                             matrix_counts=[key[3] for key in tiles],
+                             adjacent_reads=read_policy == "adjacent", matrix_counts=[key[3] for key in tiles],
                              compact_imem=residency is not None and imem_policy == "compact")
     source += driver.source + callbacks + "\n".join(sources) + binding
     members.update({

@@ -95,7 +95,7 @@ def fixture(path, linear, k, *, n=100, m=3, batch=2):
 @pytest.mark.parametrize("activation_dma,m,adjacent", [
     ("full", 3, False), ("live-rows", 3, False),
     ("live-rows-and-results", 3, False), ("live-rows-and-results", 31, False),
-    ("full", 3, True), ("live-rows-and-results", 31, True),
+    ("full", 3, True), ("full", 32, True), ("live-rows-and-results", 31, True),
 ])
 def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_path, monkeypatch, linear, k, activation_dma, m, adjacent):
     mixed, values, expected = fixture(tmp_path / "source.mlir", linear, k, m=m)
@@ -104,6 +104,7 @@ def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_pa
     if adjacent:
         monkeypatch.setenv("ATLAS_NATIVE_INPUT_SLOTS", "packed-fp8")
         monkeypatch.setenv("ATLAS_NATIVE_HOST_WRITES", "adjacent")
+        monkeypatch.setenv("ATLAS_NATIVE_HOST_READS", "adjacent")
     appdir = tmp_path / "application"
     publish_application(mixed, load_design(os.environ["MERLIN_OOT_DESIGN"]), appdir,
                         clock=500_000_000, binaries=Path(os.environ["ATLAS_OOT_BIN_DIR"]), runtime=ROOT / "runtime")
@@ -168,6 +169,12 @@ int profile_run(profile_context *ctx, const void *const *inputs, void *const *ou
                 writes += 4 if compact else 1
         assert app.upload_calls == (1 if linear else 2) * writes
         assert app.upload_bytes == (1 if linear else 2) * call["tile_grouping"]["dma_read_bytes_per_m_tile"]
+        if activation_dma == "full":
+            segments = len(call["tile_grouping"]["segments"])
+            # N=100 has three complete tiles and four columns in the final tile.
+            per_matrix = segments if m == 32 else segments - 1 + 7
+            assert app.download_calls == (1 if linear else 2) * per_matrix
+            assert app.download_bytes == (1 if linear else 2) * ((segments - 1) * 8192 + 7 * m * 32)
     assert raw.raw[:8] == raw.raw[-9:-1] == b"\xa5" * 8
     assert len(app.stats) == call["launches_per_invocation"]
     if activation_dma == "live-rows-and-results":
