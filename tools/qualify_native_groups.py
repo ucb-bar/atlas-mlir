@@ -37,10 +37,13 @@ def main():
     parser.add_argument("--panels", nargs="+", type=int, default=range(1, MAX_PANELS + 1))
     parser.add_argument("--activation-rows", type=int, choices=range(1, 32),
                         help="qualify zero-padded activation prefixes with poisoned input tails")
+    parser.add_argument("--compact-results", action="store_true", help="qualify packed BF16 outputs and short seeds")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if any(p < 1 or p > MAX_PANELS for p in args.panels):
         parser.error("panel count exceeds the deployment policy")
+    if args.compact_results and args.activation_rows is None:
+        parser.error("--compact-results requires --activation-rows")
     root = args.out.resolve()
     root.mkdir(parents=True, exist_ok=False)
     design = load_design(os.environ["MERLIN_OOT_DESIGN"])
@@ -57,7 +60,11 @@ def main():
                   cases=[])
     if args.activation_rows is not None:
         report["activation_rows"] = args.activation_rows
+    if args.compact_results:
+        report["compact_results"] = True
     live_rows = args.activation_rows or 2
+    # Probe both physical column halves with independent weights and seeds.
+    columns = (0, 1, 2, 16, 23, 31) if args.compact_results else (0, 1, 2)
     for groups in args.groups:
         for panels in args.panels:
             for seeded in (False, True):
@@ -66,14 +73,15 @@ def main():
                     continue
                 name = f"g{groups}-p{panels}-seed{int(seeded)}"
                 folder = root / name
-                _compile(design, geometry, panels, seeded, folder, groups=groups, activation_rows=args.activation_rows)
+                _compile(design, geometry, panels, seeded, folder, groups=groups, activation_rows=args.activation_rows,
+                         compact_results=args.compact_results)
                 compiled = folder / "compiled"
                 record = json.loads((compiled / "compile.json").read_text())
                 if (record["atlas_image_policy"] != IMAGE_POLICY
                         or record["immutable_fp8_loads"] != (groups + 1) * panels):
                     raise ValueError(f"{name}: grouped policy or required reuse missing")
                 abi = json.loads((compiled / "abi.json").read_text())
-                inputs, outputs = _tile_ports(abi, geometry, panels, seeded, groups, args.activation_rows)
+                inputs, outputs = _tile_ports(abi, geometry, panels, seeded, groups, args.activation_rows, args.compact_results)
                 image = (compiled / "program.bin").read_bytes()
                 physical = {"instructions": [{"word_u32": int.from_bytes(image[i:i+4], "little")}
                                                for i in range(0, len(image), 4)]}
@@ -81,7 +89,7 @@ def main():
                 activation = np.zeros((panels, 32, 32), np.uint8)
                 weight = np.zeros((groups, panels, 32, 32), np.uint8)
                 activation[:, :live_rows] = rng.choice(codes, (panels, live_rows, 32))
-                weight[:, :, :3] = rng.choice(codes, (groups, panels, 3, 32))
+                weight[:, :, columns, :] = rng.choice(codes, (groups, panels, len(columns), 32))
                 # A K tail and zero-contribution last row exercise padding and
                 # live seeded state without relying on all-zero inputs.
                 activation[-1, :, -1] = 0
@@ -89,8 +97,8 @@ def main():
                 activation[-1, 1] = 0
                 seed = np.zeros((groups, 32, 32), dtype="<u2")
                 if seeded:
-                    floats = rng.choice(np.array([-4., -1., 1., 3.], np.float32), (groups, 2, 3))
-                    seed[:, :2, :3] = (floats.view(np.uint32) >> 16).astype("<u2")
+                    floats = rng.choice(np.array([-4., -1., 1., 3.], np.float32), (groups, 2, len(columns)))
+                    seed[:, :2, columns] = (floats.view(np.uint32) >> 16).astype("<u2")
                 operands = [v.tobytes() for v in activation]
                 operands += [v.tobytes() for per_group in weight for v in per_group]
                 if seeded:
@@ -107,19 +115,21 @@ def main():
                 for group, port in enumerate(outputs):
                     result = seed[group].copy()
                     for row in range(live_rows):
-                        for col in range(3):
+                        for col in columns:
                             word = int(result[row, col])
                             for panel in range(panels):
                                 word = mxu1_cap448_lane(activation[panel, row].tolist(),
                                                        weight[group, panel, col].tolist(), word)
                             result[row, col] = word
                     start = port["address"] - base
-                    wanted[start:start + port["bytes"]] = halves(result)
+                    wanted[start:start + port["bytes"]] = halves(result[:live_rows] if args.compact_results else result)
                 if actual != wanted:
                     raise ValueError(f"{name}: full output or protected DRAM differs from independent oracle")
+                seed_bytes = 1024 + live_rows * 32 if args.compact_results else 2048
+                result_bytes = live_rows * 64 if args.compact_results else 2048
                 if (stats["dram_read_bytes"] != (groups * panels * 1024 + panels * (args.activation_rows or 32) * 32
-                                                + (groups * 2048 if seeded else 0))
-                        or stats["dram_write_bytes"] != groups * 2048):
+                                                + (groups * seed_bytes if seeded else 0))
+                        or stats["dram_write_bytes"] != groups * result_bytes):
                     raise ValueError(f"{name}: unexpected DMA traffic or spills")
                 report["cases"].append(dict(name=name, groups=groups, panels=panels, seeded=seeded,
                     exact=True, program_sha256=sha256(image).hexdigest(),

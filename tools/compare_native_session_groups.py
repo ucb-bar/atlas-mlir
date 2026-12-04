@@ -13,22 +13,31 @@ from atlas_mlir.deploy import digest
 from report_native_session_phases import report
 
 
-def comparison(before, after, *, compare_segments=False, compare_activation_dma=None):
+def comparison(before, after, *, compare_segments=False, compare_activation_dma=None, compare_compact_priority=False):
     records = []
     identities = []
     evidence = {}
     labels = ("greedy", "uniform") if compare_segments else ("four", "eight")
+    if compare_compact_priority:
+        compare_activation_dma = "live-rows-and-results"
+    compare_results = compare_activation_dma == "live-rows-and-results"
     if compare_activation_dma:
         if compare_segments:
             raise ValueError("choose one policy comparison")
-        labels = ("full", "live_rows")
+        labels = ("live_rows", "compact_results") if compare_results else ("full", "live_rows")
+    if compare_compact_priority:
+        labels = ("compact_traffic", "compact_dispatches")
     for label, root in zip(labels, (before, after), strict=True):
         limit = 4 if label == "four" else 8
         expected_policy = dict(grouping="bounded", max_output_groups=limit, instruction_residency="auto")
         if label == "uniform" or compare_activation_dma:
             expected_policy["k_segments"] = "uniform-continuations"
         if label == "live_rows":
+            expected_policy["activation_dma"] = "live-rows" if compare_results else compare_activation_dma
+        elif compare_results:
             expected_policy["activation_dma"] = compare_activation_dma
+        if label == "compact_dispatches":
+            expected_policy["compact_group_priority"] = "dispatches"
         root = root.resolve()
         phases = report(root)
         evidence.update(phases["evidence"])
@@ -63,7 +72,7 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         if compare_activation_dma:
             # TinyLlama prefill fills the M tile. Only decode may specialize.
             identity["prefill"] = phases["phases"]["prefill"]
-            if compare_activation_dma == "live-rows-fixed-groups":
+            if compare_activation_dma == "live-rows-fixed-groups" or (compare_results and not compare_compact_priority):
                 identity["schedules"] = [
                     (c["tile_grouping"]["groups"], c["tile_grouping"]["segments"], c["launches_per_invocation"])
                     for c in calls
@@ -106,6 +115,10 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
     schema = "atlas.penguin-tinyllama-uniform-continuations.v1" if compare_segments else "atlas.penguin-tinyllama-output-groups.v1"
     if compare_activation_dma:
         schema = "atlas.penguin-tinyllama-activation-dma.v1"
+    if compare_results:
+        schema = "atlas.penguin-tinyllama-compact-result-dma.v1"
+    if compare_compact_priority:
+        schema = "atlas.penguin-tinyllama-compact-group-priority.v1"
     return dict(schema=schema, status="PASS",
                 scope="Penguin development replay. Device intervals exclude host execution, uploads and launch gaps.",
                 **dict(zip(labels, records, strict=True)), evidence=evidence)
@@ -123,8 +136,12 @@ if __name__ == "__main__":
                         help="compare full and live-row activation payloads with uniform continuations")
     choice.add_argument("--compare-fixed-activation-dma", dest="compare_activation_dma", action="store_const",
                         const="live-rows-fixed-groups", help="compare payloads and verify the identical per-call schedule")
+    choice.add_argument("--compare-result-dma", dest="compare_activation_dma", action="store_const",
+                        const="live-rows-and-results", help="compare compact results against live-row activations")
+    choice.add_argument("--compare-compact-priority", action="store_true",
+                        help="compare traffic and dispatch priorities for compact grouped results")
     args = parser.parse_args()
     result = comparison(args.before, args.after, compare_segments=args.compare_segments,
-                        compare_activation_dma=args.compare_activation_dma)
+                        compare_activation_dma=args.compare_activation_dma, compare_compact_priority=args.compare_compact_priority)
     with args.out.open("x") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")
