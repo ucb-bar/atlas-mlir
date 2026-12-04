@@ -65,7 +65,7 @@ def _compiler_inputs():
     return inputs
 
 
-def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, activation_rows=None, compact_results=False, packed_inputs=False, matrices=1, relative_literals=False):
+def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, activation_rows=None, compact_results=False, packed_inputs=False, matrices=1, relative_literals=False, shared_weights=False):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -75,6 +75,8 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     from atlas_mlir_native.mxu1_capture import recipe, register_tile
     from atlas_mlir_native.tile_groups import EXTENDED_MAX_PANELS, GROUPS, IMAGE_POLICY, MAX_PANELS
 
+    if shared_weights and matrices == 1:
+        raise ValueError("shared attention weights require multiple query matrices")
     if matrices != 1 and (matrices not in (2, 4) or groups % matrices or groups // matrices < 2 or seeded):
         raise ValueError("a batched image requires independent reset matrices with grouped outputs")
     if (groups not in GROUPS or panels < 1 or groups > geometry.output_slots
@@ -88,6 +90,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     if compact_results and activation_rows is None:
         raise ValueError("compact result rows require a known partial activation extent")
 
+    weight_tiles = groups // matrices if shared_weights else groups
     activation_panels = matrices * panels
     identity = register_tile(design)
 
@@ -99,7 +102,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
                     partial = args[activation_panels + groups * panels + group] if seeded else None
                     matrix = group // (groups // matrices)
                     for k in range(panels):
-                        partial = tile(args[matrix * panels + k], args[activation_panels + group * panels + k], *identity, partial)
+                        partial = tile(args[matrix * panels + k], args[activation_panels + (group % weight_tiles) * panels + k], *identity, partial)
                     outputs.append(partial)
                 return tuple(outputs)
             partial = args[-1] if seeded else None
@@ -114,7 +117,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     zero = torch.zeros(geometry.tile_m, geometry.tile_n, dtype=torch.bfloat16)
     args = (tuple(x.clone() for _ in range(panels) for x in (lhs, rhs))
             if groups == 1 else tuple(lhs.clone() for _ in range(activation_panels))
-            + tuple(rhs.clone() for _ in range(groups * panels)))
+            + tuple(rhs.clone() for _ in range(weight_tiles * panels)))
     args += tuple(zero.clone() for _ in range(groups)) if seeded else ()
     ep = torch.export.export(Block(), args)
     bundle = dest / "bundle"

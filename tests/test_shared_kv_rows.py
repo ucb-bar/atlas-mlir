@@ -19,7 +19,7 @@ from xdsl.dialects.tensor import EmptyOp
 from xdsl.ir import Block, Region
 from xdsl.ir.affine import AffineExpr, AffineMap
 
-from atlas_mlir_native.authored_application import _shared_kv_heads, publish_application
+from atlas_mlir_native.authored_application import _shared_kv_repeat, publish_application
 from atlas_mlir_native.mixed import MixedProgram, _describe, digest
 from atlas_mlir_native.mixed_authored import TypedSource
 from atlas_mlir_native.source_ops import QKMatmulOp, QuantizeActOp
@@ -27,7 +27,7 @@ from test_grouped_publication import ROOT, expected_for
 from test_wide_publication import build_record, pytestmark, replay
 
 
-@pytest.mark.parametrize("m,n,k,repeat", [(1, 64, 65, 8), (3, 100, 33, 4), (8, 64, 35, 4)])
+@pytest.mark.parametrize("m,n,k,repeat", [(1, 64, 65, 8), (3, 100, 33, 4), (8, 64, 35, 4), (32, 64, 65, 4)])
 def test_shared_heads_use_live_rows(tmp_path, monkeypatch, m, n, k, repeat):
     heads = 2 * repeat
     dims = (1, 2, repeat, n, k)
@@ -55,13 +55,12 @@ def test_shared_heads_use_live_rows(tmp_path, monkeypatch, m, n, k, repeat):
     block.add_ops([empty, broadcast, *views, quant, contract, ReturnOp(contract.result)])
     module = ModuleOp([FuncOp.from_region("forward", types, [out_type], Region(block))])
     module.verify()
-    assert _shared_kv_heads(contract, 32) == repeat
-    assert _shared_kv_heads(contract, m) == 1
+    assert _shared_kv_repeat(contract) == repeat
     # Swapping the repeated axis with a head axis invalidates the proof.
     original_maps = broadcast.indexing_maps
     other_map = AffineMap(5, 0, (dim(0), dim(2), AffineExpr.constant(0), dim(3), dim(4)))
     broadcast.properties["indexing_maps"] = ArrayAttr([AffineMapAttr(other_map), original_maps.data[1]])
-    assert _shared_kv_heads(contract, 32) == 1
+    assert _shared_kv_repeat(contract) == 1
     broadcast.properties["indexing_maps"] = original_maps
     path = tmp_path / "source.mlir"
     path.write_text(module_to_text(module))
@@ -81,7 +80,7 @@ def test_shared_heads_use_live_rows(tmp_path, monkeypatch, m, n, k, repeat):
     inputs, wanted = tmp_path / "inputs.npz", tmp_path / "expected.npz"
     np.savez(inputs, input_0=values[0], input_1=values[1], input_2=values[2].view(np.uint16))
     np.savez(wanted, output_0=expected)
-    for key, v in dict(ATTENTION_BATCHES="shared-kv-rows", GROUPING="bounded", INPUT_SLOTS="packed-fp8",
+    for key, v in dict(ATTENTION_BATCHES="shared-kv", GROUPING="bounded", INPUT_SLOTS="packed-fp8",
                        OUTPUT_GROUP_LIMIT="8", ACTIVATION_DMA="live-rows-and-results").items():
         monkeypatch.setenv("ATLAS_NATIVE_" + key, v)
     model = build_record(Path(os.environ["ATLAS_RUST_NPU_MODEL"]))
@@ -93,6 +92,9 @@ def test_shared_heads_use_live_rows(tmp_path, monkeypatch, m, n, k, repeat):
                         runtime=ROOT / "runtime", development_memory=memory)
     dep = json.loads((publication / "deployment.json").read_bytes())
     call, = [c for c in dep["calls"] if c["placement"] == "accelerator"]
-    assert call["tile_grouping"]["heads_per_m_tile"] == repeat
+    if m == 32:
+        assert call["tile_grouping"]["shared_rhs"] and call["tile_grouping"]["matrices_per_launch"] == repeat
+    else:
+        assert call["tile_grouping"]["heads_per_m_tile"] == repeat
     assert call["launches_per_invocation"] == 2
     assert replay(publication, inputs, wanted, tmp_path / "replay", mutation_mask=0x40)["status"] == "PASS"
