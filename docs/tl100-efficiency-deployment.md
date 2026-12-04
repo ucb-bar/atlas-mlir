@@ -495,3 +495,20 @@ python tools/compare_native_session_groups.py --compare-scalar-literals \
 
 Add `--relative-literals` to each packed single- and multiple-matrix
 image sweep for both full rows and compact decode.
+
+## Compact instruction residency
+
+`ATLAS_NATIVE_IMEM_RESIDENCY=compact` simulates physical residency, sizes the
+driver shadow to the occupied high-water mark, and verifies the placement with
+that bound. When an image is already resident, the driver updates only the
+entry jump. The adjacent NOP was established when the frame was populated.
+The compiler uses the ordinary load path when residency would cost more
+instruction writes. The default remains `off`.
+
+With relative scalar literals and the grouped attention settings above, compile
+and replay `auto` and `compact` in fresh directories. Compare both runs with
+
+```sh
+python tools/compare_native_session_residency.py --compare-compact \
+  out/compact-imem-control out/compact-imem-candidate out/compact-imem.json
+```
