@@ -512,3 +512,18 @@ and replay `auto` and `compact` in fresh directories. Compare both runs with
 python tools/compare_native_session_residency.py --compare-compact \
   out/compact-imem-control out/compact-imem-candidate out/compact-imem.json
 ```
+
+## Reusing 26-panel continuations
+
+`ATLAS_NATIVE_K_SEGMENTS=uniform-26` also considers a 26-panel continuation
+when the launch count ties and the contraction has at least three segments.
+Shortening the initial reset segment can let several K lengths reuse a seeded
+image. The smaller candidate remains available if a larger image fails the
+compiler's operand reuse test. With compact residency, relative literals and
+grouped attention enabled, compile and replay `extended-continuations` and
+`uniform-26` into fresh directories. Then run
+
+```sh
+python tools/compare_native_session_groups.py --compare-uniform-26 \
+  out/shared-k-control out/shared-k-candidate out/uniform-26.json
+```

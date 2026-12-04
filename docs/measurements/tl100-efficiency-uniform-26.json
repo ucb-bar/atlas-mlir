@@ -1,0 +1,620 @@
+{
+  "schema": "atlas.penguin-tinyllama-uniform-26.v1",
+  "status": "PASS",
+  "scope": "Penguin development replay. Device intervals exclude host execution, uploads and launch gaps.",
+  "extended": {
+    "policy": {
+      "activation_dma": "live-rows-and-results",
+      "attention_batches": "grouped",
+      "grouping": "bounded",
+      "host_writes": "adjacent",
+      "input_slots": "packed-fp8",
+      "instruction_residency": "compact",
+      "k_segments": "extended-continuations",
+      "max_output_groups": 8,
+      "scalar_literals": "relative"
+    },
+    "selected_calls_by_width": {
+      "8": 308,
+      "2": 88
+    },
+    "cases": {
+      "original": {
+        "exact_outputs": 90,
+        "outputs_checked": 90,
+        "launches": 11352,
+        "cycles": 1665886640,
+        "dram_read_bytes": 2171136000,
+        "dram_write_bytes": 95901696,
+        "total_instructions": 22282568,
+        "host_transfers": {
+          "write_bytes": 2171136000,
+          "write_calls": 283756,
+          "read_bytes": 95901696,
+          "read_calls": 90816
+        },
+        "instruction_upload_bytes": 91124
+      },
+      "mutated": {
+        "exact_outputs": 0,
+        "outputs_checked": 90,
+        "launches": 11352,
+        "cycles": 1665886640,
+        "dram_read_bytes": 2171136000,
+        "dram_write_bytes": 95901696,
+        "total_instructions": 22282568,
+        "host_transfers": {
+          "write_bytes": 2171136000,
+          "write_calls": 283756,
+          "read_bytes": 95901696,
+          "read_calls": 90816
+        },
+        "instruction_upload_bytes": 91124
+      }
+    },
+    "image_count": 10,
+    "phases": {
+      "prefill": {
+        "schema": "atlas.penguin-utilization.v1",
+        "method": "https://github.com/ucb-bar/merlin/blob/b31fc8e22ebec7c9cca0a1a6785873fedf1716a1/examples/atlas/whole-model/UTILIZATION_METHOD.md",
+        "interval": {
+          "scope": "sum of device reset-to-drain intervals",
+          "cycles": 916151676,
+          "launches": 5676,
+          "host_execution_and_launch_overhead_included": false,
+          "physical_dbg1_measured": false
+        },
+        "model_clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "mac_convention": "one multiply-accumulate is one MAC; source zeros count, compiler padding does not",
+        "mxu": {
+          "mxu0": {
+            "useful_macs": 0,
+            "issued_macs": 0,
+            "nominal_macs_per_cycle": 1024,
+            "useful_mac_utilization": 0.0,
+            "issued_mac_utilization": 0.0,
+            "source_work_efficiency": null,
+            "useful_macs_per_cycle": 0.0
+          },
+          "mxu1": {
+            "useful_macs": 31188844544,
+            "issued_macs": 31188844544,
+            "nominal_macs_per_cycle": 1024,
+            "useful_mac_utilization": 0.03324542954828366,
+            "issued_mac_utilization": 0.03324542954828366,
+            "source_work_efficiency": 1.0,
+            "useful_macs_per_cycle": 34.04331985744247
+          }
+        },
+        "dual_mxu_nominal_macs_per_cycle": 2048,
+        "dual_mxu_useful_mac_utilization": 0.01662271477414183,
+        "engine_activity": {
+          "definition": "model all-operation inclusive issue-to-done union; not RTL computeBusy",
+          "bit_order": [
+            "MXU0",
+            "MXU1",
+            "VPU"
+          ],
+          "cycles_by_mask": [
+            849898236,
+            0,
+            66253440,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "busy_cycles": {
+            "Scalar0": 2924108,
+            "Matrix0": 0,
+            "Matrix1": 66253440,
+            "Vector0": 0,
+            "XLU": 0,
+            "DMA0": 915014980,
+            "LSU": 42848960
+          },
+          "duty": {
+            "Scalar0": 0.003191729138964103,
+            "Matrix0": 0.0,
+            "Matrix1": 0.07231710832999666,
+            "Vector0": 0.0,
+            "XLU": 0.0,
+            "DMA0": 0.998759270948493,
+            "LSU": 0.04677059609505097
+          },
+          "overlap_mxu0_mxu1": 0.0,
+          "overlap_mxu0_vpu": 0.0,
+          "overlap_mxu1_vpu": 0.0,
+          "overlap_all_three": 0.0,
+          "any_mxu_or_vpu_busy": 0.0723171083299966
+        },
+        "dma": {
+          "requested_read_bytes": 1160642560,
+          "requested_write_bytes": 92995584,
+          "commands": {
+            "read": 1103168,
+            "write": 45408
+          },
+          "active_cycles": 915014980,
+          "requested_bytes_per_cycle": 1.368374011466634,
+          "requested_bytes_per_active_cycle": 1.3700739019595067,
+          "useful_macs_per_requested_byte": 24.878665899942497,
+          "useful_logical_bytes": null
+        },
+        "issued_instruction_counts": {
+          "addi": 1733424,
+          "csrrw": 5676,
+          "delay": 2277396,
+          "dma.config": 5676,
+          "dma.load": 1103168,
+          "dma.store": 45408,
+          "dma.wait": 1148576,
+          "ecall": 5676,
+          "jal": 5676,
+          "lui": 1179332,
+          "vload": 1133440,
+          "vmatmul.acc.mxu1": 936672,
+          "vmatmul.mxu1": 15136,
+          "vmatpop.bf16.acc.mxu1": 45408,
+          "vmatpush.weight.mxu1": 951808,
+          "vstore": 90816,
+          "vmatpush.acc.bf16.mxu1": 30272
+        },
+        "vpu_useful_throughput": null,
+        "vpu_useful_utilization": null,
+        "hardware_roofline": null,
+        "unqualified": [
+          "VPU source operation decomposition and initiation rates",
+          "logical minimum tensor traffic",
+          "TL100 SerialTL bandwidth",
+          "end-to-end target cycles"
+        ]
+      },
+      "decode": {
+        "schema": "atlas.penguin-utilization.v1",
+        "method": "https://github.com/ucb-bar/merlin/blob/b31fc8e22ebec7c9cca0a1a6785873fedf1716a1/examples/atlas/whole-model/UTILIZATION_METHOD.md",
+        "interval": {
+          "scope": "sum of device reset-to-drain intervals",
+          "cycles": 749734964,
+          "launches": 5676,
+          "host_execution_and_launch_overhead_included": false,
+          "physical_dbg1_measured": false
+        },
+        "model_clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "mac_convention": "one multiply-accumulate is one MAC; source zeros count, compiler padding does not",
+        "mxu": {
+          "mxu0": {
+            "useful_macs": 0,
+            "issued_macs": 0,
+            "nominal_macs_per_cycle": 1024,
+            "useful_mac_utilization": 0.0,
+            "issued_mac_utilization": 0.0,
+            "source_work_efficiency": null,
+            "useful_macs_per_cycle": 0.0
+          },
+          "mxu1": {
+            "useful_macs": 974651392,
+            "issued_macs": 31188844544,
+            "nominal_macs_per_cycle": 1024,
+            "useful_mac_utilization": 0.0012695259601098181,
+            "issued_mac_utilization": 0.04062483072351418,
+            "source_work_efficiency": 0.03125,
+            "useful_macs_per_cycle": 1.2999945831524538
+          }
+        },
+        "dual_mxu_nominal_macs_per_cycle": 2048,
+        "dual_mxu_useful_mac_utilization": 0.0006347629800549091,
+        "engine_activity": {
+          "definition": "model all-operation inclusive issue-to-done union; not RTL computeBusy",
+          "bit_order": [
+            "MXU0",
+            "MXU1",
+            "VPU"
+          ],
+          "cycles_by_mask": [
+            683112584,
+            0,
+            66253440,
+            0,
+            368940,
+            0,
+            0,
+            0
+          ],
+          "busy_cycles": {
+            "Scalar0": 3211120,
+            "Matrix0": 0,
+            "Matrix1": 66253440,
+            "Vector0": 368940,
+            "XLU": 0,
+            "DMA0": 746797260,
+            "LSU": 48477660
+          },
+          "duty": {
+            "Scalar0": 0.0042830068680110266,
+            "Matrix0": 0.0,
+            "Matrix1": 0.08836914800734837,
+            "Vector0": 0.0004920938967973755,
+            "XLU": 0.0,
+            "DMA0": 0.9960816766710109,
+            "LSU": 0.06465972954143832
+          },
+          "overlap_mxu0_mxu1": 0.0,
+          "overlap_mxu0_vpu": 0.0,
+          "overlap_mxu1_vpu": 0.0,
+          "overlap_all_three": 0.0,
+          "any_mxu_or_vpu_busy": 0.0888612419041458
+        },
+        "dma": {
+          "requested_read_bytes": 1010493440,
+          "requested_write_bytes": 2906112,
+          "commands": {
+            "read": 1103168,
+            "write": 90816
+          },
+          "active_cycles": 746797260,
+          "requested_bytes_per_cycle": 1.3516770601084038,
+          "requested_bytes_per_active_cycle": 1.3569942021479833,
+          "useful_macs_per_requested_byte": 0.9617641828205584,
+          "useful_logical_bytes": null
+        },
+        "issued_instruction_counts": {
+          "addi": 2020788,
+          "csrrw": 5676,
+          "delay": 2579060,
+          "dma.config": 5676,
+          "dma.load": 1103168,
+          "dma.store": 90816,
+          "dma.wait": 1193984,
+          "ecall": 5676,
+          "jal": 5676,
+          "lui": 1178980,
+          "vli.all": 5676,
+          "vload": 1133440,
+          "vmatmul.acc.mxu1": 936672,
+          "vmatmul.mxu1": 15136,
+          "vmatpop.bf16.acc.mxu1": 45408,
+          "vmatpush.weight.mxu1": 951808,
+          "vstore": 272448,
+          "vmatpush.acc.bf16.mxu1": 30272
+        },
+        "vpu_useful_throughput": null,
+        "vpu_useful_utilization": null,
+        "hardware_roofline": null,
+        "unqualified": [
+          "VPU source operation decomposition and initiation rates",
+          "logical minimum tensor traffic",
+          "TL100 SerialTL bandwidth",
+          "end-to-end target cycles"
+        ]
+      }
+    }
+  },
+  "uniform_26": {
+    "policy": {
+      "activation_dma": "live-rows-and-results",
+      "attention_batches": "grouped",
+      "grouping": "bounded",
+      "host_writes": "adjacent",
+      "input_slots": "packed-fp8",
+      "instruction_residency": "compact",
+      "k_segments": "uniform-26",
+      "max_output_groups": 8,
+      "scalar_literals": "relative"
+    },
+    "selected_calls_by_width": {
+      "8": 308,
+      "2": 88
+    },
+    "cases": {
+      "original": {
+        "exact_outputs": 90,
+        "outputs_checked": 90,
+        "launches": 11352,
+        "cycles": 1665892096,
+        "dram_read_bytes": 2171136000,
+        "dram_write_bytes": 95901696,
+        "total_instructions": 22298936,
+        "host_transfers": {
+          "write_bytes": 2171136000,
+          "write_calls": 283756,
+          "read_bytes": 95901696,
+          "read_calls": 90816
+        },
+        "instruction_upload_bytes": 70484
+      },
+      "mutated": {
+        "exact_outputs": 0,
+        "outputs_checked": 90,
+        "launches": 11352,
+        "cycles": 1665892096,
+        "dram_read_bytes": 2171136000,
+        "dram_write_bytes": 95901696,
+        "total_instructions": 22298936,
+        "host_transfers": {
+          "write_bytes": 2171136000,
+          "write_calls": 283756,
+          "read_bytes": 95901696,
+          "read_calls": 90816
+        },
+        "instruction_upload_bytes": 70484
+      }
+    },
+    "image_count": 8,
+    "phases": {
+      "prefill": {
+        "schema": "atlas.penguin-utilization.v1",
+        "method": "https://github.com/ucb-bar/merlin/blob/b31fc8e22ebec7c9cca0a1a6785873fedf1716a1/examples/atlas/whole-model/UTILIZATION_METHOD.md",
+        "interval": {
+          "scope": "sum of device reset-to-drain intervals",
+          "cycles": 916155768,
+          "launches": 5676,
+          "host_execution_and_launch_overhead_included": false,
+          "physical_dbg1_measured": false
+        },
+        "model_clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "mac_convention": "one multiply-accumulate is one MAC; source zeros count, compiler padding does not",
+        "mxu": {
+          "mxu0": {
+            "useful_macs": 0,
+            "issued_macs": 0,
+            "nominal_macs_per_cycle": 1024,
+            "useful_mac_utilization": 0.0,
+            "issued_mac_utilization": 0.0,
+            "source_work_efficiency": null,
+            "useful_macs_per_cycle": 0.0
+          },
+          "mxu1": {
+            "useful_macs": 31188844544,
+            "issued_macs": 31188844544,
+            "nominal_macs_per_cycle": 1024,
+            "useful_mac_utilization": 0.03324528105792595,
+            "issued_mac_utilization": 0.03324528105792595,
+            "source_work_efficiency": 1.0,
+            "useful_macs_per_cycle": 34.04316780331617
+          }
+        },
+        "dual_mxu_nominal_macs_per_cycle": 2048,
+        "dual_mxu_useful_mac_utilization": 0.016622640528962975,
+        "engine_activity": {
+          "definition": "model all-operation inclusive issue-to-done union; not RTL computeBusy",
+          "bit_order": [
+            "MXU0",
+            "MXU1",
+            "VPU"
+          ],
+          "cycles_by_mask": [
+            849902328,
+            0,
+            66253440,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "busy_cycles": {
+            "Scalar0": 2932292,
+            "Matrix0": 0,
+            "Matrix1": 66253440,
+            "Vector0": 0,
+            "XLU": 0,
+            "DMA0": 915016344,
+            "LSU": 42848960
+          },
+          "duty": {
+            "Scalar0": 0.0032006478618819326,
+            "Matrix0": 0.0,
+            "Matrix1": 0.07231678532640096,
+            "Vector0": 0.0,
+            "XLU": 0.0,
+            "DMA0": 0.9987562988306155,
+            "LSU": 0.04677038719468063
+          },
+          "overlap_mxu0_mxu1": 0.0,
+          "overlap_mxu0_vpu": 0.0,
+          "overlap_mxu1_vpu": 0.0,
+          "overlap_all_three": 0.0,
+          "any_mxu_or_vpu_busy": 0.07231678532640096
+        },
+        "dma": {
+          "requested_read_bytes": 1160642560,
+          "requested_write_bytes": 92995584,
+          "commands": {
+            "read": 1103168,
+            "write": 45408
+          },
+          "active_cycles": 915016344,
+          "requested_bytes_per_cycle": 1.3683678996386561,
+          "requested_bytes_per_active_cycle": 1.3700718596125974,
+          "useful_macs_per_requested_byte": 24.878665899942497,
+          "useful_logical_bytes": null
+        },
+        "issued_instruction_counts": {
+          "addi": 1732060,
+          "csrrw": 5676,
+          "delay": 2277396,
+          "dma.config": 5676,
+          "dma.load": 1103168,
+          "dma.store": 45408,
+          "dma.wait": 1148576,
+          "ecall": 5676,
+          "jal": 5676,
+          "lui": 1188880,
+          "vload": 1133440,
+          "vmatmul.acc.mxu1": 936672,
+          "vmatmul.mxu1": 15136,
+          "vmatpop.bf16.acc.mxu1": 45408,
+          "vmatpush.weight.mxu1": 951808,
+          "vstore": 90816,
+          "vmatpush.acc.bf16.mxu1": 30272
+        },
+        "vpu_useful_throughput": null,
+        "vpu_useful_utilization": null,
+        "hardware_roofline": null,
+        "unqualified": [
+          "VPU source operation decomposition and initiation rates",
+          "logical minimum tensor traffic",
+          "TL100 SerialTL bandwidth",
+          "end-to-end target cycles"
+        ]
+      },
+      "decode": {
+        "schema": "atlas.penguin-utilization.v1",
+        "method": "https://github.com/ucb-bar/merlin/blob/b31fc8e22ebec7c9cca0a1a6785873fedf1716a1/examples/atlas/whole-model/UTILIZATION_METHOD.md",
+        "interval": {
+          "scope": "sum of device reset-to-drain intervals",
+          "cycles": 749736328,
+          "launches": 5676,
+          "host_execution_and_launch_overhead_included": false,
+          "physical_dbg1_measured": false
+        },
+        "model_clock_ghz": 0.5,
+        "dram_model": "Mess(MessConfig { mode: Unloaded, converge: 1.0, knee: 0.9, window_beats: 32 })",
+        "mac_convention": "one multiply-accumulate is one MAC; source zeros count, compiler padding does not",
+        "mxu": {
+          "mxu0": {
+            "useful_macs": 0,
+            "issued_macs": 0,
+            "nominal_macs_per_cycle": 1024,
+            "useful_mac_utilization": 0.0,
+            "issued_mac_utilization": 0.0,
+            "source_work_efficiency": null,
+            "useful_macs_per_cycle": 0.0
+          },
+          "mxu1": {
+            "useful_macs": 974651392,
+            "issued_macs": 31188844544,
+            "nominal_macs_per_cycle": 1024,
+            "useful_mac_utilization": 0.001269523650453283,
+            "issued_mac_utilization": 0.04062475681450506,
+            "source_work_efficiency": 0.03125,
+            "useful_macs_per_cycle": 1.2999922180641619
+          }
+        },
+        "dual_mxu_nominal_macs_per_cycle": 2048,
+        "dual_mxu_useful_mac_utilization": 0.0006347618252266415,
+        "engine_activity": {
+          "definition": "model all-operation inclusive issue-to-done union; not RTL computeBusy",
+          "bit_order": [
+            "MXU0",
+            "MXU1",
+            "VPU"
+          ],
+          "cycles_by_mask": [
+            683113948,
+            0,
+            66253440,
+            0,
+            368940,
+            0,
+            0,
+            0
+          ],
+          "busy_cycles": {
+            "Scalar0": 3219304,
+            "Matrix0": 0,
+            "Matrix1": 66253440,
+            "Vector0": 368940,
+            "XLU": 0,
+            "DMA0": 746798624,
+            "LSU": 48477660
+          },
+          "duty": {
+            "Scalar0": 0.004293914913510767,
+            "Matrix0": 0.0,
+            "Matrix1": 0.0883689872368036,
+            "Vector0": 0.0004920930015278652,
+            "XLU": 0.0,
+            "DMA0": 0.9960816837996411,
+            "LSU": 0.06465961190558717
+          },
+          "overlap_mxu0_mxu1": 0.0,
+          "overlap_mxu0_vpu": 0.0,
+          "overlap_mxu1_vpu": 0.0,
+          "overlap_all_three": 0.0,
+          "any_mxu_or_vpu_busy": 0.0888610802383315
+        },
+        "dma": {
+          "requested_read_bytes": 1010493440,
+          "requested_write_bytes": 2906112,
+          "commands": {
+            "read": 1103168,
+            "write": 90816
+          },
+          "active_cycles": 746798624,
+          "requested_bytes_per_cycle": 1.3516746009938576,
+          "requested_bytes_per_active_cycle": 1.3569917236483822,
+          "useful_macs_per_requested_byte": 0.9617641828205584,
+          "useful_logical_bytes": null
+        },
+        "issued_instruction_counts": {
+          "addi": 2019424,
+          "csrrw": 5676,
+          "delay": 2579060,
+          "dma.config": 5676,
+          "dma.load": 1103168,
+          "dma.store": 90816,
+          "dma.wait": 1193984,
+          "ecall": 5676,
+          "jal": 5676,
+          "lui": 1188528,
+          "vli.all": 5676,
+          "vload": 1133440,
+          "vmatmul.acc.mxu1": 936672,
+          "vmatmul.mxu1": 15136,
+          "vmatpop.bf16.acc.mxu1": 45408,
+          "vmatpush.weight.mxu1": 951808,
+          "vstore": 272448,
+          "vmatpush.acc.bf16.mxu1": 30272
+        },
+        "vpu_useful_throughput": null,
+        "vpu_useful_utilization": null,
+        "hardware_roofline": null,
+        "unqualified": [
+          "VPU source operation decomposition and initiation rates",
+          "logical minimum tensor traffic",
+          "TL100 SerialTL bandwidth",
+          "end-to-end target cycles"
+        ]
+      }
+    }
+  },
+  "compiler_commit": "d53fb1496b95f85c061d31779f9da96bd433b3a7",
+  "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "penguin": {
+    "schema": "atlas.penguin-runner-build.v1",
+    "simulator_commit": "8781c5940ef08d3f6243208c319c60042227e69b",
+    "simulator_source": "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/deps/penguin",
+    "hardware": "atlas",
+    "numerics": "rtl",
+    "interlocks": "none",
+    "adapter_sha256": "70964f6dd3293c5ff8c48535bb77711a0d969846589417640154d597fe1539e7",
+    "binary_sha256": "6c13a7ee04d8633b5152bf188ba227425a54efbc4650af7eb0c21eabb1b443fb",
+    "cargo_lock_sha256": "45fd5953887f84461665f7378c06c938022154864ad7c788325cf617a16d9826",
+    "libtorch_version": "2.15.0+cpu",
+    "upstream_lock_sha256": "418501517753c3a12aa6815b453be0b06fac1d8ead45b4969ae712e9bc40a023",
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01) (Arch Linux rust 1:1.98.1-1)"
+  },
+  "calls_with_fewer_launches": 0,
+  "evidence": {
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/tools/report_native_session_phases.py": "d80dbe5bf263dde037086ff6dc7bff4dea3cf418fb0f2a8ab0b00aa44356352b",
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/shared-k-control/prepared.json": "b96801e1c6cd8bccc1c875c4051143ae16be8f6b24d2ab48a698cb966d71aa8a",
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/shared-k-control/replay/replay.json": "a148a17d696f64de61b895c436fce8ddce6a0757d5aa416f0a01409504769753",
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/shared-k-control/session-replay.json": "51d0fea7ff641a6c071954e256d95067e3b6244219e7f50954ea536c6c7168ff",
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/shared-k-control/replay/original/execution/launches.jsonl": "db5b954dd60412322a148eb3888c7feddbaf98706137a7972554bfb432da3876",
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/shared-k-control/application/deployment.json": "9ab4a233fb6453490a16f7e40364804438a174909608b4402ba17dd460a2a953",
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/shared-k-control/replay/mutated/execution/launches.jsonl": "69725ae45ecab179d6e714176dbd1fc9762c40d718076be8c594c6c64a4c1640",
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/shared-k-candidate/prepared.json": "22b9089b81bbdde9a12d009480602960f3efc6c099761fd63b7db8bcd0bf26b1",
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/shared-k-candidate/replay/replay.json": "132ca249892a5b9d0b42bfadc3d14352c7e0c5ea59b4b727457f71a65ef29e6f",
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/shared-k-candidate/session-replay.json": "378d1ffd932dd1bd8a4c314218a9f830b4b0e297070f6c1deb19ea1719f00222",
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/shared-k-candidate/replay/original/execution/launches.jsonl": "f75181101a709de5a583d19c098a97bd260eeaa3dc65d2e65c7d63502de8220f",
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/shared-k-candidate/application/deployment.json": "d600341ee41975936d0c314978131f63b7196770136c30292ea7ad4a509d2de4",
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/out/shared-k-candidate/replay/mutated/execution/launches.jsonl": "7763a55f6087f5bef662bc230e16ef6678e45c3a4692f8bf5b084dc04ec52d79",
+    "/home/jeremy/Projects/atlas-mlir-tl100-efficiency/tools/compare_native_session_groups.py": "5f20612e52ebf11d50c438a3da4218680b3e1878d6f50f15edb1cfa4360fd319"
+  }
+}
