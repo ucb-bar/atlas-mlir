@@ -98,9 +98,9 @@ LogicalResult retainBF16Accumulators(ModuleOp module, func::FuncOp function) {
 
 class VirtualPlanner {
 public:
-  VirtualPlanner(ModuleOp module, func::FuncOp function)
+  VirtualPlanner(ModuleOp module, func::FuncOp function, bool relativeLiterals)
       : module(module), function(function), attrs(module.getContext()),
-        emitter(module.getContext()) {}
+        emitter(module.getContext()), relativeLiterals(relativeLiterals) {}
 
   LogicalResult plan() {
     auto limit = atlasProgramWordLimit(function);
@@ -546,6 +546,18 @@ private:
     int32_t lower = static_cast<int32_t>(value & 0xfff);
     if (lower >= 2048)
       lower -= 4096;
+    // A constant that needs both LUI and ADDI can sometimes be reached with
+    // one ADDI from the previous value in this helper. Writes and block
+    // entries invalidate scalarLiterals; source SSA constants keep their
+    // original producer for the scalar-expression contract.
+    if (relativeLiterals && !forceIssue && upper && lower && scalarLiterals[dst]) {
+      int64_t delta = int64_t(value) - int64_t(*scalarLiterals[dst]);
+      if (delta >= -2048 && delta <= 2047) {
+        emit<ALUImmOp>(loc, "addi", dst, dst, int32_t(delta));
+        scalarLiterals[dst] = value;
+        return;
+      }
+    }
     if (upper)
       emit<UpperOp>(loc, "lui", dst, /*immediate=*/upper);
     if (lower || !upper)
@@ -1252,6 +1264,7 @@ private:
   unsigned nextLabel = 0;
   unsigned nextMXUCommand = 0;
   unsigned nextTileCommand = 0;
+  bool relativeLiterals;
   bool zeroTemporary = false;
   std::array<std::optional<uint32_t>, 32> scalarLiterals{};
   llvm::DenseSet<Operation *> reusedPrefills;
@@ -1279,6 +1292,9 @@ struct LowerAtlasVirtualToMachinePass
            "instruction stream with its resource contracts; insert-atlas-delays "
            "or schedule-atlas-stream then times it";
   }
+
+  Option<bool> relativeScalarLiterals{*this, "relative-scalar-literals", llvm::cl::init(false),
+      llvm::cl::desc("Use a known scalar helper value for nearby constants")};
 
   Option<unsigned> programSizeLimit{*this, "program-size-limit-bytes",
       llvm::cl::desc("Smaller deployment budget within selected physical IMEM"), llvm::cl::init(0)};
@@ -1325,7 +1341,7 @@ struct LowerAtlasVirtualToMachinePass
     if (function->getAttrOfType<UnitAttr>("atlas.retain_bf16_accumulators") &&
         failed(retainBF16Accumulators(module, function)))
       return signalPassFailure();
-    VirtualPlanner planner(module, function);
+    VirtualPlanner planner(module, function, relativeScalarLiterals);
     if (allocationReport.empty() && resourcePlanningReport.empty()) {
       if (failed(planner.plan()) || failed(planner.materialize()))
         signalPassFailure();
@@ -1391,9 +1407,11 @@ void mlir::atlas::registerLowerAtlasVirtualToMachinePass() {
 
 std::unique_ptr<Pass>
 mlir::atlas::createLowerAtlasVirtualToMachinePass(StringRef allocationReport,
-                                                unsigned programSizeLimit) {
+                                                unsigned programSizeLimit,
+                                                bool relativeScalarLiterals) {
   auto pass = std::make_unique<LowerAtlasVirtualToMachinePass>();
   pass->allocationReport = allocationReport.str();
   pass->programSizeLimit = programSizeLimit;
+  pass->relativeScalarLiterals = relativeScalarLiterals;
   return pass;
 }

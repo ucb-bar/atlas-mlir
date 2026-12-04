@@ -41,6 +41,7 @@ def main():
                         help="qualify zero-padded activation prefixes with poisoned input tails")
     parser.add_argument("--compact-results", action="store_true", help="qualify packed BF16 outputs and short seeds")
     parser.add_argument("--extended-continuations", action="store_true", help="include larger packed-input K images")
+    parser.add_argument("--relative-literals", action="store_true", help="form scalar setup constants from nearby known values")
     parser.add_argument("--packed-inputs", action="store_true", help="qualify packed FP8 input slots")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -73,6 +74,8 @@ def main():
         report["activation_rows"] = args.activation_rows
     if args.compact_results:
         report["compact_results"] = True
+    if args.relative_literals:
+        report["scalar_literals"] = "relative"
     if args.matrices > 1:
         report["matrices_per_image"] = args.matrices
     if args.extended_continuations:
@@ -98,7 +101,8 @@ def main():
                 name = f"g{groups}-p{panels}-seed{int(seeded)}"
                 folder = root / name
                 _compile(design, geometry, panels, seeded, folder, groups=groups, activation_rows=args.activation_rows,
-                         compact_results=args.compact_results, packed_inputs=args.packed_inputs, matrices=args.matrices)
+                         compact_results=args.compact_results, packed_inputs=args.packed_inputs, matrices=args.matrices,
+                         relative_literals=args.relative_literals)
                 compiled = folder / "compiled"
                 record = json.loads((compiled / "compile.json").read_text())
                 if (record["atlas_image_policy"] != IMAGE_POLICY

@@ -14,6 +14,9 @@ struct AtlasCompileOptions : PassPipelineOptions<AtlasCompileOptions> {
       *this, "allocation-report",
       llvm::cl::desc("Write the allocation plan as JSON to this file, also "
                      "when it does not fit")};
+  Option<bool> relativeScalarLiterals{
+      *this, "relative-scalar-literals", llvm::cl::init(false),
+      llvm::cl::desc("Use a known scalar helper value for nearby constants")};
   Option<bool> enhancedVirtualScheduling{
       *this, "enhanced-virtual-scheduling", llvm::cl::init(false),
       llvm::cl::desc("Enable register-aware scheduling and address sinking")};
