@@ -415,3 +415,26 @@ python tools/qualify_native_groups.py --packed-inputs --groups 2 4 8 --out out/p
 python tools/qualify_native_groups.py --packed-inputs --groups 2 4 8 --activation-rows 1 \
   --compact-results --out out/packed-decode-images
 ```
+
+## Adjacent host writes
+
+`ATLAS_NATIVE_HOST_WRITES=adjacent` lets the generated callback write
+consecutive FP8 payloads in one synchronous transfer. It uploads the previous
+result's BF16 seeds first, then uses that result buffer to stage FP8 panels.
+Each batch ends at the first address gap or the end of the host buffer. The
+original per-port device access ranges still govern the launch. Full contiguous
+BF16 seeds can share a write. Compact seeds retain gaps and are written
+individually. The default is `per-port`.
+
+For a paired comparison, follow the packed-input reproduction commands with
+`ATLAS_NATIVE_INPUT_SLOTS=packed-fp8` and use a fresh directory for each
+host-write setting. After both original and mutation replays finish, run
+
+```sh
+python tools/compare_native_session_reads.py --compare-writes \
+  out/dense-fp8-candidate out/adjacent-fp8-writes out/adjacent-host-writes.json
+```
+
+The comparison verifies the two complete launch logs byte for byte, including
+image identity, input/output DRAM hashes, guard checks and device counters.
+The host write callback count is measured separately from the device interval.
