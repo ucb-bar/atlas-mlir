@@ -114,3 +114,12 @@ def test_uniform_continuations_keep_launches_and_dma(groups, k, expected):
         assert sum(p for p, _ in b.segments) == (k + 31) // 32
         assert all(seeded == bool(i) for i, (_, seeded) in enumerate(b.segments))
     assert [p for p, _ in segments(GEOMETRY, k, groups, uniform_continuations=True)] == expected
+
+
+def test_partial_activation_cost_selects_decode_group_and_preserves_full_slots():
+    greedy = candidates(GEOMETRY, 2048, 2048, max_groups=8)[0]
+    decode = candidates(GEOMETRY, 2048, 2048, max_groups=8, activation_rows=1)[0]
+    assert (greedy.groups, decode.groups) == (8, 4)
+    batches = 2048 // (32 * decode.groups)
+    assert decode.read_bytes == batches * (64 * (4 * 1024 + 32) + 2 * 4 * 2048)
+    assert candidates(GEOMETRY, 32, 2048, activation_rows=1) == candidates(GEOMETRY, 32, 2048)

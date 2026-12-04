@@ -124,13 +124,30 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         abi = json.loads(abi_path.read_text())
         if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
+        prefix = context.get("atlas_activation_prefix")
+        if prefix is not None:
+            if (image_policy != IMAGE_POLICY or not isinstance(prefix, dict) or set(prefix) != {"slots", "rows"}
+                    or any(type(v) is not int for v in prefix.values())
+                    or not 0 < prefix["rows"] < geometry.tile_m or not 0 < prefix["slots"] <= len(abi["inputs"])):
+                raise ValueError("invalid grouped activation prefix")
+            prefix_bytes = prefix["rows"] * geometry.tile_k
+            for port in abi["inputs"][:prefix["slots"]]:
+                if port["dtype"] != "fp8_e4m3fn" or port["layout"] != "row_major" or port["bytes"] != geometry.register_bytes:
+                    raise ValueError("activation prefix requires full row-major FP8 input slots")
+                port["bytes"] = prefix_bytes
+                port["zero_padded_rows"] = geometry.tile_m - prefix["rows"]
         abi["geometry"] = asdict(geometry)
         abi_path.write_text(json.dumps(abi, indent=2) + "\n")
         optimizations = [p.name for p in policy.passes]
         if image_policy == IMAGE_POLICY:
             optimizations.append("reuse-atlas-immutable-operands")
         lower("virtual.mlir", "optimized.mlir", optimizations)
-        lower("optimized.mlir", "machine.mlir",
+        scheduled_input = "optimized.mlir"
+        if prefix is not None:
+            scheduled_input = "boundary.mlir"
+            lower("optimized.mlir", scheduled_input, [
+                f"lower-atlas-virtual-boundary-to-dma=fp8-prefix-slots={prefix['slots']} fp8-prefix-bytes={prefix_bytes}"])
+        lower(scheduled_input, "machine.mlir",
               [f"atlas-compile-deployment=schedule={'true' if image_policy == IMAGE_POLICY else 'false'}"])
         lower("machine.mlir", "llvm.mlir", ["convert-atlas-to-llvm"])
         words = subprocess.check_output([emit, "machine.mlir"], cwd=work, text=True).splitlines()

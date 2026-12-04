@@ -65,7 +65,7 @@ def _compiler_inputs():
     return inputs
 
 
-def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1):
+def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, activation_rows=None):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -79,6 +79,9 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
             or (groups + 1) * panels + groups * int(seeded) > geometry.input_slots
             or groups > 1 and panels > MAX_PANELS):
         raise ValueError("tile group exceeds the bounded native ABI")
+
+    if activation_rows is not None and (groups == 1 or not 0 < activation_rows < geometry.tile_m):
+        raise ValueError("short activation panels require a grouped image with a partial M tile")
 
     identity = register_tile(design)
 
@@ -165,6 +168,8 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
             record["atlas_placement"] = "onchip"
         if groups > 1:
             record["atlas_image_policy"] = IMAGE_POLICY
+            if activation_rows is not None:
+                record["atlas_activation_prefix"] = dict(slots=panels, rows=activation_rows)
         context.write_text(json.dumps(record, indent=2) + "\n")
     oot_compile(root, lowered / "tile/interface.mlir", dest / "compiled", context=context)
 
