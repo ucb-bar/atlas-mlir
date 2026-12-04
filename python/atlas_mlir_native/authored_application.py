@@ -9,8 +9,10 @@ from pathlib import Path
 from xdsl.dialects.math import FmaOp
 
 import numpy as np
-from xdsl.ir.affine import AffineExpr, AffineMap
+from xdsl.dialects.builtin import NoneAttr
+from xdsl.ir.affine import AffineMap
 
+from merlin.compiler.schedule.dense_reads import repeated_dense_read_period
 from merlin.compiler.schedule.operand_reuse import OperandReuse, can_forward_private_ports, shared_rhs_heads
 from merlin.runtime.abi import Param
 from merlin.runtime.artifact import llvm_tool, link_input
@@ -655,14 +657,18 @@ def _shared_kv_repeat(op):
     if len(shape) != 5:
         return 1
     batch, kv_heads, repeat, rows, cols = shape
+    operand = broadcast.inputs[0].type
     if (expand.result.type.get_shape() != (batch, kv_heads * repeat, rows, cols)
-            or broadcast.inputs[0].type.get_shape() != (batch, kv_heads, 1, rows, cols)
+            or not all(isinstance(t.encoding, NoneAttr) for t in (operand, collapse.src.type))
             or any(it.data.value != "parallel" for it in broadcast.iterator_types)):
         return 1
-    # The projection must broadcast the repeat axis and preserve both matrix axes.
-    dim = AffineExpr.dimension
-    projection = AffineMap(5, 0, (dim(0), dim(1), AffineExpr.constant(0), dim(3), dim(4)))
-    if tuple(a.data for a in broadcast.indexing_maps) != (projection, AffineMap.identity(5)):
+    maps = tuple(a.data for a in broadcast.indexing_maps)
+    if len(maps) != 2 or maps[1] != AffineMap.identity(5):
+        return 1
+    # Each (batch, KV head) must contain complete identical matrices, including
+    # the common export form that omits a unit repeat dimension in the input.
+    period = repeated_dense_read_period(operand.get_shape(), shape, maps[0], group_rank=2)
+    if period != rows * cols:
         return 1
     return repeat
 

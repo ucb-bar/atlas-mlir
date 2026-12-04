@@ -27,18 +27,22 @@ from test_grouped_publication import ROOT, expected_for
 from test_wide_publication import build_record, pytestmark, replay
 
 
-@pytest.mark.parametrize("m,n,k,repeat", [(1, 64, 65, 8), (3, 100, 33, 4), (8, 64, 35, 4), (32, 64, 65, 4)])
-def test_shared_heads_use_live_rows(tmp_path, monkeypatch, m, n, k, repeat):
+@pytest.mark.parametrize("m,n,k,repeat,unit_axis", [
+    (1, 64, 65, 8, True), (3, 100, 33, 4, True), (8, 64, 35, 4, True),
+    (32, 64, 65, 4, True), (1, 64, 65, 8, False), (32, 64, 65, 4, False),
+])
+def test_shared_heads_use_live_rows(tmp_path, monkeypatch, m, n, k, repeat, unit_axis):
     heads = 2 * repeat
     dims = (1, 2, repeat, n, k)
     types = [TensorType(i8, (1, heads, m, k)), TensorType(i32, (1, heads, 1, 1)),
-             TensorType(bf16, (1, 2, 1, n, k))]
+             TensorType(bf16, (1, 2, 1, n, k) if unit_axis else (1, 2, n, k))]
     block = Block(arg_types=types)
     empty = EmptyOp([], TensorType(bf16, dims))
     body = Block(arg_types=(bf16, bf16))
     body.add_op(YieldOp(body.args[0]))
     dim = AffineExpr.dimension
-    source_map = AffineMap(5, 0, (dim(0), dim(1), AffineExpr.constant(0), dim(3), dim(4)))
+    tail = (AffineExpr.constant(0), dim(3), dim(4)) if unit_axis else (dim(3), dim(4))
+    source_map = AffineMap(5, 0, (dim(0), dim(1), *tail))
     broadcast = GenericOp([block.args[2]], [empty.tensor], Region(body),
                           [AffineMapAttr(source_map), AffineMapAttr(AffineMap.identity(5))],
                           [IteratorTypeAttr.parallel()] * 5, [empty.tensor.type])
@@ -58,7 +62,7 @@ def test_shared_heads_use_live_rows(tmp_path, monkeypatch, m, n, k, repeat):
     assert _shared_kv_repeat(contract) == repeat
     # Swapping the repeated axis with a head axis invalidates the proof.
     original_maps = broadcast.indexing_maps
-    other_map = AffineMap(5, 0, (dim(0), dim(2), AffineExpr.constant(0), dim(3), dim(4)))
+    other_map = AffineMap(5, 0, (dim(0), dim(2), *tail))
     broadcast.properties["indexing_maps"] = ArrayAttr([AffineMapAttr(other_map), original_maps.data[1]])
     assert _shared_kv_repeat(contract) == 1
     broadcast.properties["indexing_maps"] = original_maps
@@ -72,7 +76,7 @@ def test_shared_heads_use_live_rows(tmp_path, monkeypatch, m, n, k, repeat):
     weights = (signs * np.array([1, 2])[:, None, None]).astype(storage_dtype("bf16"))
     codes = np.repeat(np.where(signs > 0, 0x78, 0xf8).astype(np.uint8), repeat, axis=0)
     exps = np.repeat(np.array([-8, -7], np.int32), repeat).reshape(heads, 1, 1)
-    values = [query[None], q_exp[None], weights[None, :, None]]
+    values = [query[None], q_exp[None], weights[None, :, None] if unit_axis else weights[None]]
     expected = expected_for([query, q_exp, codes, exps], False)[None]
     bindings = [SimpleNamespace(name=f"x{i}", kind="input") for i in range(3)]
     adapter = TypedSource(path, arguments=bindings, values=values)
@@ -97,4 +101,19 @@ def test_shared_heads_use_live_rows(tmp_path, monkeypatch, m, n, k, repeat):
     else:
         assert call["tile_grouping"]["heads_per_m_tile"] == repeat
     assert call["launches_per_invocation"] == 2
-    assert replay(publication, inputs, wanted, tmp_path / "replay", mutation_mask=0x40)["status"] == "PASS"
+    candidate = replay(publication, inputs, wanted, tmp_path / "replay", mutation_mask=0x40)
+    assert candidate["status"] == "PASS"
+    if not unit_axis:
+        # Without a proved broadcast these heads took the independent grouped path.
+        monkeypatch.setenv("ATLAS_NATIVE_ATTENTION_BATCHES", "grouped")
+        independent = tmp_path / "independent" / "application"
+        publish_application(mixed, load_design(os.environ["MERLIN_OOT_DESIGN"]), independent,
+                            clock=500_000_000, binaries=Path(os.environ["ATLAS_OOT_BIN_DIR"]),
+                            runtime=ROOT / "runtime", development_memory=memory)
+        control = replay(independent, inputs, wanted, independent.parent / "replay", mutation_mask=0x40)
+        assert control["status"] == "PASS"
+        for name in ("original", "mutated"):
+            old, new = control["cases"][name], candidate["cases"][name]
+            assert old["outputs"] == new["outputs"]
+            assert new["execution"]["totals"]["dram_read_bytes"] < old["execution"]["totals"]["dram_read_bytes"]
+            assert new["execution"]["launches"] <= old["execution"]["launches"]
