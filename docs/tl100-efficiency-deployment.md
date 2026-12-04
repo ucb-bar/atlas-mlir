@@ -263,3 +263,59 @@ passed 24 checks. A further 75 callback/application checks ran with the new
 setting, including K=2051 tails, and 28 regression checks passed under the
 default. The handoff contains the replay comparison command.
 [Schedule receipt](measurements/tl100-efficiency-uniform-continuations.json)
+
+## Short activation transfers for grouped images
+
+A grouped linear or attention contraction with one partial M tile can transfer
+just its live FP8 activation rows. At M=1, the callback packs and writes 32
+bytes per K32 panel. The compiled image clears the destination register and
+loads those 32 bytes. Weight slots, seed slots, and the distance between packed
+slots retain their full extents. The image ABI records the live byte count and
+number of zero-padded rows. Publication verifies both against the contraction
+and includes the extent in the image cache key. Singleton images and contractions
+spanning a full M tile use the full activation port.
+
+`ATLAS_NATIVE_ACTIVATION_DMA` selects one of three modes.
+
+| Value | Group selection and transfer |
+| --- | --- |
+| `full` (default) | Rank candidates and transfer activations using a full panel. |
+| `live-rows-fixed-groups` | Keep the full-panel candidate order, including fallbacks. Transfer the live prefix on eligible grouped images. |
+| `live-rows` | Rank candidates by actual transfer bytes, then dispatch count. Transfer the live prefix on eligible grouped images. |
+
+The one-row sweep covered all 123 legal initial and seeded signatures across
+group widths 2, 4, and 8. Each test poisoned the bytes following the prefix,
+checked the entire memory image against the independent K32 oracle, and
+verified the exact DMA read and write counts. The published linear and
+attention callback fixtures also cover M=3, N=100 and K=33/803, including
+a short last K panel and a continuation. [One-row image qualification](measurements/tl100-efficiency-one-row-images.json)
+
+To reproduce the two full-session comparisons from the qualified source on
+the PC, run the following in the worktree with the pinned Penguin runner in
+`out/env.sh`. Each publication uses a fresh directory. The control can serve
+both comparisons when all three publications use the same compiler revision
+and inputs.
+
+```sh
+source out/env.sh
+export ATEN_CPU_CAPABILITY=default OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export ATLAS_NATIVE_OUTPUT_GROUP_LIMIT=8 ATLAS_NATIVE_IMEM_RESIDENCY=auto
+export ATLAS_NATIVE_K_SEGMENTS=uniform-continuations
+(
+  set -eu
+  "$ATLAS_TL100_PYTHON" -c 'import sys; sys.path.insert(0,"tools"); from import_atlas_phase import cpu_profile; print(cpu_profile(require=True))'
+  run_dir=$(mktemp -d "$PWD/out/activation-comparison-XXXXXXXX")
+  for policy in full live-rows-fixed-groups live-rows; do
+    export ATLAS_NATIVE_ACTIVATION_DMA="$policy"
+    "$ATLAS_TL100_PYTHON" tools/profile_native_session.py out/source "$run_dir/$policy" --grouping bounded --compile-only
+    "$ATLAS_TL100_PYTHON" tools/profile_native_session.py out/source "$run_dir/$policy" --grouping bounded --replay-existing
+  done
+  "$ATLAS_TL100_PYTHON" tools/compare_native_session_groups.py --compare-fixed-activation-dma \
+    "$run_dir/full" "$run_dir/live-rows-fixed-groups" "$run_dir/fixed.json"
+  "$ATLAS_TL100_PYTHON" tools/compare_native_session_groups.py --compare-activation-dma \
+    "$run_dir/full" "$run_dir/live-rows" "$run_dir/traffic-selected.json"
+)
+```
+
+To regenerate the image sweep, use a fresh output path with
+`tools/qualify_native_groups.py --groups 2 4 8 --activation-rows 1 --out <path>`.

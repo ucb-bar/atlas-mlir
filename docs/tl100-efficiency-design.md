@@ -59,6 +59,22 @@ Atlas `7e8dbf34` (compiler changes through `7c44a727`) and Merlin `5e33268d`.
 The unfinished Atlas output-slice experiment is `wip/quantized-output-slices`
 at `eb5dac48`. Do not enable it as part of this first improvement.
 
+## Reuse from other performance branches
+
+The December 3 review checked the remote `perf/*` tips against the authored
+linear and attention deployment path. The short-load donor used the counted
+matmul provider. The new implementation binds the live extent to the grouped
+image ABI. [Original change](https://github.com/ucb-bar/atlas-mlir/commit/cf6fd3f) and [stride correction](https://github.com/ucb-bar/atlas-mlir/commit/701b9bb).
+
+| Branches and revisions | Finding for the current TinyLlama deployment |
+| --- | --- |
+| `quantized-model-efficiency` at `7e8dbf3` | Ported the short activation loads from `cf6fd3f`. Its follow-up `701b9bb` illustrates why transfer length and packed K stride must remain separate. |
+| `dec4-live-rows` at `b543aba`, `dec4-grouped-publication` at `5d6731a`, and `dec4` / `dec4-image-residency` at `a714b7e` | Final host reads, bounded N grouping, and IMEM residency are already active options here. The grouped scheduling, timing, and immutable-operand pass sources match the aggregate branch. |
+| `dec4-optimizations` at `cf7de48` | Its transfer-cost planner pairs two M tiles of a linear operation when the row count divides by 64. The measured publication has 198 calls with M=32 and 198 with M=1, so none qualify. |
+| `model-compilation-followups` at `528b15a` and `tinyllama-next-optimizations` at `978a3a7` | Grouped images already load the shared activation once per K panel. The donor's weight reuse across M tiles needs at least two M tiles. Each current prefill or decode contraction has one. |
+| `model-compilation-operand-reuse` at `3281348`, `model-dispatch-reduction` at `ac077e3`, and `model-traffic-reduction` at `5a79b0f` | The counted-loop providers retain operands or readouts and fuse device stages. The authored callbacks stage each physical launch independently. A port of readout retention would need explicit producer/consumer addresses and ownership across starts. |
+| `attention-mlp-bottlenecks` at `95b41de` | This tip is an ancestor of `8b1ca75`. Its PACK-loop and stream scheduling changes are in the branch history. |
+
 ## What survived migration
 
 Code presence, selection by the active pipeline, and a measured benefit are three

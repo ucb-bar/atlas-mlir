@@ -7,6 +7,43 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Decode activation DMA from the performance-branch review
+
+One-token decode uses one row of a 32-row FP8 activation panel. The grouped
+publisher can now transfer 32 bytes per K32 panel and zero the remaining rows
+in the device register. This adapts the short-load and packed-stride work from
+`perf/quantized-model-efficiency`. The other branches' applicability, including
+the row-pairing guard on `perf/dec4-optimizations`, is recorded in the
+[branch review](tl100-efficiency-design.md#reuse-from-other-performance-branches).
+
+| Full 22-layer Penguin session | Full activations | Live rows, fixed groups | Live rows, traffic-selected groups |
+| --- | ---: | ---: | ---: |
+| Dispatches | 22,088 | 22,088 | 23,452 |
+| Prefill device cycles | 1,007,904,128 | 1,007,904,128 | 1,007,904,128 |
+| Decode device cycles | 1,007,904,128 | 902,529,232 | 844,902,960 |
+| Total device cycles | 2,015,808,256 | 1,910,433,360 | 1,852,807,088 |
+| Device DMA reads (bytes) | 2,479,882,240 | 2,329,034,752 | 2,287,132,672 |
+| Device DMA writes (bytes) | 281,149,440 | 281,149,440 | 236,453,888 |
+| Instruction uploads (bytes) | 73,248 | 92,404 | 106,864 |
+
+With fixed groups, the full-session savings are **5.23% in device cycles and
+5.46% in DMA bytes**, with the same dispatch count and host transfer call counts.
+The traffic-selected policy chooses four outputs in place of eight for 132
+decode contractions. It saves **8.09% in device cycles and 8.60% in DMA bytes**
+with 1,364 more dispatches. Decode accounts for all cycle savings. The two
+short-load policies publish 10 and 9 images respectively, up from 5 for full
+activations. FireSim timing will be needed to price extra dispatches, instruction
+uploads and host work. These are pinned Penguin development measurements.
+
+Each candidate and its separately compiled control passed all 90 original
+outputs and produced the same 90 changed output hashes under the one-byte
+mutation. The comparisons use an eight-output limit, automatic instruction
+residency and uniform K continuations. The traffic-selected pair was built
+at `266bd34` and the fixed-group pair at `834eb04`. The default activation DMA
+mode remains `full`. [Fixed-group comparison](measurements/tl100-efficiency-fixed-activation-dma.json) ·
+[Traffic-selected comparison](measurements/tl100-efficiency-activation-dma.json) ·
+[Reproduction commands and image qualification](tl100-efficiency-deployment.md#short-activation-transfers-for-grouped-images)
+
 ## Paired Penguin development measurements
 
 | Original session | Four outputs, residency off | Four outputs, residency auto | Eight-output limit, residency auto |
