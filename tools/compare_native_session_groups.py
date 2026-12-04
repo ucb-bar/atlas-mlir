@@ -16,8 +16,9 @@ from report_native_session_phases import report
 
 def comparison(before, after, *, compare_segments=False, compare_activation_dma=None, compare_compact_priority=False,
                compare_input_slots=False, compare_panel_limit=False, compare_attention_batches=False, compare_scalar_literals=False,
-               compare_uniform_extended=False):
-    packed_schedule = compare_panel_limit or compare_attention_batches or compare_scalar_literals or compare_uniform_extended
+               compare_uniform_extended=False, compare_shared_kv=False):
+    compact_residency = compare_uniform_extended or compare_shared_kv
+    packed_schedule = compare_panel_limit or compare_attention_batches or compare_scalar_literals or compact_residency
     records = []
     identities = []
     launch_counts = []
@@ -42,11 +43,13 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         labels = ("absolute_literals", "relative_literals")
     if compare_uniform_extended:
         labels = ("extended", "uniform_26")
+    if compare_shared_kv:
+        labels = ("independent_heads", "shared_kv_rows")
     check_launch_counts = compare_compact_priority or compare_input_slots or packed_schedule
     for label, root in zip(labels, (before, after), strict=True):
         limit = 4 if label == "four" else 8
         expected_policy = dict(grouping="bounded", max_output_groups=limit, instruction_residency="auto")
-        if compare_uniform_extended:
+        if compact_residency:
             expected_policy["instruction_residency"] = "compact"
         if label == "uniform" or compare_activation_dma:
             expected_policy["k_segments"] = "uniform-continuations"
@@ -60,14 +63,18 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             expected_policy["input_slots"] = "packed-fp8"
         if packed_schedule:
             expected_policy["host_writes"] = "adjacent"
-            if label == "extended_packed" or compare_attention_batches or compare_scalar_literals or compare_uniform_extended:
+            if label == "extended_packed" or compare_attention_batches or compare_scalar_literals or compact_residency:
                 expected_policy["k_segments"] = "extended-continuations"
-        if label == "uniform_26":
+        if label == "uniform_26" or compare_shared_kv:
             expected_policy["k_segments"] = "uniform-26"
-        if label == "grouped_matrices" or compare_scalar_literals or compare_uniform_extended:
+        if label == "grouped_matrices" or compare_scalar_literals or compact_residency:
             expected_policy["attention_batches"] = "grouped"
-        if label == "relative_literals" or compare_uniform_extended:
+        if label == "relative_literals" or compact_residency:
             expected_policy["scalar_literals"] = "relative"
+        if compare_shared_kv:
+            expected_policy["host_reads"] = "adjacent"
+            if label == "shared_kv_rows":
+                expected_policy["attention_batches"] = "shared-kv-rows"
         root = root.resolve()
         phases = report(root)
         evidence.update(phases["evidence"])
@@ -131,6 +138,22 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
                         or plan["outputs_per_image"] != matrices * plan["groups"]
                         or plan["outputs_per_image"] > limit or len(plan["segments"]) != 1):
                     raise ValueError("invalid batched attention tile schedule")
+        if compare_shared_kv:
+            untouched = []
+            expected_issued = stacked_calls = 0
+            for call in calls:
+                plan, source = call["tile_grouping"], call["source_contraction"]
+                batch, m, n, k = (source[key] for key in ("batch", "m", "n", "k"))
+                stacked = plan.get("heads_per_m_tile", 1)
+                decode_attention = batch > 1 and m == 1
+                expected_stack = 8 if label == "shared_kv_rows" and decode_attention else 1
+                if stacked != expected_stack or batch % stacked or (stacked > 1 and plan["axis"] != "batch-m+n"):
+                    raise ValueError("unexpected number of query heads in an M tile")
+                stacked_calls += stacked > 1
+                if not decode_attention:
+                    untouched.append(call)
+                expected_issued += (batch // stacked) * ((m * stacked + 31) // 32) * ((n + 31) // 32) * ((k + 31) // 32) * 32**3
+            identity["unchanged_calls"] = untouched
         cases = {}
         for name in ("original", "mutated"):
             result = replay["cases"][name]
@@ -139,7 +162,12 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             if compare_activation_dma:
                 if any(execution["totals"][key] != count for key, count in predicted.items()):
                     raise ValueError("observed device DMA differs from the grouped traffic plan")
-                identity[f"{name}_issued_macs"] = execution["utilization"]["mxu"]["mxu1"]["issued_macs"]
+                issued = execution["utilization"]["mxu"]["mxu1"]["issued_macs"]
+                if compare_shared_kv:
+                    if issued != expected_issued:
+                        raise ValueError("observed issued MACs differ from the stacked M tile counts")
+                else:
+                    identity[f"{name}_issued_macs"] = issued
             if compare_segments:
                 identity[f"{name}_work"] = [execution["launches"], execution["host_transfers"],
                                              execution["totals"]["dram_read_bytes"], execution["totals"]["dram_write_bytes"],
@@ -173,6 +201,8 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         if compare_attention_batches:
             records[-1]["calls_by_matrices_per_launch"] = dict(Counter(
                 c["tile_grouping"].get("matrices_per_launch", 1) for c in calls))
+        if compare_shared_kv:
+            records[-1]["stacked_attention_calls"] = stacked_calls
         identities.append(identity)
     for key in identities[0]:
         if identities[0][key] != identities[1][key]:
@@ -205,6 +235,10 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             raise ValueError("batched attention did not remove any launches")
     if compare_uniform_extended:
         schema = "atlas.penguin-tinyllama-uniform-26.v1"
+    if compare_shared_kv:
+        schema = "atlas.penguin-tinyllama-shared-kv-rows.v1"
+        if not records[1]["stacked_attention_calls"] or not details["calls_with_fewer_launches"]:
+            raise ValueError("shared KV row packing did not reduce any call's launch count")
     if compare_scalar_literals:
         schema = "atlas.penguin-tinyllama-relative-scalar-literals.v1"
         if records[1]["image_bytes"] >= records[0]["image_bytes"]:
@@ -240,11 +274,13 @@ if __name__ == "__main__":
                         help="compare identical batched schedules and verify every launch's DRAM under scalar setup changes")
     choice.add_argument("--compare-uniform-26", action="store_true",
                         help="compare extended and uniform 26-panel continuations with compact instruction residency")
+    choice.add_argument("--compare-shared-kv", action="store_true",
+                        help="verify stacked decode rows, issued MACs, DMA and unchanged linear/prefill schedules")
     args = parser.parse_args()
     result = comparison(args.before, args.after, compare_segments=args.compare_segments,
                         compare_activation_dma=args.compare_activation_dma, compare_compact_priority=args.compare_compact_priority,
                         compare_input_slots=args.compare_input_slots, compare_panel_limit=args.compare_panel_limit,
                         compare_attention_batches=args.compare_attention_batches, compare_scalar_literals=args.compare_scalar_literals,
-                        compare_uniform_extended=args.compare_uniform_26)
+                        compare_uniform_extended=args.compare_uniform_26, compare_shared_kv=args.compare_shared_kv)
     with args.out.open("x") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")
