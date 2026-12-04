@@ -92,17 +92,19 @@ def fixture(path, linear, k, *, n=100, m=3, batch=2):
 
 @pytest.mark.parametrize("linear", [False, True])
 @pytest.mark.parametrize("k", [33, 803])
-@pytest.mark.parametrize("activation_dma,m,adjacent", [
-    ("full", 3, False), ("live-rows", 3, False),
-    ("live-rows-and-results", 3, False), ("live-rows-and-results", 31, False),
-    ("full", 3, True), ("full", 32, True), ("live-rows-and-results", 31, True),
+@pytest.mark.parametrize("activation_dma,m,write_layout", [
+    ("full", 3, None), ("live-rows", 3, None),
+    ("live-rows-and-results", 3, None), ("live-rows-and-results", 31, None),
+    ("full", 3, "packed-fp8"), ("full", 32, "packed-fp8"), ("live-rows-and-results", 31, "packed-fp8"),
+    ("live-rows-and-results", 1, "packed-live-rows"), ("live-rows-and-results", 31, "packed-live-rows"),
 ])
-def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_path, monkeypatch, linear, k, activation_dma, m, adjacent):
+def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_path, monkeypatch, linear, k, activation_dma, m, write_layout):
     mixed, values, expected = fixture(tmp_path / "source.mlir", linear, k, m=m)
     monkeypatch.setenv("ATLAS_NATIVE_GROUPING", "bounded")
     monkeypatch.setenv("ATLAS_NATIVE_ACTIVATION_DMA", activation_dma)
+    adjacent = write_layout is not None
     if adjacent:
-        monkeypatch.setenv("ATLAS_NATIVE_INPUT_SLOTS", "packed-fp8")
+        monkeypatch.setenv("ATLAS_NATIVE_INPUT_SLOTS", write_layout)
         monkeypatch.setenv("ATLAS_NATIVE_HOST_WRITES", "adjacent")
         monkeypatch.setenv("ATLAS_NATIVE_HOST_READS", "adjacent")
     appdir = tmp_path / "application"
@@ -164,7 +166,11 @@ int profile_run(profile_context *ctx, const void *const *inputs, void *const *ou
         writes = 0
         for part in call["tile_grouping"]["segments"]:
             panels = part["panels"]
-            writes += panels + (4 * panels + 7) // 8 if compact else (5 * panels + 7) // 8
+            if write_layout == "packed-live-rows":
+                per_write = 8192 // (m * 32)
+                writes += (panels + per_write - 1) // per_write + (4 * panels + 7) // 8
+            else:
+                writes += panels + (4 * panels + 7) // 8 if compact else (5 * panels + 7) // 8
             if part["seeded"]:
                 writes += 4 if compact else 1
         assert app.upload_calls == (1 if linear else 2) * writes

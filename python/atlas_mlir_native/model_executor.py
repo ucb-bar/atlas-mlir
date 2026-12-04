@@ -65,7 +65,7 @@ def _compiler_inputs():
     return inputs
 
 
-def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, activation_rows=None, compact_results=False, packed_inputs=False, matrices=1, relative_literals=False, shared_weights=False, banked_staging=False, trim_prefills=False):
+def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, groups=1, activation_rows=None, compact_results=False, packed_inputs=False, matrices=1, relative_literals=False, shared_weights=False, banked_staging=False, trim_prefills=False, pack_activation_rows=False):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -87,6 +87,8 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     if activation_rows is not None and (groups == 1 or not 0 < activation_rows < geometry.tile_m):
         raise ValueError("short activation panels require a grouped image with a partial M tile")
 
+    if pack_activation_rows and (not packed_inputs or activation_rows is None):
+        raise ValueError("packed activation rows require packed FP8 slots and a known partial M tile")
     if compact_results and activation_rows is None:
         raise ValueError("compact result rows require a known partial activation extent")
 
@@ -184,6 +186,8 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
                 record["atlas_banked_dma_staging"] = True
             if relative_literals:
                 record["atlas_relative_scalar_literals"] = True
+            if pack_activation_rows:
+                record["atlas_pack_activation_rows"] = True
             if packed_inputs:
                 record["atlas_packed_inputs"] = True
             if activation_rows is not None:
