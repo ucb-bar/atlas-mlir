@@ -77,6 +77,19 @@ class VirtualBoundaryToDMATest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("prefix", result.stderr)
 
+    def test_compact_bf16_requires_a_partial_activation_prefix(self):
+        source = function("copy", [start(), inp("io0", "io1", "a", 0, "fp8"),
+                                   inp("io1", "io2", "seed", 1), outp("io2", "io3", "seed", 0),
+                                   "return %io3 : !atlas.virtual_state"])
+        for prefix in ("", "fp8-prefix-slots=1 fp8-prefix-bytes=1024 "):
+            result = run("atlas-opt", source, f"{PASS}={prefix}compact-bf16-rows=true")
+            self.assertNotEqual(result.returncode, 0)
+        options = f"{PASS}=fp8-prefix-slots=1 fp8-prefix-bytes=32 compact-bf16-rows=true"
+        converted = self.checked(source, options, "--verify-atlas-virtual-stream")
+        self.assertEqual(converted.count('"atlas.virtual_dma_store_bf16_slice"'), 2)
+        for value in (1056, OUTPUT_BASE, OUTPUT_BASE + 32):
+            self.assertRegex(converted, rf"arith.constant {signed(value)} : i32")
+
     def test_invalid_boundary_abi_cannot_be_hidden_by_conversion(self):
         source = function("bad", [start(), inp("io0", "io1", "a", 0),
                                   outp("io1", "io2", "a", 0),

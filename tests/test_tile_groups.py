@@ -105,6 +105,8 @@ def test_grouped_abi_authenticates_each_output_and_seed():
              for i, port in enumerate(inputs)]
     specialized = {**abi, "inputs": short}
     assert application._tile_ports(specialized, GEOMETRY, panels, True, g, 1) == (short, outputs)
+    with pytest.raises(ValueError, match="ordered operand or continuation ABI"):
+        application._tile_ports(specialized, GEOMETRY, panels, True, g, 1, compact_results=True)
     with pytest.raises(ValueError, match="differs from the selected activation prefix"):
         application._tile_ports(specialized, GEOMETRY, panels, True, g)
     for i, override in [(1, {"zero_padded_rows": 30}), (panels, {"zero_padded_rows": 31}),
@@ -128,6 +130,36 @@ def test_uniform_continuations_keep_launches_and_dma(groups, k, expected):
         assert sum(p for p, _ in b.segments) == (k + 31) // 32
         assert all(seeded == bool(i) for i, (_, seeded) in enumerate(b.segments))
     assert [p for p, _ in segments(GEOMETRY, k, groups, uniform_continuations=True)] == expected
+
+
+def test_compact_dispatch_priority_only_reorders_admitted_partial_groups(monkeypatch, tmp_path):
+    def accept(*args, **kwargs):
+        return [0]
+
+    monkeypatch.setattr(application, "_tiles", accept)
+    def selected(rows, compact, priority):
+        plan, _ = application._select_tiles(None, GEOMETRY, 2048, 5632, tmp_path, {}, onchip=False, cache={},
+                                            enabled=True, max_groups=8, activation_rows=rows,
+                                            compact_results=compact, compact_priority=priority)
+        return plan
+    traffic = selected(1, True, "traffic")
+    dispatch = selected(1, True, "dispatches")
+    assert (traffic.groups, dispatch.groups) == (4, 8)
+    assert dispatch.launches < traffic.launches
+    assert selected(None, True, "dispatches") == selected(None, True, "traffic")
+    assert selected(1, False, "dispatches") == selected(1, False, "traffic")
+
+
+def test_compact_results_price_packed_outputs_and_short_seeds():
+    before = candidates(GEOMETRY, 2048, 2048, max_groups=8, activation_rows=1)[0]
+    after = candidates(GEOMETRY, 2048, 2048, max_groups=8, activation_rows=1, compact_results=True)[0]
+    tiles = 2048 // GEOMETRY.tile_n
+    assert after.groups == before.groups == 4
+    assert before.launches == after.launches
+    assert before.write_bytes - after.write_bytes == tiles * len(after.segments) * (2048 - 64)
+    assert before.read_bytes - after.read_bytes == tiles * (len(after.segments) - 1) * (2048 - 1056)
+    assert candidates(GEOMETRY, 32, 2048, activation_rows=1, compact_results=True) == candidates(GEOMETRY, 32, 2048)
+    assert candidates(GEOMETRY, 256, 2048, compact_results=True) == candidates(GEOMETRY, 256, 2048)
 
 
 def test_partial_activation_cost_selects_decode_group_and_preserves_full_slots():

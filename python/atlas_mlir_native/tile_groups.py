@@ -62,7 +62,7 @@ class GroupPlan:
 
 
 def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS,
-               uniform_continuations=False, activation_rows=None, fixed_groups=False):
+               uniform_continuations=False, activation_rows=None, fixed_groups=False, compact_results=False):
     if activation_rows is not None and not 0 < activation_rows < geometry.tile_m:
         raise ValueError("activation prefix must contain a positive, partial M tile")
     if min(n, k) < 1:
@@ -76,10 +76,12 @@ def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS,
         batches = tiles // groups
         activation_bytes = (rows * geometry.tile_k if groups > 1 and rows is not None
                             else geometry.register_bytes)
+        seed_bytes, output_bytes = (geometry.compact_result_sizes(rows) if compact_results and groups > 1 and rows is not None
+                                    else (geometry.result_bytes, geometry.result_bytes))
         reads = sum((groups * geometry.register_bytes + activation_bytes) * p
-                    + (groups * geometry.result_bytes if seeded else 0)
+                    + (groups * seed_bytes if seeded else 0)
                     for p, seeded in parts)
-        writes = len(parts) * groups * geometry.result_bytes
+        writes = len(parts) * groups * output_bytes
         return GroupPlan(groups, parts, batches * len(parts), batches * reads, batches * writes)
 
     rank_rows = None if fixed_groups else activation_rows

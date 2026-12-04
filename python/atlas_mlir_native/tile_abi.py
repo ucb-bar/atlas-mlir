@@ -24,6 +24,13 @@ class TileABI:
     def result_bytes(self):
         return self.register_bytes * self.result_registers
 
+    def compact_result_sizes(self, rows):
+        """Contiguous seed prefix and packed output for two BF16 column halves."""
+        if self.result_registers != 2 or not 0 < rows < self.tile_m:
+            raise ValueError("compact BF16 transfers require a partial tile with two register halves")
+        half = rows * (self.register_bytes // self.tile_m)
+        return self.register_bytes + half, 2 * half
+
     def segments(self, k):
         """One FP8 A slot and W slot per panel, plus the preceding BF16 seed on reentry."""
         if k <= 0:

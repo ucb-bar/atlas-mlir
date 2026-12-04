@@ -125,6 +125,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         prefix = context.get("atlas_activation_prefix")
+        compact_results = context.get("atlas_compact_results", False)
+        if type(compact_results) is not bool or (compact_results and prefix is None):
+            raise ValueError("compact result rows require a grouped activation prefix")
         if prefix is not None:
             if (image_policy != IMAGE_POLICY or not isinstance(prefix, dict) or set(prefix) != {"slots", "rows"}
                     or any(type(v) is not int for v in prefix.values())
@@ -136,6 +139,16 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
                     raise ValueError("activation prefix requires full row-major FP8 input slots")
                 port["bytes"] = prefix_bytes
                 port["zero_padded_rows"] = geometry.tile_m - prefix["rows"]
+            if compact_results:
+                seed_bytes, output_bytes = geometry.compact_result_sizes(prefix["rows"])
+                seeds = [port for port in abi["inputs"] if port["dtype"] == "bf16"]
+                for port in [*seeds, *abi["outputs"]]:
+                    if (port["dtype"], port["layout"], port["bytes"]) != ("bf16", "bf16_column_halves", geometry.result_bytes):
+                        raise ValueError("compact rows require native BF16 column halves")
+                for port in seeds:
+                    port["bytes"] = seed_bytes
+                for port in abi["outputs"]:
+                    port.update(layout="bf16_compact_column_halves", bytes=output_bytes)
         abi["geometry"] = asdict(geometry)
         abi_path.write_text(json.dumps(abi, indent=2) + "\n")
         optimizations = [p.name for p in policy.passes]
@@ -145,8 +158,10 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         scheduled_input = "optimized.mlir"
         if prefix is not None:
             scheduled_input = "boundary.mlir"
-            lower("optimized.mlir", scheduled_input, [
-                f"lower-atlas-virtual-boundary-to-dma=fp8-prefix-slots={prefix['slots']} fp8-prefix-bytes={prefix_bytes}"])
+            options = f"fp8-prefix-slots={prefix['slots']} fp8-prefix-bytes={prefix_bytes}"
+            if compact_results:
+                options += " compact-bf16-rows=true"
+            lower("optimized.mlir", scheduled_input, [f"lower-atlas-virtual-boundary-to-dma={options}"])
         lower(scheduled_input, "machine.mlir",
               [f"atlas-compile-deployment=schedule={'true' if image_policy == IMAGE_POLICY else 'false'}"])
         lower("machine.mlir", "llvm.mlir", ["convert-atlas-to-llvm"])

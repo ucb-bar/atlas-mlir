@@ -59,6 +59,22 @@ void replaceWithDMA(Operation *op, uint64_t address, int64_t bytes) {
   op->erase();
 }
 
+// Each half stores 16 BF16 columns. Place its live rows immediately after
+// those of the preceding half within the original output slot.
+void storeCompactRows(Operation *op, uint64_t address, unsigned halfBytes) {
+  OpBuilder builder(op);
+  Location loc = op->getLoc();
+  Value state = op->getOperand(0);
+  auto size = arith::ConstantIntOp::create(builder, loc, halfBytes, 32);
+  for (unsigned half = 0; half < 2; ++half) {
+    auto dram = arith::ConstantIntOp::create(builder, loc, address + half * halfBytes, 32);
+    state = VirtualDMAStoreBF16SliceOp::create(builder, loc, state.getType(), state,
+        op->getOperand(1), dram, size, half * kAtlasRegisterBytes).getNext();
+  }
+  op->getResult(0).replaceAllUsesWith(state);
+  op->erase();
+}
+
 struct LowerAtlasVirtualBoundaryToDMAPass
     : PassWrapper<LowerAtlasVirtualBoundaryToDMAPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerAtlasVirtualBoundaryToDMAPass)
@@ -69,6 +85,8 @@ struct LowerAtlasVirtualBoundaryToDMAPass
       llvm::cl::desc("Number of leading FP8 inputs whose ABI supplies a zero-padded prefix")};
   Option<unsigned> prefixBytes{*this, "fp8-prefix-bytes", llvm::cl::init(0),
       llvm::cl::desc("Live bytes in each such input; slot addresses retain the full ABI stride")};
+  Option<bool> compactResults{*this, "compact-bf16-rows", llvm::cl::init(false),
+      llvm::cl::desc("Pack the live rows of both result halves and trim the final seed half")};
   StringRef getArgument() const final { return "lower-atlas-virtual-boundary-to-dma"; }
   StringRef getDescription() const final {
     return "Expose boundary input and output transfers as schedulable virtual DMA";
@@ -88,7 +106,8 @@ struct LowerAtlasVirtualBoundaryToDMAPass
         return signalPassFailure();
       if ((prefixSlots == 0) != (prefixBytes == 0) ||
           prefixSlots > boundary->abi.inputSlots || prefixBytes > kAtlasRegisterBytes ||
-          prefixBytes % 32 != 0) {
+          prefixBytes % 32 != 0 ||
+          (compactResults && (prefixBytes == 0 || prefixBytes >= kAtlasRegisterBytes))) {
         function.emitError("invalid FP8 boundary prefix");
         return signalPassFailure();
       }
@@ -103,11 +122,16 @@ struct LowerAtlasVirtualBoundaryToDMAPass
           replaceWithDMA<VirtualDMALoadFP8Op>(input, address,
               shortInput ? unsigned(prefixBytes) : kAtlasRegisterBytes);
         else
-          replaceWithDMA<VirtualDMALoadBF16Op>(input, address, kAtlasBF16TileBytes);
+          replaceWithDMA<VirtualDMALoadBF16Op>(input, address,
+              compactResults ? kAtlasRegisterBytes + unsigned(prefixBytes) : kAtlasBF16TileBytes);
       }
-      for (Operation *output : boundary->outputs)
-        replaceWithDMA<VirtualDMAStoreBF16Op>(
-            output, boundary->abi.outputAddress(slotIndex(output)), kAtlasBF16TileBytes);
+      for (Operation *output : boundary->outputs) {
+        uint64_t address = boundary->abi.outputAddress(slotIndex(output));
+        if (compactResults)
+          storeCompactRows(output, address, prefixBytes);
+        else
+          replaceWithDMA<VirtualDMAStoreBF16Op>(output, address, kAtlasBF16TileBytes);
+      }
     }
     if (failed(verifyAtlasVirtualModule(module)))
       signalPassFailure();

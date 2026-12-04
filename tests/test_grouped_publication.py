@@ -89,7 +89,7 @@ def fixture(path, linear, k, *, n=100):
 
 @pytest.mark.parametrize("linear", [False, True])
 @pytest.mark.parametrize("k", [33, 803])
-@pytest.mark.parametrize("activation_dma", ["full", "live-rows"])
+@pytest.mark.parametrize("activation_dma", ["full", "live-rows", "live-rows-and-results"])
 def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_path, monkeypatch, linear, k, activation_dma):
     mixed, values, expected = fixture(tmp_path / "source.mlir", linear, k)
     monkeypatch.setenv("ATLAS_NATIVE_GROUPING", "bounded")
@@ -105,7 +105,8 @@ def test_published_grouped_driver_preserves_outputs_parameters_and_layout(tmp_pa
     assert call["launches_per_invocation"] == (1 if linear else 2) * (1 if k == 33 else 2)
     plan = json.loads((appdir / "tiles/0/execution_plan.json").read_text())
     assert len(plan["output_addresses"]) == 4
-    assert plan["input_payload_bytes"][0] == (3 * 32 if activation_dma == "live-rows" else 1024)
+    assert plan["input_payload_bytes"][0] == (1024 if activation_dma == "full" else 3 * 32)
+    assert plan["output_bytes"] == (3 * 64 if activation_dma == "live-rows-and-results" else 2048)
     from atlas_mlir.exactness.model_runtime import active_dram_prefix, output_ranges
     base = deployment["window"]["address"]
     extent = deployment["window_required_bytes"]
