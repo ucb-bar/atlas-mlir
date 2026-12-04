@@ -9,7 +9,8 @@ import pytest
 from atlas_mlir_native.static_quantize import emit_pack
 
 
-def test_live_head_exponents_and_e4m3_bits(tmp_path):
+@pytest.mark.parametrize("repeat,transpose", [(1, False), (8, True)])
+def test_live_head_exponents_and_e4m3_bits(tmp_path, repeat, transpose):
     torch = pytest.importorskip("torch")
     reference = pytest.importorskip("reference.ref_numerics")
     cc = shutil.which("cc")
@@ -18,12 +19,16 @@ def test_live_head_exponents_and_e4m3_bits(tmp_path):
     # Include separate all-zero, subnormal, Inf/NaN, and high-amplitude heads.
     values = torch.arange(65536, dtype=torch.int32).to(torch.int16).reshape(512, 8, 16)
     values = values.view(torch.bfloat16)
-    expected, exponents = reference.quantize(values, (-2, -1))
+    logical = values.repeat_interleave(repeat, dim=0)
+    expected, exponents = reference.quantize(logical, (-2, -1))
+    if transpose:
+        expected = expected.transpose(-2, -1).contiguous()
     codes = torch.empty_like(expected)
     scales = torch.empty_like(exponents)
     source = tmp_path / "pack.c"
     library = tmp_path / "pack.so"
-    source.write_text(emit_pack("pack", count=values.numel(), groups=512, fixed=None, dtype="bf16"))
+    source.write_text(emit_pack("pack", count=logical.numel(), groups=logical.shape[0], fixed=None, dtype="bf16",
+                                group_repeat=repeat, transpose=(8, 16) if transpose else None))
     subprocess.run([cc, "-O2", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
     callback = ctypes.CDLL(str(library)).pack
     pointers = ctypes.c_void_p

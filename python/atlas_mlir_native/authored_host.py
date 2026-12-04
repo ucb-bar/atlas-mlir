@@ -37,11 +37,11 @@ def static_host_ir(ir):
     return path, temporary_bytes
 
 
-def compile_region(directory, entry, reads, writes, operations, profile):
+def compile_region(directory, entry, reads, writes, operations, profile, *, fold_operand_permutations=False):
     """Use Merlin to outline, lower, and assemble one Atlas host region."""
     directory.mkdir(parents=True)
     source = directory / "source.mlir"
-    text = outline_host(reads, writes, operations)
+    text = outline_host(reads, writes, operations, fold_operand_permutations=fold_operand_permutations)
     params = signature(text)
     source.write_text(text)
     profile = replace(profile, object_flags=(*profile.object_flags, "-stack-size-section"))

@@ -792,6 +792,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     imem_policy = os.environ.get('ATLAS_NATIVE_IMEM_RESIDENCY', 'off')
     if imem_policy not in ('off', 'auto', 'compact'):
         raise ValueError('ATLAS_NATIVE_IMEM_RESIDENCY must be off, auto, or compact')
+    host_layouts = os.environ.get("ATLAS_NATIVE_HOST_LAYOUTS", "dense")
+    if host_layouts not in ("dense", "fold-extracts"):
+        raise ValueError("ATLAS_NATIVE_HOST_LAYOUTS must be dense or fold-extracts")
     quantizer_policy = os.environ.get("ATLAS_NATIVE_QUANTIZER_REUSE", "off")
     if quantizer_policy not in ("off", "proven"):
         raise ValueError("ATLAS_NATIVE_QUANTIZER_REUSE must be off or proven")
@@ -900,7 +903,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         else:
             directory = out.parent / f"host-{index}"
             rv64, params, temporary_bytes = compile_region(
-                directory, entry, reads, writes, ops, HostProfile.load(runtime.parent))
+                directory, entry, reads, writes, ops, HostProfile.load(runtime.parent),
+                fold_operand_permutations=host_layouts == "fold-extracts")
             objcopy = llvm_tool("llvm-objcopy")
             rv64 = rename_phase(rv64, directory, entry, objcopy)
 
@@ -933,6 +937,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                             compact=imem_policy == 'compact')
     placement['native_optimization_policy'] = dict(grouping=grouping, max_output_groups=int(group_limit),
                                                   instruction_residency=imem_policy)
+    if host_layouts == "fold-extracts":
+        placement["native_optimization_policy"]["host_layouts"] = host_layouts
     if quantizer_policy == "proven":
         placement["native_optimization_policy"]["quantizer_reuse"] = quantizer_policy
         placement["quantizer_reuse"] = quantizer_stats
