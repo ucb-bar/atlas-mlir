@@ -7,6 +7,25 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Compact instruction residency
+
+The generated host driver sizes its instruction shadow to the highest
+occupied image word and retains the NOP at the resident entry. At
+`f888056`, both full replays preserved every byte of their respective
+11,352-launch logs, including device counters and intermediate memory hashes.
+The 90 original and 90 mutated output hashes matched the relative-literal runs.
+
+| Full session on pinned Penguin | Auto residency | Compact residency |
+| --- | ---: | ---: |
+| Host instruction shadow (bytes) | 131,072 | 66,312 |
+| Instruction uploads (bytes) | 115,936 | 91,124 |
+| Distinct images loaded | 10 | 10 |
+| Device cycles | 1,665,886,640 | 1,665,886,640 |
+
+The native shared objects' `driver_imem_copy` symbols confirm the two
+shadow sizes. Both modes allocate another 240 bytes for resident slot records.
+[Session comparison](measurements/tl100-efficiency-compact-imem.json)
+
 ## Relative scalar literals
 
 The compiler can form a nearby DMA address or length with a single ADDI from
