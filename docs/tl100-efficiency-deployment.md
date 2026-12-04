@@ -560,3 +560,27 @@ python tools/qualify_native_groups.py --groups 2 --panels 2 --activation-rows 8 
   --compact-results --packed-inputs --relative-literals --extended-continuations \
   --out out/stacked-query-images
 ```
+
+## Shared weights across prefill heads
+
+`ATLAS_NATIVE_ATTENTION_BATCHES=shared-kv` extends the grouped-query proof to
+full-row attention. Each admitted image binds one set of RHS ports and a
+separate set of activation ports for each head. The compiler counts the
+immutable FP8 loads in the finished image before selecting it. An image that
+reloads a shared operand falls back to the independent-head form at that width.
+
+With the preceding settings and `ATLAS_NATIVE_HOST_READS=adjacent`, compile
+the `shared-kv-rows` and `shared-kv` policies into separate fresh directories.
+Replay each original and mutation in its own replay process after compilation.
+Compare the publications with
+
+```sh
+python tools/compare_native_session_groups.py --compare-shared-weights \
+  out/kv-weights-control out/kv-weights-candidate out/kv-weights.json
+```
+
+For the four-query prefill oracle, run
+`tools/qualify_native_groups.py --matrices 4 --groups 8 --shared-weights
+--packed-inputs --relative-literals --extended-continuations --out out/weights-m4`.
+The two-query sweep uses `--matrices 2 --groups 4 8`. To exercise partial
+tiles, repeat each in a fresh directory with `--activation-rows 17 --compact-results`.
