@@ -7,6 +7,36 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Decode DMA staging in independent VMEM banks
+
+Penguin full-session comparisons at `5547edc` and `58905a1` qualified two
+opt-in changes. Each policy reproduced all 90 original and 90 mutated
+output hashes, and every corresponding launch had identical input and
+output DRAM hashes. Both changes apply to grouped partial-row images.
+Each session uses 11,176 launches and transfers 2,161,764,352 device read
+bytes and 95,901,696 device write bytes. Prefill timing matched across
+the three policies.
+
+| Full 22-layer session on pinned Penguin | Single staging bank | Independent banks | Independent banks with trimmed prefills |
+| --- | ---: | ---: | ---: |
+| Modeled device cycles | 1,658,873,920 | 1,656,190,492 | 1,655,929,396 |
+| Retired instructions | 22,145,112 | 22,865,480 | 22,641,256 |
+| Instruction upload bytes | 68,940 | 70,548 | 70,148 |
+
+Bank placement saved 2,683,428 decode cycles and cost 1,608 additional
+instruction-upload bytes. Clearing only the uncovered BF16 register halves
+and retaining proven zero suffixes across register-only work saved a
+further 261,096 cycles and 400 upload bytes. Across the image fixtures,
+262 admitted cases per policy passed independent arithmetic and guarded
+whole-memory checks. Another 40 shared-weight forms took the ordinary
+fallback. Source code, setup commands and the two separate full-session
+comparisons are linked below. These are development measurements on
+Penguin with host execution and upload time outside the interval.
+[Banked staging](measurements/tl100-efficiency-banked-staging.json) ·
+[Trimmed prefills](measurements/tl100-efficiency-trimmed-prefills.json) ·
+[Image checks](measurements/tl100-efficiency-staging-images.json) ·
+[Reproduction](tl100-efficiency-deployment.md#decode-dma-staging)
+
 ## Shared KV weights across prefill heads
 
 The full-row prefill image now loads one set of KV weights for four query
