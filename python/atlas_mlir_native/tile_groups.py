@@ -70,7 +70,7 @@ class GroupPlan:
 
 def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS,
                uniform_continuations=False, activation_rows=None, fixed_groups=False, compact_results=False, packed_inputs=False,
-               extended_continuations=False):
+               extended_continuations=False, uniform_extended=False):
     if activation_rows is not None and not 0 < activation_rows < geometry.tile_m:
         raise ValueError("activation prefix must contain a positive, partial M tile")
     if min(n, k) < 1:
@@ -107,13 +107,15 @@ def candidates(geometry, n, k, *, enabled=True, max_groups=DEFAULT_MAX_GROUPS,
             except ValueError:
                 continue
             options = [choice]
-            if extended_continuations and packed_inputs:
+            if (extended_continuations or uniform_extended) and packed_inputs:
                 longer = segments(geometry, k, groups, uniform_continuations=True, packed_inputs=True,
                                   extended=True)
-                if len(longer) < len(choice.segments):
-                    # Retain the ordinary schedule as a fallback if the larger
-                    # image cannot prove reuse of all its shared activations.
-                    options.append(plan(groups, rank_rows, longer))
+                if longer != choice.segments and (len(longer) < len(choice.segments)
+                        or uniform_extended and len(longer) == len(choice.segments) and len(longer) >= 3):
+                    # At equal launches and bytes, uniform-26 prefers the
+                    # same seeded image across reduction lengths. Keep the
+                    # original candidate if the extended image fails reuse.
+                    options.insert(0, plan(groups, rank_rows, longer))
             choices.extend(candidate for candidate in options if candidate.launches <= baseline.launches
                            and candidate.read_bytes + candidate.write_bytes < baseline.read_bytes + baseline.write_bytes)
     ranked = tuple(sorted(choices, key=lambda p: (p.read_bytes + p.write_bytes, p.launches, p.groups))) + (baseline,)
