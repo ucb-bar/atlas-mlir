@@ -167,10 +167,11 @@ def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=No
 
 def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled, max_groups=4,
                   uniform_continuations=False, activation_rows=None, fixed_groups=False, compact_results=False,
-                  compact_priority="traffic", packed_inputs=False):
+                  compact_priority="traffic", packed_inputs=False, extended_continuations=False):
     choices = group_candidates(geometry, n, k, enabled=enabled, max_groups=max_groups,
                                uniform_continuations=uniform_continuations, activation_rows=activation_rows,
-                               fixed_groups=fixed_groups, compact_results=compact_results, packed_inputs=packed_inputs)
+                               fixed_groups=fixed_groups, compact_results=compact_results, packed_inputs=packed_inputs,
+                               extended_continuations=extended_continuations)
     if compact_results and activation_rows is not None and compact_priority == "dispatches":
         # Rank only previously admitted groups. Keep singleton as the final fallback.
         choices = (*sorted(choices[:-1], key=lambda p: p.launches), choices[-1])
@@ -630,8 +631,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     if compact_priority not in ("traffic", "dispatches"):
         raise ValueError("ATLAS_NATIVE_COMPACT_GROUP_PRIORITY must be traffic or dispatches")
     segment_policy = os.environ.get("ATLAS_NATIVE_K_SEGMENTS", "greedy")
-    if segment_policy not in ("greedy", "uniform-continuations"):
-        raise ValueError("ATLAS_NATIVE_K_SEGMENTS must be greedy or uniform-continuations")
+    if segment_policy not in ("greedy", "uniform-continuations", "extended-continuations"):
+        raise ValueError("ATLAS_NATIVE_K_SEGMENTS must be greedy, uniform-continuations, or extended-continuations")
     imem_policy = os.environ.get('ATLAS_NATIVE_IMEM_RESIDENCY', 'off')
     if imem_policy not in ('off', 'auto'):
         raise ValueError('ATLAS_NATIVE_IMEM_RESIDENCY must be off or auto')
@@ -670,7 +671,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             activation_rows = m if activation_dma != "full" and m < geometry.tile_m else None
             plan, selected = _select_tiles(design, geometry, n, k, out.parent / "oot", tiles,
                                           onchip=onchip, cache=tile_cache, enabled=grouping == "bounded",
-                                          max_groups=int(group_limit), uniform_continuations=segment_policy == "uniform-continuations",
+                                          max_groups=int(group_limit), uniform_continuations=segment_policy != "greedy",
+                                          extended_continuations=segment_policy == "extended-continuations",
                                           activation_rows=activation_rows, fixed_groups=activation_dma == "live-rows-fixed-groups",
                                           compact_results=activation_dma == "live-rows-and-results", compact_priority=compact_priority,
                                           packed_inputs=input_layout == "packed-fp8")

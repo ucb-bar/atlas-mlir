@@ -14,13 +14,13 @@ from report_native_session_phases import report
 
 
 def comparison(before, after, *, compare_segments=False, compare_activation_dma=None, compare_compact_priority=False,
-               compare_input_slots=False):
+               compare_input_slots=False, compare_panel_limit=False):
     records = []
     identities = []
     launch_counts = []
     evidence = {}
     labels = ("greedy", "uniform") if compare_segments else ("four", "eight")
-    if compare_compact_priority or compare_input_slots:
+    if compare_compact_priority or compare_input_slots or compare_panel_limit:
         compare_activation_dma = "live-rows-and-results"
     compare_results = compare_activation_dma == "live-rows-and-results"
     if compare_activation_dma:
@@ -31,7 +31,9 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         labels = ("compact_traffic", "compact_dispatches")
     if compare_input_slots:
         labels = ("bf16_stride", "packed_fp8")
-    check_launch_counts = compare_compact_priority or compare_input_slots
+    if compare_panel_limit:
+        labels = ("uniform_packed", "extended_packed")
+    check_launch_counts = compare_compact_priority or compare_input_slots or compare_panel_limit
     for label, root in zip(labels, (before, after), strict=True):
         limit = 4 if label == "four" else 8
         expected_policy = dict(grouping="bounded", max_output_groups=limit, instruction_residency="auto")
@@ -43,8 +45,12 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             expected_policy["activation_dma"] = compare_activation_dma
         if label == "compact_dispatches":
             expected_policy["compact_group_priority"] = "dispatches"
-        if label == "packed_fp8":
+        if label == "packed_fp8" or compare_panel_limit:
             expected_policy["input_slots"] = "packed-fp8"
+        if compare_panel_limit:
+            expected_policy["host_writes"] = "adjacent"
+            if label == "extended_packed":
+                expected_policy["k_segments"] = "extended-continuations"
         root = root.resolve()
         phases = report(root)
         evidence.update(phases["evidence"])
@@ -74,13 +80,15 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
                 sizes = {seg["panels"] for seg in plan["segments"] if seg["seeded"]}
                 if plan["groups"] > 1 and len(sizes) > 1:
                     raise ValueError("candidate uses multiple seeded lengths in one grouped call")
+        if compare_panel_limit:
+            identity["widths"] = [c["tile_grouping"]["groups"] for c in calls]
         if compare_segments:
             identity["plans_except_segments"] = [
                 {k: v for k, v in row["tile_grouping"].items() if k != "segments"} for row in calls
             ]
         if compare_activation_dma:
             # TinyLlama prefill fills the M tile. Only decode may specialize.
-            if not compare_input_slots:
+            if not (compare_input_slots or compare_panel_limit):
                 identity["prefill"] = phases["phases"]["prefill"]
             if compare_activation_dma == "live-rows-fixed-groups" or (compare_results and not check_launch_counts):
                 identity["schedules"] = [
@@ -141,6 +149,8 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         schema = "atlas.penguin-tinyllama-compact-group-priority.v1"
     if compare_input_slots:
         schema = "atlas.penguin-tinyllama-packed-fp8-slots.v1"
+    if compare_panel_limit:
+        schema = "atlas.penguin-tinyllama-extended-continuations.v1"
     return dict(schema=schema, status="PASS",
                 scope="Penguin development replay. Device intervals exclude host execution, uploads and launch gaps.",
                 **dict(zip(labels, records, strict=True)), **details, evidence=evidence)
@@ -164,9 +174,11 @@ if __name__ == "__main__":
                         help="compare traffic and dispatch priorities for compact grouped results")
     choice.add_argument("--compare-input-slots", action="store_true",
                         help="compare BF16-stride and packed FP8 inputs with compact results and traffic priority")
+    choice.add_argument("--compare-panel-limit", action="store_true",
+                        help="compare uniform and extended packed continuations using adjacent host writes")
     args = parser.parse_args()
     result = comparison(args.before, args.after, compare_segments=args.compare_segments,
                         compare_activation_dma=args.compare_activation_dma, compare_compact_priority=args.compare_compact_priority,
-                        compare_input_slots=args.compare_input_slots)
+                        compare_input_slots=args.compare_input_slots, compare_panel_limit=args.compare_panel_limit)
     with args.out.open("x") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")

@@ -59,6 +59,25 @@ def test_packed_fp8_counts_window_bytes_and_eliminates_k_continuations():
     assert candidates(GEOMETRY, 32, 2048, **options)[0] == candidates(GEOMETRY, 32, 2048)[0]
 
 
+def test_extended_continuations_require_a_launch_saving_and_keep_same_width_fallback(monkeypatch, tmp_path):
+    options = dict(max_groups=8, packed_inputs=True, uniform_continuations=True)
+    regular = candidates(GEOMETRY, 2048, 5632, **options)[0]
+    plans = candidates(GEOMETRY, 2048, 5632, **options, extended_continuations=True)
+    assert plans[0].groups == 8 and regular in plans
+    assert plans[0].segments == ((20, False),) + ((26, True),) * 6
+    assert regular.launches - plans[0].launches == 8
+    assert candidates(GEOMETRY, 2048, 2048, **options, extended_continuations=True)[0] == candidates(
+        GEOMETRY, 2048, 2048, **options)[0]
+    def compile_group(design, geometry, parts, out, trial, *, groups, **kwargs):
+        if any(p > 24 for p, _ in parts):
+            raise GroupReuseUnavailable("insufficient registers")
+        return [0]
+    monkeypatch.setattr(application, "_tiles", compile_group)
+    actual, _ = application._select_tiles(None, GEOMETRY, 2048, 5632, tmp_path, {}, onchip=False,
+                                          cache={}, enabled=True, extended_continuations=True, **options)
+    assert actual == regular
+
+
 def test_wider_opt_in_preserves_cheaper_four_output_down_projection():
     assert candidates(GEOMETRY, 2048, 5632, max_groups=8)[0].groups == 4
     assert candidates(GEOMETRY, 100, 2048, max_groups=8)[0].groups == 4
