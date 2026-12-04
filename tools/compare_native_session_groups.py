@@ -13,16 +13,22 @@ from atlas_mlir.deploy import digest
 from report_native_session_phases import report
 
 
-def comparison(before, after, *, compare_segments=False):
+def comparison(before, after, *, compare_segments=False, compare_activation_dma=None):
     records = []
     identities = []
     evidence = {}
     labels = ("greedy", "uniform") if compare_segments else ("four", "eight")
+    if compare_activation_dma:
+        if compare_segments:
+            raise ValueError("choose one policy comparison")
+        labels = ("full", "live_rows")
     for label, root in zip(labels, (before, after), strict=True):
         limit = 4 if label == "four" else 8
         expected_policy = dict(grouping="bounded", max_output_groups=limit, instruction_residency="auto")
-        if label == "uniform":
+        if label == "uniform" or compare_activation_dma:
             expected_policy["k_segments"] = "uniform-continuations"
+        if label == "live_rows":
+            expected_policy["activation_dma"] = compare_activation_dma
         root = root.resolve()
         phases = report(root)
         evidence.update(phases["evidence"])
@@ -54,11 +60,30 @@ def comparison(before, after, *, compare_segments=False):
             identity["plans_except_segments"] = [
                 {k: v for k, v in row["tile_grouping"].items() if k != "segments"} for row in calls
             ]
+        if compare_activation_dma:
+            # TinyLlama prefill fills the M tile. Only decode may specialize.
+            identity["prefill"] = phases["phases"]["prefill"]
+            if compare_activation_dma == "live-rows-fixed-groups":
+                identity["schedules"] = [
+                    (c["tile_grouping"]["groups"], c["tile_grouping"]["segments"], c["launches_per_invocation"])
+                    for c in calls
+                ]
+            predicted = Counter()
+            for call in calls:
+                tiles, tail = divmod(call["launches_per_invocation"], call["tile_grouping"]["launches_per_m_tile"])
+                if tail:
+                    raise ValueError("inconsistent grouped M tile count")
+                for direction in ("read", "write"):
+                    predicted[f"dram_{direction}_bytes"] += tiles * call["tile_grouping"][f"dma_{direction}_bytes_per_m_tile"]
         cases = {}
         for name in ("original", "mutated"):
             result = replay["cases"][name]
             execution = result["execution"]
             identity[name] = [result["outputs"], execution["runner"]]
+            if compare_activation_dma:
+                if any(execution["totals"][key] != count for key, count in predicted.items()):
+                    raise ValueError("observed device DMA differs from the grouped traffic plan")
+                identity[f"{name}_issued_macs"] = execution["utilization"]["mxu"]["mxu1"]["issued_macs"]
             if compare_segments:
                 identity[f"{name}_work"] = [execution["launches"], execution["host_transfers"],
                                              execution["totals"]["dram_read_bytes"], execution["totals"]["dram_write_bytes"],
@@ -79,6 +104,8 @@ def comparison(before, after, *, compare_segments=False):
             raise ValueError(f"paired replays differ in {key}")
     evidence[str(Path(__file__).resolve())] = digest(Path(__file__))
     schema = "atlas.penguin-tinyllama-uniform-continuations.v1" if compare_segments else "atlas.penguin-tinyllama-output-groups.v1"
+    if compare_activation_dma:
+        schema = "atlas.penguin-tinyllama-activation-dma.v1"
     return dict(schema=schema, status="PASS",
                 scope="Penguin development replay. Device intervals exclude host execution, uploads and launch gaps.",
                 **dict(zip(labels, records, strict=True)), evidence=evidence)
@@ -89,9 +116,15 @@ if __name__ == "__main__":
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("out", type=Path)
-    parser.add_argument("--compare-segments", action="store_true",
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--compare-segments", action="store_true",
                         help="compare greedy and uniform continuations at width eight")
+    choice.add_argument("--compare-activation-dma", action="store_const", const="live-rows",
+                        help="compare full and live-row activation payloads with uniform continuations")
+    choice.add_argument("--compare-fixed-activation-dma", dest="compare_activation_dma", action="store_const",
+                        const="live-rows-fixed-groups", help="compare payloads and verify the identical per-call schedule")
     args = parser.parse_args()
-    result = comparison(args.before, args.after, compare_segments=args.compare_segments)
+    result = comparison(args.before, args.after, compare_segments=args.compare_segments,
+                        compare_activation_dma=args.compare_activation_dma)
     with args.out.open("x") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")
