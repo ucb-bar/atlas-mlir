@@ -7,6 +7,26 @@ changed all 90 outputs under each policy, with identical mutated output hashes
 across policies. The earlier laptop interruption at 12,619 launches remains in
 the [pause receipt](measurements/tl100-efficiency-dec3-pause.json).
 
+## Keep prefill intermediates in device DRAM
+
+At `d21513f`, the generated driver left the first BF16 partial sum in
+device DRAM across 1,540 prefill dispatch boundaries. The next image loaded
+that sum from its declared seed addresses. Per 22-layer TinyLlama session,
+host reads fell from 95,901,696 to 70,670,336 bytes and host writes from
+2,161,764,352 to 2,136,532,992 bytes. Each direction also used 1,540 fewer
+callbacks. Penguin reported 1,655,929,396 device cycles and 11,176 launches
+for both policies. The timing interval excludes host CPU and bus time.
+
+Both the original and mutated inputs matched all 90 corresponding hashes
+across the two policies. The first saved launch of each of the eight images
+in each replay also matched byte for byte over its declared input and
+output payloads. An earlier candidate compile stopped at the immutable
+phase-argument check. Its log digest is in the payload receipt. The fresh
+candidate publication passed the same guard.
+[Full-session comparison](measurements/tl100-efficiency-forwarded-reset-seeds.json) ·
+[Payload checks and interrupted compile](measurements/tl100-efficiency-forwarded-reset-payloads.json) ·
+[Reproduction](tl100-efficiency-deployment.md#forwarding-bf16-prefill-results)
+
 ## Consecutive decode activation slots
 
 With the same 11,176 launches, packing the live activation rows at
