@@ -381,3 +381,37 @@ the change in read calls.
 ```sh
 python tools/compare_native_session_reads.py out/compact-session-traffic out/compact-packed-traffic out/host-read-comparison.json
 ```
+
+## Packed FP8 input slots
+
+Set `ATLAS_NATIVE_INPUT_SLOTS=packed-fp8` to reserve one 1,024-byte register
+per FP8 activation or weight in a grouped image. Each trailing BF16 seed keeps
+its 2,048-byte reservation. The output window starts after those reservations.
+One-row activations still transfer only 32 bytes. The compiler checks the
+declared argument types, address ranges and allocated image before publication.
+
+The bounded scheduler uses the same input-window byte budget with either
+layout. For eight outputs, the packed layout admits 24 K32 panels per seeded
+image under the existing compilation limit. An eight-output K=2,048 contraction
+then uses three launches per group. The default remains `bf16-stride`.
+
+Use the qualified CPU profile and pinned Penguin environment above. Record a
+fresh control and candidate, running these commands for each setting with its
+own publication directory.
+
+```sh
+export ATLAS_NATIVE_OUTPUT_GROUP_LIMIT=8 ATLAS_NATIVE_IMEM_RESIDENCY=auto
+export ATLAS_NATIVE_K_SEGMENTS=uniform-continuations
+export ATLAS_NATIVE_ACTIVATION_DMA=live-rows-and-results ATLAS_NATIVE_COMPACT_GROUP_PRIORITY=traffic
+# Set ATLAS_NATIVE_INPUT_SLOTS to bf16-stride for the control and packed-fp8 for the candidate.
+python tools/profile_native_session.py "$out" "$publication" --grouping bounded --compile-only
+python tools/profile_native_session.py "$out" "$publication" --grouping bounded --replay-existing
+```
+
+```sh
+python tools/compare_native_session_groups.py --compare-input-slots \
+  out/dense-fp8-control out/dense-fp8-candidate out/packed-inputs.json
+python tools/qualify_native_groups.py --packed-inputs --groups 2 4 8 --out out/packed-prefill-images
+python tools/qualify_native_groups.py --packed-inputs --groups 2 4 8 --activation-rows 1 \
+  --compact-results --out out/packed-decode-images
+```
