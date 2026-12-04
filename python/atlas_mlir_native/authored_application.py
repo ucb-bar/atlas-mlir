@@ -792,6 +792,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     imem_policy = os.environ.get('ATLAS_NATIVE_IMEM_RESIDENCY', 'off')
     if imem_policy not in ('off', 'auto', 'compact'):
         raise ValueError('ATLAS_NATIVE_IMEM_RESIDENCY must be off, auto, or compact')
+    workspace_policy = os.environ.get("ATLAS_NATIVE_WORKSPACE", "released")
+    if workspace_policy not in ("released", "lifetime"):
+        raise ValueError("ATLAS_NATIVE_WORKSPACE must be released or lifetime")
     host_layouts = os.environ.get("ATLAS_NATIVE_HOST_LAYOUTS", "dense")
     if host_layouts not in ("dense", "fold-extracts"):
         raise ValueError("ATLAS_NATIVE_HOST_LAYOUTS must be dense or fold-extracts")
@@ -928,7 +931,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         raise ValueError("the authored deployment needs an Atlas device contraction")
     _, images, ports = zip(*tiles.values(), strict=True)
     driver = static_driver(graph, inputs=inputs, returns=returns, types=types, entries=entries,
-                           host_temporaries=host_temporaries)
+                           host_temporaries=host_temporaries, compact_workspace=workspace_policy == "lifetime")
     placement, plans, workspace, params, offsets = _layout(adapter, types, images, ports, clock=clock,
                                                          workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
                                                          target_memory=target_memory, development_memory=development_memory)
@@ -937,6 +940,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                             compact=imem_policy == 'compact')
     placement['native_optimization_policy'] = dict(grouping=grouping, max_output_groups=int(group_limit),
                                                   instruction_residency=imem_policy)
+    if workspace_policy == "lifetime":
+        placement["native_optimization_policy"]["workspace"] = workspace_policy
     if host_layouts == "fold-extracts":
         placement["native_optimization_policy"]["host_layouts"] = host_layouts
     if quantizer_policy == "proven":
