@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from hashlib import sha256
 import json
 from pathlib import Path
 import sys
@@ -14,8 +15,8 @@ from report_native_session_phases import report
 
 
 def comparison(before, after, *, compare_segments=False, compare_activation_dma=None, compare_compact_priority=False,
-               compare_input_slots=False, compare_panel_limit=False, compare_attention_batches=False):
-    packed_schedule = compare_panel_limit or compare_attention_batches
+               compare_input_slots=False, compare_panel_limit=False, compare_attention_batches=False, compare_scalar_literals=False):
+    packed_schedule = compare_panel_limit or compare_attention_batches or compare_scalar_literals
     records = []
     identities = []
     launch_counts = []
@@ -36,6 +37,8 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         labels = ("uniform_packed", "extended_packed")
     if compare_attention_batches:
         labels = ("separate_matrices", "grouped_matrices")
+    if compare_scalar_literals:
+        labels = ("absolute_literals", "relative_literals")
     check_launch_counts = compare_compact_priority or compare_input_slots or packed_schedule
     for label, root in zip(labels, (before, after), strict=True):
         limit = 4 if label == "four" else 8
@@ -52,10 +55,12 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             expected_policy["input_slots"] = "packed-fp8"
         if packed_schedule:
             expected_policy["host_writes"] = "adjacent"
-            if label == "extended_packed" or compare_attention_batches:
+            if label == "extended_packed" or compare_attention_batches or compare_scalar_literals:
                 expected_policy["k_segments"] = "extended-continuations"
-        if label == "grouped_matrices":
+        if label == "grouped_matrices" or compare_scalar_literals:
             expected_policy["attention_batches"] = "grouped"
+        if label == "relative_literals":
+            expected_policy["scalar_literals"] = "relative"
         root = root.resolve()
         phases = report(root)
         evidence.update(phases["evidence"])
@@ -107,6 +112,8 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
                     raise ValueError("inconsistent grouped M tile count")
                 for direction in ("read", "write"):
                     predicted[f"dram_{direction}_bytes"] += tiles * call["tile_grouping"][f"dma_{direction}_bytes_per_m_tile"]
+        if compare_scalar_literals:
+            identity["plans"] = [c["tile_grouping"] for c in calls]
         if compare_attention_batches:
             identity["segments"] = [c["tile_grouping"]["segments"] for c in calls]
             identity["device_bytes"] = dict(predicted)
@@ -138,8 +145,24 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
             )
             log = root / f"replay/{name}/execution/launches.jsonl"
             evidence[str(log)] = digest(log)
+            if compare_scalar_literals:
+                memory = sha256()
+                count = 0
+                with log.open() as stream:
+                    for count, line in enumerate(stream, 1):
+                        launched = json.loads(line)
+                        if launched["index"] != count or not launched["protected_memory_unchanged"]:
+                            raise ValueError("incomplete or unprotected device interval")
+                        for key in ("input_sha256", "output_sha256"):
+                            memory.update(bytes.fromhex(launched[key]))
+                if count != execution["launches"]:
+                    raise ValueError("launch log count differs from the execution")
+                cases[name]["launch_memory_sha256"] = memory.hexdigest()
+                identity[f"{name}_memory"] = [count, memory.hexdigest(), execution["host_transfers"]]
         records.append(dict(policy=policy, selected_calls_by_width=dict(groups), cases=cases,
                             image_count=len(deployment["provider"]["images"]), phases=phases["phases"]))
+        if compare_scalar_literals:
+            records[-1]["image_bytes"] = sum(image["bytes"] for image in deployment["provider"]["images"])
         if compare_attention_batches:
             records[-1]["calls_by_matrices_per_launch"] = dict(Counter(
                 c["tile_grouping"].get("matrices_per_launch", 1) for c in calls))
@@ -173,6 +196,10 @@ def comparison(before, after, *, compare_segments=False, compare_activation_dma=
         schema = "atlas.penguin-tinyllama-batched-attention.v1"
         if not details["calls_with_fewer_launches"]:
             raise ValueError("batched attention did not remove any launches")
+    if compare_scalar_literals:
+        schema = "atlas.penguin-tinyllama-relative-scalar-literals.v1"
+        if records[1]["image_bytes"] >= records[0]["image_bytes"]:
+            raise ValueError("relative scalar materialization did not shrink the images")
     return dict(schema=schema, status="PASS",
                 scope="Penguin development replay. Device intervals exclude host execution, uploads and launch gaps.",
                 **dict(zip(labels, records, strict=True)), **details, evidence=evidence)
@@ -200,10 +227,12 @@ if __name__ == "__main__":
                         help="compare uniform and extended packed continuations using adjacent host writes")
     choice.add_argument("--compare-attention-batches", action="store_true",
                         help="compare separate and grouped independent matrices under the extended packed schedule")
+    choice.add_argument("--compare-scalar-literals", action="store_true",
+                        help="compare identical batched schedules and verify every launch's DRAM under scalar setup changes")
     args = parser.parse_args()
     result = comparison(args.before, args.after, compare_segments=args.compare_segments,
                         compare_activation_dma=args.compare_activation_dma, compare_compact_priority=args.compare_compact_priority,
                         compare_input_slots=args.compare_input_slots, compare_panel_limit=args.compare_panel_limit,
-                        compare_attention_batches=args.compare_attention_batches)
+                        compare_attention_batches=args.compare_attention_batches, compare_scalar_literals=args.compare_scalar_literals)
     with args.out.open("x") as stream:
         stream.write(json.dumps(result, indent=2) + "\n")

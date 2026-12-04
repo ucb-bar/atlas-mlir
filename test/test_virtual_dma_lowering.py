@@ -163,6 +163,25 @@ class VirtualDMALoweringTest(unittest.TestCase):
         for lhs, rhs in zip(resources[first], resources[second]):
             self.assertNotEqual(lhs, rhs)
 
+    def test_relative_helper_immediates_preserve_every_captured_dma_command(self) -> None:
+        source = queued_transfers(8)
+        captures, upper_counts = [], []
+        for enabled in ("false", "true"):
+            result = run("atlas-opt", source, f"--atlas-compile-deployment=schedule=true relative-scalar-literals={enabled}")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            entries = instructions(result.stdout)
+            upper_counts.append(sum(row["operation"] == "atlas.upper" for row in entries))
+            commands = []
+            for row, regs in observed(entries):
+                if row["operation"] == "atlas.dma":
+                    fields = row["fields"]
+                    commands.append((fields[MARKER], fields["direction"], regs[fields["dram"]],
+                                     regs[fields["reg"]], regs[fields["size"]]))
+            captures.append(sorted(commands))
+        self.assertEqual(len(captures[0]), 16)
+        self.assertEqual(*captures)
+        self.assertLess(upper_counts[1], upper_counts[0])
+
     def test_wait_immediately_precedes_the_loads_first_staging_read(self) -> None:
         _, entries = self.wait_checked(independent_work())
         launch = next(i for i, entry in enumerate(entries)

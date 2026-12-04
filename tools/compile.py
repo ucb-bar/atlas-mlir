@@ -97,6 +97,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
     packed_inputs = context.get("atlas_packed_inputs", False)
     if type(packed_inputs) is not bool or (packed_inputs and image_policy != IMAGE_POLICY):
         raise ValueError("packed FP8 ports require the grouped explicit-DMA image policy")
+    relative_literals = context.get("atlas_relative_scalar_literals", False)
+    if type(relative_literals) is not bool or (relative_literals and image_policy != IMAGE_POLICY):
+        raise ValueError("relative scalar literals require a grouped scheduled image")
     text, design, policy, products = checked_input(source, context)
     geometry = TileABI.selected(design, binaries)
     if context.get("atlas_placement") == "onchip":
@@ -169,8 +172,10 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             if compact_results:
                 options += " compact-bf16-rows=true"
             lower("optimized.mlir", scheduled_input, [f"lower-atlas-virtual-boundary-to-dma={options}"])
-        lower(scheduled_input, "machine.mlir",
-              [f"atlas-compile-deployment=schedule={'true' if image_policy == IMAGE_POLICY else 'false'}"])
+        scheduling = f"schedule={'true' if image_policy == IMAGE_POLICY else 'false'}"
+        if relative_literals:
+            scheduling += " relative-scalar-literals=true"
+        lower(scheduled_input, "machine.mlir", [f"atlas-compile-deployment={scheduling}"])
         lower("machine.mlir", "llvm.mlir", ["convert-atlas-to-llvm"])
         words = subprocess.check_output([emit, "machine.mlir"], cwd=work, text=True).splitlines()
         image, counts = checked_image(design, words, products)
