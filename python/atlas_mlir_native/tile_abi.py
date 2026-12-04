@@ -31,10 +31,10 @@ class TileABI:
         half = rows * (self.register_bytes // self.tile_m)
         return self.register_bytes + half, 2 * half
 
-    def group_panel_capacity(self, groups, seeded, packed_inputs=False):
+    def group_panel_capacity(self, groups, seeded, packed_inputs=False, matrices=1):
         remaining = (self.input_slots - groups * int(seeded)) * self.result_bytes
         stride = self.register_bytes if packed_inputs else self.result_bytes
-        return remaining // ((groups + 1) * stride)
+        return remaining // ((groups + matrices) * stride)
 
     def segments(self, k):
         """One FP8 A slot and W slot per panel, plus the preceding BF16 seed on reentry."""

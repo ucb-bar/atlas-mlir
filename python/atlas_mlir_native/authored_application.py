@@ -117,15 +117,16 @@ def _linear_contract(adapter, quantizer, linear):
     return prod(shape[:-1]), n, k, spatial
 
 
-def _tile_ports(abi, geometry, panels, seeded, groups=1, activation_rows=None, compact_results=False, packed_inputs=False):
+def _tile_ports(abi, geometry, panels, seeded, groups=1, activation_rows=None, compact_results=False, packed_inputs=False, matrices=1):
     inputs, outputs = abi["inputs"], abi["outputs"]
     fp8 = ("fp8_e4m3fn", "row_major", geometry.register_bytes)
     bf16 = ("bf16", "bf16_column_halves", geometry.result_bytes)
-    expected_inputs = [fp8] * ((groups + 1) * panels) + ([bf16] * groups if seeded else [])
+    activation_panels = matrices * panels
+    expected_inputs = [fp8] * (groups * panels + activation_panels) + ([bf16] * groups if seeded else [])
     if activation_rows is not None:
         if groups == 1 or not 0 < activation_rows < geometry.tile_m:
             raise ValueError("invalid grouped activation prefix")
-        expected_inputs[:panels] = [(fp8[0], fp8[1], activation_rows * geometry.tile_k)] * panels
+        expected_inputs[:activation_panels] = [(fp8[0], fp8[1], activation_rows * geometry.tile_k)] * activation_panels
     result_format = bf16
     if compact_results:
         if activation_rows is None:
@@ -135,7 +136,7 @@ def _tile_ports(abi, geometry, panels, seeded, groups=1, activation_rows=None, c
             expected_inputs[-groups:] = [(bf16[0], bf16[1], seed_bytes)] * groups
         result_format = (bf16[0], "bf16_compact_column_halves", output_bytes)
     for index, port in enumerate(inputs):
-        omitted = geometry.tile_m - activation_rows if activation_rows is not None and index < panels else None
+        omitted = geometry.tile_m - activation_rows if activation_rows is not None and index < activation_panels else None
         if port.get("zero_padded_rows") != omitted:
             raise ValueError("tile ABI differs from the selected activation prefix")
     stride = geometry.result_bytes
@@ -155,12 +156,12 @@ def _tile_ports(abi, geometry, panels, seeded, groups=1, activation_rows=None, c
     return inputs, outputs[0] if groups == 1 else outputs
 
 
-def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=None, activation_rows=None, compact_results=False, packed_inputs=False):
+def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=None, activation_rows=None, compact_results=False, packed_inputs=False, matrices=1):
     from .model_executor import _compile
 
     selected, cache = [], {} if cache is None else cache
     for panels, seeded in segments:
-        key = panels, seeded, groups
+        key = panels, seeded, groups, matrices
         if activation_rows is not None:
             key += (activation_rows, compact_results)
         if packed_inputs:
@@ -169,14 +170,14 @@ def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=No
             if key not in cache:
                 job = out / f"tile-{len(cache)}"
                 _compile(design, geometry, panels, seeded, job, root=data_root(), onchip=onchip, groups=groups,
-                         activation_rows=activation_rows, compact_results=compact_results, packed_inputs=packed_inputs)
+                         activation_rows=activation_rows, compact_results=compact_results, packed_inputs=packed_inputs, matrices=matrices)
                 root = job / "compiled"
                 abi = json.loads((root / "abi.json").read_text())
                 raw = (root / "program.bin").read_bytes()
                 record = json.loads((root / "compile.json").read_text())
-                cache[key] = raw, _tile_ports(abi, geometry, panels, seeded, groups, activation_rows, compact_results, packed_inputs), record
+                cache[key] = raw, _tile_ports(abi, geometry, panels, seeded, groups, activation_rows, compact_results, packed_inputs, matrices), record
             raw, ports, record = cache[key]
-            if groups > 1 and record["immutable_fp8_loads"] != (groups + 1) * panels:
+            if groups > 1 and record["immutable_fp8_loads"] != (groups + matrices) * panels:
                 raise GroupReuseUnavailable("compiled group could not retain its shared activation panels")
             tiles[key] = len(tiles), raw, ports
         selected.append(tiles[key][0])
@@ -185,7 +186,7 @@ def _tiles(design, geometry, segments, out, tiles, *, onchip, groups=1, cache=No
 
 def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled, max_groups=4,
                   uniform_continuations=False, activation_rows=None, fixed_groups=False, compact_results=False,
-                  compact_priority="traffic", packed_inputs=False, extended_continuations=False):
+                  compact_priority="traffic", packed_inputs=False, extended_continuations=False, attention_matrices=1):
     choices = group_candidates(geometry, n, k, enabled=enabled, max_groups=max_groups,
                                uniform_continuations=uniform_continuations, activation_rows=activation_rows,
                                fixed_groups=fixed_groups, compact_results=compact_results, packed_inputs=packed_inputs,
@@ -194,18 +195,28 @@ def _select_tiles(design, geometry, n, k, out, tiles, *, onchip, cache, enabled,
         # Rank only previously admitted groups. Keep singleton as the final fallback.
         choices = (*sorted(choices[:-1], key=lambda p: p.launches), choices[-1])
     for plan in choices:
-        trial = dict(tiles)
-        try:
-            selected = _tiles(design, geometry, plan.segments, out, trial, onchip=onchip,
-                              groups=plan.groups, cache=cache, activation_rows=activation_rows if plan.groups > 1 else None,
-                              compact_results=compact_results and plan.groups > 1 and activation_rows is not None,
-                              packed_inputs=packed_inputs and plan.groups > 1)
-        except GroupReuseUnavailable:
-            continue
-        # Only successful, selected images enter the published application.
-        # Compiler errors (including work exhaustion) are never swallowed.
-        tiles.update(trial)
-        return plan, selected
+        # A batch of independent attention matrices can fill unused output
+        # slots when each matrix has one complete N group and one K segment.
+        copies = [1]
+        if (attention_matrices > 1 and plan.groups > 1
+                and n == plan.groups * geometry.tile_n and len(plan.segments) == 1):
+            panels, _ = plan.segments[0]
+            copies = [c for c in (4, 2) if attention_matrices % c == 0
+                      and plan.groups * c <= min(max_groups, geometry.output_slots)
+                      and panels <= geometry.group_panel_capacity(plan.groups * c, False, packed_inputs, c)] + copies
+        for matrices in copies:
+            trial = dict(tiles)
+            try:
+                selected = _tiles(design, geometry, plan.segments, out, trial, onchip=onchip,
+                                  groups=plan.groups * matrices, cache=cache,
+                                  activation_rows=activation_rows if plan.groups > 1 else None,
+                                  compact_results=compact_results and plan.groups > 1 and activation_rows is not None,
+                                  packed_inputs=packed_inputs and plan.groups > 1, matrices=matrices)
+            except GroupReuseUnavailable:
+                continue
+            tiles.update(trial)
+            return replace(plan, matrices=matrices, read_bytes=plan.read_bytes * matrices,
+                           write_bytes=plan.write_bytes * matrices), selected
     raise ValueError("no legal native tile image plan")
 
 
@@ -315,14 +326,14 @@ def _write_batches(ports, limit):
         yield first, len(ports)
 
 
-def _tile_input_writes(geometry, inputs, count, scratch_bytes, adjacent):
+def _tile_input_writes(geometry, inputs, count, scratch_bytes, adjacent, matrices):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
-    remainder = len(inputs) % (count + 1)
+    remainder = len(inputs) % (count + matrices)
     if remainder not in (0, count):
         raise ValueError("invalid grouped operand/continuation arity")
     seeds = inputs[-count:] if remainder else []
     fp8_inputs = inputs[:-count] if seeds else inputs
-    panels = len(fp8_inputs) // (count + 1)
+    panels = len(fp8_inputs) // (count + matrices)
     seed_writes = []
     # Consecutive host seeds are full physical tiles apart. A compact seed
     # leaves a gap, even when the device stores its live result halves together.
@@ -347,10 +358,12 @@ def _tile_input_writes(geometry, inputs, count, scratch_bytes, adjacent):
                 operand, tile_rows = ("activation", rows) if position % 2 == 0 else ("weight", cols)
                 panel, tile_index = position // 2, 0
             else:
-                operand, tile_rows = ("activation", rows) if position < panels else ("weight", cols)
+                operand, tile_rows = ("activation", rows) if position < matrices * panels else ("weight", cols)
                 panel = position % panels
-                tile_index = 0 if position < panels else (position - panels) // panels
+                tile_index = 0 if operand == "activation" else (position - matrices * panels) // panels
             source = operand + (f" + {tile_index * cols}u * stride" if tile_index else "")
+            if operand == "activation" and matrices > 1:
+                source = f"activation + {position // panels}u * activation_rows * stride"
             active = f"{operand}_rows"
             if count > 1 and operand == "weight":
                 active = f"(weight_rows - {tile_index * cols}u < {cols}u ? weight_rows - {tile_index * cols}u : {cols}u)"
@@ -369,7 +382,7 @@ def _tile_input_writes(geometry, inputs, count, scratch_bytes, adjacent):
     return calls
 
 
-def _tile_source(geometry, images, ports, *, adjacent_writes=False):
+def _tile_source(geometry, images, ports, *, adjacent_writes=False, matrix_counts=None):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
     group = cols // geometry.result_registers
     max_outputs = max(len(_outputs(output)) for _, output in ports)
@@ -401,7 +414,9 @@ static inline uint16_t atlas_bf16(float value) {{
   return (uint16_t)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }}
 """]
-    for index, ((inputs, output), image) in enumerate(zip(ports, images, strict=True)):
+    if matrix_counts is None:
+        matrix_counts = [1] * len(images)
+    for index, ((inputs, output), image, matrices) in enumerate(zip(ports, images, matrix_counts, strict=True)):
         outputs = _outputs(output)
         count = len(outputs)
         symbol = f"tile_image_{index}"
@@ -409,7 +424,7 @@ static inline uint16_t atlas_bf16(float value) {{
         access = [f"{{{p['address']}u, {p['bytes']}u, ATLAS_HOST_DEVICE_READ}}" for p in inputs]
         access.extend(f"{{{p['address']}u, {p['bytes']}u, ATLAS_HOST_DEVICE_WRITE}}" for p in outputs)
         parts.append(f"static const atlas_host_buffer tile_buffers_{index}[] = {{{', '.join(access)}}};")
-        calls = _tile_input_writes(geometry, inputs, count, max_outputs * geometry.result_bytes, adjacent_writes)
+        calls = _tile_input_writes(geometry, inputs, count, max_outputs * geometry.result_bytes, adjacent_writes, matrices)
         reads = []
         for tile_index, output in enumerate(outputs):
             if output.get("layout") == "bf16_compact_column_halves":
@@ -453,11 +468,11 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
     return "\n".join(parts)
 
 
-def _tile_calls(geometry, k, selected, panels):
+def _tile_calls(geometry, k, selected, panels, matrices=1):
     calls, offset = [], 0
     for position, index in enumerate(selected):
         calls.append(f"""      status = atlas_tile_{index}(ctx, activation + row * {k}u, weight + col * {k}u,
-                            {k}u, {offset}u, mr, nr, {int(position == len(selected) - 1)});
+                            {k}u, {offset}u, mr, nr * {matrices}u, {int(position == len(selected) - 1)});
       if (status) return status;""")
         offset += panels[index] * geometry.tile_k
     return "\n".join(calls)
@@ -525,36 +540,44 @@ def _attention_contract(op):
     return prod(batch), m, n, k, shift, tuple(not shape for _, shape in exponents)
 
 
-def _attention(geometry, shape, selected, panels, entry, *, groups=1):
+def _attention(geometry, shape, selected, panels, entry, *, groups=1, matrices=1):
     batch, m, n, k, shift, *exponents = shape
     shared, = exponents or [(False, False)]
-    lhs_index, rhs_index = ("0" if scalar else "matrix" for scalar in shared)
+    lhs_index, rhs_index = ("0" if scalar else "matrix + head" for scalar in shared)
     rows, cols = geometry.tile_m, geometry.tile_n
     group = cols // geometry.result_registers
-    calls = _tile_calls(geometry, k, selected, panels)
+    if matrices > 1 and (batch % matrices or m > rows or n != groups * cols or len(selected) != 1):
+        raise ValueError("batched attention requires complete matrices in one N group and K segment")
+    calls = _tile_calls(geometry, k, selected, panels, matrices)
     return f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
   const uint8_t *lhs = inputs[0], *rhs = inputs[2];
   const int32_t *lhs_exp = inputs[1], *rhs_exp = inputs[3];
   float *result = outputs[0];
-  for (size_t matrix = 0; matrix < {batch}u; ++matrix) {{
+  for (size_t matrix = 0; matrix < {batch}u; matrix += {matrices}u) {{
     const uint8_t *activation = lhs + matrix * {m * k}u;
     const uint8_t *weight = rhs + matrix * {n * k}u;
-    const int64_t exponent = (int64_t)lhs_exp[{lhs_index}] + rhs_exp[{rhs_index}] + ({shift});
-    if (exponent < -126 || exponent > 127) return -3;
-    const float scale = atlas_float((uint32_t)(exponent + 127) << 23);
+    float scale[{matrices}];
+    for (size_t head = 0; head < {matrices}u; ++head) {{
+      const int64_t exponent = (int64_t)lhs_exp[{lhs_index}] + rhs_exp[{rhs_index}] + ({shift});
+      if (exponent < -126 || exponent > 127) return -3;
+      scale[head] = atlas_float((uint32_t)(exponent + 127) << 23);
+    }}
     for (size_t row = 0; row < {m}u; row += {rows}u) {{
       const size_t mr = {m}u - row < {rows}u ? {m}u - row : {rows}u;
       for (size_t col = 0; col < {n}u; col += {cols * groups}u) {{
         const size_t nr = {n}u - col < {cols * groups}u ? {n}u - col : {cols * groups}u;
         int status;
 {calls}
-        for (size_t i = 0; i < mr; ++i) {{
-          for (size_t j = 0; j < nr; ++j) {{
-            const size_t physical = (j / {cols}u) * {rows * cols}u + (j % {cols}u / {group}u) * {rows * group}u + i * {group}u + j % {group}u;
-            const float accumulator = atlas_float((uint32_t)ctx->result[physical] << 16);
-            result[(matrix * {m}u + row + i) * {n}u + col + j] = accumulator * scale;
+        for (size_t head = 0; head < {matrices}u; ++head) {{
+          for (size_t i = 0; i < mr; ++i) {{
+            for (size_t j = 0; j < nr; ++j) {{
+              const size_t physical = (head * {groups}u + j / {cols}u) * {rows * cols}u
+                  + (j % {cols}u / {group}u) * {rows * group}u + i * {group}u + j % {group}u;
+              const float accumulator = atlas_float((uint32_t)ctx->result[physical] << 16);
+              result[((matrix + head) * {m}u + row + i) * {n}u + col + j] = accumulator * scale[head];
+            }}
           }}
         }}
       }}
@@ -645,6 +668,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     input_layout = os.environ.get("ATLAS_NATIVE_INPUT_SLOTS", "bf16-stride")
     if input_layout not in ("bf16-stride", "packed-fp8"):
         raise ValueError("ATLAS_NATIVE_INPUT_SLOTS must be bf16-stride or packed-fp8")
+    batch_policy = os.environ.get("ATLAS_NATIVE_ATTENTION_BATCHES", "separate")
+    if batch_policy not in ("separate", "grouped"):
+        raise ValueError("ATLAS_NATIVE_ATTENTION_BATCHES must be separate or grouped")
     write_policy = os.environ.get("ATLAS_NATIVE_HOST_WRITES", "per-port")
     if write_policy not in ("per-port", "adjacent"):
         raise ValueError("ATLAS_NATIVE_HOST_WRITES must be per-port or adjacent")
@@ -690,21 +716,24 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             # A single partial M tile gives every callback in this region the
             # same number of live activation rows, including K continuations.
             activation_rows = m if activation_dma != "full" and m < geometry.tile_m else None
+            batchable = (batch_policy == "grouped" and isinstance(operation, (QKMatmulOp, PVMatmulOp))
+                         and m <= geometry.tile_m)
             plan, selected = _select_tiles(design, geometry, n, k, out.parent / "oot", tiles,
                                           onchip=onchip, cache=tile_cache, enabled=grouping == "bounded",
                                           max_groups=int(group_limit), uniform_continuations=segment_policy != "greedy",
                                           extended_continuations=segment_policy == "extended-continuations",
                                           activation_rows=activation_rows, fixed_groups=activation_dma == "live-rows-fixed-groups",
                                           compact_results=activation_dma == "live-rows-and-results", compact_priority=compact_priority,
-                                          packed_inputs=input_layout == "packed-fp8")
+                                          packed_inputs=input_layout == "packed-fp8", attention_matrices=batch if batchable else 1)
             panels = [key[0] for key in tiles]
             if isinstance(operation, (QKMatmulOp, PVMatmulOp)):
-                sources.append(_attention(geometry, shape, selected, panels, entry, groups=plan.groups))
+                sources.append(_attention(geometry, shape, selected, panels, entry, groups=plan.groups, matrices=plan.matrices))
             else:
                 sources.append(_linear(geometry, shape, operation, selected, panels, entry, groups=plan.groups))
             calls[index]["tile_grouping"] = plan.record()
-            calls[index]["launches_per_invocation"] = batch * -(-m // geometry.tile_m) * plan.launches
-            image_schedules[index] = (selected, batch * -(-m // geometry.tile_m) * -(-n // (geometry.tile_n * plan.groups)))
+            m_tiles = (batch // plan.matrices) * -(-m // geometry.tile_m)
+            calls[index]["launches_per_invocation"] = m_tiles * plan.launches
+            image_schedules[index] = (selected, m_tiles * -(-n // (geometry.tile_n * plan.groups)))
             if isinstance(operation, (QLinearOp, QKMatmulOp, PVMatmulOp)):
                 calls[index]["source_contraction"] = dict(batch=batch, m=m, n=n, k=k,
                                                           useful_macs=dict(mxu0=0, mxu1=batch * m * n * k))
@@ -744,6 +773,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     select_imem(placement, images, image_schedules, enabled=imem_policy == 'auto')
     placement['native_optimization_policy'] = dict(grouping=grouping, max_output_groups=int(group_limit),
                                                   instruction_residency=imem_policy)
+    if batch_policy == "grouped":
+        placement["native_optimization_policy"]["attention_batches"] = batch_policy
     if write_policy == "adjacent":
         placement["native_optimization_policy"]["host_writes"] = write_policy
     if input_layout == "packed-fp8":
@@ -760,7 +791,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     headers = runtime_headers(runtime)
     combined_h = (headers["atlas_host_layout.h"] + headers["atlas_host.h"].replace('#include "atlas_host_layout.h"', ""))
     source = '#include "deployment_adapter.h"\n' + (runtime / "atlas_host.c").read_text().replace('#include "atlas_host.h"', "")
-    source += driver.source + _tile_source(geometry, images, ports, adjacent_writes=write_policy == "adjacent") + "\n".join(sources) + binding
+    callbacks = _tile_source(geometry, images, ports, adjacent_writes=write_policy == "adjacent",
+                             matrix_counts=[key[3] for key in tiles])
+    source += driver.source + callbacks + "\n".join(sources) + binding
     members.update({
         "deployment.json": placement, "application-c.json": {},
         "handoff/abi.json": {"source": "capsule_combined.c", "header": "capsule_combined.h", "host_phases": phases},

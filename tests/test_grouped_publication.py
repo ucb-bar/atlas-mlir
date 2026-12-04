@@ -45,7 +45,7 @@ def expected_for(values, linear):
                      for a, w, s, t in zip(values[0], values[2], values[1], values[3], strict=True)]).astype(np.float32)
 
 
-def fixture(path, linear, k, *, n=100, m=3):
+def fixture(path, linear, k, *, n=100, m=3, batch=2):
     metadata = {key: StringAttr(value) for key, value in
                 dict(code_dtype="uint8", exponent_dtype="int32", weight_format="atlas_e4m3").items()}
     def literals(**values):
@@ -68,13 +68,13 @@ def fixture(path, linear, k, *, n=100, m=3):
                   np.asarray(np.arange(n) % 2, dtype=storage_dtype("bf16"))]
         kinds = ["input", "constant", "constant", "constant"]
     else:
-        types = [TensorType(i8, (2, m, k)), TensorType(i32, (2, 1, 1)),
-                 TensorType(i8, (2, n, k)), TensorType(i32, (2, 1, 1))]
+        types = [TensorType(i8, (batch, m, k)), TensorType(i32, (batch, 1, 1)),
+                 TensorType(i8, (batch, n, k)), TensorType(i32, (batch, 1, 1))]
         block = Block(arg_types=types)
-        op = QKMatmulOp.create(operands=block.args, result_types=[TensorType(f32, (2, m, n))], attributes=metadata)
+        op = QKMatmulOp.create(operands=block.args, result_types=[TensorType(f32, (batch, m, n))], attributes=metadata)
         block.add_op(op)
-        values = [np.full((2, m, k), 0x38, np.uint8), np.array([-2, 1], np.int32).reshape(2, 1, 1),
-                  np.full((2, n, k), 0xb8, np.uint8), np.array([1, 0], np.int32).reshape(2, 1, 1)]
+        values = [np.full((batch, m, k), 0x38, np.uint8), np.resize(np.array([-2, 1], np.int32), (batch, 1, 1)),
+                  np.full((batch, n, k), 0xb8, np.uint8), np.resize(np.array([1, 0], np.int32), (batch, 1, 1))]
         kinds = ["input"] * 4
     if m == 31:
         # At this height the packed upper half overlaps its destination during expansion.

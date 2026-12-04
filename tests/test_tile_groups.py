@@ -211,3 +211,16 @@ def test_fixed_group_prefix_preserves_full_candidate_order(n, k):
         batches = ((n + 31) // 32) // before.groups
         saved = batches * ((k + 31) // 32) * (1024 - 32) if before.groups > 1 else 0
         assert after.read_bytes == before.read_bytes - saved
+
+
+@pytest.mark.parametrize("n,k,batch,copies", [(64, 64, 32, 4), (64, 64, 6, 2),
+                                                (64, 64, 3, 1), (63, 64, 32, 1), (64, 2048, 32, 1)])
+def test_attention_batch_admission_and_traffic(monkeypatch, tmp_path, n, k, batch, copies):
+    monkeypatch.setattr(application, "_tiles", lambda *args, **kwargs: [0])
+    options = dict(onchip=False, enabled=True, cache={}, max_groups=8, packed_inputs=True)
+    separate, _ = application._select_tiles(None, GEOMETRY, n, k, tmp_path, {}, **options)
+    grouped, _ = application._select_tiles(None, GEOMETRY, n, k, tmp_path, {}, attention_matrices=batch, **options)
+    assert grouped.matrices == copies
+    assert grouped.segments == separate.segments
+    assert grouped.read_bytes == copies * separate.read_bytes
+    assert grouped.write_bytes == copies * separate.write_bytes
