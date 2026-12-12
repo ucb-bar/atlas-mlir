@@ -112,6 +112,10 @@ class AuthoredStages:
                             'aten.layer_norm.default': 'lexicographic-f32',
                             'aten.native_layer_norm.default': 'lexicographic-f32',
                         })
+        deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
+        sites = {site: call['family'] for call in deployment['calls'] if 'family' in call for site in call['source_sites']}
+        if sites:
+            selected['device_source_sites'] = sites
         if math := context['authored_host_math']:
             check_hashes(math['reference_hashes'])
             selected['host_math'] = math['reference']

@@ -343,10 +343,12 @@ Editing words inside the final inline-assembly string skips every check.
 - The default timing provider, `atlas-static-timing-v1`, supplies modeled
   delays. A delay alone does not prove an MXU result or DMA is ready.
   The hand-written machine examples (`handoff_*_tile.mlir`) use hand-picked
-  delays instead. Every image `tools/compile.py` emits must also pass
-  `tools/check_delay_floors.py`. The checker applies the issue floors to
-  producers, including scalar stores, and requires each producer in a
-  control-flow program to reach its floor before the block ends.
+  delays instead. Every image `tools/compile.py` or `vpu_image.py` emits, and
+  every authored image before admission, must also pass
+  `tools/check_delay_floors.py` and the DMA ring check. The checker applies the
+  selected issue floors to producers, including scalar stores, and requires
+  each producer in a control-flow program to reach its floor before the block
+  ends. It does not check the VPU slot count; only the native scheduler does.
 - The evaluator runs a subset of VPU kinds and is tested on finite,
   representable inputs, not every FP8/BF16 encoding.
 - Results on the RTL standalone core are diagnostic. Nothing here has run on

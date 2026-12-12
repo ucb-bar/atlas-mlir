@@ -13,6 +13,16 @@ from merlin.contracts import isa
 from merlin.contracts.forbidden import forbidden
 
 
+def load_policy(root):
+    """The OOT repository policy at `root`, refused when it has problems."""
+    from merlin.oot.repository import hooks, manifest
+
+    policy = hooks.load(root, manifest.load(root))
+    if policy.problems:
+        raise ValueError(str(policy.problems))
+    return policy
+
+
 def checked_image(design, words, products, *, mapping=None, residency=()):
     modes = design.isa["instructions"]
     disallowed = forbidden(design)

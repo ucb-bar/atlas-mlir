@@ -19,13 +19,13 @@ from merlin.compiler.interface import verify
 from merlin.compiler.interface.tiles import REUSE, contract_digest
 from merlin.contracts import load_design
 from merlin.contracts.machine import isa_digest
-from merlin.oot.repository import hooks, manifest
+from merlin.oot.repository import hooks
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 sys.path.insert(0, str(ROOT / "python"))
-from atlas_mlir_native.device_image import virtual_to_image
+from atlas_mlir_native.device_image import load_policy, virtual_to_image
 from atlas_mlir_native.soc import SOC
 from atlas_mlir_native.tile_abi import TileABI
 
@@ -44,9 +44,7 @@ def checked_input(source: Path, context: dict):
     tiles = [op for op in module.walk() if op_name(op) == "merlin_iface.tile"]
     if not tiles:
         raise ValueError("input has no placed tile contractions")
-    policy = hooks.load(ROOT, manifest.load(ROOT))
-    if policy.problems:
-        raise ValueError(str(policy.problems))
+    policy = load_policy(ROOT)
     if context.get("knobs", {}) != policy.knob_values():
         raise ValueError("unsupported OOT knob selection")
     mappings = {tile.attributes["mapping"].data for tile in tiles}

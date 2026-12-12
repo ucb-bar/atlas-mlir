@@ -250,7 +250,7 @@ def bind(context):
         (reference / ('source-reference.json' if name == 'reference.json' else name)).write_bytes(source.read_bytes())
     from atlas_mlir_native import reference_eval
     session = context.get('session_invocation')
-    evaluator_root = session.evaluator.parent if session else Path(reference_eval.__file__).parent
+    evaluator_root = session.evaluator.parent if session else Path(reference_eval.__file__).parents[1]
     members = {'expected.npz': digest(reference / 'expected.npz'),
                'source-reference.json': digest(reference / 'source-reference.json')}
     if not record.get('implementation_sha256'):

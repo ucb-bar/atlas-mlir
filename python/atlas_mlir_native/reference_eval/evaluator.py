@@ -391,6 +391,23 @@ def _route(name):
         audit.route(name)
 
 
+def _sites(node):
+    return [str(result.get("id", "")).removeprefix("value:") for result in node.get("results") or ()]
+
+
+def _device_site_rules(node, target_rules, target):
+    """Device rules for a source node the deployment placed on the VPU (by its result site), after checking its row."""
+    from ..families import source_family
+
+    sites = (target_rules or {}).get("device_source_sites") or {}
+    for site in _sites(node):
+        if site in sites:
+            if getattr(source_family(target), "name", None) != sites[site]:
+                raise ValueError(f"device-placed source site {site} differs from family row {sites[site]}")
+            return {**target_rules, "execution": "device"}
+    return None
+
+
 def _call(target, args, kwargs, target_rules=None, *, capture_order=None, require_capture_order=False):
     from . import host, device, placed_device
     if capture_order is not None:
@@ -646,6 +663,9 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
     # and literals. A write into storage (copy_, or an in-place op that changes values) is never input-free, and it
     # taints the written storage, so every alias of it and every later reader of it is not input-free either.
     input_free, tainted = set(), set()
+    missing = set((target_rules or {}).get("device_source_sites") or ()) - {site for node in nodes for site in _sites(node)}
+    if missing:
+        raise ValueError(f"device-placed source sites are not in the source graph: {sorted(missing)}")
     token = _AUDIT.set(audit)
     try:
         result = _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisions, audit, env, owners, completed,
@@ -714,8 +734,9 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                     source = owners.get(key, key)
                     if source not in single_reader or key not in fresh:
                         raise ValueError("in-place source op is admitted only on a computed value with fresh storage that no other node reads")
-                    rules = (decisions.node_rules(node, target_rules or {}, input_free=node["id"] in input_free)
-                             if decisions else target_rules)
+                    rules = _device_site_rules(node, target_rules, _out_of_place(node["target"])) or (
+                        decisions.node_rules(node, target_rules or {}, input_free=node["id"] in input_free)
+                        if decisions else target_rules)
                     value = _call(_out_of_place(node["target"]), args, kwargs, rules)
                     if not isinstance(value, Tensor) or value.raw.shape != args[0].raw.shape:
                         raise ValueError("in-place result differs from its destination's shape")
@@ -746,6 +767,8 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                         if type(dim) is not int:
                             raise ValueError("axis must be an integer")
                         value = Tensor(storage[0].copy(), dtype)
+                elif (placed := _device_site_rules(node, target_rules, node["target"])) is not None:
+                    value = _call(node["target"], args, kwargs, placed)
                 else:
                     rules = (decisions.node_rules(node, target_rules or {}, input_free=node["id"] in input_free)
                              if decisions else target_rules)

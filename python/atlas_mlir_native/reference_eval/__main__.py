@@ -39,9 +39,10 @@ def main():
               "ordinary_framework_kernels_called": False}
     if args.target_rules:
         record["target_rules_sha256"] = digest(args.target_rules)
-    implementation_paths = [Path(__file__).parent / name for name in
-                            ("__init__.py", "evaluator.py", "source_io.py", "__main__.py", "host.py", "device.py", "export_io.py", "target_rules.py", "compare.py", "decisions.py", "placed_device.py", "stages.py", "coverage.py")]
-    implementation_hashes = {p.name: digest(p) for p in implementation_paths}
+    package = Path(__file__).parents[1]
+    evaluator_files = ("__init__.py", "evaluator.py", "source_io.py", "__main__.py", "host.py", "device.py", "export_io.py", "target_rules.py", "compare.py", "decisions.py", "placed_device.py", "stages.py", "coverage.py")
+    implementation_hashes = {name: digest(package / name)
+                             for name in ("families.py", *(f"reference_eval/{file}" for file in evaluator_files))}
     outputs = None
     comparison = None
     decisions = None
@@ -139,7 +140,7 @@ def main():
     if any(digest(path) != expected for path, expected in supplier_hashes.items()):
         record.update(status="REFUSED", reason="host-math supplier identity changed during evaluation")
         outputs = None
-    if any(digest(p) != implementation_hashes[p.name] for p in implementation_paths):
+    if any(digest(package / name) != expected for name, expected in implementation_hashes.items()):
         record.update(status="REFUSED", reason="evaluator implementation changed during evaluation")
         outputs = None
     if decisions is not None:

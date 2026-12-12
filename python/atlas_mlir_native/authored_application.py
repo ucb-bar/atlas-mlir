@@ -20,14 +20,15 @@ from atlas_mlir.toolchain import data_root
 
 from .authored_host import compile_region
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
-from .families import FAMILIES, family
+from .families import arity, family, source_family
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
-from .mixed_authored import _literals
+from .mixed_authored import _literals, vpu_match
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
 from .source_ops import PVMatmulOp, QConv2DOp, QuantizeActOp
 from .tile_abi import TileABI
 from .static_quantize import emit_pack
+from . import vpu_image
 
 
 def _native_object_flags(triple, ops):
@@ -150,7 +151,7 @@ def _tiles(design, geometry, k, out, tiles, *, onchip):
             root = job / "compiled"
             abi = json.loads((root / "abi.json").read_text())
             raw = (root / "program.bin").read_bytes()
-            tiles[key] = index, raw, _tile_ports(abi, geometry, panels, seeded)
+            tiles[key] = index, raw, _tile_ports(abi, geometry, panels, seeded), False
         selected.append(tiles[key][0])
     return selected
 
@@ -234,7 +235,7 @@ def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onc
     return deployment, plans, workspace, bytes(params), offsets
 
 
-def _tile_source(geometry, images, ports):
+def _tile_source(geometry, images, ports, vpu):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
     parts = [f"""
 typedef struct {{
@@ -264,12 +265,14 @@ static inline uint16_t atlas_bf16(float value) {{
   return (uint16_t)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }}
 """]
-    for index, ((inputs, output), image) in enumerate(zip(ports, images, strict=True)):
+    for index, ((inputs, output), image, standalone) in enumerate(zip(ports, images, vpu, strict=True)):
         symbol = f"tile_image_{index}"
         parts.append(program_array(symbol, image))
         access = [f"{{{p['address']}u, {p['bytes']}u, ATLAS_HOST_DEVICE_READ}}" for p in inputs]
         access.append(f"{{{output['address']}u, {output['bytes']}u, ATLAS_HOST_DEVICE_WRITE}}")
         parts.append(f"static const atlas_host_buffer tile_buffers_{index}[] = {{{', '.join(access)}}};")
+        if standalone:
+            continue
         calls = []
         for position, port in enumerate(inputs[:len(inputs) // 2 * 2]):
             operand, count = ("activation", rows) if position % 2 == 0 else ("weight", cols)
@@ -345,6 +348,56 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   return 0;
 }}
 """
+
+
+def _vpu(geometry, index, ports, count, width, operands, entry):
+    """Stream COUNT BF16 elements of each operand through a VPU image of WIDTH tiles per launch."""
+    inputs, output = ports
+    tile = geometry.result_bytes // 2
+    slots = ", ".join(f"{port['address']}u" for port in sorted(inputs, key=lambda port: port["index"]))
+    writes = "\n".join(
+        f"""      if (live && ctx->io.write(ctx->io.context, slots[j * {operands}u + {i}u],
+                                (const uint8_t *)(operand_{i} + start), live * 2u)) return -2;"""
+        for i in range(operands))
+    return f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+  {' '.join(f'const uint16_t *operand_{i} = inputs[{i}];' for i in range(operands))}
+  uint16_t *result = outputs[0];
+  static const uint64_t slots[] = {{{slots}}};  /* vpu_image.ports: input slot j * operands + i */
+  for (size_t base = 0; base < {count}u; base += {width * tile}u) {{
+    for (size_t j = 0; j < {width}u; ++j) {{
+      const size_t start = base + j * {tile}u;
+      const size_t live = start >= {count}u ? 0 : {count}u - start < {tile}u ? {count}u - start : {tile}u;
+{writes}
+    }}
+    int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
+    if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + 1}u);
+    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (status) return status;
+    const size_t live = {count}u - base < {width * tile}u ? {count}u - base : {width * tile}u;
+    if (ctx->io.read(ctx->io.context, {output['address']}u, (uint8_t *)(result + base), live * 2u)) return -2;
+  }}
+  return 0;
+}}
+"""
+
+
+def _vpu_phase(design, geometry, binaries, row, op, out, tiles, entry):
+    count = prod(op.results[0].type.get_shape())
+    needed = -(-count // (geometry.result_bytes // 2))
+    launches = -(-needed // vpu_image.max_tiles(row.sequence, geometry))
+    width = -(-needed // launches)
+    key = row.name, width
+    if key not in tiles:
+        index = len(tiles)
+        image, (inputs, outputs) = vpu_image.compile_image(row.sequence, width, design, geometry, binaries,
+                                                              out / f"vpu-{index}")
+        tiles[key] = index, image, (inputs, dict(outputs[0], bytes=width * geometry.result_bytes)), True
+    index, _, ports, _ = tiles[key]
+    operands = arity(row.sequence)
+    dma_bytes = launches * (operands + 1) * width * geometry.result_bytes
+    return _vpu(geometry, index, ports, count, width, operands, entry), launches, dma_bytes
 
 
 def _attention_contract(op):
@@ -473,13 +526,9 @@ def _linear_phase(design, geometry, adapter, operation, oot, tiles, onchip, entr
     return _linear(geometry, shape, operation, selected, [key[0] for key in tiles], entry), (1, m, n, len(selected))
 
 
-# Builders bound to family rows by name (families.py holds the rows as plain data).
 _HOST_BUILDERS = {"quantize_act": _quantize_phase}
 _DEVICE_BUILDERS = {"qlinear": _linear_phase, "qconv2d": _linear_phase,
                     "qk_matmul": _attention_phase, "pv_matmul": _attention_phase}
-if (set(_HOST_BUILDERS) != {row.name for row in FAMILIES if row.placement == "host"}
-        or set(_DEVICE_BUILDERS) != {row.name for row in FAMILIES if row.placement == "device"}):
-    raise AssertionError("authored builders differ from the family table")
 
 
 def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None):
@@ -498,9 +547,20 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         entry = f"atlas_phase_{index}"
         reads = [adapter.slots[key] for key in step.inputs]
         writes = [adapter.slots[key] for key in step.outputs]
-        row = family(ops[0].name) if len(ops) == 1 else None
+        implementation = adapter.intrinsics.get(region["operations"][0], ("",))[0] if len(ops) == 1 else ""
+        row = family(implementation) or source_family(implementation)
         if row is not None and row.placement == "host":
             sources.append(_HOST_BUILDERS[row.name](entry, ops[0], writes))
+            entries.append((entry, None))
+        elif step.target == "device" and row is not None and row.sequence:
+            if reads != list(vpu_match(ops[0])[1][0].inputs):
+                raise ValueError("a VPU phase differs from its source operand order")
+            source, launches, dma_bytes = _vpu_phase(design, geometry, binaries, row, ops[0], out.parent / "oot",
+                                                     tiles, entry)
+            sources.append(source)
+            calls[index].update(family=row.name, launches_per_invocation=launches,
+                                dma_bytes_per_invocation=dma_bytes,
+                                source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]])
             entries.append((entry, None))
         elif step.target == "device":
             if len(ops) != 1 or reads != list(ops[0].operands):
@@ -538,7 +598,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                 host_temporaries[entry] = temporary_bytes
     if not tiles:
         raise ValueError("the authored deployment needs an Atlas device contraction")
-    _, images, ports = zip(*tiles.values(), strict=True)
+    _, images, ports, vpu = zip(*tiles.values(), strict=True)
     driver = static_driver(mixed.graph, inputs=inputs, returns=adapter.returns, types=types, entries=entries,
                            host_temporaries=host_temporaries)
     placement, plans, workspace, params, offsets = _layout(adapter, types, images, ports, clock=clock,
@@ -550,7 +610,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     headers = runtime_headers(runtime)
     combined_h = (headers["atlas_host_layout.h"] + headers["atlas_host.h"].replace('#include "atlas_host_layout.h"', ""))
     source = '#include "deployment_adapter.h"\n' + (runtime / "atlas_host.c").read_text().replace('#include "atlas_host.h"', "")
-    source += driver.source + _tile_source(geometry, images, ports) + "\n".join(sources) + binding
+    source += driver.source + _tile_source(geometry, images, ports, vpu) + "\n".join(sources) + binding
     members.update({
         "deployment.json": placement, "application-c.json": {},
         "handoff/abi.json": {"source": "capsule_combined.c", "header": "capsule_combined.h", "host_phases": phases},
