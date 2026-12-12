@@ -5,7 +5,8 @@ and executes every launch in the pinned penguin-perfmodel binary (penguin_model.
 (--interlocked), as the RTL does when it arbitrates VMEM banks and backpressures DMA. Each launch
 gets the host's device memory as its DRAM (or as VMEM, when the device window is the VMEM bus window
 [0x2000_0000, 0x2018_0000)), VMEM filled with 0xCD, and the launched IMEM image; afterwards the device memory is read
-back with --dump-dram or --dump-vmem and checked against the image's declared outputs.
+back with --dump-dram or --dump-vmem and checked against the image's declared outputs. Authored contractions
+keep their DMA-initialized side tiles in program VMEM across launches.
 
 Each DMA transfer must stay inside the declared bus window and VMEM, with DDR loads also allowed in the resident
 arena. A violation fails the launch before its memory is taken back.
@@ -29,6 +30,11 @@ import penguin_model
 _DMA = re.compile(r"^L\t\d+\t0\t\s*\d+: dma\.(load|store|config)\b", re.MULTILINE)
 _PC = re.compile(r"^L\t\d+\t0\t\s*(\d+):", re.M)
 _NOP = 0x00000013  # addi x0, x0, 0
+# AtlasTarget.h reserves two BF16 tiles immediately below the DMA system window.
+_SIDE_TILE_BYTES = 2048
+_SIDE_FRAME_BYTES = 2 * _SIDE_TILE_BYTES
+_SIDE_CHANNEL_BYTES = 64
+_SIDE_FRAME_BASE = penguin_model.VMEM_BUS_BASE + penguin_model.VMEM_BYTES // 2 - 2 * _SIDE_TILE_BYTES
 
 
 def dma_window(base, load_bytes, store_bytes, *, memory=None):
@@ -74,6 +80,15 @@ def _jal_x0(imm: int) -> int:
             | 0x6F)
 
 
+def _deployment_calls(deployment):
+    provider = deployment["provider"]
+    if "regions" in provider:
+        return provider["regions"]
+    if "calls" in deployment:
+        return deployment["calls"]
+    raise AssertionError("deployment lacks provider regions or authored calls")
+
+
 def resident_schedule(deployment):
     """The deployment's resident start schedule, or None for the word-0 rule."""
     provider = deployment["provider"]
@@ -81,16 +96,18 @@ def resident_schedule(deployment):
     if not record:
         return None
     images, starts, calls = record.get("images"), record.get("starts"), record.get("calls")
-    imem_words = provider["host_map"]["imem_bytes"] // 4
+    imem_words = record.get("copy_words")
+    capacity = provider["host_map"]["imem_bytes"] // 4
     paths = {row["path"]: row["sha256"] for row in provider["images"]}
     if (record.get("schema") != "atlas.imem_residency.v1" or record.get("runtime") != "atlas_host_keep_images"
-            or record.get("copy_words") != imem_words or type(images) is not list
+            or type(imem_words) is not int or not 3 <= imem_words <= capacity
+            or type(images) is not list
             or not set(images) <= set(paths.values())
             or type(starts) is not list or len(starts) != record.get("launches")
             or any(type(row) is not list or len(row) != 2 or type(row[0]) is not int
                    or not 0 <= row[0] < len(images) for row in starts)):
         raise AssertionError("resident IMEM record differs from the deployment")
-    launching = [call for call in provider["regions"] if call["launches_per_invocation"]]
+    launching = [call for call in _deployment_calls(deployment) if call["launches_per_invocation"]]
     if type(calls) is not list or len(calls) != len(launching):
         raise AssertionError("resident IMEM record lacks a launching call's program identity")
     expected = []
@@ -107,6 +124,15 @@ def resident_schedule(deployment):
     schedule = [(images[image], entry) for image, entry in starts]
     if [digest for digest, _ in schedule] != expected:
         raise AssertionError("resident start schedule differs from the compiled calls' programs")
+    if "regions" in provider:
+        if imem_words != capacity:
+            raise AssertionError("provider resident IMEM copy size differs from full capacity")
+    else:
+        sizes = {row["sha256"]: row["bytes"] for row in provider["images"]}
+        if (not schedule or any(type(entry) is not int or entry < 2 or type(sizes[digest]) is not int
+                                or sizes[digest] <= 0 or sizes[digest] % 4 for digest, entry in schedule)
+                or imem_words != max(entry + sizes[digest] // 4 for digest, entry in schedule)):
+            raise AssertionError("authored resident IMEM copy size differs from the scheduled image extent")
     return dict(starts=schedule, imem_words=imem_words)
 
 
@@ -116,7 +142,8 @@ class PenguinFunctionalRuntime:
     def __init__(self, atlas_root: Path, model_root: Path | None, images: list[bytes], output: Path,
                  *, memory_bytes=262144, memory_base=None, image_plans=None, max_instructions=1_000_000,
                  trace_payloads=True, compact_dram_prefix=None, immutable_loads=(), capacity_base=None,
-                 capacity_bytes=None, resident_images=None, max_cycles=None, dma_memory=None, dma_limits=None):
+                 capacity_bytes=None, resident_images=None, max_cycles=None, dma_memory=None, dma_limits=None,
+                 deployment=None):
         from tools.check_program_decode import decode_binary
 
         if type(memory_bytes) is not int or memory_bytes <= 0:
@@ -169,6 +196,36 @@ class PenguinFunctionalRuntime:
         self.active_bytes = {d: active_dram_prefix(plan, self.base, len(self.memory)) if self.compact_dram_prefix
                              else len(self.memory) for d, plan in self.image_plans.items()}
         self.max_instructions = max_instructions
+        self.resident_vmem = None
+        self.live_sides = set()
+        self.call_starts = set()
+        self.invocation_launches = 0
+        if deployment is not None:
+            for call in _deployment_calls(deployment):
+                if count := call["launches_per_invocation"]:
+                    self.call_starts.add(self.invocation_launches)
+                    self.invocation_launches += count
+        for plan in self.image_plans.values():
+            sides = plan.get("resident_vmem")
+            if sides is None:
+                continue
+            if (not isinstance(sides, dict) or set(sides) != {"address", "bytes", "reads", "loads"}
+                    or sides["address"] != _SIDE_FRAME_BASE or sides["bytes"] != _SIDE_FRAME_BYTES
+                    or type(sides["reads"]) is not int or not 0 <= sides["reads"] <= 2
+                    or not isinstance(sides["loads"], list) or len(sides["loads"]) > 2):
+                raise AssertionError("invalid published resident contraction side footprint")
+            inputs = dict(zip(plan["input_addresses"], plan["input_payload_bytes"], strict=True))
+            slots = set()
+            addresses = set()
+            for load in sides["loads"]:
+                if (not isinstance(load, dict) or set(load) != {"slot", "address"}
+                        or type(load["slot"]) is not int or not 0 <= load["slot"] < 2 or load["slot"] in slots
+                        or type(load["address"]) is not int or load["address"] in addresses
+                        or inputs.get(load["address"]) != _SIDE_CHANNEL_BYTES):
+                    raise AssertionError("invalid resident side DMA input port")
+                slots.add(load["slot"])
+                addresses.add(load["address"])
+            self.resident_vmem = bytes([0xcd]) * _SIDE_FRAME_BYTES
         self.imem = {}
         self.starts, self.polls, self.running = 0, 0, False
         self.errors, self.launches, self.transfers = [], [], []
@@ -294,11 +351,31 @@ class PenguinFunctionalRuntime:
         initial = bytes(memoryview(self.memory)[:active])
         kind, at = penguin_model.bus_target(self.base, active)
         preload = [(at, initial)]
-        memory = ({"dram": preload, "dump_dram": [(at, active)]} if kind == "dram"
-                  else {"vmem": preload, "dump_vmem": [(at, active)]})
+        memory = {kind: preload, "dump_" + kind: [(at, active)]}
+        side_loads = []
+        if self.resident_vmem is not None:
+            sides = self.image_plans[digest].get("resident_vmem", {})
+            expected = bytearray(self.resident_vmem)
+            call_start = self.invocation_launches and (self.starts - 1) % self.invocation_launches in self.call_starts
+            live = set() if call_start else self.live_sides.copy()
+            for load in sides.get("loads", ()):
+                slot, address = load["slot"], load["address"]
+                start = address - self.base
+                payload = initial[start:start + _SIDE_CHANNEL_BYTES]
+                if start < 0 or len(payload) != _SIDE_CHANNEL_BYTES:
+                    raise AssertionError("resident side DMA input exceeds its device window")
+                half = _SIDE_CHANNEL_BYTES // 2
+                begin = slot * _SIDE_TILE_BYTES
+                expected[begin:begin + _SIDE_TILE_BYTES] = payload[:half] * 32 + payload[half:] * 32
+                live.add(slot)
+                side_loads.append(dict(**load, bytes=len(payload), sha256=sha256(payload).hexdigest()))
+            if not set(range(sides.get("reads", 0))) <= live:
+                raise AssertionError("resident contraction sides were read before DMA initialization")
+            _, offset = penguin_model.bus_target(_SIDE_FRAME_BASE, _SIDE_FRAME_BYTES)
+            memory.setdefault("vmem", []).append((offset, self.resident_vmem))
+            memory.setdefault("dump_vmem", []).append((offset, _SIDE_FRAME_BYTES))
         run = penguin_model.run_program(raw, max_cycles=self.max_cycles, interlocked=True,
-                                        trace=True, binary=self.binary, scratch=self.output,
-                                        **memory)
+                                        trace=True, binary=self.binary, scratch=self.output, **memory)
         if not run.halted or run.halt not in ("ebreak", "ecall"):
             if entry is not None:
                 self._diagnose_resident_exit(raw, entry, memory)
@@ -308,9 +385,14 @@ class PenguinFunctionalRuntime:
             raise AssertionError("launch exceeded the instruction budget")
         listed = check_dma_evidence(run)
         self.check_dma(run.dma, active)
+        if self.resident_vmem is not None and run.vmem[-1] != expected:
+            raise AssertionError("device VMEM sides differ from the DMA initialization or preserved contents")
         actual = (run.dram if kind == "dram" else run.vmem)[0]
         check_immutable_memory(initial, actual, self.ranges[digest])
         self.memory[:active] = actual
+        if self.resident_vmem is not None:
+            self.resident_vmem = run.vmem[-1]
+            self.live_sides = live
         for key in ("load", "store"):
             self.dma[key] += listed[key]
         hashes = (dict(active_window_base=self.base, active_window_bytes=active,
@@ -318,7 +400,9 @@ class PenguinFunctionalRuntime:
                        active_memory_after_sha256=sha256(actual).hexdigest())
                   if self.compact_dram_prefix else dict(memory_before_sha256=sha256(initial).hexdigest(),
                                                         memory_after_sha256=sha256(actual).hexdigest()))
-        self.launches.append(dict(index=self.starts, image_sha256=digest,
+        if self.resident_vmem is not None:
+            hashes.update(resident_side_loads=side_loads, resident_vmem_sha256=sha256(self.resident_vmem).hexdigest())
+        self.launches.append(dict(index=self.starts, image_sha256=digest, dma_commands=dict(listed),
                                   **({} if entry is None else {"imem_entry": entry}),
                                   instructions=run.instructions, cycles=run.cycles, final_pc=run.pc,
                                   halt_reason=run.halt, busy_cycles=run.busy_cycles(),

@@ -387,14 +387,19 @@ def mutation_input(manifest):
     return rows[0]
 
 
-def _sign_offset(bundle, deployment, row):
-    """Byte offset of the most significant byte of the first nonzero input element, or None."""
+def _sign_offsets(bundle, deployment, row):
+    """Most significant bytes of nonzero elements near the start, middle, and end of the input."""
     from math import prod
     start = row['address'] - deployment['window']['address']
     data = (bundle / 'window.bin').read_bytes()[start:start + row['bytes']]
     size = row['bytes'] // max(1, prod(row['type']['shape']))
-    first = next((i for i in range(0, len(data), size) if any(data[i:i + size])), None)
-    return None if first is None else first + size - 1
+    middle = len(data) // size // 2 * size
+    offsets = (
+        next((i for i in range(0, len(data), size) if any(data[i:i + size])), None),
+        next((i for i in range(middle, len(data), size) if any(data[i:i + size])), None),
+        next((i for i in range(len(data) - size, -1, -size) if any(data[i:i + size])), None),
+    )
+    return tuple(dict.fromkeys(i + size - 1 for i in offsets if i is not None))
 
 
 def checker_inputs():
@@ -430,26 +435,25 @@ def exact(context):
     interpreter_command = os.environ.get('ATLAS_MODEL_CHECKER_PYTHON', sys.executable)
     interpreter = safe_path(Path(interpreter_command).resolve(strict=True))
     hashes[str(interpreter)] = digest(interpreter)
-    # The checker's mutation flips bit 7 of the first byte of the selected input with a nonzero low seven bits. When that
-    # reaches no output (a low mantissa bit), the one retry flips the sign of the first nonzero element instead. The
-    # checker writes no receipt when it refuses, so its log line is the only signal of that case.
     manifest = _json(context['bundle'] / 'manifest.json')
     deployment, input_row = manifest['deployment'], mutation_input(manifest)
-    sign = _sign_offset(context['bundle'], deployment, input_row)
-    for retry in (False, True):
+    offsets = (None, *_sign_offsets(context['bundle'], deployment, input_row))
+    for attempt, offset in enumerate(offsets):
         output.mkdir()
         # Preserve the virtual environment selected by the executable path.
         command = [str(interpreter_command), str(checker), '--bundle', str(context['bundle']),
                    '--out', str(output), '--receipt', str(receipt), '--atlas-root', str(atlas),
-                   *(['--flip-offset', str(sign)] if retry else [])]
+                   *(['--flip-offset', str(offset)] if offset is not None else [])]
         with (context['out'] / 'exact.log').open('w') as log:
             completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
         check_hashes(hashes)
-        if (retry or not completed.returncode or sign is None
-                or 'negative byte flip did not influence a declared output' not in (context['out'] / 'exact.log').read_text()):
+        if attempt == len(offsets) - 1 or not completed.returncode:
             break
-        output.rename(context['out'] / 'exact-first-flip')
-        (context['out'] / 'exact.log').rename(context['out'] / 'exact-first-flip.log')
+        if 'negative byte flip did not influence a declared output' not in (context['out'] / 'exact.log').read_text():
+            break
+        suffix = 'first-flip' if attempt == 0 else f'flip-{attempt}'
+        output.rename(context['out'] / f'exact-{suffix}')
+        (context['out'] / 'exact.log').rename(context['out'] / f'exact-{suffix}.log')
     if completed.returncode:
         raise Refusal('bound model execution refused; see ' + str(context['out'] / 'exact.log'))
     record = _json(receipt)

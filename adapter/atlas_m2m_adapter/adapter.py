@@ -389,6 +389,13 @@ def atlas_fp8_adapter(model, example_inputs, *, contract_bytes, policy_bytes,
             "no_native_calls": not calls,
             "original_trace_role": "already_native_source_graph",
         }
+    runtime = policy.get("runtime", {})
+    requirement = ("every op outside the listed sites runs in BF16 on the VPU / scalar core or the host "
+                   "(src/chip/op_unit_map.py, chip_coverage)")
+    options = runtime.get("chip_options")
+    if authored and requirement in runtime.get("requirements", ()) and options in (
+            {"chip_vadd": "rn", "chip_vadd_sites": "residual"}, {"chip_vadd": "trunc"}):
+        manifest["atlas"]["reduction_precision"] = "chip_bf16"
     json.dumps(manifest, sort_keys=True, allow_nan=False)
     return program, manifest
 

@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from atlas_mlir_native.families import FAMILIES, SIGMOID_STEPS, arity, check_sequence, source_family
+from atlas_mlir_native.families import FAMILIES, Family, SIGMOID_STEPS, source_family
 from atlas_mlir_native.reference_eval import placed_device as placed
 from atlas_mlir_native.reference_eval.evaluator import Tensor
 
@@ -11,23 +11,23 @@ ROWS = {row.name: row for row in FAMILIES}
 
 def test_rows_are_well_formed():
     assert ROWS["silu"].sequence == (*SIGMOID_STEPS, ("y", "mul", ("x", "s")))
-    assert [arity(ROWS[name].sequence) for name in ("add", "mul", "silu")] == [2, 2, 1]
+    assert [len(ROWS[name].inputs) for name in ("add", "mul", "silu")] == [2, 2, 1]
     assert source_family("aten.silu.default") is ROWS["silu"]
     assert source_family("aten.add.Scalar") is None
-    check_sequence(SIGMOID_STEPS)
-    for bad in [(), (("y", "div", ("x", "w")),), (("y", "exp", ("x", "w")),), (("y", "add", ("x", "z")),),
+    assert Family("sigmoid", sequence=SIGMOID_STEPS).inputs == ("x",)
+    for bad in [(("y", "div", ("x", "w")),), (("y", "exp", ("x", "w")),), (("y", "add", ("x", "z")),),
                 (("y", "add", ("x", 70000)),), (("y", "mov", ("x",)),), (("y", "log2", ("x",)),),
                 (("t", "relu", ("x",)), ("t", "exp", ("t",)))]:
         with pytest.raises(ValueError):
-            check_sequence(bad)
+            Family("invalid", sequence=bad)
 
 
 def test_output_is_the_last_steps_result(rtl):
     words = np.asarray([0x3f80, 0xc000, 0x4120, 0x0000], np.uint16)
-    sigmoid = placed.evaluate_sequence(rtl, SIGMOID_STEPS, [words])
-    np.testing.assert_array_equal(placed.evaluate_sequence(rtl, (*SIGMOID_STEPS, ("y", "mul", ("x", "s"))), [words]),
+    sigmoid = placed.evaluate_sequence(rtl, Family("sigmoid", sequence=SIGMOID_STEPS), [words])
+    np.testing.assert_array_equal(placed.evaluate_sequence(rtl, ROWS["silu"], [words]),
                                   placed._pointwise(rtl, "mul", [words, sigmoid]))
-    np.testing.assert_array_equal(placed.evaluate_sequence(rtl, (*SIGMOID_STEPS, ("z", "add", ("s", 0))), [words]),
+    np.testing.assert_array_equal(placed.evaluate_sequence(rtl, Family("sigmoid_add", sequence=(*SIGMOID_STEPS, ("z", "add", ("s", 0)))), [words]),
                                   sigmoid)
 
 
@@ -85,18 +85,18 @@ def test_row_kwargs_admit_only_their_value(penguin_rules):
                            ("aten.silu.default", {"inplace": False}), ("aten.gelu.default", {}),
                            ("aten.gelu.default", {"approximate": "none"})]:
         with pytest.raises(ValueError):
-            placed.call(target, [x, w][:arity(source_family(target).sequence)], kwargs, penguin_rules)
+            placed.call(target, [x, w][:len(source_family(target).inputs)], kwargs, penguin_rules)
 
 
 def test_call_routes_row_targets_through_their_rows(rtl, penguin_rules):
     x = Tensor(np.asarray([0x3f80, 0xc000, 0x4120, 0x0000], np.uint16), "bf16")
     w = Tensor(np.asarray([0x3f81, 0x3e00, 0xc0a0, 0x3f80], np.uint16), "bf16")
-    for target, args, sequence in [("aten.add.Tensor", [x, w], ROWS["add"].sequence),
-                                   ("aten.mul.Tensor", [x, w], ROWS["mul"].sequence),
-                                   ("aten.silu.default", [x], ROWS["silu"].sequence),
-                                   ("aten.relu.default", [x], ROWS["relu"].sequence)]:
+    for target, args, row in [("aten.add.Tensor", [x, w], ROWS["add"]),
+                                   ("aten.mul.Tensor", [x, w], ROWS["mul"]),
+                                   ("aten.silu.default", [x], ROWS["silu"]),
+                                   ("aten.relu.default", [x], ROWS["relu"])]:
         result = placed.call(target, args, {}, penguin_rules)
-        expected = placed.evaluate_sequence(rtl, sequence, [arg.raw for arg in args])
+        expected = placed.evaluate_sequence(rtl, row, [arg.raw for arg in args])
         np.testing.assert_array_equal(result.raw, expected)
         assert result.dtype == "bf16"
 

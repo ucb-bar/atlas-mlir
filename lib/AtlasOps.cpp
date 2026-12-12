@@ -72,6 +72,7 @@ ATLAS_MACHINE_EFFECTS(VirtualRestoreOp)
 ATLAS_MACHINE_EFFECTS(VirtualSlotLoadOp)
 ATLAS_MACHINE_EFFECTS(VirtualSlotStoreOp)
 ATLAS_MACHINE_EFFECTS(VirtualSlotCopyOp)
+ATLAS_MACHINE_EFFECTS(VirtualBF16SpliceOp)
 ATLAS_MACHINE_EFFECTS(VirtualControlOp)
 
 LogicalResult VirtualControlOp::verify() {
@@ -95,6 +96,7 @@ LogicalResult VirtualRestoreOp::verify() { return verifyAtlasSlotOperation(*this
 LogicalResult VirtualSlotLoadOp::verify() { return verifyAtlasSlotOperation(*this); }
 LogicalResult VirtualSlotStoreOp::verify() { return verifyAtlasSlotOperation(*this); }
 LogicalResult VirtualSlotCopyOp::verify() { return verifyAtlasSlotOperation(*this); }
+LogicalResult VirtualBF16SpliceOp::verify() { return verifyAtlasSlotOperation(*this); }
 
 LogicalResult VirtualSpillBF16Op::verify() { return verifyAtlasSpillOperation(*this); }
 LogicalResult VirtualSpillFP8Op::verify() { return verifyAtlasSpillOperation(*this); }

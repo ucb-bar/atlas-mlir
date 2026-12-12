@@ -156,6 +156,15 @@ def Atlas_VirtualSlotCopyOp : Atlas_Op<"virtual_slot_copy",
   let hasVerifier = 1;
 }
 
+def Atlas_VirtualBF16SpliceOp : Atlas_Op<"virtual_bf16_splice",
+    [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "Join the even halves of two BF16 pairs using a scratch register slot";
+  let arguments = (ins Atlas_VirtualStateType:$state, Atlas_VirtualSpillType:$slot,
+                       Atlas_VirtualBF16Type:$left, Atlas_VirtualBF16Type:$right);
+  let results = (outs Atlas_VirtualStateType:$next, Atlas_VirtualBF16Type:$value);
+  let hasVerifier = 1;
+}
+
 def Atlas_VirtualScaleConstantOp : Atlas_Op<"virtual_scale_constant", [Pure]> {
   let summary = "Define an immutable E8M0 scale code";
   let arguments = (ins I32Attr:$code);

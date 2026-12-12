@@ -98,6 +98,7 @@ class AuthoredStages:
 
     def reference(self, context):
         from atlas_mlir_native.reference_eval.device import MODEL_REVISION
+        from atlas_mlir_native.reference_eval.export_io import quantizer_sites
 
         out = context['out']
         root = out / 'reference'
@@ -105,6 +106,7 @@ class AuthoredStages:
         selected = dict(reference_model='penguin-perfmodel', reference_model_revision=MODEL_REVISION, numerics='rtl',
                         k_order='ascending-k32',
                         selected_unit='mxu1', execution='host', silu='merlin-host-math-v1',
+                        contraction_readout='pow2-rne-bias-trunc',
                         host_order={
                             'default': 'lexicographic-f32',
                             'aten.conv2d.default': 'lexicographic-f32',
@@ -113,16 +115,32 @@ class AuthoredStages:
                             'aten.native_layer_norm.default': 'lexicographic-f32',
                         })
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
-        sites = {site: call['family'] for call in deployment['calls'] if 'family' in call for site in call['source_sites']}
+        source = context['authored_export']
+        binding = context['authored_capture_binding']
+        sites = {site: call['family'] for call in deployment['calls'] if call.get('family') not in (None, 'quantize_act')
+                 for site in call['source_sites']}
+        quantizers = [call for call in deployment['calls'] if call.get('family') == 'quantize_act']
+        if quantizers:
+            check_hashes(context['authored_hashes'])
+            source.verify_unchanged()
+            atlas = json.loads(binding.read_text())['adapter']['atlas']
+            captured = atlas['quantizer_reference_sites']
+            serialized = set(quantizer_sites(source.graph_path).values())
+            if len(captured) != len(serialized) or set(captured.values()) != serialized:
+                raise Refusal('authenticated activation quantizers differ from the serialized export')
+            for call in quantizers:
+                source_site, = call['source_sites']
+                reference_site = captured.get(source_site)
+                if reference_site is None or call['reference_sites'] != [reference_site] or reference_site in sites:
+                    raise Refusal('selected activation quantizer differs from its authenticated reference site')
+                sites[reference_site] = 'quantize_act'
         if sites:
             selected['device_source_sites'] = sites
         if math := context['authored_host_math']:
             check_hashes(math['reference_hashes'])
             selected['host_math'] = math['reference']
         rules.write_text(json.dumps(selected, indent=2) + '\n')
-        source = context['authored_export']
         source.verify_unchanged()
-        binding = context['authored_capture_binding']
         deployment_stages.evaluate_authored(source.root, rules, root, out / 'reference.log',
                                             binding, context['authored_hashes'][str(binding)])
         if math:

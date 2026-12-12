@@ -115,7 +115,7 @@ class TileABI:
             raise ValueError("configured storage and native word, row, VMEM or IMEM layout disagree")
         bank = mem["bytes"] // mem["banks"]
         # The code generator dedicates a separate boundary window to each direction.
-        # An FP8 argument still occupies a full BF16-sized ABI slot.
+        # The raw tile route reserves a BF16-sized slot even for an FP8 input.
         slots = [
             min(bank, native[key]) // result_bytes for key in ("input_window_bytes", "output_window_bytes")
         ]

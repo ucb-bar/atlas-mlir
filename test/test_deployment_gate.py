@@ -254,12 +254,12 @@ if __name__ == '__main__':
 
 class SignOffsetTest(unittest.TestCase):
     def test_sign_byte_of_the_first_nonzero_element_of_input_zero(self):
-        from atlas_mlir.deployment_gate import _sign_offset
+        from atlas_mlir.deployment_gate import _sign_offsets
         with tempfile.TemporaryDirectory() as name:
             bundle = Path(name)
             row = dict(index=0, address=0x80000010, bytes=8, type=dict(dtype='bf16', shape=[4]))
             deployment = dict(window=dict(address=0x80000000), inputs=[row])
             (bundle / 'window.bin').write_bytes(b'\x01' * 16 + b'\0\0\0\0\x7a\x3e\0\0')
-            self.assertEqual(_sign_offset(bundle, deployment, row), 5)
+            self.assertEqual(_sign_offsets(bundle, deployment, row), (5,))
             (bundle / 'window.bin').write_bytes(b'\x01' * 16 + b'\0' * 8)
-            self.assertIsNone(_sign_offset(bundle, deployment, row))
+            self.assertEqual(_sign_offsets(bundle, deployment, row), ())

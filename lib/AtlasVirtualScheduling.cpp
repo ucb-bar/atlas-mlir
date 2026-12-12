@@ -244,7 +244,7 @@ FailureOr<BlockGraph> buildGraph(Block &block, bool enhancedVirtualScheduling,
       if (!isAtlasSlotAccess(op))
         continue;
       accessSlot(atlasAccessedSlot(op), i,
-                 isa<VirtualSaveOp, VirtualSlotStoreOp>(op));
+                 isa<VirtualSaveOp, VirtualSlotStoreOp, VirtualBF16SpliceOp>(op));
       if (auto copy = dyn_cast<VirtualSlotCopyOp>(op))
         accessSlot(copy.getDst(), i, true);
     }

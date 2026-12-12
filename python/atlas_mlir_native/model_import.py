@@ -2,10 +2,11 @@
 import json
 from functools import partial
 
-from m2m.ir.decompositions import DecompResult
+from m2m.ir.decompositions import DecompResult, decompose_softmax
 from xdsl.dialects.builtin import StringAttr
 
 from .source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
+from .reference_eval.source_io import SOFTMAX_TARGETS
 
 
 def _lower(cls, operands, meta, name):
@@ -42,6 +43,23 @@ def _lower(cls, operands, meta, name):
     return DecompResult(ops=[op], result=op.results[0], results=list(op.results), region_ids=[])
 
 
-def decompositions():
+def _softmax(precision, operands, meta, name):
+    args = meta["_fx_args"]
+    kwargs = meta["_fx_kwargs"]
+    axis = args[1] if len(args) > 1 else kwargs.get("dim", -1)
+    built = decompose_softmax(operands, meta, name)
+    shape = operands[0].type.get_shape()
+    if (type(axis) is int and shape and -len(shape) <= axis < len(shape)
+            and len(meta["_fx_result_types"]) == 1 and built.result.type == meta["_fx_result_types"][0]):
+        built.result.owner.attributes["prov.atlas_precision"] = StringAttr(precision)
+        built.result.owner.attributes["prov.atlas_axis"] = StringAttr(str(axis % len(shape)))
+    return built
+
+
+def decompositions(precision=None):
     native_ops = (QuantizeActOp, QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp)
-    return {cls.name + ".default": partial(_lower, cls) for cls in native_ops}
+    rows = {cls.name + ".default": partial(_lower, cls) for cls in native_ops}
+    if precision == "chip_bf16":
+        rows.update({source: partial(_softmax, precision)
+                     for source in SOFTMAX_TARGETS})
+    return rows

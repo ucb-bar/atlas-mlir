@@ -16,8 +16,8 @@ import numpy as np
 
 from .evaluator import Tensor, _axis, _convert, _cpu_options, _dtype, _round_f32_to_bf16, _tensor
 from .source_io import (
-    AVX512_BF16_MATVEC, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN, DEFAULT_X86_F32_MEAN,
-    HOST_ORDER_TARGETS, MATMUL_TARGETS, checked_path,
+    AVX512_BF16_MATVEC, CAPTURED_BF16_LAYER_NORM, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN, DEFAULT_X86_F32_MEAN,
+    DEFAULT_X86_F32_SOFTMAX, HOST_ORDER_TARGETS, MATMUL_TARGETS, checked_path,
 )
 from ..export_loader import _safe_path
 
@@ -549,7 +549,7 @@ def call(target, args, kwargs, target_rules=None, *, capture_order=None):
         return _reduce(args[0], dims, keep, kind, rules, target, _dtype(kwargs["dtype"]) if kwargs.get("dtype") else None,
                        capture_order=capture_order)
     if target in _COMPOSITES:
-        return _composite(target, args, kwargs, rules)
+        return _composite(target, args, kwargs, rules, capture_order=capture_order)
     if target == "aten.where.self":
         _signature(args, kwargs, 3)
         condition = _tensor(args[0])
@@ -1107,18 +1107,22 @@ def _antialias(target, args, kwargs, rules):
     return Tensor(np.ascontiguousarray(values), "f32")
 
 
-def _add_moments_vec(add, m1_add, m2_add, m0, m1, m2):
-    """torch AddMomentsVec as the pinned wheel dispatches it: rounded m1 update, fused m2 update."""
+def _separate_multiply_add(a, b, c):
+    return np.add(np.multiply(a, b), c)
+
+
+def _add_moments_vec(add, m1_add, m2_add, m0, m1, m2, *, madd=_fma32):
+    """Combine Torch row moments with the caller’s DEFAULT or fused AVX multiply-add order."""
     n = m0 + add
     c = np.float32(np.float32(add) / np.float32(n)) if n else np.float32(0)
     delta = np.subtract(m1_add, m1)
     m2_tmp = np.add(m2, m2_add)
     c_delta = np.multiply(c, delta)
     m0_delta = np.multiply(delta, np.float32(m0))
-    return n, np.add(m1, c_delta), _fma32(m0_delta, c_delta, m2_tmp)
+    return n, np.add(m1, c_delta), madd(m0_delta, c_delta, m2_tmp)
 
 
-def _torch_bf16_row_moments(x):
+def _torch_bf16_row_moments(x, madd=_fma32):
     """torch RowwiseMoments for one widened BF16 row: chunked Welford, cascade, lane combination."""
     width = x.size
     vectors = width // (2 * _LANES)
@@ -1136,19 +1140,19 @@ def _torch_bf16_row_moments(x):
                 start = (i * _CHUNK + j) * 2 * _LANES + h * _LANES
                 v = x[start:start + _LANES]
                 delta = np.subtract(v, m1)
-                m1 = _fma32(delta, weights[j], m1)
-                m2 = _fma32(delta, np.subtract(v, m1), m2)
+                m1 = madd(delta, weights[j], m1)
+                m2 = madd(delta, np.subtract(v, m1), m2)
             halves.append((m1, m2))
         for m1, m2 in halves:
-            stack[0] = list(_add_moments_vec(count, m1, m2, *stack[0]))
+            stack[0] = list(_add_moments_vec(count, m1, m2, *stack[0], madd=madd))
         mask, level = i + 1, 1
         while level < depth and not mask & 1:
-            stack[level] = list(_add_moments_vec(*stack[level - 1], *stack[level]))
+            stack[level] = list(_add_moments_vec(*stack[level - 1], *stack[level], madd=madd))
             stack[level - 1] = [0, zero.copy(), zero.copy()]
             mask >>= 1
             level += 1
     for level in range(1, depth):
-        stack[0] = list(_add_moments_vec(*stack[level], *stack[0]))
+        stack[0] = list(_add_moments_vec(*stack[level], *stack[0], madd=madd))
     m0, m1, m2 = 0, np.float32(0), np.float32(0)
     for v in x[vectors * 2 * _LANES:]:
         delta = np.float32(v - m1)
@@ -1160,17 +1164,17 @@ def _torch_bf16_row_moments(x):
         n = m0 + add
         c = np.float32(np.float32(add) / np.float32(n)) if n else np.float32(0)
         delta = np.float32(stack[0][1][lane] - m1)
-        m1 = _fma32(c, delta, m1)
+        m1 = madd(c, delta, m1)
         term = np.float32(np.float32(delta * delta) * c)
-        m2 = np.float32(m2 + _fma32(term, np.float32(m0), stack[0][2][lane]))
+        m2 = np.float32(m2 + madd(term, np.float32(m0), stack[0][2][lane]))
         m0 = n
     return m1, np.float32(m2 / np.float32(width))
 
 
-def _torch_bf16_layer_norm(target, value, shape, options):
-    """torch eager CPU BF16 layer_norm as the pinned 2.11.0+cpu wheel dispatches it on AVX2 and AVX512 hosts.
+def _torch_bf16_layer_norm(target, value, shape, options, madd=_fma32):
+    """Torch eager CPU BF16 LayerNorm with the pinned wheel’s execution order.
 
-    Its DEFAULT capability does not fuse multiply-adds and is not matched.
+    Authenticated DEFAULT captures use separate multiply and add. AVX2 and AVX512 use fused updates.
     """
     eps = options.get("eps", 1e-5)
     rows = _numbers(value).reshape(-1, int(np.prod(shape)))
@@ -1187,10 +1191,10 @@ def _torch_bf16_layer_norm(target, value, shape, options):
     result = np.empty(rows.shape, np.float32)
     means, inverses = np.empty(rows.shape[0], np.float32), np.empty(rows.shape[0], np.float32)
     for r, row in enumerate(rows):
-        mean, variance = _torch_bf16_row_moments(row)
+        mean, variance = _torch_bf16_row_moments(row, madd)
         rstd = np.float32(np.float32(1) / np.sqrt(np.float32(variance + np.float32(eps))))
         offset = np.float32(np.float32(-mean) * rstd)
-        result[r] = _fma32(_fma32(row, rstd, offset), affine[0], affine[1])
+        result[r] = madd(madd(row, rstd, offset), affine[0], affine[1])
         means[r], inverses[r] = mean, rstd
     output = _pack(result.reshape(value.raw.shape), "bf16")
     if target != "aten.native_layer_norm.default":
@@ -1199,7 +1203,7 @@ def _torch_bf16_layer_norm(target, value, shape, options):
     return output, _pack(means.reshape(keep), "bf16"), _pack(inverses.reshape(keep), "bf16")
 
 
-def _composite(target, args, kwargs, rules):
+def _composite(target, args, kwargs, rules, *, capture_order=None):
     if target == "aten.sigmoid.default":
         # PyTorch's CPU BF16 kernel: binary32 1/(1+exp(-x)), one BF16 rounding.
         _signature(args, kwargs, 1)
@@ -1246,6 +1250,22 @@ def _composite(target, args, kwargs, rules):
         maximum = _reduce(value, [args[1]], True, "max", rules, target)
         shifted = np.subtract(_numbers(value), _numbers(maximum))
         exp = _host_math("expf", shifted.view(np.uint32), rules)
+        if capture_order == DEFAULT_X86_F32_SOFTMAX:
+            if _axis(args[1], exp.ndim) != exp.ndim - 1:
+                raise ValueError("captured softmax requires the last axis")
+            width = exp.shape[-1]
+            blocks, tail = divmod(width, 8)
+            if blocks:
+                lanes = exp[..., :8].copy()
+                for start in range(8, blocks * 8, 8):
+                    lanes += exp[..., start:start + 8]
+                if tail:
+                    lanes[..., :tail] += exp[..., -tail:]
+            else:
+                lanes = exp
+            total = _left_sum(np.moveaxis(lanes[..., 1:], -1, 0), lanes[..., 0])
+            reciprocal = np.divide(np.float32(1), total)
+            return _pack(np.multiply(exp, reciprocal[..., None]), dtype)
         total = _reduce(_pack(exp, "f32"), [args[1]], True, "sum", rules, target)
         return _pack(np.divide(exp, _numbers(total)), dtype)
     names = ("weight", "eps") if target == "aten.rms_norm.default" else ("weight", "bias", "eps", "cudnn_enable")
@@ -1260,6 +1280,8 @@ def _composite(target, args, kwargs, rules):
     rms = target == "aten.rms_norm.default"
     order = (rules or {}).get("host_order")
     ordered_norm = not rms and isinstance(order, Mapping) and order.get(target) == "lexicographic-f32"
+    if capture_order == CAPTURED_BF16_LAYER_NORM:
+        return _torch_bf16_layer_norm(target, value, shape, options, _separate_multiply_add)
     if not rms and value.dtype == "bf16" and not ordered_norm:
         return _torch_bf16_layer_norm(target, value, shape, options)
     weight = options.get("weight")
@@ -1267,10 +1289,11 @@ def _composite(target, args, kwargs, rules):
     eps = options.get("eps", None if rms else 1e-5)
     eps = (0.0078125 if value.dtype == "bf16" else 1.1920928955078125e-7) if eps is None else eps
     mean = _pack(np.zeros(tuple(1 if i in dims else n for i,n in enumerate(value.raw.shape)), np.float32), "f32") if rms else _reduce(x, dims, True, "mean", rules, target)
-    centered = np.subtract(_numbers(x), _numbers(mean))
-    variance = _reduce(_pack(np.multiply(centered, centered), "f32"), dims, True, "mean", rules, target)
+    centered = _numbers(x) if rms else np.subtract(_numbers(x), _numbers(mean))
+    variance = _reduce(_pack(np.multiply(centered, centered), "f32"), dims, True, "mean", rules, target,
+                       capture_order=capture_order if rms else None)
     radicand = np.add(_numbers(variance), np.float32(eps))
-    inv = (np.divide(np.float32(1), np.sqrt(radicand)) if ordered_norm
+    inv = (np.divide(np.float32(1), np.sqrt(radicand)) if ordered_norm or (rms and capture_order is not None)
            else _host_math("rsqrtf", radicand.view(np.uint32), rules))
     result = np.multiply(centered, inv)
     for affine, operation in ((weight, np.multiply), (bias, np.add)):

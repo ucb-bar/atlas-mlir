@@ -126,7 +126,7 @@ class KitTests(unittest.TestCase):
 
     def test_step_runtime_binds_the_verified_manifest(self):
         """composed_sim.step_runtime refuses a kit manifest changed after verification and passes the runtime only the
-        model root, images, and plans."""
+        verified deployment, model root, images, and plans."""
         manifest = self.root / 'manifest.json'
         program = self.root / 'image.bin'
         plan = self.root / 'plan.json'
@@ -135,19 +135,23 @@ class KitTests(unittest.TestCase):
         request = dict(manifest=str(manifest), atlas_root=str(self.root), model_root=str(self.root),
                        images=[dict(program=program, plan=plan)])
         runtime = Mock()
+        deployment = dict(provider={}, calls=[])
         with patch.dict(sys.modules, penguin_runtime=runtime):
-            manifest.write_text('{}')
+            manifest.write_text(json.dumps(dict(deployment=deployment)))
+            verified = dict(request, manifest_sha256=digest(manifest))
             step_runtime(request, self.out, 0, 0)
-            step_runtime(dict(request, manifest_sha256=digest(manifest)), self.out, 0, 0)
+            step_runtime(verified, self.out, 0, 0)
             self.assertEqual(runtime.PenguinFunctionalRuntime.call_count, 2)
-            manifest.write_text(json.dumps(dict(changed=True)))
+            updated = dict(provider={}, calls=[dict(launches_per_invocation=1)])
+            manifest.write_text(json.dumps(dict(deployment=updated)))
             with self.assertRaisesRegex(ValueError, 'kit manifest changed after verification'):
-                step_runtime(dict(request, manifest_sha256=hashlib.sha256(b'{}').hexdigest()), self.out, 0, 0)
+                step_runtime(verified, self.out, 0, 0)
             step_runtime(dict(request, manifest_sha256=digest(manifest)), self.out, 0, 0)
             self.assertEqual(runtime.PenguinFunctionalRuntime.call_count, 3)
             args, kwargs = runtime.PenguinFunctionalRuntime.call_args
             self.assertEqual(args[1], self.root)
             self.assertEqual(args[2], [b'image'])
+            self.assertEqual(kwargs['deployment'], updated)
             self.assertNotIn('math_proxy', kwargs)
     def test_inventory_tool_names_refuse_line_separators(self):
         for separator in ('\n', '\r', '\v', '\f', '\x85', '\u2028', '\u2029'):

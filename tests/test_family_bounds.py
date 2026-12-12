@@ -8,12 +8,13 @@ counted. A finite one must be within the row's (ulp, absolute) bound, and one th
 Chip-exact digests come from atlas-torchao eea3fae with pi0-quant 8bc0f6a, smolVLA-quant 3373632, and torch 2.10.0+cpu.
 Run tools/vpu_chip_digests.py with that checkout to regenerate them.
 """
+from dataclasses import replace
 from hashlib import sha256
 
 import numpy as np
 import pytest
 
-from atlas_mlir_native.families import FAMILIES, arity
+from atlas_mlir_native.families import FAMILIES
 from atlas_mlir_native.reference_eval import host
 from atlas_mlir_native.reference_eval import placed_device as placed
 from atlas_mlir_native.reference_eval.evaluator import Tensor
@@ -59,7 +60,7 @@ def compare(words, device_bits, host_bits):
 
 def sweep(rtl, admitted, row, sequence):
     every = np.arange(65536, dtype=np.uint32).astype(np.uint16)
-    if arity(row.sequence) == 1:
+    if len(row.inputs) == 1:
         words = every[:, None]
     else:
         zeros = np.repeat(np.array([0, 0x8000], np.uint16), 65536)
@@ -67,8 +68,9 @@ def sweep(rtl, admitted, row, sequence):
                                 np.stack([zeros, np.tile(every, 2)], 1), np.stack([np.tile(every, 2), zeros], 1),
                                 np.stack([every, every ^ 0x8000], 1)])
         words = words[placed._domain(words).all(axis=1)]  # the operand guard first, so the bisection stays shallow
-    words = admitted(lambda w: placed.evaluate_sequence(rtl, sequence, list(w.T)), words)
-    got = placed.evaluate_sequence(rtl, sequence, list(words.T))
+    implementation = replace(row, sequence=sequence)
+    words = admitted(lambda w: placed.evaluate_sequence(rtl, implementation, list(w.T)), words)
+    got = placed.evaluate_sequence(rtl, implementation, list(words.T))
     kwargs = {name: value for name, value, _ in row.kwargs}
     expected = host.call(row.source, [Tensor(column, "bf16") for column in words.T], kwargs, {}).raw
     return len(words), compare(words, got, expected)
@@ -99,9 +101,9 @@ def test_every_placed_row_has_a_host_bound_or_chip_digest(rtl, penguin_rules, ro
         assert row.name not in CHIP_SHA256
         return
 
-    assert arity(row.sequence) == 1
+    assert row.inputs == ("x",)
     words = np.arange(65536, dtype=np.uint32).astype(np.uint16)
-    result = placed.evaluate_sequence(rtl, row.sequence, [words], guarded=False)
+    result = placed.evaluate_sequence(rtl, row, [words], guarded=False)
     assert sha256(result.astype("<u2").tobytes()).hexdigest() == CHIP_SHA256[row.name]
 
     kwargs = {name: value for name, value, _ in row.kwargs}

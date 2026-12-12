@@ -3,13 +3,14 @@
 from dataclasses import dataclass
 import json
 from math import copysign, prod
+import operator
 from pathlib import Path
 import tempfile
 import tomllib
 from types import SimpleNamespace
 
 from m2m.ir import cpu_reduction
-from m2m.ir.cpu_reduction import avx512_bf16_matvec, default_x86_inner_sum
+from m2m.ir.cpu_reduction import avx512_bf16_matvec, default_x86_inner_sum, default_x86_softmax
 from m2m.ir.decompositions import (
     _bin_build, _elementwise, _keepdim_reshape, _reduce, _splat_scalar, decompose_matmul,
 )
@@ -23,12 +24,14 @@ from xdsl.ir import Block
 
 from atlas_mlir.export_intake import load_saved_program
 from atlas_m2m_adapter import atlas_fp8_adapter
+from .authored_rmsnorm import rms_norm_body
 from .export_loader import ExportBundle, load_export
 from .mixed import digest
 from .model_import import decompositions
+from .reference_eval.export_io import quantizer_sites
 from .reference_eval.source_io import (
-    AVX512_BF16_MATVEC, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN, DEFAULT_X86_F32_MEAN,
-    MEAN_TARGETS,
+    AVX512_BF16_MATVEC, CAPTURED_BF16_LAYER_NORM, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN,
+    DEFAULT_X86_F32_MEAN, DEFAULT_X86_F32_SOFTMAX, LAYER_NORM_TARGETS, MEAN_TARGETS, SOFTMAX_TARGETS,
 )
 from .source_ops import Atlas
 
@@ -177,20 +180,36 @@ def _same_host_body(op, expected, captured, args):
                     for actual, wanted in zip(op.body.walk(), template.body.walk())))
 
 
-def _host_orders(module):
-    by_site = {}
+def _host_orders(module, norms=None):
+    by_site, rms_bodies = {}, {}
     for op in module.walk():
         target = op.attributes.get("prov.aten")
-        if not isinstance(target, StringAttr) or target.data not in MEAN_TARGETS | {
+        sites = op.attributes.get("prov.original_sites")
+        if not isinstance(target, StringAttr):
+            continue
+        if sites is not None and len(sites) == 1:
+            name = sites.data[0].data
+            if (norms or {}).get(name, {}).get("target") == "aten.rms_norm.default":
+                rms_bodies.setdefault(name, []).append(op)
+        if target.data not in MEAN_TARGETS | LAYER_NORM_TARGETS | SOFTMAX_TARGETS | {
                 "aten.mm.default", "aten.matmul.default", "aten.bmm.default"}:
             continue
-        sites = op.attributes.get("prov.original_sites")
         if sites is None or len(sites) != 1:
             raise ValueError(f"ambiguous source site for captured {target.data} order")
         by_site.setdefault((target.data, sites.data[0].data), []).append(op)
 
     orders = {}
     for (target, site), ops in by_site.items():
+        if target in SOFTMAX_TARGETS:
+            if _matches_default_softmax(ops):
+                orders[site] = DEFAULT_X86_F32_SOFTMAX
+            continue
+        if site in rms_bodies and not _matches_host_rms(rms_bodies[site], norms[site]):
+            raise ValueError("unrecognized captured RMSNorm order")
+        if target in LAYER_NORM_TARGETS:
+            if (norms or {}).get(site) and _matches_default_layer_norm(ops, norms[site]):
+                orders[site] = CAPTURED_BF16_LAYER_NORM
+            continue
         is_mean = target in MEAN_TARGETS
         if len(ops[-1].results) != 1 or not isinstance(result_type := ops[-1].results[0].type, TensorType):
             raise ValueError(f"unrecognized captured order for {target}")
@@ -215,6 +234,108 @@ def _host_orders(module):
     return orders
 
 
+def _external_tensors(ops):
+    internal = {nested for op in ops for nested in op.walk()}
+    return tuple(dict.fromkeys(value for op in ops for nested in op.walk() for value in nested.operands
+                               if isinstance(value.type, TensorType) and value.owner not in internal))
+
+
+def _matches_default_softmax(ops):
+    if not any(isinstance(op, GenericOp) and not op.inputs for op in ops):
+        return False
+    root = _external_tensors(ops)
+    if len(root) != 1 or root[0].type.element_type != f32:
+        return False
+    args = Block(arg_types=[root[0].type]).args
+    template = default_x86_softmax(args[0])
+    if not template or not _matches_computation(ops, template[0], root, args):
+        return False
+    if digest(Path(cpu_reduction.__file__)) not in _CPU_REDUCTION_SHA256:
+        raise ValueError("unrecognized captured softmax order")
+    return True
+
+
+def _matches_host_rms(ops, literals):
+    root = _external_tensors(ops)
+    suffix = tuple(literals["shape"])
+    if len(root) != 1 + bool(literals["affine"]) or not suffix:
+        return False
+    args = Block(arg_types=[value.type for value in root]).args
+    if args[0].type.get_shape()[-len(suffix):] != suffix:
+        return False
+    weight = args[1] if literals["affine"] else None
+    for inner_sum in (False, True) if len(suffix) == 1 and suffix[0] >= 8 else (False,):
+        expected, _ = rms_norm_body(args[0], weight, suffix, literals["epsilon"], inner_sum=inner_sum)
+        if _matches_computation(ops, expected, root, args):
+            return True
+    return False
+
+
+def _matches_default_layer_norm(ops, literals):
+    result = ops[-1]
+    special = [op for op in ops if isinstance(op, GenericOp) and not op.inputs and len(op.results) == 2]
+    if len(special) != 1 or not isinstance(result, GenericOp) or len(result.inputs) < 3:
+        return False
+    x, _, _, *affines = result.inputs
+    shape = literals["shape"]
+    roles = literals["affine"]
+    if len(shape) != 1 or x.type.element_type != bf16 or len(roles) != len(affines):
+        return False
+    if digest(Path(cpu_reduction.__file__)) not in _CPU_REDUCTION_SHA256:
+        raise ValueError("unrecognized captured LayerNorm order")
+    operands = (x, *affines)
+    args = Block(arg_types=[value.type for value in operands]).args
+    params = dict(zip(roles, args[1:], strict=True))
+    epsilon = literals["epsilon"]
+    expected = cpu_reduction.default_x86_bf16_layer_norm(args[0], params.get("weight"), params.get("bias"), epsilon)
+    if not expected or not _matches_computation(ops, expected[0], operands, args):
+        raise ValueError("unrecognized captured LayerNorm order")
+    return True
+
+
+def _norm_literals(saved):
+    result = {}
+    for node in saved.graph.nodes:
+        target = str(node.target)
+        rms = target == "aten.rms_norm.default"
+        if node.op != "call_function" or not (rms or target in LAYER_NORM_TARGETS):
+            continue
+        keys = (("input", "normalized_shape", "weight", "eps") if rms
+                else ("input", "normalized_shape", "weight", "bias", "eps"))
+        options = dict(zip(keys, node.args)) | dict(node.kwargs)
+        shape = options.get("normalized_shape")
+        epsilon = options.get("eps", None if rms else 1e-5)
+        if rms and epsilon is None:
+            if str(options["input"].meta["val"].dtype) != "torch.float32":
+                continue
+            epsilon = 2.0 ** -23
+        if (isinstance(shape, (tuple, list)) and all(type(width) is int for width in shape)
+                and type(epsilon) in (int, float)):
+            primary_only = target != "aten.native_layer_norm.default" or all(
+                use.op == "call_function" and use.target is operator.getitem and use.args[1] == 0
+                for use in node.users)
+            result[node.name] = dict(target=target, shape=list(shape), epsilon=epsilon,
+                                     affine=[name for name in ("weight", "bias") if options.get(name) is not None],
+                                     primary_only=primary_only)
+    return result
+
+
+def _quantizer_reference_sites(saved, archive):
+    sites = quantizer_sites(archive)
+    bound = {}
+    for node in saved.graph.nodes:
+        if node.op != "call_function" or str(node.target) != "atlas.quantize_act.default":
+            continue
+        results = {user.args[1]: user.name for user in node.users if user.target is operator.getitem}
+        if (len(node.users) != 2 or results.keys() != {0, 1}
+                or (site := sites.pop((results[0], results[1]), None)) is None):
+            raise ValueError("captured quantizer differs from its serialized result binding")
+        bound[node.name] = site
+    if sites:
+        raise ValueError("serialized quantizer is missing from the captured graph")
+    return bound
+
+
 def capture_authored(source, output):
     """Publish the typed capture and its source binding together in a fresh directory."""
     from m2m.capture import capture
@@ -230,6 +351,7 @@ def capture_authored(source, output):
         saved, inputs, contract_bytes=(source.export_dir / "manifest.json").read_bytes(),
         policy_bytes=(source.export_dir / "policy.json").read_bytes(), authored=True,
     )
+    receipt["atlas"]["quantizer_reference_sites"] = _quantizer_reference_sites(saved, source.graph_path)
     calls = receipt["atlas"]["calls"]
     native_sites = {call["node_id"] for call in calls}
     source_results = sorted({(value["node_id"], value["result_index"])
@@ -253,9 +375,12 @@ def capture_authored(source, output):
         stage = work / "published"
         stage.mkdir()
         bundle = capture(workload, format="as_authored", out=stage / "bundle",
-                         decompositions=decompositions(), dialects=(Atlas,))
+                         decompositions=decompositions(receipt["atlas"].get("reduction_precision")),
+                         dialects=(Atlas,))
         model = bundle / "programs" / "forward" / "model.mlir"
-        orders = _host_orders(parse_module(model.read_text(), dialects=(Atlas,)))
+        norms = _norm_literals(saved)
+        receipt["atlas"]["norm_literals"] = norms
+        orders = _host_orders(parse_module(model.read_text(), dialects=(Atlas,)), norms)
         source.verify_unchanged()
         binding = {"schema": "atlas.authored_capture.v1",
                    "bundle_sha256": digest(bundle / "bundle.json"),

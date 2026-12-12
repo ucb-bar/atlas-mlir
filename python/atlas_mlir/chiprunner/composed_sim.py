@@ -571,13 +571,18 @@ def step_runtime(request, work, base, size, *, dma_memory=None, dma_limits=None,
         expected = request.get('manifest_sha256')
         if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
             raise ValueError('kit manifest changed after verification')
+        deployment = json.loads(raw)['deployment']
+    else:
+        deployment = json.loads(safe_path(request['deployment']).read_text())
+    if resident_images is None:
+        resident_images = resident_schedule(deployment)
     images = [safe_path(row['program']).read_bytes() for row in request['images']]
     plans = {hashlib.sha256(raw).hexdigest(): json.loads(safe_path(row['plan']).read_text())
              for raw, row in zip(images, request['images'])}
     return PenguinFunctionalRuntime(safe_path(request['atlas_root']), safe_path(request['model_root']), images,
         work / 'execution', memory_base=base, memory_bytes=size,
         image_plans=plans, max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True,
-        resident_images=resident_images, dma_memory=dma_memory, dma_limits=dma_limits)
+        resident_images=resident_images, dma_memory=dma_memory, dma_limits=dma_limits, deployment=deployment)
 
 
 def _application_sources(request, shim):
@@ -714,8 +719,6 @@ def _step_worker(path):
     request_path = safe_path(path)
     request = json.loads(request_path.read_text())
     bind_sources(request)
-    import torch
-    torch.set_num_threads(1)
     base, size = request['window']['address'], request['window']['bytes']
     if base % PAGE or size % PAGE or size <= 0 or not inside(DATA_WINDOW, base, size):
         raise ValueError('step window must be page aligned inside the declared VMEM aperture')

@@ -18,19 +18,20 @@ def test_rows_hold_plain_data():
 
 
 def test_rows_name_the_typed_ops():
-    assert {row.op for row in FAMILIES if row.op} == {
-        cls.name for cls in (QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp, QuantizeActOp)}
-    assert set(DEVICE_OPS) == {QLinearOp.name, QConv2DOp.name, QKMatmulOp.name, PVMatmulOp.name}
+    typed_ops = {cls.name for cls in (QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp, QuantizeActOp)}
+    assert {row.op for row in FAMILIES if row.op} == typed_ops
+    assert set(DEVICE_OPS) == typed_ops
     assert TypedSource.device_operations == (*DEVICE_OPS, *VPU_SOURCES)
-    assert family(QuantizeActOp.name).placement == "host"
+    assert family(QuantizeActOp.name).placement == "device"
     assert family("atlas.unknown") is None
 
 
-def test_every_row_has_one_builder():
+def test_builders_cover_contractions_and_the_quantizer_host_fallback():
     host = {row.name for row in FAMILIES if row.op and row.placement == "host"}
     device = {row.name for row in FAMILIES if row.op and row.placement == "device"}
-    assert set(authored_application._HOST_BUILDERS) == host
-    assert set(authored_application._DEVICE_BUILDERS) == device
+    quantize = family(QuantizeActOp.name).name
+    assert set(authored_application._HOST_BUILDERS) == host | {quantize}
+    assert set(authored_application._DEVICE_BUILDERS) == device - {quantize}
 
 
 T = "tensor<2x3xbf16>"

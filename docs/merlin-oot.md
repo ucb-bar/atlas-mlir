@@ -5,8 +5,10 @@ Merlin passes a single straight-line entry function containing
 and intermediate SSA values. Each image selects one pinned K32 contract.
 MXU0 consumes raw finite FP8 tiles and rounds the partial to BF16 after each
 reduction step. The model47 MXU1 contract accepts an optional BF16 partial
-for an ordered K32 continuation. The host owns input encoding, signed exponent
-restoration, bias and other surrounding work.
+for an ordered K32 continuation. The host owns input encoding and surrounding
+work. On authored deployment, the terminal image applies BF16 scale with VMUL
+and optional intrinsic bias with VADD. The raw tile interface supplies the
+partial to its caller for surrounding arithmetic.
 
 ## Python environments
 
@@ -62,7 +64,7 @@ change its design digest while leaving the hardware contract unchanged.
 | `global-opt/` | Merlin reads the placement plan and numerical admission schemes. Atlas reads the native pass list and applies it to the selected graph. |
 | `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered pure `atlas_tile.mxu0_matmul` and `atlas_tile.mxu1_matmul` operations and verifiers. |
 | `conversion/input_to_tile/` | The input pass rewrites actual dispatches to the registered operation with the same SSA operands and results. |
-| `conversion/tile_to_isa/` | The first pass binds function arguments and returns to DRAM slots. It creates virtual MXU, load, seed, readout and store operations. The established Atlas pipeline allocates resources, emits instructions, inserts waits and verifies timing. |
+| `conversion/tile_to_isa/` | The first pass binds function arguments and returns to DRAM slots. It creates virtual MXU, load, seed, readout, and store operations. Authored images use packed FP8 input ports and add VMUL and optional VADD at terminal readout. Terminal images read scale and bias from private VMEM. The established Atlas pipeline allocates resources, emits instructions, inserts waits and verifies timing. |
 | `dialect/isa/`, `conversion/isa_to_llvm/` | The Atlas dialect and LLVM lowering point to their canonical sources in `include/Atlas/` and `lib/`. |
 | `tests/test_merlin_oot_compiler.py` | Exercises the native dialect verifier, checked manifest entry, memory map and allocation-sensitive fusions. |
 | `runtime/device-image.json` | Declares the Atlas Arc adapter for Merlin's typed calls into `program.bin`. |
@@ -97,8 +99,20 @@ python tools/compile.py interface.mlir --context context.json --out compiled
 show the successive stages. `program.bin` is the emitted sequence of
 little-endian 32-bit device words. `abi.json` gives the address, size,
 order and layout of each argument and result. FP8 arguments are row-major
-A[M,K] and W[N,K]. BF16 tensors place each 16-column half in its own
-1024-byte register image. `compile.json` records the pass order, input and
+A[M,K] and W[N,K]. Authored images pack each FP8 port into 1,024 bytes. An
+optional BF16 seed follows the FP8 panels. Each BF16 seed or result uses 2,048
+bytes and places each 16-column half in its own 1,024-byte register image.
+When a scale or bias slice first becomes live, the generated callback writes
+its 64-byte channel vector to a DMA input port in the declared device window.
+The first image DMA-loads the vector and copies its raw words across the rows
+of a private VMEM tile. Terminal images read the resident tile. Linear and
+convolution reuse a channel slice across M32 tiles and a scalar scale across
+the invocation. Attention reuses one scale tile across the output tiles of
+each matrix, or across the invocation when both exponents are scalar.
+[AtlasTarget.h](../include/Atlas/AtlasTarget.h) places the side slots at the
+end of program VMEM. Authored images pin both slots against spill allocation,
+including across intermediate K images. `compile.json` records the pass order,
+input and
 image digests, and the number of words. Before publication the driver decodes
 and re-encodes every emitted word against the selected design’s `isa.py`,
 checks forbidden instructions and compares the reset and continuation counts

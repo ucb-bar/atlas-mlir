@@ -24,7 +24,7 @@ from m2m import convert
 from m2m.ir import cpu_reduction
 from m2m.ir.text import parse_module
 from xdsl.dialects.arith import AddfOp, ConstantOp, MulfOp, SubfOp
-from xdsl.dialects.builtin import FloatAttr, StringAttr, f32
+from xdsl.dialects.builtin import FloatAttr, ModuleOp, StringAttr, f32
 from xdsl.dialects.tensor import ExtractOp
 
 
@@ -92,6 +92,14 @@ def test_bind_host_orders_from_captured_lowerings(monkeypatch, tmp_path):
         export_capture_rules(binding, trusted, {}, nodes)
     with pytest.raises(ValueError, match="cannot reproduce captured host order"):
         export_capture_rules(binding, digest(binding), {}, nodes)
+
+
+@pytest.mark.parametrize("target", ["aten.mean.dim", "aten.mm.default", "aten.matmul.default", "aten.bmm.default"])
+def test_capture_refuses_missing_source_site_for_host_order(target):
+    op = ConstantOp(FloatAttr(0.0, f32))
+    op.attributes["prov.aten"] = StringAttr(target)
+    with pytest.raises(ValueError, match=f"ambiguous source site for captured {target} order"):
+        _host_orders(ModuleOp([op]))
 
 
 def test_capture_refuses_negative_zero_matmul_accumulator():

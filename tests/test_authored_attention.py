@@ -19,23 +19,32 @@ def test_two_head_tiled_attention_callback(tmp_path, shared):
     cc = shutil.which("cc")
     if cc is None:
         pytest.skip("host C compiler is unavailable")
-    shift = 1
     lhs_scale, rhs_scale = [TensorType(i32, () if whole else (2, 1, 1)) for whole in shared]
     operands = Block(arg_types=[TensorType(i8, (2, 3, 3)), lhs_scale,
                                 TensorType(i8, (2, 5, 3)), rhs_scale]).args
     op = PVMatmulOp.build(operands=operands, result_types=[TensorType(f32, (2, 3, 5))],
-                          attributes={"m2m.literal.pop_shift": StringAttr(str(shift))})
+                          attributes={"m2m.literal.pop_shift": StringAttr("1")})
+    with pytest.raises(ValueError, match="unsupported attention readout shift"):
+        _attention_contract(op)
+    op.attributes["m2m.literal.pop_shift"] = StringAttr("0")
     shape = _attention_contract(op)
     geometry = SimpleNamespace(tile_m=2, tile_n=4, tile_k=2, result_registers=2)
     c = r"""
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-typedef struct { uint16_t result[8]; } atlas_authored_context;
+typedef struct { uint16_t result[8], scale[4]; size_t stages; } atlas_authored_context;
 static float atlas_float(uint32_t bits) {
   float value;
   memcpy(&value, &bits, sizeof(value));
   return value;
+}
+static uint16_t atlas_scale_word(int64_t exponent) {
+  return (uint16_t)((exponent + 127) << 7);
+}
+static int atlas_scale_admitted(int64_t exponent) { return exponent >= -133 && exponent <= 127; }
+static int atlas_readout_admitted(uint16_t word, uint16_t bias) {
+  return (word & 0x7f80) != 0x7f80;
 }
 static int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, const uint8_t *b,
                         size_t k, size_t start, size_t rows, size_t cols) {
@@ -45,6 +54,7 @@ static int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, const uin
       size_t physical = (j / 2) * 4 + i * 2 + j % 2;
       float value = start ? atlas_float((uint32_t)ctx->result[physical] << 16) : 0;
       for (size_t p = start; p < end; ++p) value += a[i*k+p] * b[j*k+p];
+      if (end == k) value *= atlas_float((uint32_t)ctx->scale[j] << 16);
       uint32_t bits;
       memcpy(&bits, &value, sizeof(bits));
       ctx->result[physical] = bits >> 16;
@@ -52,9 +62,15 @@ static int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, const uin
   }
   return 0;
 }
+static int atlas_tile_1(atlas_authored_context *ctx, const uint8_t *a, const uint8_t *b,
+                       size_t k, size_t start, size_t rows, size_t cols, const uint16_t *scale) {
+  memcpy(ctx->scale, scale, sizeof(ctx->scale));
+  ++ctx->stages;
+  return atlas_tile_0(ctx, a, b, k, start, rows, cols);
+}
 """
     source, library = tmp_path / "attention.c", tmp_path / "attention.so"
-    source.write_text(c + _attention(geometry, shape, [0, 0], [1], "attention"))
+    source.write_text(c + _attention(geometry, shape, [(1, {1: 1, 0: 0}), (1, {0: 0})], "attention"))
     subprocess.run([cc, "-O2", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
     callback = ctypes.CDLL(str(library)).attention
     ptr = ctypes.c_void_p
@@ -66,9 +82,13 @@ static int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, const uin
     lhs_exp = np.array(-4 if shared[0] else [-4, 2], np.int32)
     rhs_exp = np.array(2 if shared[1] else [2, 1], np.int32)
     result = np.empty((2, 3, 5), np.float32)
-    state = (ctypes.c_uint16 * 8)()
+    class State(ctypes.Structure):
+        _fields_ = [("result", ctypes.c_uint16 * 8), ("scale", ctypes.c_uint16 * 4), ("stages", ctypes.c_size_t)]
+
+    state = State()
     inputs = (ptr * 4)(*(value.ctypes.data for value in (lhs, lhs_exp, rhs, rhs_exp)))
-    assert callback(state, inputs, (ptr * 1)(result.ctypes.data)) == 0
+    assert callback(ctypes.byref(state), inputs, (ptr * 1)(result.ctypes.data)) == 0
+    assert state.stages == (1 if all(shared) else 2)
     expected = (lhs.astype(np.float32) @ rhs.astype(np.float32).transpose(0, 2, 1))
-    expected *= np.exp2(lhs_exp + rhs_exp + shift)[..., None, None]
+    expected *= np.exp2(lhs_exp + rhs_exp)[..., None, None]
     np.testing.assert_array_equal(result, expected)

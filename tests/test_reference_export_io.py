@@ -235,12 +235,12 @@ def test_in_place_add_on_qlinear_requires_a_single_reader(monkeypatch):
              results=[dict(id="value:updated", dtype="bf16", shape=[2])]),
         dict(id="out", op="output", args=[[ref("updated"), ref("residual")]]),
     ])
-    result = evaluate(nodes, {}, inputs)
+    result = evaluate(nodes, {}, inputs, target_rules={})
     assert [value.raw.tolist() for value in result.outputs] == [[0x4000, 0x4040], [0x3f80, 0x3f80]]
 
     nodes[-1]["args"][0].append(ref("qlinear"))
     with pytest.raises(ValueError, match="aten.add_.Tensor.*fresh storage"):
-        evaluate(nodes, {}, inputs)
+        evaluate(nodes, {}, inputs, target_rules={})
 
 
 def test_in_place_op_refuses_aliased_broadcast_result(tmp_path):

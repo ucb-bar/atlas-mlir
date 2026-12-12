@@ -8,6 +8,11 @@ example host ELF, a runner talks to the host through a mailbox in host memory,
 the generated graph wrapper converts f32 memrefs to device tiles, and
 `runtime/atlas_host.c` drives Atlas over MMIO.
 
+For authored contractions, the host fills the same declared DMA input window
+with compact BF16 scale and bias slices. The contraction image loads and
+expands those slices into program VMEM for later row tiles. On scratchpad
+deployments, the DMA input window is the system-memory aperture in banks 3–5.
+
 | Piece | Role |
 | --- | --- |
 | [`runtime/atlas_host.h`](../runtime/atlas_host.h) | Load, start, poll, and wait for one Atlas program. |

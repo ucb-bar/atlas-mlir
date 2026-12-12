@@ -1267,7 +1267,7 @@ ReservationTable::portRequests(const Instr &in, const Footprint &f,
       int element = a.first + i;
       int reg = element / 32, row = element % 32;
       bool shareable = !a.write && in.op->engine == Engine::Vpu;
-      out.push_back({(reg % 32) * 2 + (a.write ? 1 : 0),
+      out.push_back({(reg % kAtlasTensorBanks) * 2 + (a.write ? 1 : 0),
                      cycle + a.age + i * a.step, reg, row, shareable});
     }
   }

@@ -23,6 +23,13 @@ def load_policy(root):
     return policy
 
 
+def image_passes(policy):
+    """The target passes after the tile level, then the tile conversion with the passes after the ISA level."""
+    conversion = next(step.pass_name for step in policy.manifest.conversions if step.source == "tile")
+    return ([p.name for p in policy.passes if p.after == "tile"],
+            [conversion, *(p.name for p in policy.passes if p.after == "isa")])
+
+
 def checked_image(design, words, products, *, mapping=None, residency=()):
     modes = design.isa["instructions"]
     disallowed = forbidden(design)
@@ -80,10 +87,9 @@ def virtual_to_image(work, lower, emit, design, policy, products, geometry, chec
     check. Returns the image, its words, its instruction counts, and the
     residency the image acknowledges.
     """
-    lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes if p.after == "tile"])
-    machine_passes = [p.name for p in policy.passes if p.after == "isa"]
-    conversion = next(step.pass_name for step in policy.manifest.conversions if step.source == "tile")
-    lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes])
+    tile_passes, machine_passes = image_passes(policy)
+    lower("virtual.mlir", "optimized.mlir", tile_passes)
+    lower("optimized.mlir", "machine.mlir", machine_passes)
     lower("machine.mlir", "llvm.mlir", ["convert-atlas-to-llvm"])
     words = subprocess.check_output([emit, "machine.mlir"], cwd=work, text=True).splitlines()
     image, counts, acknowledged = checked_image(design, words, products, mapping=mapping, residency=residency)

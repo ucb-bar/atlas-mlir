@@ -45,11 +45,22 @@ constexpr unsigned kAtlasDMALaunchWindow = kAtlasDMACommandSlots - 1;
 // 1 KiB-aligned (LSU.scala). An FP8 tile fills one register and a BF16 tile an
 // even-based pair, which is also the size of one boundary tile slot in DRAM.
 constexpr int kAtlasTensorRegisters = 64;
+constexpr int kAtlasTensorBanks = 32;
 constexpr int kAtlasTileSide = 32;
 constexpr int kAtlasRegisterBytes = kAtlasTileSide * kAtlasTileSide;
 constexpr int kAtlasRegisterWords = kAtlasRegisterBytes / 4;
 constexpr int kAtlasBF16TileBytes = 2 * kAtlasRegisterBytes;
 constexpr int kAtlasBF16TileWords = kAtlasBF16TileBytes / 4;
+constexpr unsigned kAtlasContractionSideBytes = kAtlasTileSide * 2;
+constexpr uint32_t kAtlasContractionSideSlots = 2;
+// Authored contractions keep the expanded DMA inputs here across launches.
+constexpr uint32_t kAtlasContractionSideWord =
+    kAtlasProgramVmemBytes / 4 - kAtlasContractionSideSlots * kAtlasBF16TileWords;
+
+inline bool atlasContractionSideSlot(uint32_t word, uint32_t words) {
+  return words == kAtlasBF16TileWords && word >= kAtlasContractionSideWord &&
+         word < kAtlasProgramVmemBytes / 4 && word % kAtlasBF16TileWords == 0;
+}
 
 } // namespace mlir::atlas
 

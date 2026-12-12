@@ -10,18 +10,25 @@ import zipfile
 import numpy as np
 
 
+SOFTMAX_TARGETS = {"aten._softmax.default", "aten.softmax.int"}
+RMS_NORM_TARGET = "aten.rms_norm.default"
 MEAN_TARGETS = {"aten.mean.default", "aten.mean.dim"}
 MATVEC_TARGETS = {"aten.mm.default", "aten.linear.default"}
 MATMUL_TARGETS = MATVEC_TARGETS | {"aten.matmul.default", "aten.bmm.default"}
+DEFAULT_X86_F32_SOFTMAX = "torch-default-x86-f32-softmax-v1"
 DEFAULT_X86_F32_MEAN = "torch-default-x86-f32-inner-mean-v1"
 AVX512_BF16_MATVEC = "onednn-avx512-bf16-matvec-v1"
 CAPTURED_F32_MEAN = "captured-left-to-right-f32-mean-v1"
 CAPTURED_F32_MATMUL = "captured-zero-initialized-f32-matmul-v1"
+CAPTURED_BF16_LAYER_NORM = "captured-default-x86-bf16-layer-norm-v1"
+LAYER_NORM_TARGETS = {"aten.layer_norm.default", "aten.native_layer_norm.default"}
 HOST_ORDER_TARGETS = {
-    DEFAULT_X86_F32_MEAN: MEAN_TARGETS,
+    DEFAULT_X86_F32_MEAN: MEAN_TARGETS | {RMS_NORM_TARGET},
+    DEFAULT_X86_F32_SOFTMAX: SOFTMAX_TARGETS,
     AVX512_BF16_MATVEC: MATVEC_TARGETS,
-    CAPTURED_F32_MEAN: MEAN_TARGETS,
+    CAPTURED_F32_MEAN: MEAN_TARGETS | {RMS_NORM_TARGET},
     CAPTURED_F32_MATMUL: MATMUL_TARGETS,
+    CAPTURED_BF16_LAYER_NORM: LAYER_NORM_TARGETS,
 }
 
 
@@ -59,7 +66,10 @@ def export_capture_rules(path, binding_sha256, inventory, nodes):
     orders = record.get("host_orders")
     if not isinstance(orders, dict):
         raise ValueError("authored capture has no authenticated host orders")
-    targets = {node["id"]: node["target"] for node in nodes if node["op"] == "call_function"}
+    from .evaluator import _sites
+
+    targets = {site: node["target"] for node in nodes if node["op"] == "call_function"
+               for site in (node["id"], *_sites(node))}
     for site, order in orders.items():
         target = targets.get(site)
         if target not in HOST_ORDER_TARGETS.get(order, ()):
@@ -180,6 +190,6 @@ def export_nodes(path):
             raise ValueError("expected one serialized export graph")
         document = json.loads(archive.read(candidates[0]))
     nodes = document["graph_module"]["graph"]["nodes"]
-    return [{"id": n.get("name", f"node_{i}"), "op": "call_function",
+    return [{"id": (n.get("name") or f"source_node_{i}"), "op": "call_function",
              "target": n["target"].removeprefix("torch.ops."),
              "args": n.get("inputs", []), "kwargs": {}} for i, n in enumerate(nodes)]

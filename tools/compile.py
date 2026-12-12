@@ -82,6 +82,15 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
     context = json.loads(context_path.read_text())
     text, design, policy, mapping, products, residency = checked_input(source, context)
     geometry = TileABI.selected(design, binaries, mapping=mapping)
+    readout = context.get("atlas_authored_readout")
+    load_sides = context.get("atlas_load_sides", 0)
+    if readout not in (None, "partial", "scale", "bias"):
+        raise ValueError("unsupported authored contraction readout")
+    if type(load_sides) is not int or not 0 <= load_sides <= 3 or (load_sides and readout is None):
+        raise ValueError("unsupported authored side load mask")
+    if readout in ("scale", "bias"):
+        products["VMUL_BF16"] = 1
+        products["VADD_BF16"] = int(readout == "bias")
     if context.get("atlas_placement") == "onchip":
         geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
@@ -104,11 +113,15 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
 
         lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
               ["--allow-unregistered-dialect"])
-        lower("tile.mlir", "virtual.mlir",
-              [f"lower-atlas-tile-to-virtual=abi-report=abi.json window-base={geometry.input_base}"])
+        options = f"abi-report=abi.json window-base={geometry.input_base}"
+        if readout is not None:
+            options += f" authored-readout={readout} load-sides={load_sides}"
+        lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
         abi_path = work / "abi.json"
         abi = json.loads(abi_path.read_text())
-        if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:
+        input_bytes = (sum(port["bytes"] for port in abi["inputs"]) if readout is not None
+                       else len(abi["inputs"]) * geometry.result_bytes)
+        if input_bytes > geometry.input_slots * geometry.result_bytes or len(abi["outputs"]) > geometry.output_slots:
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         abi["geometry"] = asdict(geometry)
         abi_path.write_text(json.dumps(abi, indent=2) + "\n")

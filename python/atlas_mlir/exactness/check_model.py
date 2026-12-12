@@ -220,7 +220,7 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
     memory = {None: None, "onchip": "vmem", "oot_fixed_window": "dram"}[placement]
     runtime = PenguinFunctionalRuntime(atlas_root, None,
         images, output / "execution", memory_base=device["address"], memory_bytes=device["bytes"], image_plans=plans,
-        dma_memory=memory,
+        dma_memory=memory, deployment=deployment,
         max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True,
         # The device reads the resident arena in place, so the model's device memory starts with it loaded.
         **(dict(immutable_loads=[(deployment["resident"]["address"], arena)], capacity_base=device["address"],

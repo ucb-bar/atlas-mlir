@@ -67,7 +67,7 @@ def _compiler_inputs():
     return inputs
 
 
-def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False):
+def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, readout=None, load_sides=0):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -144,9 +144,13 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False)
     if not result["ok"] or result["programs"]["tile"]["forms"] != {"dispatch_tile": panels}:
         raise ValueError("OOT did not place all the source contractions")
     context = lowered / "tile/context.json"
-    if onchip:
+    if onchip or readout is not None:
         record = json.loads(context.read_text())
-        record["atlas_placement"] = "onchip"
+        if onchip:
+            record["atlas_placement"] = "onchip"
+        if readout is not None:
+            record["atlas_authored_readout"] = readout
+            record["atlas_load_sides"] = load_sides
         context.write_text(json.dumps(record, indent=2) + "\n")
     oot_compile(root, lowered / "tile/interface.mlir", dest / "compiled", context=context)
 

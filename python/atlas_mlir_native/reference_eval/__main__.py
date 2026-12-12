@@ -42,7 +42,7 @@ def main():
     package = Path(__file__).parents[1]
     evaluator_files = ("__init__.py", "evaluator.py", "source_io.py", "__main__.py", "host.py", "device.py", "export_io.py", "target_rules.py", "compare.py", "decisions.py", "placed_device.py", "stages.py", "coverage.py")
     implementation_hashes = {name: digest(package / name)
-                             for name in ("families.py", *(f"reference_eval/{file}" for file in evaluator_files))}
+                             for name in ("authored_readout.py", "families.py", *(f"reference_eval/{file}" for file in evaluator_files))}
     outputs = None
     comparison = None
     decisions = None

@@ -102,13 +102,14 @@ def make(tmp_path):
     digests = {name: hashlib.sha256(raw(image)).hexdigest() for name, image in words.items()}
     counter = iter(range(1000))
 
-    def build(schedule=None, imem_words=64):
+    def build(schedule=None, imem_words=64, deployment=None):
         published = [raw(image) for image in words.values()]
         resident = None if schedule is None else dict(
             starts=[(digests[name], entry) for name, entry in schedule], imem_words=imem_words)
         runtime = penguin_runtime.PenguinFunctionalRuntime(
             ROOT, None, published, tmp_path / f"execution-{next(counter)}", memory_base=BASE, memory_bytes=256,
-            image_plans={digest: PLAN for digest in digests.values()}, resident_images=resident, max_cycles=100000)
+            image_plans={digest: PLAN for digest in digests.values()}, resident_images=resident, max_cycles=100000,
+            deployment=deployment)
         return runtime, Host(runtime), words, digests
 
     return build
@@ -271,6 +272,33 @@ REGIONS = [dict(context_index=0, launches_per_invocation=0), dict(context_index=
 CALLS = [(1, ["b"]), (2, ["c"]), (3, ["a", "a"])]
 IMAGES = ["b", "c", "a"]
 STARTS = [[0, 2], [1, 5], [2, 8], [2, 8]]
+
+
+def test_resident_copy_size_matches_the_deployment_route():
+    from penguin_runtime import resident_schedule
+
+    record = deployment(IMAGES, STARTS, REGIONS, CALLS, imem_bytes=8192)
+    provider = record["provider"]
+    policy = provider["imem_residency"]
+    assert resident_schedule(record)["imem_words"] == 2048
+    policy["copy_words"] = 2047
+    with pytest.raises(AssertionError, match="full capacity"):
+        resident_schedule(record)
+
+    record["calls"] = provider.pop("regions")
+    for row in provider["images"]:
+        row["bytes"] = 16 if row["sha256"] == "a" else 12
+    policy["copy_words"] = 12
+    assert resident_schedule(record)["imem_words"] == 12
+    for wrong_size in (11, 13, 2048):
+        policy["copy_words"] = wrong_size
+        with pytest.raises(AssertionError, match="scheduled image extent"):
+            resident_schedule(record)
+
+
+def test_runtime_refuses_a_deployment_without_call_boundaries(make):
+    with pytest.raises(AssertionError, match="lacks provider regions or authored calls"):
+        make(deployment=dict(provider={}))
 
 
 def test_schedule_binds_every_launching_call_to_its_compiled_programs():

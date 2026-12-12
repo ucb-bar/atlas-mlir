@@ -544,7 +544,7 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
       peakValues.insert(live.begin(), live.end());
   };
 
-  llvm::DenseMap<Value, Set> neighbors;
+  llvm::DenseMap<Value, Set> neighbors, bankNeighbors;
   for (Value value : values)
     neighbors[value];
   auto interfere = [&](Value first, Value second) {
@@ -620,6 +620,13 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
       for (Value operand : op.getOperands())
         if (selected(operand))
           operands.push_back(operand);
+      if (kind == RegisterKind::BF16) {
+        if (auto binary = dyn_cast<VirtualVPUBinaryOp>(op);
+            binary && binary.getLhs() != binary.getRhs()) {
+          bankNeighbors[binary.getLhs()].insert(binary.getRhs());
+          bankNeighbors[binary.getRhs()].insert(binary.getLhs());
+        }
+      }
       // No result reuses an operand's register, so both are held at once.
       Set held = live;
       held.insert(results.begin(), results.end());
@@ -664,12 +671,18 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
   unsigned count = demand.capacity;
   unsigned used = 0;
   for (Value value : values) {
+    const Set &bankPeers = bankNeighbors[value];
     bool assigned = false;
     for (unsigned color = 0; color < count; ++color) {
-      if (failed(work.charge(neighbors[value].size() + 1))) return failure();
+      if (failed(work.charge(neighbors[value].size() + bankPeers.size() + 1))) return failure();
+      unsigned bank = (2 * color) % kAtlasTensorBanks;
       bool conflict = llvm::any_of(neighbors[value], [&](Value other) {
         auto found = colors.find(other);
         return found != colors.end() && found->second == color;
+      });
+      conflict = conflict || llvm::any_of(bankPeers, [&](Value other) {
+        auto found = colors.find(other);
+        return found != colors.end() && (2 * found->second) % kAtlasTensorBanks == bank;
       });
       if (!conflict) {
         colors[value] = color;

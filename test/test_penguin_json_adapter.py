@@ -153,6 +153,7 @@ def test_repeat_launch_rejects_an_omitted_transfer(monkeypatch):
     rt.max_cycles = rt.max_instructions = 100
     rt.binary = rt.output = None
     rt.compact_dram_prefix = False
+    rt.resident_vmem = None
     rt.launches, rt._instructions = [], 0
     monkeypatch.setattr(rt, "_program", lambda: (b"program", "image", None))
 

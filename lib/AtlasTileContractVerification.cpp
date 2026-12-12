@@ -270,6 +270,7 @@ AtlasTileExpansion mlir::atlas::atlasTileExpansion(StringRef sourceOp) {
       .Case(VirtualReloadBF16Op::getOperationName(), {2, 0})
       .Case(VirtualSpillFP8Op::getOperationName(), {1, 0})
       .Case(VirtualReloadFP8Op::getOperationName(), {1, 0})
+      .Case(VirtualBF16SpliceOp::getOperationName(), {2, 0})
       .Case(VirtualPackFP8Op::getOperationName(), {2, 0})
       .Case(VirtualRawPackFP8Op::getOperationName(), {2, 0})
       .Default({0, 0});
@@ -277,6 +278,7 @@ AtlasTileExpansion mlir::atlas::atlasTileExpansion(StringRef sourceOp) {
 
 AtlasTileExpansion mlir::atlas::atlasTileExpansion(Operation *op) {
   if (isa<VirtualControlOp, VirtualSlotLoadOp, VirtualSlotStoreOp>(op)) return {1, 0};
+  if (isa<VirtualBF16SpliceOp>(op)) return {2, 0};
   if (auto transfer = virtualDMATransfer(op); transfer && transfer->store) {
     if (auto bytes = provenI32(transfer->size->get()))
       return {2 + (*bytes + kAtlasRegisterBytes - 1) / kAtlasRegisterBytes, 1};
@@ -506,6 +508,14 @@ FailureOr<ArrayAttr> mlir::atlas::buildAtlasTileContract(
             : (indexed ? "slot_index_load" : "slot_load");
         if (failed(reg) || failed(add(recordKind,
               *reg, uint64_t(slot.getSlotWord()) * 4 + offset, 0, bytes, -1, -1))) return failure();
+      } else if (auto splice = dyn_cast<VirtualBF16SpliceOp>(op)) {
+        auto slot = splice.getSlot().getDefiningOp<VirtualSlotOp>();
+        auto right = tensorReg(splice.getRight()), result = tensorReg(splice.getValue());
+        uint64_t address = uint64_t(slot.getSlotWord()) * 4;
+        if (failed(right) || failed(result)) return failure();
+        auto store = add("vstore", *right, address, 0, kAtlasRegisterBytes, -1, -1);
+        if (failed(store) || failed(add("vload", *result + 1, address, 0, kAtlasRegisterBytes, -1, -1, {*store})))
+          return failure();
       } else if (isAtlasSlotAccess(&op)) {
         auto slot = atlasAccessedSlot(&op).getDefiningOp<VirtualSlotOp>();
         auto copy = dyn_cast<VirtualSlotCopyOp>(op);

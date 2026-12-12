@@ -258,6 +258,44 @@ def _storage(archive, path, prefix, record):
     return Tensor(words, logical)
 
 
+def _archive_graph(archive):
+    names = archive.namelist()
+    if len(set(names)) != len(names):
+        raise ValueError("duplicate serialized export archive member")
+    candidates = [_member(n) for n in names if n.endswith("/models/model.json")]
+    if len(candidates) != 1:
+        raise ValueError("expected one raw-storage PT2 source graph")
+    model_path, = candidates
+    document = _json(archive, model_path)
+    version = document.get("schema_version")
+    if (not isinstance(version, dict) or version.keys() != {"major", "minor"}
+            or type(version["major"]) is not int or type(version["minor"]) is not int
+            or (version["major"], version["minor"]) not in _SUPPORTED_SCHEMAS):
+        raise ValueError("unsupported serialized export schema; expected 8.15 or 8.17")
+    prefix = model_path.removesuffix("/models/model.json")
+    if archive.read(_member(prefix + "/byteorder")) != b"little":
+        raise ValueError("only little-endian raw source storage is admitted")
+    return prefix, document["graph_module"]
+
+
+def _node_id(source, index):
+    return source.get("name") or f"source_node_{index}"
+
+
+def quantizer_sites(path):
+    """Bind each serialized quantizer's result names to its reference node ID."""
+    with zipfile.ZipFile(checked_path(path)) as archive:
+        _, module = _archive_graph(archive)
+    sites = {}
+    for index, node in enumerate(module["graph"]["nodes"]):
+        if node["target"].removeprefix("torch.ops.") == "atlas.quantize_act.default":
+            results = tuple(item["as_tensor"]["name"] for item in node["outputs"])
+            if len(results) != 2 or len(set(results)) != 2 or results in sites:
+                raise ValueError("ambiguous serialized quantizer results")
+            sites[results] = _node_id(node, index)
+    return sites
+
+
 def export_sources(bundle, case_index=0):
     """Return ``(nodes, constants, inputs)`` from an authenticated ExportBundle.
 
@@ -270,23 +308,7 @@ def export_sources(bundle, case_index=0):
     bundle.verify_unchanged()
     path = checked_path(bundle.graph_path)
     with zipfile.ZipFile(path) as archive:
-        names = archive.namelist()
-        if len(set(names)) != len(names):
-            raise ValueError("duplicate serialized export archive member")
-        candidates = [_member(n) for n in names if n.endswith("/models/model.json")]
-        if len(candidates) != 1:
-            raise ValueError("expected one raw-storage PT2 source graph")
-        model_path, = candidates
-        document = _json(archive, model_path)
-        version = document.get("schema_version")
-        if (not isinstance(version, dict) or version.keys() != {"major", "minor"}
-                or type(version["major"]) is not int or type(version["minor"]) is not int
-                or (version["major"], version["minor"]) not in _SUPPORTED_SCHEMAS):
-            raise ValueError("unsupported serialized export schema; expected 8.15 or 8.17")
-        prefix = model_path.removesuffix("/models/model.json")
-        if archive.read(_member(prefix + "/byteorder")) != b"little":
-            raise ValueError("only little-endian raw source storage is admitted")
-        module = document["graph_module"]
+        prefix, module = _archive_graph(archive)
         graph, signature = module["graph"], module["signature"]
         configs = {}
         for group in ("weights", "constants"):
@@ -346,7 +368,7 @@ def export_sources(bundle, case_index=0):
         if next(fixture_inputs, None) is not None:
             raise ValueError("fixture has more inputs than source signature")
         for index, source in enumerate(graph["nodes"]):
-            name = source.get("name") or "source_node_" + str(index)
+            name = _node_id(source, index)
             try:
                 args, kwargs = [], {}
                 for item in source["inputs"]:

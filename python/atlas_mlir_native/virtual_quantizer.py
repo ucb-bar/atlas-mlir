@@ -7,6 +7,8 @@ The standard compiler owns resource placement, waits, scheduling and contracts.
 from math import gcd
 
 from .scalar_ssa import ScalarBuilder
+from .families import QUANTIZE_ROW
+from .vpu_image import LOW, TileReduction, _pointwise, handoff_masks
 
 STATE = '!atlas.virtual_state'
 BF16 = '!atlas.virtual_bf16'
@@ -47,6 +49,73 @@ class Builder(ScalarBuilder):
             types.append('i32')
         return self.op('virtual_slot_load', operands, types, [STATE, 'i32'],
                        'kind = "lhu", byte_offset = 0 : i32')
+
+    def scan(self, label, state, slot, tile, count, maximum):
+        state = self.save(state, slot, tile, BF16)
+
+        def lane(state, index, maximum):
+            state, value = self.load(state, slot, index)
+            value = self.binary("and", value, self.constant(0x7fff))
+            update = self.binary("and", self.compare("ult", maximum, value),
+                                 self.compare("ult", value, self.constant(0x7f80)))
+            return state, [self.select(value, maximum, update)]
+
+        state, (maximum,) = self.loop(label, state, count, [(maximum, "i32")], lane)
+        return state, maximum
+
+    def extrema_masks(self, state, scratch):
+        masks = []
+        dropped = self.splat(LOW)
+        for low, high, *_ in handoff_masks():
+            state = self.save(state, scratch, dropped, BF16)
+            state = self.op("virtual_slot_store", [state, scratch, self.constant(low | (high << 16))],
+                            [STATE, SLOT, "i32"], [STATE], 'kind = "sw", byte_offset = 0 : i32')
+            state, mask = self.op("virtual_restore", [state, scratch], [STATE, SLOT], [STATE, BF16])
+            masks.append(mask)
+        return state, masks
+
+    def loop(self, label, state, count, carry, body):
+        if not count:
+            return state, [value for value, _ in carry]
+        index, entry, body_state, done = (f"%{label}_{name}" for name in ("i", "entry", "body", "done"))
+        args = [f"%{label}_{i}" for i in range(len(carry))]
+        types = [kind for _, kind in carry]
+
+        def backedge(state, iv, values):
+            operands = ", ".join([state, iv, *values])
+            signature = ", ".join([STATE, "i32", *types])
+            self.emit(f"cf.br ^{label}({operands} : {signature})")
+
+        backedge(state, self.constant(0), [value for value, _ in carry])
+        signature = ", ".join([f"{entry}: {STATE}", f"{index}: i32",
+                               *(f"{arg}: {kind}" for arg, kind in zip(args, types, strict=True))])
+        self.emit(f"^{label}({signature}):")
+        more = self.cmp("ult", index, self.constant(count))
+        self.emit(f"cf.cond_br {more}, ^{label}_body({entry} : {STATE}), ^{label}_done({entry} : {STATE})")
+        self.emit(f"^{label}_body({body_state}: {STATE}):")
+        state, values = body(body_state, index, *args)
+        backedge(state, self.binary("add", index, self.constant(1)), values)
+        self.emit(f"^{label}_done({done}: {STATE}):")
+        return done, args
+
+    def load_bf16(self, state, address, lanes):
+        return self.op("virtual_dma_load_bf16", [state, address, self.constant(2 * lanes)],
+                       [STATE, "i32", "i32"], [STATE, BF16])
+
+    def pack(self, state, tile, dst, lanes, scale):
+        codes = self.op("virtual_raw_pack_fp8", [tile, scale], [BF16, "i32"], [FP8])
+        return self.op("virtual_dma_store_fp8", [state, codes, dst, self.constant(lanes)],
+                       [STATE, FP8, "i32", "i32"], [STATE])
+
+    def splat(self, bits):
+        return self.op("virtual_vpu_splat", [], [], [BF16], f"bits = {bits} : i32")
+
+    def combine(self, kind, lhs, rhs):
+        return self.value(_pointwise(kind, (lhs, rhs)), BF16)
+
+    def clear_exponents(self, state, slot, zero):
+        codes = self.op("virtual_raw_pack_fp8", [zero, self.constant(127)], [BF16, "i32"], [FP8])
+        return self.save(state, slot, codes, FP8)
 
 
 def exponent(b, maximum, rule):
@@ -94,66 +163,44 @@ def program(p):
     # Multi-tile groups retain their counted traversal and bounded footprint.
     single_tile = p.group_elements == lanes
     cache_input = p.attrs['mode'] == 'dynamic' and single_tile
-    exponent_zero = b.op('virtual_vpu_splat', [], [], [BF16], 'bits = 0 : i32')
-    zeros = b.op('virtual_raw_pack_fp8', [exponent_zero, c(127)], [BF16, 'i32'], [FP8])
-    state = b.save(state, exponent_slot, zeros, FP8)
+    zero = b.splat(0)
+    state = b.clear_exponents(state, exponent_slot, zero)
+    if p.attrs['mode'] == 'dynamic':
+        state, masks = b.extrema_masks(state, scratch)
     b.emit(f'cf.br ^group({state}, {c(0)}, {c(p.io_memory_base)}, {c(p.code_address)} : {STATE}, i32, i32, i32)')
     b.emit(f'^group(%gs: {STATE}, %gi: i32, %gip: i32, %gop: i32):')
     more = b.cmp('ult', '%gi', c(groups))
     b.emit(f'cf.cond_br {more}, ^group_body(%gs : {STATE}), ^finish(%gs : {STATE})')
     b.emit(f'^group_body(%gbs: {STATE}):')
     if p.attrs['mode'] == 'dynamic':
-        group_state = '%gbs'
+        reduction = TileReduction(b, QUANTIZE_ROW)
         if cache_input:
-            group_state, cached_tile = b.op('virtual_dma_load_bf16', [group_state, '%gip', c(lanes * 2)],
-                                           [STATE, 'i32', 'i32'], [STATE, BF16])
-            maximum = c(0)
-            b.emit(f'cf.br ^amax_body({group_state} : {STATE})')
+            state, cached_tile = b.load_bf16('%gbs', '%gip', lanes)
+            extrema = reduction.tile(cached_tile)
         else:
-            maximum = '%am'
-            b.emit(f'cf.br ^amax({group_state}, {c(0)}, {c(0)}, %gip : {STATE}, i32, i32, i32)')
-            b.emit(f'^amax(%as: {STATE}, %ai: i32, %am: i32, %aptr: i32):')
-            more = b.cmp('ult', '%ai', c(p.group_elements // lanes))
-            b.emit(f'cf.cond_br {more}, ^amax_body(%as : {STATE}), ^scale(%as, %am : {STATE}, i32)')
-        b.emit(f'^amax_body(%abs: {STATE}):')
-        if cache_input:
-            ds, tile = '%abs', cached_tile
-        else:
-            ds, tile = b.op('virtual_dma_load_bf16', ['%abs', '%aptr', c(lanes * 2)], [STATE, 'i32', 'i32'], [STATE, BF16])
-        maxrow = b.op('virtual_vpu_reduce', [tile], [BF16], [BF16], 'kind = "row_max"')
-        maxtile = b.op('virtual_vpu_reduce', [maxrow], [BF16], [BF16], 'kind = "col_max"')
-        ds = b.save(ds, scratch, maxtile, BF16)
-        ds, vmax = b.load(ds, scratch)
-        minrow = b.op('virtual_vpu_reduce', [tile], [BF16], [BF16], 'kind = "row_min"')
-        mintile = b.op('virtual_vpu_reduce', [minrow], [BF16], [BF16], 'kind = "col_min"')
-        ds = b.save(ds, scratch, mintile, BF16)
-        ds, vmin = b.load(ds, scratch)
-        vmax, vmin = b.binary('and', vmax, c(0x7fff)), b.binary('and', vmin, c(0x7fff))
-        absmax = b.select(vmin, vmax, b.compare('ult', vmax, vmin))
-        exceptional = b.cmp('uge', absmax, c(0x7f80))
-        b.emit(f'cf.cond_br {exceptional}, ^exception({ds} : {STATE}), ^fast({ds} : {STATE})')
+            def reduce_tile(state, index, pointer, minimum, maximum):
+                state, tile = b.load_bf16(state, pointer, lanes)
+                return state, [add(pointer, c(lanes * 2)), *reduction.combine((minimum, maximum), tile)]
+
+            state, (_, *extrema) = b.loop('amax', '%gbs', p.group_elements // lanes,
+                                          [('%gip', 'i32'), (zero, BF16), (zero, BF16)], reduce_tile)
+        state, absolute = reduction.handoff(state, scratch, extrema, masks)
+        exceptional = b.cmp('uge', absolute, c(0x7f80))
+        b.emit(f'cf.cond_br {exceptional}, ^exception({state} : {STATE}), ^fast({state} : {STATE})')
+        b.emit(f'^fast(%fast_state: {STATE}):')
+        b.emit(f'cf.br ^scale(%fast_state, {absolute} : {STATE}, i32)')
         b.emit(f'^exception(%es: {STATE}):')
-        es = b.save('%es', scratch, tile, BF16)
-        b.emit(f'cf.br ^lane({es}, {c(0)}, {maximum} : {STATE}, i32, i32)')
-        b.emit(f'^lane(%ls: {STATE}, %li: i32, %lm: i32):')
-        more = b.cmp('ult', '%li', c(lanes))
-        b.emit(f'cf.cond_br {more}, ^lane_body(%ls : {STATE}), ^join(%ls, %lm : {STATE}, i32)')
-        b.emit(f'^lane_body(%lbs: {STATE}):')
-        ls, val = b.load('%lbs', scratch, '%li')
-        val = b.binary('and', val, c(0x7fff))
-        update = b.binary('and', b.compare('ult', '%lm', val), b.compare('ult', val, c(0x7f80)))
-        corrected = b.select(val, '%lm', update)
-        ni = add('%li', c(1))
-        b.emit(f'cf.br ^lane({ls}, {ni}, {corrected} : {STATE}, i32, i32)')
-        b.emit(f'^fast(%fs: {STATE}):')
-        fast = absmax if cache_input else b.select(absmax, maximum, b.compare('ult', maximum, absmax))
-        b.emit(f'cf.br ^join(%fs, {fast} : {STATE}, i32)')
-        b.emit(f'^join(%js: {STATE}, %jm: i32):')
         if cache_input:
-            b.emit(f'cf.br ^scale(%js, %jm : {STATE}, i32)')
+            state, finite = b.scan('lane', '%es', scratch, cached_tile, lanes, c(0))
         else:
-            ni, np = add('%ai', c(1)), add('%aptr', c(lanes * 2))
-            b.emit(f'cf.br ^amax(%js, {ni}, %jm, {np} : {STATE}, i32, i32, i32)')
+            def scan_tile(state, index, pointer, maximum):
+                state, tile = b.load_bf16(state, pointer, lanes)
+                state, maximum = b.scan('lane', state, scratch, tile, lanes, maximum)
+                return state, [add(pointer, c(lanes * 2)), maximum]
+
+            state, (_, finite) = b.loop('scan_tile', '%es', p.group_elements // lanes,
+                                         [('%gip', 'i32'), (c(0), 'i32')], scan_tile)
+        b.emit(f'cf.br ^scale({state}, {finite} : {STATE}, i32)')
         b.emit(f'^scale(%ss: {STATE}, %sm: i32):')
         exp, clamped = exponent(b, '%sm', p.attrs['rule'])
         state = '%ss'

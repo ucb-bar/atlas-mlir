@@ -31,6 +31,8 @@ import sys
 
 import numpy as np
 
+from .. import authored_readout
+
 from .evaluator import Tensor
 
 REFERENCE_MODEL = "penguin-perfmodel"
@@ -509,7 +511,7 @@ def _contraction_shape(a, b):
     return tuple(batch) + (a[-2], b[-2])
 
 
-def _contraction(a, ax, b, bx, unit):
+def _contraction(a, ax, b, bx, unit, *, authored=False):
     a, b = _codes(a), _codes(b)
     if a.ndim < 2 or b.ndim < 2 or a.shape[-1] != b.shape[-1]:
         raise ValueError("contraction requires [... M,K] and [... N,K] with matching K")
@@ -519,6 +521,8 @@ def _contraction(a, ax, b, bx, unit):
     exponent = ax + np.swapaxes(bx, -1, -2)
     if exponent.shape != shape:
         raise ValueError("contraction exponents differ from the broadcast result shape")
+    if authored:
+        authored_readout.check_exponents(exponent)
     from .evaluator import _AUDIT
     if _AUDIT.get() is not None:
         # A coverage audit checks every argument, rule, and shape, then stands in for the MXU arithmetic.
@@ -582,11 +586,22 @@ def call(target, args, kwargs, target_rules):
     elif target == "atlas.pv_matmul.default" and (type(values[4]) is not int or values[4] != 0):
         raise ValueError("PV pop_shift needs a declared qualified folded arithmetic rule")
     unit = _rules(target_rules, contraction=True, k_extent=a.shape[-1])
-    result = _contraction(a, ax, b, bx, unit)
+    authored = target_rules.get("contraction_readout") == "pow2-rne-bias-trunc"
+    result = _contraction(a, ax, b, bx, unit, authored=authored)
+    if authored:
+        if linear and bias is not None:
+            if dtype != "bf16":
+                raise ValueError("authored contraction bias requires BF16")
+            authored_readout.check_bias(bias.raw)
+            _, numerics = penguin()
+            result = numerics.binary("add", result, bias.raw)
+            authored_readout.check_result(result, bias.raw)
+        else:
+            authored_readout.check_result(result)
     if linear:
         result = result.reshape(shape + (b.shape[0],))
     output = Tensor(result if dtype == "bf16" else result.astype(np.uint32) << np.uint32(16), dtype)
-    if linear and bias is not None:
+    if linear and bias is not None and not authored:
         from . import host
         output = host.call("aten.add.Tensor", [output, bias], {}, target_rules)
     if convolution:
