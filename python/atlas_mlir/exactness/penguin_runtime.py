@@ -195,6 +195,10 @@ class PenguinFunctionalRuntime:
         self.ranges = {d: output_ranges(plan, self.base, len(self.memory)) for d, plan in self.image_plans.items()}
         self.active_bytes = {d: active_dram_prefix(plan, self.base, len(self.memory)) if self.compact_dram_prefix
                              else len(self.memory) for d, plan in self.image_plans.items()}
+        parameters = (deployment or {}).get("parameters") or {}
+        self.packed_weight_ranges = sorted((parameters["address"] + row["offset"],
+                                            parameters["address"] + row["offset"] + row["bytes"])
+                                           for row in parameters.get("packed_weights", {}).values())
         self.max_instructions = max_instructions
         self.resident_vmem = None
         self.live_sides = set()
@@ -353,6 +357,18 @@ class PenguinFunctionalRuntime:
         preload = [(at, initial)]
         memory = {kind: preload, "dump_" + kind: [(at, active)]}
         side_loads = []
+        packed = self.image_plans[digest].get("weight_descriptor")
+        if packed:
+            offset = packed["address"] - self.base
+            command = initial[offset:offset + 32]
+            if kind != "dram" or offset < 0 or len(command) != 32 or any(command[4:]):
+                raise AssertionError("invalid packed weight descriptor")
+            weight = packed["lower"] + int.from_bytes(command[:4], "little") * 32
+            end = weight + packed["bytes"]
+            if not any(start <= weight < end <= limit for start, limit in self.packed_weight_ranges):
+                raise AssertionError("packed weight DMA leaves its immutable parameter")
+            if end > self.base + active:
+                preload.append((weight, bytes(memoryview(self.memory)[weight - self.base:end - self.base])))
         if self.resident_vmem is not None:
             sides = self.image_plans[digest].get("resident_vmem", {})
             expected = bytearray(self.resident_vmem)
@@ -385,6 +401,15 @@ class PenguinFunctionalRuntime:
             raise AssertionError("launch exceeded the instruction budget")
         listed = check_dma_evidence(run)
         self.check_dma(run.dma, active)
+        if packed:
+            cursor = weight
+            for address, length in sorted((row["addr"], row["bytes"]) for row in run.dma
+                                          if row["op"] == "load" and row["addr"] >= packed["lower"]):
+                if address != cursor:
+                    raise AssertionError("packed weight DMA did not read its contiguous panels")
+                cursor += length
+            if cursor != end:
+                raise AssertionError("packed weight DMA did not read the complete selected interval")
         if self.resident_vmem is not None and run.vmem[-1] != expected:
             raise AssertionError("device VMEM sides differ from the DMA initialization or preserved contents")
         actual = (run.dram if kind == "dram" else run.vmem)[0]

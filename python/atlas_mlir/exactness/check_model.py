@@ -195,11 +195,12 @@ def device_initial_loads(deployment, device, arena=b""):
     if arena:
         row, data = deployment["resident"], arena
         capacity = size + len(arena)
-    elif any("table_parameter" in call for call in deployment.get("calls", ())):
+    elif ((deployment.get("parameters") or {}).get("packed_weights")
+          or any("table_parameter" in call for call in deployment.get("calls", ()))):
         row = deployment["parameters"]
         data = ct.string_at(row["address"], row["bytes"])
         if digest(data) != row["sha256"]:
-            raise AssertionError("loaded gather parameters differ from the deployment")
+            raise AssertionError("loaded parameters differ from the deployment")
         size, capacity = row["address"] - device["address"], size
     else:
         return size, {}

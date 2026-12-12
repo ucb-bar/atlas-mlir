@@ -43,6 +43,32 @@ class AtlasTileTests(unittest.TestCase):
                            "--reuse-atlas-immutable-weights", "--atlas-compile-unscheduled").stdout
         self.assertEqual(machine.count('"atlas.mxu_pop"'), 2)
 
+    def test_packed_independent_tiles_share_one_weight_transfer(self):
+        source = """module {
+  func.func @rows(%a0: tensor<32x32xf8E4M3FN>, %a1: tensor<32x32xf8E4M3FN>, %w: tensor<32x32xf8E4M3FN>)
+      -> (tensor<32x32xbf16>, tensor<32x32xbf16>) {
+    %r0 = "atlas_tile.mxu1_matmul"(%a0, %w) : (tensor<32x32xf8E4M3FN>, tensor<32x32xf8E4M3FN>) -> tensor<32x32xbf16>
+    %r1 = "atlas_tile.mxu1_matmul"(%a1, %w) : (tensor<32x32xf8E4M3FN>, tensor<32x32xf8E4M3FN>) -> tensor<32x32xbf16>
+    return %r0, %r1 : tensor<32x32xbf16>, tensor<32x32xbf16>
+  }
+}
+"""
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            report = Path(tmp) / "abi.json"
+            virtual = self.opt(source, f"--lower-atlas-tile-to-virtual=abi-report={report} "
+                                       "authored-readout=scale load-sides=1").stdout
+            abi = json.loads(report.read_text())
+        self.assertEqual(virtual.count('"atlas.virtual_dma_load_fp8"'), 4)
+        self.assertEqual(virtual.count('"atlas.virtual_mxu_reset"'), 2)
+        self.assertEqual(virtual.count('"atlas.virtual_dma_store_bf16"'), 2)
+        self.assertIn("atlas.output_dram_bytes = 4096 : i64", virtual)
+        first, second = abi["outputs"]
+        self.assertEqual(second["address"] - first["address"], first["bytes"])
+        self.assertEqual(first["address"], abi["inputs"][-1]["address"] + abi["inputs"][-1]["bytes"])
+        refused = self.opt(source, "--lower-atlas-tile-to-virtual=authored-readout=qk_scale", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("invalid authored contraction readout", refused.stderr)
+
     def test_other_tile_width_is_rejected_by_registered_dialect(self):
         wrong = EXAMPLE.read_text().replace("32x32xf8", "32x16xf8")
         result = self.opt(wrong, check=False)

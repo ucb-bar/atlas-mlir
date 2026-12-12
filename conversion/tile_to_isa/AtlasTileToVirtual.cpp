@@ -84,6 +84,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
                               llvm::cl::desc("Packed contraction boundary and terminal arithmetic")};
   Option<unsigned> loadSides{*this, "load-sides", llvm::cl::init(0),
                              llvm::cl::desc("Resident side slots initialized by this image (bit mask)")};
+  Option<unsigned> tileCount{*this, "tile-count", llvm::cl::init(1),
+                             llvm::cl::desc("Consecutive packed tiles streamed by one counted loop")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<AtlasDialect, arith::ArithDialect, cf::ControlFlowDialect>();
@@ -119,9 +121,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
     const bool packed = !readout.empty();
     const bool scoreScale = readout == "qk_scale";
-    if (loadSides >= (1u << kAtlasContractionSideSlots) || (!packed && loadSides) ||
+    if (loadSides >= (1u << kAtlasContractionSideSlots) || (!packed && loadSides) || !tileCount ||
+        (!packed && tileCount != 1) ||
         (packed &&
-        (source.getNumResults() != 1 || !ret.getOperand(0).getDefiningOp<MXU1MatmulOp>() ||
+        ((scoreScale && source.getNumResults() != 1) ||
+         !llvm::all_of(ret.getOperands(), [](Value v) { return v.getDefiningOp<MXU1MatmulOp>(); }) ||
          (readout != "partial" && readout != "scale" && readout != "bias" && !scoreScale)))) {
       source.emitError("invalid authored contraction readout");
       return signalPassFailure();
@@ -130,20 +134,23 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     AtlasBoundaryABI abi;
     abi.inputBase = windowBase;
     abi.inputSlots = source.getNumArguments();
-    abi.outputSlots = source.getNumResults();
+    abi.outputSlots = source.getNumResults() * tileCount;
     SmallVector<uint64_t> addresses;
     uint64_t cursor = abi.inputBase;
     llvm::json::Array inputs, outputs, sideLoads;
-    for (auto [i, arg] : llvm::enumerate(source.getArguments())) {
-      if (!isTile(arg.getType(), false) && !isTile(arg.getType(), true)) {
-        source.emitError("invalid physical tile argument");
-        return signalPassFailure();
+    for (unsigned tile = 0; tile < tileCount; ++tile)
+      for (auto arg : source.getArguments()) {
+        if (!isTile(arg.getType(), false) && !isTile(arg.getType(), true)) {
+          source.emitError("invalid physical tile argument");
+          return signalPassFailure();
+        }
+        const bool wide = isTile(arg.getType(), true);
+        if (!tile)
+          addresses.push_back(cursor);
+        inputs.push_back(abiSlot(inputs.size(), cursor, wide));
+        cursor += packed && !wide ? kAtlasRegisterBytes : kAtlasBF16TileBytes;
       }
-      const bool wide = isTile(arg.getType(), true);
-      addresses.push_back(cursor);
-      inputs.push_back(abiSlot(i, cursor, wide));
-      cursor += packed && !wide ? kAtlasRegisterBytes : kAtlasBF16TileBytes;
-    }
+    const uint64_t inputStride = (cursor - abi.inputBase) / tileCount;
     SmallVector<uint64_t, kAtlasContractionSideSlots> sideAddresses(kAtlasContractionSideSlots);
     for (unsigned index = 0; index < kAtlasContractionSideSlots; ++index) {
       if (!(loadSides & (1u << index)))
@@ -163,13 +170,13 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       source.emitError("tile entry requires an aligned, backed device window");
       return signalPassFailure();
     }
-    for (auto [i, type] : llvm::enumerate(source.getResultTypes())) {
+    for (auto type : source.getResultTypes())
       if (!isTile(type, true)) {
         source.emitError("expected BF16 result tiles");
         return signalPassFailure();
       }
+    for (unsigned i = 0; i < abi.outputSlots; ++i)
       outputs.push_back(abiSlot(i, abi.outputAddress(i), true));
-    }
     std::string name = source.getName().str();
     Location loc = source.getLoc();
     OpBuilder b(source);
@@ -180,7 +187,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     lowered->setAttr("atlas.input_dram_base", b.getI64IntegerAttr(abi.inputBase));
     lowered->setAttr("atlas.output_dram_base", b.getI64IntegerAttr(abi.outputBase));
     if (packed) {
-      lowered->setAttr("atlas.output_dram_bytes", b.getI64IntegerAttr(kAtlasBF16TileBytes));
+      // Independent output tiles of one image occupy consecutive BF16 frames,
+      // repeated for each streamed tile.
+      lowered->setAttr("atlas.output_dram_bytes",
+                       b.getI64IntegerAttr(int64_t(tileCount) * source.getNumResults() * kAtlasBF16TileBytes));
       lowered->setAttr("atlas.contraction_side_frame", b.getUnitAttr());
     }
     if (!module->hasAttr("atlas.explicit_partial_residency"))
@@ -260,12 +270,45 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         state = VirtualSaveOp::create(b, loc, token, read.getNext(), sideSlots[index], read.getValue()).getNext();
       }
     }
+    Value inputPointer, outputPointer;
+    Block *tileExit = nullptr;
+    if (tileCount > 1) {
+      auto *header = new Block(), *body = new Block();
+      tileExit = new Block();
+      for (auto *block : {header, body}) {
+        lowered.getBody().push_back(block);
+        block->addArgument(token, loc);
+      }
+      tileExit->addArgument(token, loc);
+      Value index = header->addArgument(b.getI32Type(), loc);
+      inputPointer = header->addArgument(b.getI32Type(), loc);
+      outputPointer = header->addArgument(b.getI32Type(), loc);
+      cf::BranchOp::create(b, loc, header,
+                           ValueRange{state, constant(0), constant(abi.inputBase), constant(abi.outputBase)});
+      b.setInsertionPointToStart(header);
+      auto more = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, index, constant(tileCount));
+      cf::CondBranchOp::create(b, loc, more, body, ValueRange{header->getArgument(0)},
+                              tileExit, ValueRange{header->getArgument(0)});
+      b.setInsertionPointToStart(body);
+      state = body->getArgument(0);
+    }
+    auto streamed = [&](Value pointer, uint64_t address, uint64_t base) -> Value {
+      if (!pointer)
+        return constant(address);
+      if (address == base)
+        return pointer;
+      return arith::AddIOp::create(b, loc, pointer, constant(address - base));
+    };
     auto loadBF16 = [&](unsigned index) {
       auto load = VirtualDMALoadBF16Op::create(b, loc, token, bf16, state,
-                                              constant(addresses[index]), constant(kAtlasBF16TileBytes));
+                                              streamed(inputPointer, addresses[index], abi.inputBase),
+                                              constant(kAtlasBF16TileBytes));
       state = load.getNext();
       return load.getValue();
     };
+    // A packed FP8 operand shared by consecutive independent output tiles
+    // (one weight panel) is transferred once and reused by each product.
+    llvm::DenseMap<unsigned, Value> packedFP8;
     // Load arguments at their actual uses. Repeated read-only weight requests
     // carry the same ABI index for the native immutable-weight reuse pass.
     auto valueOf = [&](Value v) -> Value {
@@ -274,9 +317,13 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         if (packed) {
           if (isTile(v.getType(), true))
             return loadBF16(i);
+          if (Value loaded = packedFP8.lookup(i))
+            return loaded;
           auto load = VirtualDMALoadFP8Op::create(b, loc, token, fp8, state,
-                                                constant(addresses[i]), constant(kAtlasRegisterBytes));
+                                                streamed(inputPointer, addresses[i], abi.inputBase),
+                                                constant(kAtlasRegisterBytes));
           state = load.getNext();
+          packedFP8[i] = load.getValue();
           return load.getValue();
         }
         if (isTile(v.getType(), true)) {
@@ -398,9 +445,21 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       }
       if (packed)
         state = VirtualDMAStoreBF16Op::create(b, loc, token, state, value,
-                                              constant(abi.outputAddress(i)), constant(kAtlasBF16TileBytes)).getNext();
+                                              streamed(outputPointer, abi.outputAddress(i), abi.outputBase),
+                                              constant(kAtlasBF16TileBytes)).getNext();
       else
         state = VirtualOutputBF16Op::create(b, loc, token, state, value, i).getNext();
+    }
+    if (tileExit) {
+      Block *header = inputPointer.getParentBlock();
+      Value index = header->getArgument(1);
+      cf::BranchOp::create(b, loc, header, ValueRange{
+          state, arith::AddIOp::create(b, loc, index, constant(1)),
+          arith::AddIOp::create(b, loc, inputPointer, constant(inputStride)),
+          arith::AddIOp::create(b, loc, outputPointer, constant(source.getNumResults() * kAtlasBF16TileBytes))});
+      lowered.getBody().push_back(tileExit);
+      b.setInsertionPointToStart(tileExit);
+      state = tileExit->getArgument(0);
     }
     func::ReturnOp::create(b, loc, ValueRange(state));
     source.erase();

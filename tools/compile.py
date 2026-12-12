@@ -84,13 +84,13 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
     geometry = TileABI.selected(design, binaries, mapping=mapping)
     readout = context.get("atlas_authored_readout")
     load_sides = context.get("atlas_load_sides", 0)
+    tile_count = context.get("atlas_tile_count", 1)
     if readout not in (None, "partial", "scale", "bias", "qk_scale"):
         raise ValueError("unsupported authored contraction readout")
     if type(load_sides) is not int or not 0 <= load_sides <= 3 or (load_sides and readout is None):
         raise ValueError("unsupported authored side load mask")
-    if readout in ("scale", "bias", "qk_scale"):
-        products["VMUL_BF16"] = 1
-        products["VADD_BF16"] = int(readout == "bias")
+    if type(tile_count) is not int or tile_count < 1 or (tile_count > 1 and readout is None):
+        raise ValueError("unsupported authored tile count")
     if context.get("atlas_placement") == "onchip":
         geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
@@ -115,14 +115,24 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
               ["--allow-unregistered-dialect"])
         options = f"abi-report=abi.json window-base={geometry.input_base}"
         if readout is not None:
-            options += f" authored-readout={readout} load-sides={load_sides}"
+            options += f" authored-readout={readout} load-sides={load_sides} tile-count={tile_count}"
         lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
         abi_path = work / "abi.json"
         abi = json.loads(abi_path.read_text())
         input_bytes = (sum(port["bytes"] for port in abi["inputs"]) if readout is not None
                        else len(abi["inputs"]) * geometry.result_bytes)
-        if input_bytes > geometry.input_slots * geometry.result_bytes or len(abi["outputs"]) > geometry.output_slots:
+        # A packed DDR image addresses each operand and result frame by DMA through
+        # private staging, so only the image gate's deployment memory bounds it.
+        windowed = readout is None or context.get("atlas_placement") == "onchip"
+        if windowed and (input_bytes > geometry.input_slots * geometry.result_bytes
+                         or len(abi["outputs"]) > geometry.output_slots):
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
+        if readout in ("scale", "bias", "qk_scale"):
+            # Each independent output tile applies its own terminal readout; a
+            # streamed image emits its per-tile body once inside the counted loop.
+            results = len(abi["outputs"]) // tile_count
+            products["VMUL_BF16"] = results
+            products["VADD_BF16"] = results * int(readout == "bias")
         abi["geometry"] = asdict(geometry)
         abi_path.write_text(json.dumps(abi, indent=2) + "\n")
         image, words, counts, acknowledged = virtual_to_image(work, lower, emit, design, policy, products, geometry,

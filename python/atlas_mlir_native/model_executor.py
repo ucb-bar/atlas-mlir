@@ -67,7 +67,8 @@ def _compiler_inputs():
     return inputs
 
 
-def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, readout=None, load_sides=0):
+def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, readout=None, load_sides=0,
+             tile_count=1, rows=1):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -78,6 +79,9 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
 
     identity = register_tile(design)
 
+    if type(rows) is not int or rows < 1 or rows > 1 and seeded:
+        raise ValueError("independent output tiles require a positive count and unseeded accumulation")
+
     class Block(torch.nn.Module):
         def forward(self, *args):
             partial = args[-1] if seeded else None
@@ -85,13 +89,27 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
                 partial = tile(args[2 * k], args[2 * k + 1], *identity, partial)
             return partial
 
+    class Rows(torch.nn.Module):
+        # Each panel's operands are the activations of every output tile, then
+        # their one shared weight. Every tile starts its own accumulation.
+        def forward(self, *args):
+            partials = [None] * rows
+            for k in range(panels):
+                weight = args[(rows + 1) * k + rows]
+                for r in range(rows):
+                    partials[r] = tile(args[(rows + 1) * k + r], weight, *identity, partials[r])
+            return tuple(partials)
+
     # Runtime inputs are bound by the image ABI. The zero inputs here are used only
     # to capture the program's static signature and independently known zero golden.
     lhs = torch.zeros(geometry.tile_m, geometry.tile_k, dtype=torch.float8_e4m3fn)
     rhs = torch.zeros(geometry.tile_n, geometry.tile_k, dtype=torch.float8_e4m3fn)
     zero = torch.zeros(geometry.tile_m, geometry.tile_n, dtype=torch.bfloat16)
-    args = tuple(x.clone() for _ in range(panels) for x in (lhs, rhs)) + ((zero,) if seeded else ())
-    ep = torch.export.export(Block(), args)
+    if rows == 1:
+        args = tuple(x.clone() for _ in range(panels) for x in (lhs, rhs)) + ((zero,) if seeded else ())
+    else:
+        args = tuple(x.clone() for _ in range(panels) for x in (*(lhs,) * rows, rhs))
+    ep = torch.export.export(Block() if rows == 1 else Rows(), args)
     bundle = dest / "bundle"
     bundle.mkdir(parents=True)
     torch.export.save(ep, bundle / "export.pt2")
@@ -102,7 +120,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
         bundle / "programs" / "tile",
         mlir_text=captured.mlir_text,
         arguments=captured.arguments,
-        outputs=[zero],
+        outputs=[zero.clone() for _ in range(rows)],
     )
     (bundle / "workload.toml").write_text('name = "contract"\n')
     policy = recipe(design)
@@ -141,7 +159,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     validate_bundle(bundle)
     lowered = dest / "lowered"
     result = lower(root, bundle, [design], lowered, check_level="none")
-    if not result["ok"] or result["programs"]["tile"]["forms"] != {"dispatch_tile": panels}:
+    if not result["ok"] or result["programs"]["tile"]["forms"] != {"dispatch_tile": panels * rows}:
         raise ValueError("OOT did not place all the source contractions")
     context = lowered / "tile/context.json"
     if onchip or readout is not None:
@@ -151,6 +169,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
         if readout is not None:
             record["atlas_authored_readout"] = readout
             record["atlas_load_sides"] = load_sides
+            record["atlas_tile_count"] = tile_count
         context.write_text(json.dumps(record, indent=2) + "\n")
     oot_compile(root, lowered / "tile/interface.mlir", dest / "compiled", context=context)
 
