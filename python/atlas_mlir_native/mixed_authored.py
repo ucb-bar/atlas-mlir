@@ -3,11 +3,17 @@
 import json
 from math import prod
 
-from xdsl.dialects.builtin import TensorType
+from xdsl.dialects.arith import ConstantOp
+from xdsl.dialects.builtin import FloatAttr, TensorType, bf16
+from xdsl.dialects.tensor import SplatOp
 from xdsl.ir import Block, BlockArgument
+from xdsl.ir.affine import AffineExpr, AffineMap
 
 from .authored_quantize import plan_for
-from .families import DEVICE_OPS, VPU_SOURCES, bind_norm, family, source_family
+from .families import (
+    DEVICE_OPS, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
+    vpu_implementation,
+)
 from .mixed_linalg import LinalgSource, _at
 from .source_ops import Atlas
 
@@ -17,8 +23,26 @@ def _literals(op):
             for key, value in op.attributes.items() if key.startswith("m2m.literal.")}
 
 
-def _stage(op, body, site, shape):
-    """One parallel linalg.generic over identity maps on a fresh tensor.empty, tagged SITE, with BODY ops."""
+def _unary_body(generic):
+    block = generic.body.block
+    *computes, terminator = block.ops
+    live = set(terminator.operands)
+    for inner in reversed(computes):
+        if len(inner.results) != 1 or inner.results[0] not in live:
+            return False
+        live.remove(inner.results[0])
+        live.update(inner.operands)
+    return live == {block.args[0]}
+
+
+def vpu_operand_maps(row, op):
+    """Derive the allowed source operand maps for the first stage of a VPU row."""
+    return standalone_operand_maps(row, op.results[0].type.get_shape(),
+                                   tuple(value.type.get_shape() for value in op.inputs))
+
+
+def _stage(op, body, site, shape, operand_maps):
+    """Check one parallel generic with the admitted operand maps and a fresh output."""
     if (op.name != "linalg.generic" or len(op.outputs) != 1 or len(op.results) != 1
             or not isinstance(op.results[0].type, TensorType)):
         return False
@@ -34,19 +58,34 @@ def _stage(op, body, site, shape):
                 or len(compute.results) != 1
                 or tuple(terminator.operands) != tuple(compute.results)):
             return False
-    dims = "(" + ", ".join(f"d{i}" for i in range(len(shape))) + ")"
+    rank = len(shape)
+    maps = tuple(AffineMap(rank, 0, tuple(AffineExpr.constant(0) if axis is None else AffineExpr.dimension(axis)
+                                         for axis in axes)) for axes in operand_maps)
     return (getattr(op.outputs[0].owner, "name", None) == "tensor.empty" and op.outputs[0].has_one_use()
             and op.attributes.get("prov.original_sites") == site
-            and op.results[0].type.get_shape() == shape
-            and {str(m.data) for m in op.indexing_maps} == {f"{dims} -> {dims}"}
+            and op.results[0].type == op.outputs[0].type and op.results[0].type.get_shape() == shape
+            and len(op.inputs) == len(maps)
+            and tuple(m.data for m in op.indexing_maps) == (*maps, AffineMap.identity(rank))
+            and len(op.iterator_types) == rank
             and all(it.data.value == "parallel" for it in op.iterator_types))
 
 
-def vpu_match(op):
-    """(row, chain) for a standalone BF16 element-wise source op ending at OP (docs/design.md, Who decides what), or None."""
-    row = source_family(_at(op, "prov.aten"))
-    site = op.attributes.get("prov.original_sites")
-    if row is None or not row.lowered or op.name != "linalg.generic" or site is None or len(site) != 1:
+def _literal_splat(value, result, site, literal):
+    splat = value.owner
+    if (not isinstance(splat, SplatOp) or value.type != result or splat.dynamicSizes
+            or not value.has_one_use() or splat.attributes.get("prov.original_sites") != site):
+        return False
+    scalar = splat.input
+    constant = scalar.owner
+    return (isinstance(constant, ConstantOp) and scalar.type == bf16 and scalar.has_one_use()
+            and constant.attributes.get("prov.original_sites") == site
+            and isinstance(constant.value, FloatAttr)
+            and constant.value.type == bf16 and literal["dtype"] == "bf16" and type(literal["bits"]) is int
+            and literal["bits"] == bf16_literal_word(constant.value.value.data))
+
+
+def _match(op, row, site, literal):
+    if not row.lowered or row.literals and _literals(op) != dict(row.literals):
         return None
     chain = [op]
     while len(chain) < len(row.lowered):
@@ -57,19 +96,54 @@ def vpu_match(op):
     result = op.results[0].type
     if not isinstance(result, TensorType) or str(result.element_type) != "bf16":
         return None
-    shape = result.get_shape()
     inputs = chain[0].inputs
-    if (len(set(inputs)) != len(inputs)
-            or len(inputs) != len(row.inputs) or any(v.type != result for v in inputs)
-            or any(_at(generic, "prov.aten") != row.source or not _stage(generic, body, site, shape)
-                   for generic, body in zip(chain, row.lowered, strict=True))):
+    if (len(set(inputs)) != len(inputs) or any(not isinstance(v.type, TensorType)
+            or v.type.element_type != result.element_type or v.type.encoding != result.encoding for v in inputs)):
         return None
+    maps = vpu_operand_maps(row, chain[0])
+    shape = result.get_shape()
+    identity = (tuple(range(len(shape))),)
+    if maps is None or any(
+        _at(generic, "prov.aten") != row.source
+        or not _stage(generic, body, site, shape, maps if index == 0 else identity)
+        for index, (generic, body) in enumerate(zip(chain, row.lowered, strict=True))
+    ):
+        return None
+    if row.arithmetic_sha256 and any(not _unary_body(generic) for generic in chain):
+        return None
+    if literal is not None:
+        position = literal["operand"]
+        if (not row.standalone_broadcast or type(position) is not int or position not in (0, 1)
+                or inputs[1 - position].type != result
+                or not _literal_splat(inputs[position], result, site, literal)):
+            return None
+        inputs = (inputs[1 - position],)
+    if row.literals and chain[0].body.block.last_op.prev_op.name == "math.powf":
+        compute = chain[0].body.block.last_op.prev_op
+        base, exponent = compute.operands
+        constant = exponent.owner
+        if (base is not chain[0].body.block.args[0] or not isinstance(constant, ConstantOp)
+                or not isinstance(constant.value, FloatAttr)
+                or constant.value.value.data != dict(row.literals)["exponent"]):
+            return None
     for value in inputs:
         producer = family(getattr(value.owner, "name", None))
-        if ((producer is not None and producer.placement == "device")
+        if ((producer is not None and producer.placement == "device"
+             and producer.name not in row.standalone_device_producers)
                 or getattr(value.owner, "attributes", {}).get("prov.original_sites") == site):
             return None
     return row, chain
+
+
+def vpu_match(op, literal=None):
+    """(row, chain) for a standalone BF16 element-wise source op ending at OP, or None."""
+    site = op.attributes.get("prov.original_sites")
+    if op.name != "linalg.generic" or site is None or len(site) != 1:
+        return None
+    for row in source_families(_at(op, "prov.aten")):
+        if (match := _match(op, row, site, literal)) is not None:
+            return match
+    return None
 
 
 def vpu_row(op):
@@ -125,19 +199,23 @@ def _staged_bounds(row, members, root, literal):
     return row, args, templates, prod(suffix), 1
 
 
-def staged_match(op, precision, literals):
-    from .authored_capture import _matches_computation
+def staged_match(op, precision, literals, source_sites):
+    from .authored_capture import _external_tensors, _matches_computation
 
     if precision != "chip_bf16":
         return None
     site = op.attributes.get("prov.original_sites")
     if site is None or len(site) != 1 or len(op.results) != 1:
         return None
-    literal = literals.get(site.data[0].data)
+    result_type = op.results[0].type
+    if not isinstance(result_type, TensorType) or result_type.element_type != bf16:
+        return None
+    name = site.data[0].data
+    literal = literals.get(name)
     fused_rms = literal and literal["target"] == "aten.rms_norm.default"
     target = literal["target"] if fused_rms else _at(op, "prov.aten")
     row = source_family(target)
-    if row is None or row.plan != "staged_row":
+    if row is None or row.plan != "staged_row" or source_sites.get(name) != row.name:
         return None
     if op.next_op is not None and op.next_op.attributes.get("prov.original_sites") == site:
         return None
@@ -152,17 +230,15 @@ def staged_match(op, precision, literals):
     if any(use.operation not in internal for member in members[:-1]
            for result in member.results for use in result.uses):
         return None
-    root = list(dict.fromkeys(value for member in members for nested in member.walk()
-                              for value in nested.operands if isinstance(value.type, TensorType)
-                              and value.owner not in internal))
-    if not root or any(str(value.type.element_type) not in {"bf16", "f32"} for value in root):
+    root = list(_external_tensors(members))
+    if not root or any(value.type.element_type != bf16 for value in root):
         return None
     bounds = _staged_bounds(row, members, root, literal)
     if bounds is None:
         return None
     row, args, templates, width, stride = bounds
     for template in templates:
-        if (template is not None and template[1].type == op.results[0].type
+        if (template is not None and template[1].type == result_type
                 and _matches_computation(members, template[0], root, args)):
             return row, members, root, width, stride
     return None
@@ -171,8 +247,23 @@ def staged_match(op, precision, literals):
 class TypedSource(LinalgSource):
     dialects = (Atlas,)
     device_operations = (*DEVICE_OPS, *VPU_SOURCES)
+    vpu_literals = {}
+
+    def __init__(self, path, *, arguments, values, image_selection=None):
+        self.image_selection = image_selection
+        self.unproved_contraction = False
+        self.vpu_matches = {}
+        super().__init__(path, arguments=arguments, values=values)
+
+    def vpu_literal(self, op):
+        sites = op.attributes.get("prov.original_sites", ())
+        if self.vpu_literals and len(sites) == 1:
+            site, = sites
+            return self.vpu_literals.get(site.data)
 
     def target(self, op, implementation):
+        from .authored_application import _DEVICE_BUILDERS
+
         row = family(implementation)
         if row is not None and row.kwargs:
             literals = _literals(op)
@@ -182,33 +273,62 @@ class TypedSource(LinalgSource):
                 plan = plan_for(op, literals)
                 if plan is None or not plan.batches():
                     return "host"
-        return super().target(op, implementation)
+        target = super().target(op, implementation)
+        if self.image_selection is not None and target == "device" and row is not None and row.name in _DEVICE_BUILDERS:
+            # Typed contractions already use MXU1. A refusal leaves the mixed route
+            # intact, and application publication still requires proved image bytes.
+            if not self.image_selection.allows(_DEVICE_BUILDERS[row.name], self, op, "proof"):
+                self.unproved_contraction = True
+        return target
 
     def covers(self, op):
-        match = vpu_match(op)
+        literal = self.vpu_literal(op)
+        match = self._vpu_match(op, literal)
         if match is None:
             return ()
         chain = match[1]
-        return (*chain[:-1], *(generic.outputs[0].owner for generic in chain))
+        covered = (*chain[:-1], *(generic.outputs[0].owner for generic in chain))
+        if literal is not None:
+            splat = chain[0].inputs[literal["operand"]].owner
+            covered += (splat.input.owner, splat)
+        return covered
+
+    def _vpu_match(self, op, literal):
+        from .authored_application import _vpu_phase
+
+        selection = self.image_selection
+        if selection is not None and op in selection.excluded:
+            return None
+        if op not in self.vpu_matches:
+            match = vpu_match(op, literal)
+            if match is not None and selection is not None:
+                row, chain = match
+                if not selection.allows(_vpu_phase, row, op, "proof", operation=op,
+                                        operand_maps=vpu_operand_maps(row, chain[0]), literal=literal):
+                    match = None
+            self.vpu_matches[op] = match
+        return self.vpu_matches[op]
 
     def implementation(self, op, decls):
         if family(op.name) is not None:
             return op.name
         if op.name.startswith("atlas."):
             raise ValueError(f"unsupported authored mixed operation {op.name}")
-        if (row := vpu_row(op)) is not None:
-            return row.source
+        if (match := self._vpu_match(op, self.vpu_literal(op))) is not None:
+            return vpu_implementation(match[0])
         return super().implementation(op, decls)
 
 
 class AuthoredSource(TypedSource):
     """Check prepared typed operations against the authenticated export binding."""
 
-    def __init__(self, path, *, arguments, values, receipt):
+    def __init__(self, path, *, arguments, values, receipt, image_selection):
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
+        self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
+        self.vpu_literals = receipt["atlas"].get("vpu_literals", {})
         self.staged = {}
-        super().__init__(path, arguments=arguments, values=values)
+        super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
         typed = [entry for entry in self.intrinsics.values() if family(entry[0]) is not None]
@@ -247,10 +367,19 @@ class AuthoredSource(TypedSource):
                         raise ValueError("Atlas operand differs from its authenticated producer result")
             producers.update({(call["node_id"], i): value for i, value in enumerate(op.results)})
 
+        # Sizing the full window requires the contraction images that publication will use.
+        if self.image_selection.onchip and self.image_selection.optional and not self.unproved_contraction:
+            from .authored_application import qualify_onchip
+
+            qualify_onchip(self)
+
     def covers(self, op):
-        if (match := staged_match(op, self.reduction_precision, self.norm_literals)) is not None:
-            self.staged[op] = match
-            return match[1][:-1]
+        from .authored_application import _staged_phase
+
+        if (match := staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)) is not None:
+            if self.image_selection.allows(_staged_phase, match, op, "proof", operation=op):
+                self.staged[op] = match
+                return match[1][:-1]
         return super().covers(op)
 
     def covered_inputs(self, op):
@@ -258,6 +387,16 @@ class AuthoredSource(TypedSource):
 
     def implementation(self, op, decls):
         return self.staged[op][0].source if op in self.staged else super().implementation(op, decls)
+
+    def target(self, op, implementation):
+        from .authored_application import _device_quantize_phase
+
+        target = super().target(op, implementation)
+        row = family(implementation)
+        if target == "device" and row is not None and row.name == "quantize_act":
+            if not self.image_selection.allows(_device_quantize_phase, op, "proof", list(op.results), operation=op):
+                return "host"
+        return target
 
     def bind(self, region):
         return self._require_deployment

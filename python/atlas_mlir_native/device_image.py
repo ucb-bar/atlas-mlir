@@ -6,6 +6,8 @@ tools/compile.py lowers a Merlin tile to virtual Atlas IR and calls
 from __future__ import annotations
 
 from collections import Counter
+import json
+from pathlib import Path
 import struct
 import subprocess
 
@@ -105,3 +107,23 @@ def virtual_to_image(work, lower, emit, design, policy, products, geometry, chec
         raise ValueError(f"delay floor check failed: {late[0]}")
     (work / "program.bin").write_bytes(image)
     return image, words, counts, acknowledged
+
+
+def prove_instruction_budget(work, binaries):
+    """Verify the lowered schedule and prove its worst-case launch length."""
+    from .limits import functional_instruction_limit
+    from .restoration_budget import instruction_bound
+
+    opt, emit = (Path(binaries).resolve() / name for name in ("atlas-opt", "atlas-emit"))
+    subprocess.run([opt, "--verify-atlas-generated-schedule", "--verify-atlas-machine-stream",
+                    "--verify-atlas-timing", "machine.mlir", "-o", "/dev/null"], cwd=work, check=True)
+    program = json.loads(subprocess.check_output([emit, "--program-json", "machine.mlir"], cwd=work, text=True))
+    limit = functional_instruction_limit()
+    bound = instruction_bound((work / "virtual.mlir").read_text(), (work / "machine.mlir").read_text(),
+                              program, max_instructions=limit)
+    # Resident dispatch can enter the image through a JAL and its delay slot.
+    bound["launch_instruction_bound"] = bound["instruction_bound"] + 2
+    bound["admitted"] &= bound["launch_instruction_bound"] <= limit
+    (work / "instruction_bound.json").write_text(json.dumps(bound, indent=2) + "\n")
+    if not bound["admitted"]:
+        raise ValueError("Atlas image exceeds its functional instruction budget")

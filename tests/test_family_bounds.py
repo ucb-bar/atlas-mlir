@@ -6,7 +6,8 @@ counted. A finite one must be within the row's (ulp, absolute) bound, and one th
 0 ulp) must be a word the row declares.
 
 Chip-exact digests come from atlas-torchao eea3fae with pi0-quant 8bc0f6a, smolVLA-quant 3373632, and torch 2.10.0+cpu.
-Run tools/vpu_chip_digests.py with that checkout to regenerate them.
+Run tools/vpu_chip_digests.py with that checkout to regenerate them. The chip profile runs the tanh form for GELU with
+approximate none or tanh, so gelu_none and gelu_tanh share one sequence and digest.
 """
 from dataclasses import replace
 from hashlib import sha256
@@ -21,12 +22,28 @@ from atlas_mlir_native.reference_eval.evaluator import Tensor
 
 PLACED = [row for row in FAMILIES if row.lowered]
 BOUNDED = [row for row in PLACED if row.bound]
-CHIP_SHA256 = {
-    "gelu_tanh": "ca2fe59039497b5dc9230127bf78bda35ece32e0a03a54c1753aee599973db07",
-    "sigmoid": "9092b93a73f0c56062330220d7851a77c5a533e0e1545c1e823b7afe056a4abd",
-    "silu": "0243686f28718512cfe22cf01367ce36a4a3f80b81cd339be29467e9b4e98e9d",
+CHIP_ADMITTED = {
+    "tanh": 65280,
+    "sqrt": 65280,
+    "reciprocal": 64518,
+    "rsqrt": 65024,
+    "exp": 49515,
+    "exp2": 49385,
+    "log2": 65024,
+    "log": 65024,
+    "sin": 65280,
+    "cos": 65280,
+    "neg": 65026,
+    "pow2": 48896,
+    "pow3": 43416,
+    "pow_half": 65280,
+    "pow_neg1": 64518,
+    "pow_neg_half": 65024,
+    "gelu_none": 64774,
+    "gelu_tanh": 64774,
+    "sigmoid": 65277,
+    "silu": 64773,
 }
-CHIP_ADMITTED = {"gelu_tanh": 64774, "sigmoid": 65277, "silu": 64773}
 MUTATIONS = {
     "relu": (("y", "add", ("x", 0)),),
     "add": (("y", "sub", ("x", "w")),),
@@ -95,27 +112,29 @@ def test_seeded_mutation_fails_the_sweep(rtl, admitted, row):
 
 
 @pytest.mark.parametrize("row", PLACED, ids=lambda row: row.name)
-def test_every_placed_row_has_a_host_bound_or_chip_digest(rtl, penguin_rules, row):
+def test_every_placed_row_has_a_host_bound_or_arithmetic_digest(rtl, penguin_rules, row):
     if row.bound:
         assert len(row.bound) == 2 and row.name in MUTATIONS and row.name in DIFFER
-        assert row.name not in CHIP_SHA256
+        assert not row.arithmetic_sha256
         return
 
     assert row.inputs == ("x",)
     words = np.arange(65536, dtype=np.uint32).astype(np.uint16)
     result = placed.evaluate_sequence(rtl, row, [words], guarded=False)
-    assert sha256(result.astype("<u2").tobytes()).hexdigest() == CHIP_SHA256[row.name]
+    assert sha256(result.astype("<u2").tobytes()).hexdigest() == row.arithmetic_sha256
 
     kwargs = {name: value for name, value, _ in row.kwargs}
     finite = (words & 0x7fff) < 0x7f80
     magnitude = result & 0x7fff
     admitted = finite & ((magnitude == 0) | ((magnitude >= 0x80) & (magnitude < 0x7f80)))
     assert np.count_nonzero(admitted) == CHIP_ADMITTED[row.name]
-    guarded = placed.call(row.source, [Tensor(words[admitted], "bf16")], kwargs, penguin_rules)
-    np.testing.assert_array_equal(guarded.raw, result[admitted])
-    for word in words[finite & ~admitted]:
-        with pytest.raises(ValueError, match="result leaves the finite normal/signed-zero domain"):
-            placed.call(row.source, [Tensor(np.array([word], np.uint16), "bf16")], kwargs, penguin_rules)
-    for word in (0x7f80, 0xff80, 0x7fc0, 0xff81):
-        with pytest.raises(ValueError, match="requires finite BF16 inputs"):
-            placed.call(row.source, [Tensor(np.array([word], np.uint16), "bf16")], kwargs, penguin_rules)
+    rules = {**penguin_rules, "source_family": row.name, "source_operand_maps": ((0,),)}
+    literals = [value for _, value in row.literals]
+    actual = placed.call(row.source, [Tensor(words, "bf16"), *literals], kwargs, rules)
+    np.testing.assert_array_equal(actual.raw, result)
+
+
+def test_erf_and_tanh_gelu_share_the_chip_profile():
+    rows = {row.name: row for row in PLACED}
+    assert rows["gelu_none"].sequence == rows["gelu_tanh"].sequence
+    assert rows["gelu_none"].arithmetic_sha256 == rows["gelu_tanh"].arithmetic_sha256

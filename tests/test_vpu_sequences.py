@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from atlas_mlir_native.families import FAMILIES, Family, SIGMOID_STEPS, source_family
+from atlas_mlir_native.families import FAMILIES, Family, SIGMOID_STEPS, check_sequence, source_family
 from atlas_mlir_native.reference_eval import placed_device as placed
 from atlas_mlir_native.reference_eval.evaluator import Tensor
 
@@ -15,8 +15,10 @@ def test_rows_are_well_formed():
     assert source_family("aten.silu.default") is ROWS["silu"]
     assert source_family("aten.add.Scalar") is None
     assert Family("sigmoid", sequence=SIGMOID_STEPS).inputs == ("x",)
+    with pytest.raises(ValueError, match="empty VPU sequence"):
+        check_sequence(Family("invalid"))
     for bad in [(("y", "div", ("x", "w")),), (("y", "exp", ("x", "w")),), (("y", "add", ("x", "z")),),
-                (("y", "add", ("x", 70000)),), (("y", "mov", ("x",)),), (("y", "log2", ("x",)),),
+                (("y", "add", ("x", 70000)),), (("y", "mov", ("x",)),),
                 (("t", "relu", ("x",)), ("t", "exp", ("t",)))]:
         with pytest.raises(ValueError):
             Family("invalid", sequence=bad)
@@ -48,19 +50,23 @@ def test_activation_matches_chip_profile_at_signed_zeros_and_tails(penguin_rules
     np.testing.assert_array_equal(actual.raw, expected)
 
 
-@pytest.mark.parametrize("name, word", [
-    ("silu", 0xc2b1),
-    ("silu", 0x0080),
-    ("sigmoid", 0xc2af),
-    ("sigmoid", 0xc2b0),
-    ("sigmoid", 0xc2b1),
-    ("gelu_tanh", 0x0080),
+@pytest.mark.parametrize("name, word, expected", [
+    ("exp", 0xc2b0, 0x0042),
+    ("sqrt", 0x7f80, 0x7f80),
+    ("sin", 0x4780, 0x8000),
+    ("cos", 0x4780, 0xbf80),
+    ("silu", 0xc2b1, 0xff80),
+    ("silu", 0x0080, 0x0040),
+    ("sigmoid", 0xc2af, 0x005a),
+    ("sigmoid", 0xc2b0, 0x0004),
+    ("sigmoid", 0xc2b1, 0x7f80),
+    ("gelu_tanh", 0x0080, 0x0040),
 ])
-def test_activation_refuses_out_of_domain_result(penguin_rules, name, word):
+def test_previously_refused_words_run_on_device(penguin_rules, name, word, expected):
     row = ROWS[name]
     kwargs = {key: value for key, value, _ in row.kwargs}
-    with pytest.raises(ValueError, match="result leaves the finite normal/signed-zero domain"):
-        placed.call(row.source, [Tensor(np.array([word], np.uint16), "bf16")], kwargs, penguin_rules)
+    got = placed.call(row.source, [Tensor(np.array([word], np.uint16), "bf16")], kwargs, penguin_rules)
+    np.testing.assert_array_equal(got.raw, [expected])
 
 
 def test_tensor_subtraction_uses_its_family_row(penguin_rules):
@@ -105,10 +111,216 @@ def test_device_sites_take_their_row_and_check_its_source(penguin_rules):
     from atlas_mlir_native.reference_eval import evaluator
 
     sites = {**penguin_rules, "execution": "host", "device_source_sites": {"relu": "relu"}}
-    relu, add = ({"id": "source_node_1", "results": [{"id": f"value:{site}"}]} for site in ("relu", "add"))
-    assert evaluator._device_site_rules(relu, sites, "aten.relu.default")["execution"] == "device"
-    assert evaluator._device_site_rules(add, sites, "aten.add.Tensor") is None
+    source = {"id": "x", "results": [{"id": "value:x"}]}
+    relu = {"target": "aten.relu.default", "args": [{"value_id": "value:x"}],
+            "results": [{"id": "value:relu", "dtype": "bf16", "shape": [1]}]}
+    args = [Tensor(np.array([0x3f80], np.uint16), "bf16")]
+    producers = {"value:x": source}
+    assert evaluator._device_site_rules(relu, sites, args, producers, {})["execution"] == "device"
+    assert evaluator._device_site_rules(source, sites, args, producers, {}) is None
+    with pytest.raises(ValueError, match="operand comes from an Atlas device operation"):
+        evaluator._device_site_rules(relu, sites, args, {"value:x": {**source, "target": "atlas.qk_matmul.default"}}, {})
     with pytest.raises(ValueError, match="differs from family row"):
-        evaluator._device_site_rules(relu, sites, "aten.add.Tensor")
+        evaluator._device_site_rules({**relu, "target": "aten.add.Tensor"}, sites, args, producers, {})
     with pytest.raises(ValueError, match="not in the source graph"):
         evaluator.evaluate([{"id": "x", "op": "placeholder"}], {}, {}, sites)
+
+
+@pytest.mark.parametrize("source_dtype, result_dtype, reason", [
+    ("f32", "f32", "BF16 source result"),
+    ("bf16", "f32", "BF16 source result"),
+    ("f32", "bf16", "BF16 source dtype"),
+])
+def test_staged_softmax_claim_refuses_non_bf16_boundaries(monkeypatch, source_dtype, result_dtype, reason):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    shape = (2, 4, 16)
+    dtype = np.uint16 if source_dtype == "bf16" else np.uint32
+    nodes = [
+        {"id": "x", "op": "placeholder", "input_kind": "USER_INPUT"},
+        {"id": "softmax", "op": "call_function", "target": "aten.softmax.int",
+         "args": [{"node_id": "x"}, -1],
+         "results": [{"id": "value:softmax", "dtype": result_dtype, "shape": shape}]},
+        {"id": "out", "op": "output", "args": [{"value_id": "value:softmax"}]},
+    ]
+
+    def unexpected_call(*args):
+        pytest.fail("a staged claim reached device arithmetic")
+
+    monkeypatch.setattr(placed, "call", unexpected_call)
+    with pytest.raises(evaluator.EvaluationError, match=reason):
+        evaluator.evaluate(nodes, {}, {"x": Tensor(np.zeros(shape, dtype), source_dtype)},
+                           {"execution": "host", "device_source_sites": {"softmax": "softmax"}})
+
+
+@pytest.mark.parametrize("producer", ["atlas.qlinear.default", "atlas.qconv2d.default"])
+@pytest.mark.parametrize(("name", "words", "expected"), [
+    ("add", (0x3f80, 0x4000), 0x4040),
+    ("mul", (0x3fc0, 0x4000), 0x4040),
+    ("relu", (0x8000,), 0x0000),
+])
+def test_contraction_fed_standalone_source_requires_admitted_bf16_operands(penguin_rules, producer, name, words, expected):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    target = ROWS[name].source
+    sources = [f"value:operand_{index}" for index in range(len(words))]
+    producers = {ref: {"target": producer, "results": [{"id": ref}]} for ref in sources}
+    rules = {**penguin_rules, "execution": "host", "device_source_sites": {"math": name}}
+    result = {"id": "value:math", "dtype": "bf16", "shape": [1]}
+    node = {"target": target, "args": [{"value_id": ref} for ref in sources], "results": [result]}
+    args = [Tensor(np.array([word], np.uint16), "bf16") for word in words]
+    selected = evaluator._device_site_rules(node, rules, args, producers, {})
+    np.testing.assert_array_equal(evaluator._call(target, args, {}, selected).raw, [expected])
+
+    f32 = Tensor(np.zeros(1, np.uint32), "f32")
+    with pytest.raises(ValueError, match="operands must have the BF16 result's dtype"):
+        evaluator._device_site_rules(node, rules, [f32, *args[1:]], producers, {})
+    wrong_shape = Tensor(np.zeros((1, 1), np.uint16), "bf16")
+    with pytest.raises(ValueError, match="operand maps differ from the admitted source shapes"):
+        evaluator._device_site_rules(node, rules, [wrong_shape, *args[1:]], producers, {})
+    with pytest.raises(ValueError, match="requires BF16 tensors"):
+        evaluator._call(target, [f32, *args[1:]], {}, selected)
+    node["results"] = [{**result, "dtype": "f32"}]
+    with pytest.raises(ValueError, match="requires one CPU BF16 source result"):
+        evaluator._device_site_rules(node, rules, args, producers, {})
+
+
+@pytest.mark.parametrize("name, shape, side_shape, projection", [
+    ("mul", (2, 3, 4, 5), (2, 1, 4, 5), [0, None, 2, 3]),
+    ("mul", (2, 3, 4), (2, 1, 4), [0, None, 2]),
+    ("add", (2, 3, 4), (4,), [2]),
+    ("add", (2, 3, 4, 5), (1, 3, 1, 1), [None, 1, None, None]),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_standalone_projection_claims_check_source_order_and_shapes(
+        penguin_rules, name, shape, side_shape, projection, reverse):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    target = ROWS[name].source
+    refs = ["value:x", "value:w"]
+    producers = {ref: {"results": [{"id": ref}]} for ref in refs}
+    node = {"target": target, "args": [{"value_id": ref} for ref in refs],
+            "results": [{"id": "value:math", "dtype": "bf16", "shape": shape}]}
+    side = np.arange(np.prod(side_shape), dtype=np.uint16).reshape(side_shape) + 0x3f80
+    args = [Tensor(np.full(shape, 0 if name == "add" else 0x3f80, np.uint16), "bf16"), Tensor(side, "bf16")]
+    maps = [list(range(len(shape))), projection]
+    if reverse:
+        args.reverse()
+        maps.reverse()
+    rules = {**penguin_rules, "execution": "host", "device_source_sites": {"math": name}}
+    selected = evaluator._device_site_rules(
+        node, {**rules, "device_source_operand_maps": {"math": maps}}, args, producers, {})
+    np.testing.assert_array_equal(evaluator._call(target, args, {}, selected).raw, np.broadcast_to(side, shape))
+    for invalid in ({}, {"math": maps[::-1]}, {"math": None}):
+        with pytest.raises(ValueError, match="operand maps differ from the admitted source shapes"):
+            evaluator._device_site_rules(node, {**rules, "device_source_operand_maps": invalid}, args, producers, {})
+    args[0 if reverse else 1] = Tensor(np.ones((*shape[:-1], 1), np.uint16), "bf16")
+    with pytest.raises(ValueError, match="operand maps differ from the admitted source shapes"):
+        evaluator._device_site_rules(
+            node, {**rules, "device_source_operand_maps": {"math": maps}}, args, producers, {})
+
+
+@pytest.mark.parametrize("maps", [
+    [[False, True], [False, True]],
+    [[0.0, 1.0], [0.0, 1.0]],
+])
+def test_standalone_projection_claims_require_integer_axes(maps):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    refs = ["value:x", "value:w"]
+    producers = {ref: {"results": [{"id": ref}]} for ref in refs}
+    node = {"target": "aten.add.Tensor", "args": [{"value_id": ref} for ref in refs],
+            "results": [{"id": "value:math", "dtype": "bf16", "shape": [2, 3]}]}
+    args = [Tensor(np.zeros((2, 3), np.uint16), "bf16") for _ in refs]
+    rules = {"device_source_sites": {"math": "add"}, "device_source_operand_maps": {"math": maps}}
+    with pytest.raises(ValueError, match="operand maps differ from the admitted source shapes"):
+        evaluator._device_site_rules(node, rules, args, producers, {})
+
+
+def test_standalone_literal_claim_checks_bf16_source_and_runs_selected_row(penguin_rules):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    target = "aten.add.Tensor"
+    lhs = Tensor(np.array([0x4000], np.uint16), "bf16")
+    producers = {"value:x": {"results": [{"id": "value:x"}]}}
+    result = {"id": "value:math", "dtype": "bf16", "shape": [1]}
+    refs = {"value_id": "value:x"}
+    node = {"target": target, "args": [refs, 1.5], "results": [result]}
+    literal = {"operand": 1, "dtype": "bf16", "bits": 0x3fc0}
+    rules = {**penguin_rules, "device_source_sites": {"math": "add"}}
+    declared = {**rules, "device_source_literals": {"math": literal}}
+    selected = evaluator._device_site_rules(node, declared, [lhs, 1.5], producers, {})
+    np.testing.assert_array_equal(evaluator._call(target, [lhs, 1.5], {}, selected).raw, [0x4060])
+    with pytest.raises(ValueError, match="literal claims require device-placed source sites"):
+        evaluator.evaluate([], {}, {}, {"source_literal": literal})
+
+    for changed in ({**literal, "bits": 0x3f80}, {**literal, "dtype": "f32"}, None):
+        with pytest.raises(ValueError, match="BF16 source value or dtype"):
+            evaluator._device_site_rules(
+                node, {**rules, "device_source_literals": {"math": changed}}, [lhs, 1.5], producers, {})
+    for rhs in (1.702, refs):
+        with pytest.raises(ValueError, match="BF16 source value or dtype"):
+            evaluator._device_site_rules({**node, "args": [refs, rhs]}, declared, [lhs, rhs], producers, {})
+    with pytest.raises(ValueError, match="operands must have the BF16 result's dtype"):
+        evaluator._device_site_rules(node, declared, [Tensor(np.zeros(1, np.uint32), "f32"), 1.5], producers, {})
+    with pytest.raises(ValueError, match="requires one CPU BF16 source result"):
+        evaluator._device_site_rules(
+            {**node, "results": [{**result, "dtype": "f32"}]}, declared, [lhs, 1.5], producers, {})
+
+
+def test_standalone_literal_claim_refuses_scalar_mul_with_fp32_opmath():
+    from atlas_mlir_native.reference_eval import evaluator
+
+    ref = "value:x"
+    producers = {ref: {"results": [{"id": ref}]}}
+    node = {"target": "aten.mul.Tensor", "args": [{"value_id": ref}, 1.5],
+            "results": [{"id": "value:math", "dtype": "bf16", "shape": [1]}]}
+    args = [Tensor(np.array([0x4000], np.uint16), "bf16"), 1.5]
+    rules = {"device_source_sites": {"math": "mul"},
+             "device_source_literals": {"math": {"operand": 1, "dtype": "bf16", "bits": 0x3fc0}}}
+    with pytest.raises(ValueError, match="requires BF16 scalar computation"):
+        evaluator._device_site_rules(node, rules, args, producers, {})
+
+
+@pytest.mark.parametrize(("name", "producer_target", "literals", "kwargs", "word", "expected"), [
+    ("gelu_none", None, (), {}, 0x3f80, 0x3f57),
+    ("pow3", None, (3,), {}, 0x4000, 0x4100),
+    ("pow2", None, (2,), {}, 0x4000, 0x4080),
+    ("silu", "atlas.qlinear.default", (), {}, 0x0080, 0x0040),
+    ("gelu_tanh", "atlas.qlinear.default", (), {"approximate": "tanh"}, 0x4000, 0x3ffa),
+])
+def test_standalone_device_site_admits_selected_source_row(penguin_rules, name, producer_target,
+                                                         literals, kwargs, word, expected):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    target = ROWS[name].source
+    rules = {**penguin_rules, "execution": "host", "device_source_sites": {"math": name}}
+    node = {"target": target, "args": [{"value_id": "value:x"}, *literals], "kwargs": kwargs,
+            "results": [{"id": "value:math", "dtype": "bf16", "shape": [1]}]}
+    producers = {"value:x": {"id": "x", "target": producer_target, "results": [{"id": "value:x"}]}}
+    x = Tensor(np.array([word], np.uint16), "bf16")
+    args = [x, *literals]
+    selected = evaluator._device_site_rules(node, rules, args, producers, {})
+    assert selected["source_family"] == name
+    np.testing.assert_array_equal(evaluator._call(target, args, kwargs, selected).raw, [expected])
+
+
+@pytest.mark.parametrize("name, expected", [("exp2", 0x4000), ("log2", 0x0000)])
+def test_math_requires_host_supplier_or_selected_site(penguin_rules, name, expected):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    source = ROWS[name].source
+    nodes = [
+        {"id": "x", "op": "placeholder", "input_kind": "USER_INPUT"},
+        {"id": "math", "op": "call_function", "target": source, "args": [{"node_id": "x"}],
+         "results": [{"id": "value:math", "dtype": "bf16", "shape": [1]}]},
+        {"id": "out", "op": "output", "args": [{"value_id": "value:math"}]},
+    ]
+    inputs = {"x": Tensor(np.array([0x3f80], np.uint16), "bf16")}
+    rules = {**penguin_rules, "execution": "host"}
+    refusal = "powf requires.*host_math" if name == "exp2" else "no independent source handler"
+    with pytest.raises(evaluator.EvaluationError, match=refusal):
+        evaluator.evaluate(nodes, {}, inputs, rules)
+    selected = {**rules, "device_source_sites": {"math": name}}
+    result = evaluator.evaluate(nodes, {}, inputs, selected)
+    np.testing.assert_array_equal(result.outputs.raw, [expected])

@@ -39,6 +39,21 @@ def main():
     router = SimpleNamespace(vpu=chip_ops.ChipVPU(), dec=chip_coverage._decomp())
     x = chip_ops.bf16_bits_to_f32(torch.arange(65536, dtype=torch.int32))
     outputs = {
+        "tanh": router.vpu.tanh(x),
+        "sqrt": router.vpu.sqrt(x),
+        "reciprocal": router.vpu.rcp(x),
+        "rsqrt": router.dec._vpu_rsqrt(router.vpu, x),
+        "exp": router.vpu.exp(x),
+        "exp2": router.vpu.exp2(x),
+        "log2": router.vpu.log2(x),
+        "log": chip_coverage._log(router, x),
+        "neg": chip_coverage._neg(router, x),
+        "pow2": chip_coverage._pow(router, torch.ops.aten.pow.Tensor_Scalar, "pow", (x, 2), {}),
+        "pow3": chip_coverage._pow(router, torch.ops.aten.pow.Tensor_Scalar, "pow", (x, 3), {}),
+        "gelu_none": chip_coverage._gelu(router, None, "gelu", (x,), {"approximate": "none"}),
+        "pow_half": chip_coverage._pow(router, torch.ops.aten.pow.Tensor_Scalar, "pow", (x, 0.5), {}),
+        "pow_neg1": chip_coverage._pow(router, torch.ops.aten.pow.Tensor_Scalar, "pow", (x, -1), {}),
+        "pow_neg_half": chip_coverage._pow(router, torch.ops.aten.pow.Tensor_Scalar, "pow", (x, -0.5), {}),
         "silu": chip_coverage._silu(router, None, "silu", (x,), {}),
         "sigmoid": chip_coverage._sigmoid(router, x),
         "gelu_tanh": chip_coverage._gelu(router, None, "gelu", (x,), {"approximate": "tanh"}),

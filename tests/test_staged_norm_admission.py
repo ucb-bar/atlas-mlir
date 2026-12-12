@@ -38,23 +38,24 @@ def test_staged_admission_checks_precision_literals_and_operand_order(family):
         op.attributes["prov.original_sites"] = ArrayAttr([StringAttr(site)])
     block.add_ops(body)
     terminal = value.owner
-    selected = staged_match(terminal, "chip_bf16", literals)
+    source_sites = {site: family}
+    selected = staged_match(terminal, "chip_bf16", literals, source_sites)
     assert selected and selected[0].name == family
-    assert staged_match(terminal, None, literals) is None
+    assert staged_match(terminal, None, literals, source_sites) is None
     if family == "softmax":
         terminal.attributes["prov.atlas_axis"] = StringAttr("0")
-        assert staged_match(terminal, "chip_bf16", literals) is None
+        assert staged_match(terminal, "chip_bf16", literals, source_sites) is None
         terminal.attributes["prov.atlas_axis"] = StringAttr("1")
     else:
         for change in ({"epsilon": 0.125}, {"primary_only": False}):
             wrong = deepcopy(literals)
             wrong[site].update(change)
-            assert staged_match(terminal, "chip_bf16", wrong) is None
+            assert staged_match(terminal, "chip_bf16", wrong, source_sites) is None
     binary = next(child for member in selected[1] for child in member.walk()
                   if child.name in ("arith.subf", "arith.divf") and child.operands[0] != child.operands[1])
     original = tuple(binary.operands)
     binary.operands = (original[1], original[0])
-    assert staged_match(terminal, "chip_bf16", literals) is None
+    assert staged_match(terminal, "chip_bf16", literals, source_sites) is None
 
 
 def test_safe_softmax_has_no_device_admission():

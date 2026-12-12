@@ -98,6 +98,29 @@ def test_vpu_row_refuses_binary_body_with_different_dataflow(body, aten, operand
     assert vpu_row(generic) is None
 
 
+@pytest.mark.parametrize("argument, selected", [("%a0", "exp"), ("%out", None)])
+def test_guarded_unary_uses_its_input(argument, selected):
+    body = f'      %r = "math.exp"({argument}) : (bf16) -> bf16'
+    generic, = [op for op in parse_module(module(body, "aten.exp.default", (0,))).walk()
+                if op.name == "linalg.generic"]
+    assert getattr(vpu_row(generic), "name", None) == selected
+
+
+@pytest.mark.parametrize("exponent, constant, selected", [
+    (3, "3.000000e+00", "pow3"),
+    (3.001, "3.000000e+00", None),
+    (3, "2.000000e+00", None),
+])
+def test_scalar_power_checks_the_source_literal_and_body(exponent, constant, selected):
+    body = f'''      %c = "arith.constant"() <{{value = {constant} : bf16}}> : () -> bf16
+      %r = "math.powf"(%a0, %c) : (bf16, bf16) -> bf16'''
+    aten = "aten.pow.Tensor_Scalar"
+    ir = module(body, aten, (0,)).replace(f'prov.aten = "{aten}"',
+                                         f'prov.aten = "{aten}", m2m.literal.exponent = "{exponent}"')
+    generic, = [op for op in parse_module(ir).walk() if op.name == "linalg.generic"]
+    assert getattr(vpu_row(generic), "name", None) == selected
+
+
 SILU_BODY = '''      %one = "arith.constant"() <{value = 1.000000e+00 : f32}> : () -> f32
       %n = "arith.negf"(%a) <{fastmath = #arith.fastmath<none>}> : (f32) -> f32
       %x = "math.exp"(%n) <{fastmath = #arith.fastmath<none>}> : (f32) -> f32
@@ -118,6 +141,15 @@ GELU_TANH_BODY = '''      %c1 = "arith.constant"() <{value = 4.471500e-02 : f32}
       %sum = "arith.addf"(%t, %one) : (f32, f32) -> f32
       %gate = "arith.mulf"(%sum, %half) : (f32, f32) -> f32
       %r = "arith.mulf"(%a, %gate) : (f32, f32) -> f32'''
+
+GELU_ERF_BODY = '''      %half = "arith.constant"() <{value = 5.000000e-01 : f32}> : () -> f32
+      %one = "arith.constant"() <{value = 1.000000e+00 : f32}> : () -> f32
+      %c = "arith.constant"() <{value = 7.071067e-01 : f32}> : () -> f32
+      %inner = "arith.mulf"(%a, %c) : (f32, f32) -> f32
+      %erf = "math.erf"(%inner) : (f32) -> f32
+      %gate = "arith.addf"(%one, %erf) : (f32, f32) -> f32
+      %half_x = "arith.mulf"(%half, %a) : (f32, f32) -> f32
+      %r = "arith.mulf"(%half_x, %gate) : (f32, f32) -> f32'''
 
 
 def activation_chain(aten, body):
@@ -157,6 +189,7 @@ def activation_chain(aten, body):
     ("aten.sigmoid.default", SILU_BODY, "sigmoid"),
     ("aten.gelu.default", SILU_BODY, None),
     ("aten.gelu.default", GELU_TANH_BODY, "gelu_tanh"),
+    ("aten.gelu.default", GELU_ERF_BODY, "gelu_none"),
 ])
 def test_vpu_row_matches_a_tagged_chain_from_its_last_stage(aten, body, expected):
     module_ = parse_module(activation_chain(aten, body))

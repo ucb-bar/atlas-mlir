@@ -26,8 +26,10 @@ from atlas_mlir.export_intake import load_saved_program
 from atlas_m2m_adapter import atlas_fp8_adapter
 from .authored_rmsnorm import rms_norm_body
 from .export_loader import ExportBundle, load_export
+from .families import bf16_literal_word, source_family
 from .mixed import digest
 from .model_import import decompositions
+from .reference_eval.evaluator import check_staged_source
 from .reference_eval.export_io import quantizer_sites
 from .reference_eval.source_io import (
     AVX512_BF16_MATVEC, CAPTURED_BF16_LAYER_NORM, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN,
@@ -293,6 +295,63 @@ def _matches_default_layer_norm(ops, literals):
     return True
 
 
+def _staged_source_sites(saved):
+    """Qualify saved FX boundaries before model2MLIR can introduce casts."""
+    from torch import Tensor
+    from torch.fx import Node
+    from torch.fx.node import map_arg
+    from torch.utils._pytree import tree_leaves
+
+    sites = {}
+    for node in saved.graph.nodes:
+        target = str(node.target)
+        row = source_family(target) if node.op == "call_function" else None
+        if row is None or row.plan != "staged_row":
+            continue
+        output = node.meta.get("val")
+        results = output if isinstance(output, (tuple, list)) else (output,)
+        if not all(isinstance(value, Tensor) for value in results):
+            continue
+        source = dict(target=target, result_container=isinstance(output, list), results=[
+            dict(dtype=str(value.dtype).removeprefix("torch."), shape=list(value.shape), device=str(value.device))
+            for value in results
+        ])
+        data = node.args[0] if node.args else None
+        data = data.meta.get("val") if isinstance(data, Node) else None
+        operands = map_arg((node.args, node.kwargs), lambda arg: arg.meta.get("val"))
+        try:
+            check_staged_source(source, tuple(data.shape) if isinstance(data, Tensor) else None,
+                                (str(value.dtype).removeprefix("torch.")
+                                 for value in tree_leaves(operands) if isinstance(value, Tensor)))
+        except ValueError:
+            continue
+        sites[node.name] = row.name
+    return sites
+
+
+def _vpu_literals(saved):
+    """Record exact scalar operands at the saved source's BF16 boundary."""
+    from torch import Tensor, bfloat16
+    from torch.fx import Node
+
+    literals = {}
+    for node in saved.graph.nodes:
+        row = source_family(str(node.target)) if node.op == "call_function" else None
+        if row is None or not row.standalone_broadcast or len(node.args) != 2:
+            continue
+        position = 1 if isinstance(node.args[0], Node) else 0
+        tensor = node.args[1 - position]
+        word = bf16_literal_word(node.args[position])
+        if word is None or not isinstance(tensor, Node):
+            continue
+        source, result = tensor.meta.get("val"), node.meta.get("val")
+        if (isinstance(source, Tensor) and isinstance(result, Tensor)
+                and source.dtype == result.dtype == bfloat16
+                and source.device.type == result.device.type == "cpu"):
+            literals[node.name] = {"operand": position, "dtype": "bf16", "bits": word}
+    return literals
+
+
 def _norm_literals(saved):
     result = {}
     for node in saved.graph.nodes:
@@ -351,6 +410,9 @@ def capture_authored(source, output):
         saved, inputs, contract_bytes=(source.export_dir / "manifest.json").read_bytes(),
         policy_bytes=(source.export_dir / "policy.json").read_bytes(), authored=True,
     )
+    if receipt["atlas"].get("reduction_precision") == "chip_bf16":
+        receipt["atlas"]["staged_source_sites"] = _staged_source_sites(saved)
+    receipt["atlas"]["vpu_literals"] = _vpu_literals(saved)
     receipt["atlas"]["quantizer_reference_sites"] = _quantizer_reference_sites(saved, source.graph_path)
     calls = receipt["atlas"]["calls"]
     native_sites = {call["node_id"] for call in calls}

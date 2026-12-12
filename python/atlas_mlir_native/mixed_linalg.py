@@ -140,9 +140,8 @@ class LinalgSource:
         functions = list(module.body.block.ops)
         body, = [func for func in functions if isinstance(func, FuncOp) and func.body.blocks]
         block = self.block = body.body.block
-        decls = {op.sym_name.data: op for op in functions if isinstance(op, FuncOp) and not op.body.blocks}
+        self._decls = {op.sym_name.data: op for op in functions if isinstance(op, FuncOp) and not op.body.blocks}
         self.inputs = [f"arg{i}" for i in range(len(block.args))]
-        self.slots = dict(zip(self.inputs, block.args, strict=True))
         self.fixture, self.bindings, self.constants = (), {}, {}
         if arguments:
             inputs, fixture = [], []
@@ -154,6 +153,11 @@ class LinalgSource:
                     self.bindings[slot] = argument.name
                     self.constants[slot] = value
             self.inputs, self.fixture = inputs, tuple(fixture)
+        self._place()
+
+    def _place(self):
+        block = self.block
+        self.slots = {f"arg{i}": value for i, value in enumerate(block.args)}
         names = {value: key for key, value in self.slots.items()}
         self.commands, self.nodes, self.intrinsics = [], {}, {}
         covering = {op: tuple(self.covers(op)) for op in block.ops}
@@ -174,7 +178,7 @@ class LinalgSource:
             writes = [f"{key}_{i}" for i in range(len(op.results))]
             names.update(zip(op.results, writes, strict=True))
             self.slots.update(zip(writes, op.results, strict=True))
-            implementation = self.implementation(op, decls)
+            implementation = self.implementation(op, self._decls)
             if implementation:
                 self.intrinsics[key] = (implementation, index, op)
             self.nodes[key] = op

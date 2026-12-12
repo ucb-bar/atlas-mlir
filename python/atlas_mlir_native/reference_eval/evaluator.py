@@ -115,7 +115,7 @@ def _unsupported(node, target_rules):
     if target not in _BUFFER_OPS:
         target = _out_of_place(target) or target
     if (target not in _HOST_OPS | _BUFFER_OPS and not host.handles(target) and not device.handles(target)
-            and _device_site_rules(node, target_rules, target) is None):
+            and _claimed_device_row(node, target_rules, target) is None):
         return "no independent source handler"
     return None
 
@@ -398,17 +398,151 @@ def _sites(node):
     return [str(result.get("id", "")).removeprefix("value:") for result in node.get("results") or ()]
 
 
-def _device_site_rules(node, target_rules, target):
-    """Device rules for a source node the deployment placed on the VPU (by its result site), after checking its row."""
+_FORWARDED_VPU_OPERANDS = frozenset({
+    "aten.alias.default", "aten.clone.default", "aten.contiguous.default", "aten.detach.default",
+    "aten.detach_.default", "aten.dropout.default", "aten.lift_fresh_copy.default",
+})
+
+
+_TYPE_PRESERVING_FORWARDS = frozenset({
+    "aten.flatten.using_ints", "aten.repeat.default", "aten.repeat_interleave.self_int",
+    "aten.reshape.default", "aten.to.dtype", "aten.to.dtype_layout", "aten.view.default",
+})
+
+
+def _standalone_operand(argument, producers, values, row):
+    from ..families import family
+
+    ref, = _references(argument)
+    producer = producers[ref]
+    while producer.get("target") in _FORWARDED_VPU_OPERANDS | _TYPE_PRESERVING_FORWARDS:
+        incoming, = _references(producer["args"][0])
+        if producer["target"] in _TYPE_PRESERVING_FORWARDS:
+            source, result = values[incoming], values[ref]
+            if source.dtype != result.dtype or source.raw.shape != result.raw.shape:
+                break
+        ref, producer = incoming, producers[incoming]
+    target = (producer.get("target") or "").removesuffix(".default")
+    producer_row = family(target)
+    if (producer_row is not None and producer_row.placement == "device"
+            and producer_row.name not in row.standalone_device_producers):
+        raise ValueError("standalone VPU operand comes from an Atlas device operation")
+    results = producer.get("results", ())
+    return results[0]["id"] if len(results) == 1 else ref
+
+
+def _vpu_result_shape(node, *, staged):
+    kind = "staged" if staged else "standalone"
+    results = node["results"]
+    expected_results = 3 if staged and node["target"] == "aten.native_layer_norm.default" else 1
+    if (len(results) != expected_results or node.get("result_container")
+            or _dtype(results[0]["dtype"]) != "bf16"
+            or results[0].get("device") not in (None, "cpu")):
+        raise ValueError(f"{kind} VPU row requires one CPU BF16 source result")
+    shape = tuple(results[0]["shape"])
+    if any(type(size) is not int or size <= 0 for size in shape):
+        raise ValueError(f"{kind} VPU row requires static positive tensor extents")
+
+    return shape
+
+
+def check_staged_source(node, data_shape, operand_dtypes):
+    """Require BF16 source tensor boundaries before staging a reduction."""
+    shape = _vpu_result_shape(node, staged=True)
+    if data_shape != shape:
+        raise ValueError("staged VPU row requires source data with the BF16 result's shape")
+    if any(_dtype(dtype) != "bf16" for dtype in operand_dtypes):
+        raise ValueError("staged VPU operands must have BF16 source dtype")
+
+
+def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
+    if row.plan == "staged_row":
+        data_shape = args[0].raw.shape if args and isinstance(args[0], Tensor) else None
+        check_staged_source(node, data_shape, (value.dtype for value in _tensors((args, kwargs))))
+        return {}
+
+    from ..families import bf16_literal_word, standalone_operand_maps
+
+    shape = _vpu_result_shape(node, staged=False)
+    count = len(row.inputs)
+    source_args, kwargs = node.get("args", ()), node.get("kwargs", {})
+    _arity(args, kwargs, count + len(row.literals), allowed=tuple(name for name, _, _ in row.kwargs))
+    if any(kwargs.get(name, default) != expected for name, expected, default in row.kwargs):
+        raise ValueError("standalone VPU row requires the declared source keyword values")
+    if any(type(actual) not in (int, float) or actual != expected
+           for actual, (_, expected) in zip(args[count:], row.literals, strict=True)):
+        raise ValueError("standalone VPU row requires the declared source scalar literals")
+    live = args[:count]
+    live_source = list(source_args[:count])
+    has_literal = "source_literal" in claims
+    if has_literal:
+        literal = claims["source_literal"]
+        position = literal.get("operand") if isinstance(literal, Mapping) else None
+        word = (bf16_literal_word(source_args[position])
+                if row.standalone_broadcast and type(position) is int and position in (0, 1) else None)
+        if (word is None or type(literal.get("bits")) is not int
+                or literal != {"operand": position, "dtype": "bf16", "bits": word}):
+            raise ValueError("standalone VPU literal differs from the BF16 source value or dtype")
+        # The pinned model2MLIR binary elementwise lowering uses the result dtype
+        # for Python scalar add and widens a Python scalar multiply to FP32 opmath.
+        if node["target"] != "aten.add.Tensor":
+            raise ValueError("standalone VPU literal requires BF16 scalar computation")
+        live = (live[1 - position],)
+        live_source.pop(position)
+    if any(not isinstance(value, Tensor) or value.dtype != "bf16" for value in live):
+        raise ValueError("standalone VPU operands must have the BF16 result's dtype")
+    shapes = tuple(value.raw.shape for value in live)
+    if has_literal:
+        if shapes != (shape,):
+            raise ValueError("standalone VPU literal requires the BF16 result's operand shape")
+        shapes += (shape,)
+    maps = standalone_operand_maps(row, shape, shapes)
+    declared_maps = claims.get("source_operand_maps", [list(range(len(shape))) for _ in row.inputs])
+    if (maps is None or declared_maps != [list(axes) for axes in maps]
+            or any(axis is not None and type(axis) is not int for axes in declared_maps for axis in axes)):
+        raise ValueError("standalone VPU operand maps differ from the admitted source shapes")
+    operands = [_standalone_operand(arg, producers, values, row) for arg in live_source]
+    if len(set(operands)) != len(live):
+        raise ValueError("standalone VPU row requires distinct source operands")
+    return {**claims, "source_operand_maps": maps}
+
+
+def _claimed_device_row(node, target_rules, target):
+    """Match the source operation to its claimed row without resolving operands."""
     from ..families import source_family
 
     sites = (target_rules or {}).get("device_source_sites") or {}
     for site in _sites(node):
         if site in sites:
-            if getattr(source_family(target), "name", None) != sites[site]:
+            row = source_family(target, sites[site])
+            if row is None or row.name != sites[site]:
                 raise ValueError(f"device-placed source site {site} differs from family row {sites[site]}")
-            return {**target_rules, "execution": "device", "authored_vpu_family": sites[site]}
+            return row
     return None
+
+
+def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=None):
+    """Check authored VPU source types before selecting device arithmetic."""
+    target = node.get("target") or ""
+    row = _claimed_device_row(node, target_rules, _out_of_place(target) or target)
+    if row is None:
+        return None
+    rules = {**target_rules, "execution": "device", "source_family": row.name}
+    operand_maps = target_rules.get("device_source_operand_maps", {})
+    literals = target_rules.get("device_source_literals", {})
+    claimed_sites = [site for site in _sites(node) if site in operand_maps or site in literals]
+    if claimed_sites and (not row.lowered or len(claimed_sites) != 1):
+        raise ValueError("operand claim requires one standalone VPU source result")
+    if row.lowered or row.plan == "staged_row":
+        claims = {}
+        if claimed_sites:
+            site, = claimed_sites
+            if site in operand_maps:
+                claims["source_operand_maps"] = operand_maps[site]
+            if site in literals:
+                claims["source_literal"] = literals[site]
+        rules.update(_check_vpu_source(node, args, kwargs, producers, values, row, claims))
+    return rules
 
 
 def _call(target, args, kwargs, target_rules=None, *, capture_order=None, require_capture_order=False):
@@ -421,8 +555,9 @@ def _call(target, args, kwargs, target_rules=None, *, capture_order=None, requir
         _route("stages")
         return stages.call(target, args, kwargs, target_rules)
     if (target_rules or {}).get("execution") == "device" and placed_device.handles(target):
+        value = placed_device.call(target, args, kwargs, target_rules)
         _route("placed_device")
-        return placed_device.call(target, args, kwargs, target_rules)
+        return value
     if device.handles(target):
         if ((target_rules or {}).get("execution") == "host" and
                 ((target_rules or {}).get("authenticated_placement") or "selected_routes" in (target_rules or {}))):
@@ -669,6 +804,14 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
     missing = set((target_rules or {}).get("device_source_sites") or ()) - {site for node in nodes for site in _sites(node)}
     if missing:
         raise ValueError(f"device-placed source sites are not in the source graph: {sorted(missing)}")
+    operand_maps = (target_rules or {}).get("device_source_operand_maps", {})
+    literals = (target_rules or {}).get("device_source_literals", {})
+    device_sites = ((target_rules or {}).get("device_source_sites") or {}).keys()
+    if not isinstance(operand_maps, Mapping) or operand_maps.keys() - device_sites:
+        raise ValueError("operand map claims require device-placed source sites")
+    if ("source_literal" in (target_rules or {}) or not isinstance(literals, Mapping)
+            or literals.keys() - device_sites):
+        raise ValueError("literal claims require device-placed source sites")
     token = _AUDIT.set(audit)
     try:
         result = _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisions, audit, env, owners, completed,
@@ -683,6 +826,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
           buffers, single_reader, input_free, tainted):
     output, seen_output = None, False
     fresh = set()
+    producers = {} if (target_rules or {}).get("device_source_sites") else None
     for node in nodes:
         if audit is not None:
             audit.begin(node)
@@ -694,6 +838,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                 raise ValueError(reason)
             op = node["op"]
             if op == "placeholder":
+                _device_site_rules(node, target_rules, (), producers, env)
                 _route("input")
                 value = _input(node, constants, inputs)
                 if node.get("input_kind") == "CONSTANT_TENSOR":
@@ -701,6 +846,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
             else:
                 args = _resolve(node.get("args", []), env, owners)
                 kwargs = _resolve(node.get("kwargs", {}), env, owners)
+                placed = _device_site_rules(node, target_rules, args, producers, env, kwargs=kwargs)
                 writes = _writes(node.get("target"))
                 if (op == "call_function" and not writes and not _unrepeatable(node.get("target"))
                         and all(owners.get(ref, ref) in input_free
@@ -737,7 +883,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                     source = owners.get(key, key)
                     if source not in single_reader or key not in fresh:
                         raise ValueError("in-place source op is admitted only on a computed value with fresh storage that no other node reads")
-                    rules = _device_site_rules(node, target_rules, _out_of_place(node["target"])) or (
+                    rules = placed or (
                         decisions.node_rules(node, target_rules or {}, input_free=node["id"] in input_free)
                         if decisions else target_rules)
                     value = _call(_out_of_place(node["target"]), args, kwargs, rules)
@@ -770,7 +916,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                         if type(dim) is not int:
                             raise ValueError("axis must be an integer")
                         value = Tensor(storage[0].copy(), dtype)
-                elif (placed := _device_site_rules(node, target_rules, node["target"])) is not None:
+                elif placed is not None:
                     value = _call(node["target"], args, kwargs, placed)
                 else:
                     rules = (decisions.node_rules(node, target_rules or {}, input_free=node["id"] in input_free)
@@ -787,6 +933,9 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                     value = _call(node["target"], args, kwargs, rules, capture_order=order,
                                   require_capture_order=host_orders is not None)
             _bind(node, value, env, owners)
+            if producers is not None:
+                producers[node["id"]] = node
+                producers.update((result["id"], node) for result in node.get("results", ()))
             if (op == "call_function" and node["target"] in _FRESH_RESULT_OPS and isinstance(value, Tensor)
                     and not any(_root(value.raw) is _root(operand.raw)
                                 or np.may_share_memory(value.raw, operand.raw)

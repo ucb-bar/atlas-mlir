@@ -10,6 +10,73 @@ from atlas_mlir_native.authored_application import _native_object_flags, _tile_p
 from atlas_mlir_native.tile_abi import TileABI
 
 
+def test_vpu_match_checks_ordered_affine_maps():
+    from m2m.ir.decompositions import _broadcast_map, _elementwise
+    from xdsl.dialects.builtin import ArrayAttr, StringAttr, TensorType
+    from xdsl.ir import Block
+    from xdsl.ir.affine import AffineMap
+
+    from atlas_mlir_native.mixed_authored import vpu_match
+
+    shape = (2, 3, 4, 5)
+    source_type = TensorType(builtin.bf16, shape)
+
+    def binary(side_shape, maps):
+        args = Block(arg_types=[TensorType(builtin.bf16, side_shape), source_type]).args
+
+        def compute(values, _):
+            mul = arith.MulfOp(*values)
+            return [mul], mul.result
+
+        (_, op), _ = _elementwise(list(args), source_type, compute, input_maps=maps)
+        op.attributes["prov.original_sites"] = ArrayAttr([StringAttr("mul")])
+        op.attributes["prov.aten"] = StringAttr("aten.mul.Tensor")
+        return op
+
+    identity = AffineMap.identity(4)
+    head_shape = (2, 1, 4, 5)
+    head = _broadcast_map(head_shape, shape)
+    assert vpu_match(binary(head_shape, [head, identity]))[0].name == "mul"
+    assert vpu_match(binary(head_shape, [identity, head])) is None
+    other_shape = (2, 3, 1, 5)
+    assert vpu_match(binary(other_shape, [_broadcast_map(other_shape, shape), identity])) is None
+
+
+@pytest.mark.parametrize(("name", "compute_op"), [("add", arith.AddfOp), ("mul", arith.MulfOp)])
+@pytest.mark.parametrize("position", [0, 1])
+def test_vpu_literal_requires_authenticated_single_use_constant_and_splat(name, compute_op, position):
+    from m2m.ir.decompositions import _elementwise, _splat_scalar
+    from xdsl.ir import Block
+
+    from atlas_mlir_native.mixed_authored import vpu_match
+
+    kind = builtin.TensorType(builtin.bf16, (3, 4))
+    lhs, = Block(arg_types=[kind]).args
+    (constant, splat), rhs = _splat_scalar(1.5, kind)
+
+    def compute(values, _):
+        instruction = compute_op(*values)
+        return [instruction], instruction.result
+
+    operands = [rhs, lhs] if position == 0 else [lhs, rhs]
+    (_, op), _ = _elementwise(operands, kind, compute)
+    for member in (constant, splat, op):
+        member.attributes["prov.original_sites"] = builtin.ArrayAttr([builtin.StringAttr(name)])
+        member.attributes["prov.aten"] = builtin.StringAttr(f"aten.{name}.Tensor")
+    literal = {"operand": position, "dtype": "bf16", "bits": 0x3fc0}
+    assert vpu_match(op, literal)[0].name == name
+    assert vpu_match(op) is None
+    assert vpu_match(op, {**literal, "bits": 0x3f80}) is None
+    assert vpu_match(op, {**literal, "dtype": "f32"}) is None
+    assert vpu_match(op, {**literal, "operand": 1 - position}) is None
+
+    another_splat = splat.clone()
+    assert vpu_match(op, literal) is None
+    another_splat.erase()
+    _elementwise(operands, kind, compute)
+    assert vpu_match(op, literal) is None
+
+
 def test_native_fma_requires_host_support(monkeypatch):
     triple = "x86_64-linux-gnu"
     arg = arith.ConstantOp(builtin.FloatAttr(1.0, builtin.f32))
@@ -213,6 +280,7 @@ def test_packed_sides_load_once_per_channel_slice_across_split_k(tmp_path, tail)
 
     from atlas_mlir.toolchain import bin_dir, data_root
     from atlas_mlir_native.authored_application import _linear, _tile_source, _tiles
+    from atlas_mlir_native.authored_images import ImageSelection
     from tools.check_delay_floors import check_image
     from tools.run_model_images import EXACT, bind
 
@@ -224,11 +292,11 @@ def test_packed_sides_load_once_per_channel_slice_across_split_k(tmp_path, tail)
     bind(EXACT, root)
     from penguin_runtime import PenguinFunctionalRuntime
 
-    geometry = TileABI.selected(design, bin_dir())
+    selection = ImageSelection(design, bin_dir())
+    geometry = selection.geometry
     m, n, k = 33, 33, 2049
-    tiles = {}
-    selected = _tiles(design, geometry, k, tmp_path / "tiles", tiles, onchip=False,
-                      bias=True, first_masks=(3, 0))
+    tiles = selection.candidates
+    selected = _tiles(tiles, k, bias=True, first_masks=(3, 0))
     _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
     plans = {}
     for raw, (inputs, output), sides in zip(images, ports, residency, strict=True):
@@ -335,3 +403,25 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
     corrupted.write(None, 0x40018, 1)
     with pytest.raises(AssertionError, match="device VMEM sides differ"):
         corrupted.finish()
+
+
+def test_host_exp2_uses_qualified_powf(tmp_path):
+    from atlas_mlir_native.authored_host import static_host_ir
+
+    source = tmp_path / 'source.mlir'
+    source.write_text('''module {
+      func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+        %out = tensor.empty() : tensor<4xf32>
+        %y = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>,
+          affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]}
+          ins(%x: tensor<4xf32>) outs(%out: tensor<4xf32>) {
+          ^bb0(%a: f32, %b: f32):
+            %r = math.exp2 %a : f32
+            linalg.yield %r : f32
+          } -> tensor<4xf32>
+        return %y : tensor<4xf32>
+      }}''')
+    buffered, _ = static_host_ir(source)
+    text = buffered.read_text()
+    assert 'math.exp2' not in text
+    assert 'math.powf' in text

@@ -141,17 +141,17 @@ def run_dma(data: dict) -> list:
 
 def run_program(program: bytes, *, dram=(), vmem=(), dump_dram=(), dump_vmem=(), max_cycles: int | None = None, interlocked: bool = False, trace: bool = False,
                 vmem_fill: int | None = VMEM_FILL, binary: Path | None = None, scratch: Path | None = None,
-                timeout: float | None = None) -> PenguinRun:
+                timeout: float | None = None, register_seed: int = REGISTER_SEED) -> PenguinRun:
     """Run one launch. dram is (physical address, bytes) pairs; vmem is (byte offset, bytes) pairs, applied after the
     whole VMEM is filled with vmem_fill (None leaves the model's zero reset). dump_* are (address or offset, length).
-    REGISTER_SEED initializes the registers and MXU buffers for every launch."""
+    register_seed initializes the registers and MXU buffers for each launch."""
     if len(program) % 4 or len(program) > IMEM_BYTES:
         raise ValueError("program must be whole 32-bit words that fit IMEM")
     binary = binary or penguin_binary()
     with tempfile.TemporaryDirectory(prefix="penguin-run-", dir=scratch) as work:
         work = Path(work)
         (work / "program.bin").write_bytes(program)
-        command = [str(binary), str(work / "program.bin"), "--seed", str(REGISTER_SEED), "--json", str(work / "run.json")]
+        command = [str(binary), str(work / "program.bin"), "--seed", str(register_seed), "--json", str(work / "run.json")]
         if interlocked:
             command.append("--interlocked")
         if max_cycles is not None:
@@ -184,7 +184,7 @@ def run_program(program: bytes, *, dram=(), vmem=(), dump_dram=(), dump_vmem=(),
                  for name, count, busy in _UNIT.findall(process.stdout)}
         run = PenguinRun(cycles=data["cycles"], instructions=data["instructions"], stop=data["stop"],
                          halt=data["halt"], error=data["error"], pc=data["pc"], units=units, dma=run_dma(data),
-                         seed=REGISTER_SEED, stderr=process.stderr)
+                         seed=register_seed, stderr=process.stderr)
         for kind, path in dumps:
             if not path.exists():
                 raise RuntimeError(process.stderr.strip() or f"penguin-perfmodel did not write {path.name}")
