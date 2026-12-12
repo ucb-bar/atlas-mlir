@@ -32,7 +32,7 @@ def partition(commands, returns):
     return assemble_regions(commands, returns)
 
 
-def _source(source, output, *, build, manifest, design=None):
+def _source(source, output, *, build, manifest, design=None, views=False):
     if manifest["format"] in {"linalg", "bundle", "authored_bundle"}:
         from .mixed_linalg import LinalgSource, lower
         authored = manifest["format"] == "authored_bundle"
@@ -88,17 +88,22 @@ def _source(source, output, *, build, manifest, design=None):
             selection = ImageSelection(design, bin_dir(), onchip=manifest.get("onchip", False),
                                        target_memory=manifest.get("target_memory"))
             return AuthoredSource(path, arguments=arguments, values=values, receipt=binding["adapter"],
-                                  image_selection=selection)
+                                  image_selection=selection, views=build or views)
         return LinalgSource(path, arguments=arguments, values=values)
     from .mixed_torch import TorchSource
     return TorchSource(source, manifest)
 
 
-def _describe(adapter):
-    commands = adapter.commands
-    regions = assemble_regions(commands, adapter.returns, inputs=(*adapter.inputs, *adapter.bindings))
-    return {"inputs": adapter.inputs, "bindings": adapter.bindings, "instructions": commands,
-            "regions": regions, "returns": adapter.returns}
+def _describe(adapter, *, views=False):
+    commands, aliases = adapter.forward_affine_views() if views else (adapter.commands, {})
+    edges = {"aliases": aliases} if aliases else {}
+    regions = assemble_regions(commands, adapter.returns, inputs=(*adapter.inputs, *adapter.bindings), **edges)
+    description = {"inputs": adapter.inputs, "bindings": adapter.bindings, "instructions": commands,
+                   "regions": regions, "returns": adapter.returns}
+    if views:
+        # An empty map still tells load_mixed to repeat the forwarding proof.
+        description["affine_views"] = aliases
+    return description
 
 
 def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, policy_sha=None, program=None,
@@ -146,7 +151,7 @@ def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, polic
         source_file = source if linalg else bundle_path if bundle else source / "model.pt2"
         manifest["source_sha256"] = digest(source_file)
         manifest["mlir_sha256"] = adapter.mlir_sha256
-        manifest.update(_describe(adapter))
+        manifest.update(_describe(adapter, views=getattr(adapter, "views", False)))
         path = stage / "program.json"
         path.write_text(json.dumps(manifest, indent=1) + "\n")
         mixed = MixedProgram(adapter, manifest, digest(path)) if authored else None
@@ -161,8 +166,10 @@ class MixedProgram:
         self.source_mlir_sha256 = adapter.mlir_sha256
         self.manifest = manifest
         self.program_sha256 = program_sha
+        aliases = manifest.get("affine_views")
+        edges = {"aliases": aliases} if aliases else {}
         self.graph = link_regions(manifest["regions"], manifest["returns"], adapter.bind,
-                                  inputs=(*manifest["inputs"], *manifest["bindings"]))
+                                  inputs=(*manifest["inputs"], *manifest["bindings"]), **edges)
 
     def run(self, inputs, executor):
         if self.manifest["design_sha256"] != executor.design.sha256:
@@ -193,8 +200,9 @@ def load_mixed(source, output, *, design=None):
                    else source / ("bundle.json" if manifest["format"] in {"bundle", "authored_bundle"} else "model.pt2"))
     if digest(source_file) != manifest["source_sha256"]:
         raise ValueError("mixed program source digest changed")
-    adapter = _source(source, output, build=False, manifest=manifest, design=design)
+    views = "affine_views" in manifest
+    adapter = _source(source, output, build=False, manifest=manifest, design=design, views=views)
     if adapter.mlir_sha256 != manifest["mlir_sha256"] or any(
-            manifest[key] != value for key, value in _describe(adapter).items()):
+            manifest[key] != value for key, value in _describe(adapter, views=views).items()):
         raise ValueError("mixed program differs from the linked source or SSA placement")
     return MixedProgram(adapter, manifest, digest(path))

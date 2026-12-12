@@ -511,7 +511,7 @@ class AuthoredSource(TypedSource):
 
     device_operations = (*TypedSource.device_operations, *LAYOUT_SOURCES, dense_alias.IMPLEMENTATION)
 
-    def __init__(self, path, *, arguments, values, receipt, image_selection):
+    def __init__(self, path, *, arguments, values, receipt, image_selection, views=False):
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
@@ -547,6 +547,7 @@ class AuthoredSource(TypedSource):
         self._fp32_cast_members = set()
         self._fp32_literals = {}
         self.source_results = {}
+        self.views = views
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
         self.folded_constants = receipt["atlas"].get("folded_constants", {})
         if self.folded_constants:
@@ -1133,7 +1134,7 @@ class AuthoredSource(TypedSource):
         return super().covers(op)
 
     def _host_storage(self, producer):
-        """Dense views forward public or host-produced storage only; gathers are device phases via target()."""
+        """Dense views forward only public or host-produced storage."""
         return isinstance(producer, Block) or (
             producer not in self.gathers
             and self.implementation(producer, self._decls) not in self.device_operations)
@@ -1187,6 +1188,41 @@ class AuthoredSource(TypedSource):
             if not self.image_selection.allows(_device_quantize_phase, op, "proof", list(op.results), operation=op):
                 return "host"
         return target
+
+    def forward_affine_views(self):
+        from merlin.runtime.dense_views import forward_affine_views
+
+        return forward_affine_views(self.commands, self.returns, self.slots, self.nodes, self._accept_view)
+
+    def _accept_view(self, reader, slot, base, offset, index_shape, strides):
+        from merlin.runtime.abi import Param
+        from merlin.runtime.static import ALIGNMENT
+        from merlin.runtime.view_map import dense_strides
+
+        from .authored_quantize import view_run
+        from .source_ops import QuantizeActOp
+
+        if self.slots[base].owner in self.dense_aliases:
+            return False
+        typ = self.slots[slot].type
+        shape = typ.get_shape()
+        if strides == dense_strides(index_shape):
+            width = Param(slot, str(typ.element_type), ()).nbytes
+            return offset * width % ALIGNMENT == 0
+        op = self.nodes[reader["key"]]
+        if isinstance(op, QuantizeActOp) and self.slots[slot] is op.input:
+            plan = plan_for(op, _literals(op))
+            run = view_run(index_shape, strides)
+            return (plan is not None and plan.dtype == "bf16" and bool(plan.batches())
+                    and run >= 16 and plan.group_elements % run == 0)
+        # Only the standalone BF16 VPU rows stage mapped operands. Other device
+        # phases read dense spans and keep their materialized operands.
+        if any(op in claims for claims in (self.staged, self.layouts, self.gathers, self.qk_scales,
+                                           self.fp32_binaries, self.fp32_casts, self._fp32_cast_members)):
+            return False
+        match = self.vpu_matches.get(op)
+        return (index_shape == shape and match is not None and not getattr(match[0], "cast", None)
+                and self.slots[slot] in match[1][0].inputs)
 
     def bind(self, region):
         return self._require_deployment

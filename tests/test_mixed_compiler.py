@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,7 +21,8 @@ def calculation(tmp_path):
         def forward(self, a, b):
             return (a @ b) + 2.
 
-    design = load_design(Path(__file__).resolve().parents[2] / "merlin/examples/designs/atlas/spec")
+    assert os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec"
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
     args = (torch.tensor([[0., 1.], [-1., 1.]]), torch.tensor([[2., 1.], [1., -1.]]))
     source = tmp_path / "unrelated_name.mlir"
     source.write_text(convert(Work(), args).mlir_text)
@@ -78,6 +80,53 @@ def test_no_pattern_or_opaque_fallback_for_external_call(calculation, tmp_path):
     with pytest.raises(ValueError, match="external call"):
         compile_mixed(source, out, design=design)
     assert not out.exists()
+
+
+def test_manifest_without_affine_views_reloads_unchanged(tmp_path, monkeypatch):
+    from atlas_mlir_native import mixed
+    from atlas_mlir_native.mixed_authored import AuthoredSource
+
+    class Source(AuthoredSource):
+        device_operations = ("func.call",)
+
+        def implementation(self, op, decls):
+            return op.name if op.name in self.device_operations else None
+
+    source = tmp_path / "views.mlir"
+    source.write_text("""builtin.module {
+      func.func private @make() -> tensor<2x4xi32>
+      func.func private @read(tensor<8xi32>, tensor<1x4xi32>) -> tensor<4xi32>
+      func.func @main() -> tensor<4xi32> {
+        %base = func.call @make() : () -> tensor<2x4xi32>
+        %flat = tensor.collapse_shape %base [[0, 1]] {prov.aten = "aten.reshape.default"}
+          : tensor<2x4xi32> into tensor<8xi32>
+        %half = tensor.extract_slice %base[1, 0] [1, 4] [1, 1] {prov.aten = "aten.slice.Tensor"}
+          : tensor<2x4xi32> to tensor<1x4xi32>
+        %out = func.call @read(%flat, %half) : (tensor<8xi32>, tensor<1x4xi32>) -> tensor<4xi32>
+        func.return %out : tensor<4xi32>
+      }
+    }""")
+    # Isolate the typed placement from capture and target image preparation.
+    def typed_source(forward):
+        def bind(path, _output, *, build, manifest, design, views=False):
+            return Source(path, arguments=(), values=(), receipt={"atlas": {"calls": []}},
+                          image_selection=SimpleNamespace(onchip=False, excluded=frozenset(), optional=set()),
+                          views=forward if build else views)
+        return bind
+
+    design = SimpleNamespace(sha256="test")
+    output = tmp_path / "pinned"
+    monkeypatch.setattr(mixed, "_source", typed_source(False))
+    compile_mixed(source, output, design=design)
+
+    monkeypatch.setattr(mixed, "_source", typed_source(True))
+    reloaded = load_mixed(source, output)
+    assert "affine_views" not in reloaded.manifest and reloaded.graph.aliases == {}
+    assert [region["target"] for region in reloaded.manifest["regions"]] == ["device", "host", "device"]
+
+    upgraded = tmp_path / "affine"
+    compile_mixed(source, upgraded, design=design)
+    assert set(load_mixed(source, upgraded).manifest["affine_views"]) == {"op1_0", "op2_0"}
 
 
 def test_runtime_forwards_and_reuses_live_results(calculation, tmp_path):

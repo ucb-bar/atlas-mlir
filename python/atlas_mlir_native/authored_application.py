@@ -692,32 +692,46 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _vpu_write(position, operands, shape, axes, identity):
+def _vpu_write(position, operands, shape, strides, contiguous):
     slot = f"slots[j * {operands}u + {position}u]"
-    if axes == identity:
+    if contiguous:
         return f"""      if (live && ctx->io.write(ctx->io.context, {slot},
                                 (const uint8_t *)(operand_{position} + start), live * 2u)) return -2;"""
     offset = " + ".join(
-        f"(flat / {prod(shape[axis + 1:])}u % {shape[axis]}u) * "
-        f"{prod(shape[later] for later in axes[index + 1:] if later is not None)}u"
-        for index, axis in enumerate(axes) if axis is not None
-    )
+        f"(flat / {prod(shape[axis + 1:])}u % {shape[axis]}u) * {step}u"
+        for axis, step in enumerate(strides) if step and shape[axis] > 1
+    ) or "0"
     return f"""      for (size_t i = 0; i < live; ++i) {{
         const size_t flat = start + i;
+        (void)flat;
         tile[i] = operand_{position}[{offset}];
       }}
       if (live && ctx->io.write(ctx->io.context, {slot}, (const uint8_t *)tile, live * 2u)) return -2;"""
 
 
-def _vpu(geometry, index, ports, shape, width, maps, entry):
+def _vpu_strides(shape, axes, view):
+    source_strides = view["strides"] if view is not None and "shape" not in view else tuple(
+        prod(shape[axis] for axis in axes[index + 1:] if axis is not None)
+        for index in range(len(axes))
+    )
+    steps = [0] * len(shape)
+    for axis, stride in zip(axes, source_strides, strict=True):
+        if axis is not None and shape[axis] > 1:
+            steps[axis] = stride
+    return tuple(steps)
+
+
+def _vpu(geometry, index, ports, shape, width, maps, entry, input_views=()):
     """Stream the live BF16 operands through a VPU image of width tiles per launch."""
     inputs, output = ports
     tile = geometry.result_bytes // 2
     count, operands = prod(shape), len(maps)
     slots = ", ".join(f"{port['address']}u" for port in sorted(inputs, key=lambda port: port["index"]))
-    identity = tuple(range(len(shape)))
-    writes = "\n".join(_vpu_write(i, operands, shape, axes, identity) for i, axes in enumerate(maps))
-    scratch = f"\n  uint16_t tile[{tile}];" if any(axes != identity for axes in maps) else ""
+    dense = _vpu_strides(shape, tuple(range(len(shape))), None)
+    strides = [_vpu_strides(shape, axes, view)
+               for axes, view in zip(maps, input_views or (None,) * operands, strict=True)]
+    writes = "\n".join(_vpu_write(i, operands, shape, steps, steps == dense) for i, steps in enumerate(strides))
+    scratch = f"\n  uint16_t tile[{tile}];" if any(steps != dense for steps in strides) else ""
     return f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
@@ -742,7 +756,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None):
+def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None, input_views=()):
     selection = tiles.selection
     geometry = selection.geometry
     shape = op.results[0].type.get_shape()
@@ -767,7 +781,7 @@ def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None):
     index, _, ports, _, _ = tiles.image(key, build)
     operands = len(row.inputs)
     dma_bytes = launches * (operands + 1) * width * geometry.result_bytes
-    return _vpu(geometry, index, ports, shape, width, operand_maps, entry), [index] * launches, dma_bytes
+    return _vpu(geometry, index, ports, shape, width, operand_maps, entry, input_views), [index] * launches, dma_bytes
 
 
 def _cast_launch(index, source, result, status):
@@ -1316,13 +1330,23 @@ def _quantize_phase(entry, quantizer, writes):
                      exponent_index=writes.index(quantizer.results[1]))
 
 
-def _device_quantize_phase(tiles, op, entry, writes):
+def _device_quantize_phase(tiles, op, entry, writes, *, view=None):
     selection = tiles.selection
     geometry = selection.geometry
     _quantizer_contract(op)
     plan = authored_quantize.plan_for(op, _literals(op), geometry.input_base)
     if plan is None:
         raise ValueError("activation quantizer has no device plan")
+    mapping = None
+    if view is not None:
+        from merlin.runtime.view_map import dense_strides
+
+        shape = tuple(view.get("shape", op.input.type.get_shape()))
+        strides = tuple(view["strides"])
+        if strides != dense_strides(shape):
+            if plan.dtype != "bf16" or not plan.batches():
+                raise ValueError("forwarded quantizer input requires batched BF16 uploads")
+            mapping = shape, strides
     outputs = [writes.index(result) for result in op.results]
 
     def materialize(image_plan):
@@ -1351,15 +1375,15 @@ def _device_quantize_phase(tiles, op, entry, writes):
     start = 0
     for batch in batches:
         index = materialize(batch)
-        helper = f"{entry}_batch_{index}"
-        helpers[helper] = authored_quantize.source(batch, index, helper, outputs)
+        helper = f"{entry}_batch_{start if mapping else index}"
+        helpers[helper] = authored_quantize.source(batch, index, helper, outputs, mapping, start)
         dispatches.append((helper, start))
         launches.append(dict(image=index, groups=batch.groups, **batch.traffic()))
         start += batch.elements
     if len(batches) == 1:
-        source = authored_quantize.source(plan, launches[0]["image"], entry, outputs)
+        source = authored_quantize.source(plan, launches[0]["image"], entry, outputs, mapping)
     else:
-        source = authored_quantize.batch_source(plan, entry, outputs, helpers, dispatches)
+        source = authored_quantize.batch_source(plan, entry, outputs, helpers, dispatches, mapped=mapping is not None)
     return source, launches
 
 
@@ -1529,7 +1553,8 @@ def _packed_parameters(mixed, selection):
     adapter = mixed.adapter
     consumers = defaultdict(list)
     for region, step in zip(mixed.manifest["regions"], mixed.graph.steps, strict=True):
-        slots = set(step.inputs).intersection(adapter.constants)
+        storage = [mixed.graph.storage(slot) for slot in step.inputs]
+        slots = set(storage).intersection(adapter.constants)
         if not slots:
             continue
         keys = region["operations"]
@@ -1537,7 +1562,7 @@ def _packed_parameters(mixed, selection):
         operation = adapter.nodes[keys[0]] if (step.target == "device" and row is not None
                                                 and row.name in ("qlinear", "qconv2d")) else None
         for slot in slots:
-            eligible = (operation is not None and step.inputs.count(slot) == 1
+            eligible = (operation is not None and storage.count(slot) == 1 and slot in step.inputs
                         and adapter.slots[slot] is operation.rhs_codes)
             consumers[slot].append(operation if eligible else None)
     packed = set()
@@ -1583,7 +1608,7 @@ def qualify_onchip(adapter):
         attempt = 0
         while True:
             tiles = selection.publication(selection.design, selection.binaries, onchip=True, target_memory=None)
-            mixed = MixedProgram(adapter, _describe(adapter), "")
+            mixed = MixedProgram(adapter, _describe(adapter, views=adapter.views), "")
             try:
                 _publish_application(mixed, Path(directory) / str(attempt) / "application", clock=1,
                                      runtime=data_root() / "runtime", tiles=tiles, window_only=True)
@@ -1621,6 +1646,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
 def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False, host_root=None):
     adapter, manifest = mixed.adapter, mixed.manifest
     layouts = getattr(adapter, "layouts", {})
+    affine_views = manifest.get("affine_views", {})
     selection = tiles.selection
     geometry = selection.geometry
     host_root = out.parent if host_root is None else host_root
@@ -1673,7 +1699,8 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
         elif step.target == "device" and row is not None and isinstance(ops[0], QuantizeActOp):
             if len(ops) != 1 or reads != list(ops[0].operands) or set(writes) != set(ops[0].results):
                 raise ValueError("activation quantizer must publish its source operand and both results")
-            source, quantizer_launches = _device_quantize_phase(tiles, ops[0], entry, writes)
+            source, quantizer_launches = _device_quantize_phase(
+                tiles, ops[0], entry, writes, view=affine_views.get(step.inputs[0]))
             launches = [batch["image"] for batch in quantizer_launches]
             sources.append(source)
             finite = sum(batch["load_bytes"] + batch["store_bytes"] for batch in quantizer_launches)
@@ -1763,7 +1790,9 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                     calls[index]["source_operand_maps"] = maps
                 if literal is not None:
                     calls[index]["source_literal"] = literal
-                source, launches, dma_bytes = _vpu_phase(tiles, row, ops[0], entry, operand_maps=maps, literal=literal)
+                input_views = tuple(affine_views.get(slot) for slot in step.inputs)
+                source, launches, dma_bytes = _vpu_phase(
+                    tiles, row, ops[0], entry, operand_maps=maps, literal=literal, input_views=input_views)
             sources.append(source)
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 dma_bytes_per_invocation=dma_bytes,

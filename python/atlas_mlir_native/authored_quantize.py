@@ -247,13 +247,48 @@ def lower_image(plan, design, geometry, binaries, out):
     return image, (inputs, outputs)
 
 
-def source(plan, index, entry, outputs):
+def view_run(shape, strides):
+    """Length of the contiguous suffix in a flat, logical upload."""
+    span = 1
+    for size, stride in reversed(tuple(zip(shape, strides, strict=True))):
+        if size > 1 and stride != span:
+            break
+        span *= size
+    return span
+
+
+def _write_input(address, count, start, mapping, indent):
+    """Stage a forwarded BF16 view in whole contiguous runs of its logical order."""
+    shape, strides = mapping
+    run = view_run(shape, strides)
+    if count % run:
+        raise ValueError("quantizer input does not consist of whole contiguous runs")
+    offset = " + ".join(
+        f"(flat / {prod(shape[axis + 1:])}u % {size}u) * {stride}u"
+        for axis, (size, stride) in enumerate(zip(shape, strides, strict=True))
+        if size > 1 and stride
+    ) or "0"
+    return f"""{indent}for (size_t i = 0; i < {count}u; i += {run}u) {{
+{indent}  const size_t flat = ({start}) + i;
+{indent}  (void)flat;
+{indent}  if (ctx->io.write(ctx->io.context, {address} + i * 2u,
+{indent}                    (const uint8_t *)(source + {offset}), {run * 2}u)) return -2;
+{indent}}}"""
+
+
+def source(plan, index, entry, outputs, mapping=None, first=0):
     if plan.exponent is None:
-        return _dynamic_source(plan, index, entry, outputs)
+        return _dynamic_source(plan, index, entry, outputs, mapping, first)
     input_port, = plan.ports()[0]
     codes, exponent = plan.ports()[1]
     live_bytes = plan.elements * plan.input_width
     padding = input_port["bytes"] - live_bytes
+    if mapping is None:
+        write = (f"  if (ctx->io.write(ctx->io.context, {input_port['address']}u, inputs[0], {live_bytes}u)) "
+                 "return -2;")
+    else:
+        write = "  const uint16_t *source = inputs[0];\n" + _write_input(
+            f"{input_port['address']}u", plan.elements, f"{first}u", mapping, "  ")
     pad_write = ""
     if padding:
         pad_write = f"""
@@ -262,7 +297,7 @@ def source(plan, index, entry, outputs):
     return f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
-  if (ctx->io.write(ctx->io.context, {input_port['address']}u, inputs[0], {live_bytes}u)) return -2;{pad_write}
+{write}{pad_write}
   int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, 3u);
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
@@ -273,12 +308,13 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def batch_source(plan, entry, outputs, helpers, dispatches):
+def batch_source(plan, entry, outputs, helpers, dispatches, mapped=False):
     calls = []
     for helper, start in dispatches:
         exponent_start = start // plan.group_elements if plan.exponent is None else 0
+        input_offset = 0 if mapped else start * plan.input_width
         calls.append(f"""
-  status = {helper}(context, (const void *[]){{source + {start * plan.input_width}u}},
+  status = {helper}(context, (const void *[]){{source + {input_offset}u}},
                     (void *[]){{[{outputs[0]}] = codes + {start}u,
                                 [{outputs[1]}] = exponents + {exponent_start}u}});
   if (status) return status;""")
@@ -337,9 +373,14 @@ def _mask_writes(ports):
     return "\n".join(masks)
 
 
-def _dynamic_source(plan, index, entry, outputs):
+def _dynamic_source(plan, index, entry, outputs, mapping, first):
     inputs, (codes, exponent) = plan.ports()
     groups, live, stride = plan.groups, plan.group_elements, plan.padded
+    if mapping is None:
+        write = (f"    if (ctx->io.write(ctx->io.context, address, (const uint8_t *)(source + group * {live}u), "
+                 f"{live * 2}u)) return -2;")
+    else:
+        write = _write_input("address", live, f"{first}u + group * {live}u", mapping, "    ")
     padding = 2 * (stride - live)
     pad_write = ""
     if padding:
@@ -353,7 +394,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   uint8_t *codes = outputs[{outputs[0]}];
   for (size_t group = 0; group < {groups}u; ++group) {{
     const uintptr_t address = {inputs[0]['address']}u + group * {2 * stride}u;
-    if (ctx->io.write(ctx->io.context, address, (const uint8_t *)(source + group * {live}u), {live * 2}u)) return -2;{pad_write}
+{write}{pad_write}
   }}
 {_mask_writes(inputs[1:])}
   int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));

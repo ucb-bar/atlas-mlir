@@ -157,6 +157,5 @@ def bind_driver(graph, returns, inputs, types, entries, aliases):
         regions.append(dict(target=step.target, operations=[entry], inputs=reads, outputs=step.outputs))
         physical_entries.append((entry, native))
     bound_returns = tuple(storage(slot) for slot in returns)
-    existing = getattr(graph, "aliases", {})
     return link_regions(regions, bound_returns, lambda _: None, inputs=inputs,
-                        **({"aliases": existing} if existing else {})), bound_returns, physical_entries
+                        aliases=graph.aliases), bound_returns, physical_entries

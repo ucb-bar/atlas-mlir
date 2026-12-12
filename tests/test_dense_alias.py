@@ -103,31 +103,26 @@ def test_gather_producers_are_not_host_storage():
     assert not AuthoredSource._host_storage(source, device)
 
 
-@pytest.mark.parametrize("existing", [None, {}, {"a": {"base": "d", "offset": 0, "strides": (1, 0)}}])
+@pytest.mark.parametrize("existing", [{}, {"a": {"base": "d", "offset": 0, "strides": (1, 0)}}])
 def test_driver_preserves_existing_aliases(monkeypatch, existing):
     from atlas_mlir_native.dense_alias import bind_driver
     import merlin.runtime as runtime
 
-    # Current Merlin cannot construct affine aliases. Model the pending graph
-    # contract, with an independent dense view and a delayed affine reader.
     rows = [("produce", ("x",), ("d",)), ("dense", ("x",), ("v",)),
             ("intervene", ("x",), ("temp",)), ("read", ("a", "v", "temp"), ("answer",))]
     graph = SimpleNamespace(steps=[SimpleNamespace(target="host", inputs=reads, outputs=writes)
-                                   for _, reads, writes in rows])
-    if existing is not None:
-        graph.aliases = existing
+                                   for _, reads, writes in rows], aliases=existing)
     calls = []
 
-    def link(regions, returns, resolver, *, inputs, **kwargs):
-        calls.append(kwargs)
-        assert kwargs == ({"aliases": existing} if existing else {})
-        return SimpleNamespace(steps=regions, aliases=kwargs.get("aliases", {}))
+    def link(regions, returns, resolver, *, inputs, aliases):
+        calls.append(aliases)
+        return SimpleNamespace(steps=regions, aliases=aliases)
 
     monkeypatch.setattr(runtime, "link_regions", link)
     bound, returns, entries = bind_driver(graph, ("answer",), ("x",), {},
                                           [(name, None) for name, _, _ in rows], {"v": "x"})
-    assert len(calls) == 1
-    assert bound.aliases == (existing or {})
+    assert calls == [existing]
+    assert bound.aliases == existing
     assert [row["operations"] for row in bound.steps] == [["produce"], ["intervene"], ["read"]]
     assert bound.steps[-1]["inputs"] == ("a", "x", "temp")
     assert returns == ("answer",)

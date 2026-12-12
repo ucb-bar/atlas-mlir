@@ -254,3 +254,141 @@ def test_split_head_proof_requires_both_images(target, monkeypatch):
     assert proof_ports == [list(partial.ports()[1]), list(pack.ports()[1])]
     phase = _quantize_phase("test_pack", op, list(op.results))
     assert "outputs[0]" in phase and "outputs[1]" in phase
+
+
+def test_repeated_head_staging_reads_the_original_words(tmp_path):
+    import shutil
+    import subprocess
+
+    from atlas_mlir_native.authored_quantize import _write_input, view_run
+
+    cc = shutil.which("cc")
+    assert cc, "a C compiler is required"
+    index_shape, strides = (2, 3, 32), (32, 0, 1)
+    assert view_run(index_shape, strides) == 32
+    code = _write_input("32u", 96, "96u", (index_shape, strides), "  ")
+    path = tmp_path / "stage.c"
+    path.write_text("""
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+static uint16_t input[64], output[112];
+typedef struct { struct { void *context; int (*write)(void *, size_t, const uint8_t *, size_t); } io; } context;
+static int write(void *opaque, size_t address, const uint8_t *value, size_t bytes) {
+  (void)opaque;
+  if (address < 32 || address + bytes > sizeof output) return -1;
+  memcpy((uint8_t *)output + address, value, bytes);
+  return 0;
+}
+static int stage(context *ctx, const uint16_t *source) {
+""" + code + """
+  return 0;
+}
+int main(void) {
+  context ctx = {{0, write}};
+  for (size_t i = 0; i < 64; ++i) input[i] = (uint16_t)i;
+  if (stage(&ctx, input)) return 1;
+  ((uint8_t *)input)[66] ^= 128;
+  if (stage(&ctx, input)) return 1;
+  for (size_t i = 0; i < 16; ++i) if (output[i]) return 1;
+  for (size_t i = 0; i < 96; ++i) if (output[16 + i] != input[32 + i % 32]) return 1;
+  return 0;
+}
+""")
+    binary = tmp_path / "stage"
+    subprocess.run([cc, "-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", path, "-o", binary],
+                   check=True)
+    subprocess.run([binary], check=True)
+
+
+def test_strided_staging_feeds_pack(target, quantize, tmp_path):
+    import shutil
+    import subprocess
+
+    from exporter import atlas_fx_ops
+
+    from atlas_mlir_native.authored_quantize import _dynamic_source
+
+    cc = shutil.which("cc")
+    assert cc, "a C compiler is required"
+    shape, strides, offset = (3, 2, 32), (192, 48, 1), 16
+    plan = QuantizerImage(192, None, target[1].input_base, 3, "last2")
+    image, ports = compile_image(plan, *target, tmp_path / "image")
+    staged_port = ports[0][0]
+    path = tmp_path / "stage.c"
+    path.write_text(f"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {{
+  void *host;
+  struct {{
+    int (*write)(void *, uintptr_t, const uint8_t *, size_t);
+    int (*read)(void *, uintptr_t, uint8_t *, size_t);
+    void *context;
+  }} io;
+  size_t polls;
+}} atlas_authored_context;
+static const uint32_t tile_image_0[1];
+static const uint32_t tile_buffers_0[1];
+static uint8_t staged[{staged_port['bytes']}];
+static int write(void *opaque, uintptr_t address, const uint8_t *value, size_t bytes) {{
+  (void)opaque;
+  if (address < {staged_port['address']}u) return -1;
+  if (address >= {staged_port['address'] + staged_port['bytes']}u) return 0;
+  if (address + bytes > {staged_port['address'] + staged_port['bytes']}u) return -1;
+  memcpy(staged + (address - {staged_port['address']}u), value, bytes);
+  return 0;
+}}
+static int atlas_host_ensure_loaded(void *host, const uint32_t *image, size_t words) {{
+  (void)host, (void)image, (void)words;
+  return 0;
+}}
+static int atlas_host_start(void *host, const uint32_t *buffers, size_t count) {{
+  (void)host, (void)buffers, (void)count;
+  return fwrite(staged, 1, sizeof staged, stdout) == sizeof staged ? 7 : 1;
+}}
+static int atlas_host_wait(void *host, size_t polls) {{
+  (void)host, (void)polls;
+  return 0;
+}}
+{_dynamic_source(plan, 0, "stage", (0, 1), (shape, strides), 0)}
+int main(void) {{
+  static uint16_t input[576];
+  static uint8_t codes[192];
+  static int32_t exponents[3];
+  atlas_authored_context ctx = {{0, {{write, 0, 0}}, 0}};
+  if (fread(input, 1, sizeof input, stdin) != sizeof input) return 1;
+  return stage(&ctx, (const void *[]){{input + {offset}}}, (void *[]){{codes, exponents}}) == 7 ? 0 : 1;
+}}
+""")
+    binary = tmp_path / "stage"
+    subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", path, "-o", binary], check=True)
+
+    rng = np.random.default_rng(0)
+    source = (rng.integers(0x3C00, 0x3F80, 576) | rng.integers(0, 2, 576) << 15).astype("<u2")
+    view = np.lib.stride_tricks.as_strided(source[offset:], shape, [2 * stride for stride in strides])
+    baseline = None
+    for case in ("original", "outside", "inside"):
+        words = source.copy()
+        if case == "outside":
+            words.view(np.uint8)[2 * offset - 1] ^= 0x80
+        elif case == "inside":
+            words.view(np.uint8)[2 * (offset + 48)] ^= 0x10
+        staged = np.frombuffer(subprocess.run([binary], input=words.tobytes(), stdout=subprocess.PIPE,
+                                              check=True).stdout, "<u2").reshape(3, plan.padded)
+        expected = np.lib.stride_tricks.as_strided(words[offset:], shape, view.strides).reshape(3, 64)
+        np.testing.assert_array_equal(staged[:, :64], expected)
+        assert not staged[:, 64:].any()
+        codes, exponents, _ = replay(plan, image, ports, staged, tmp_path)
+        bf16 = torch.from_numpy(staged[:, :64].reshape(shape).copy()).view(torch.bfloat16)
+        ref_exponents = atlas_fx_ops.scale_exp(bf16, (-2, -1), "ref")
+        ref_codes = atlas_fx_ops.rn.e4m3_vpack(bf16, ref_exponents)
+        np.testing.assert_array_equal(codes[:, :64], ref_codes.numpy().reshape(3, 64))
+        np.testing.assert_array_equal(exponents, ref_exponents.numpy().reshape(-1))
+        if case == "original":
+            baseline = codes.copy()
+        else:
+            assert np.flatnonzero(codes != baseline).tolist() == ([] if case == "outside" else [32])
