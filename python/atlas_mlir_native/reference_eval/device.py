@@ -2,15 +2,18 @@
 
 Integer datapaths and activation scales use independently qualified
 integer arithmetic helpers. No graph, model policy, emitted program, or framework
-numerical kernel supplies reference values. The pinned model is imported only
-by :func:`qualify` to cross-check the selected MXU and FP8 pack paths.
+numerical kernel supplies reference values. The pinned reference model,
+penguin-perfmodel's rtl-math crate (through atlas_mlir/exactness/penguin_numerics.py),
+is used only by :func:`qualify` to cross-check the selected MXU and FP8 pack paths.
 
-Contractions require explicit target rules: ``npu_model_revision``,
-``numerics="rtl"``, optional ``selected_unit`` (mxu0/mxu1) for diagnostic overrides, and
-``k_order="ascending-k32"``. Otherwise the shared target rule selects the unit from the declared compiler route.
-``npu_model_root`` may be supplied in rules or ATLAS_NPU_MODEL_ROOT. Model
-qualification checks the selected unit, including continuation and a witness
-that distinguishes MXU0 from MXU1; it is not a silicon qualification claim.
+Contractions require explicit target rules: ``reference_model_revision`` (the
+penguin-perfmodel pin), ``numerics="rtl"``, optional ``selected_unit`` (mxu0/mxu1) for
+diagnostic overrides, and ``k_order="ascending-k32"``. Otherwise the shared target
+rule selects the unit from the declared compiler route. ``reference_model_root``
+may be supplied in rules or ATLAS_PENGUIN_ROOT, and must be the checkout that
+penguin_numerics builds against. Model qualification checks the selected unit,
+including continuation and a witness that distinguishes MXU0 from MXU1; it is not
+a silicon qualification claim.
 """
 from __future__ import annotations
 
@@ -18,6 +21,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 import hashlib
 import importlib
+import importlib.util
 import math
 import operator
 import os
@@ -29,13 +33,48 @@ import numpy as np
 
 from .evaluator import Tensor
 
-MODEL_REVISION = "b97b2f5a97e432141c4ef8504bec396651d77a8f"
+REFERENCE_MODEL = "penguin-perfmodel"
 from .target_rules import K_ORDER
 _TARGETS = frozenset({"atlas.quantize_act.default", "atlas.qlinear.default",
                       "atlas.qk_matmul.default", "atlas.pv_matmul.default",
                       "atlas.qconv2d.default"})
-_MODEL_SOURCES = ("npu_model/__init__.py", "npu_model/configs/__init__.py",
-                  "npu_model/configs/numerics.py", "npu_model/configs/rtl_math.py")
+# The reference arithmetic: rtl-math's sources and the unary tables it embeds.
+_TABLES = ("rcp", "exp", "exp2", "relu", "sin", "cos", "tanh", "log", "sqrt", "square", "cube")
+_MODEL_SOURCES = ("rtl-math/Cargo.toml", "rtl-math/src/lib.rs", "rtl-math/src/mxu.rs",
+                  *(f"rtl-math/src/tables/{name}.bin" for name in _TABLES))
+
+
+def _exactness_directory():
+    """atlas_mlir/exactness beside this atlas_mlir_native, else that of the importable atlas_mlir (found without
+    importing the compiler)."""
+    sibling = Path(__file__).resolve().parents[2] / "atlas_mlir" / "exactness"
+    if (sibling / "penguin_numerics.py").is_file():
+        return sibling
+    spec = importlib.util.find_spec("atlas_mlir")
+    if spec is not None and spec.origin:
+        return Path(spec.origin).resolve().parent / "exactness"
+    return sibling
+
+
+@lru_cache(maxsize=1)
+def penguin():
+    """(penguin_model, penguin_numerics) from atlas_mlir/exactness, refused if loaded from elsewhere."""
+    directory = _exactness_directory()
+    old_path, old_bytecode = list(sys.path), sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(directory))
+        modules = tuple(importlib.import_module(name) for name in ("penguin_model", "penguin_numerics"))
+    finally:
+        sys.path[:] = old_path
+        sys.dont_write_bytecode = old_bytecode
+    for module in modules:
+        if Path(module.__file__).resolve() != directory / (module.__name__ + ".py"):
+            raise ValueError("loaded reference module differs from atlas_mlir/exactness: " + module.__name__)
+    return modules
+
+
+MODEL_REVISION = penguin()[0].PENGUIN_PIN
 
 def _raw(value, width):
     array = np.asarray(value)
@@ -347,11 +386,21 @@ def _authenticate(root):
     return str(root), tuple(hashes)
 
 
+def _root(target_rules):
+    """The penguin-perfmodel checkout: rules reference_model_root, else ATLAS_PENGUIN_ROOT, authenticated at the pin."""
+    root = target_rules.get("reference_model_root") or os.environ.get("ATLAS_PENGUIN_ROOT")
+    if not root:
+        raise ValueError("device arithmetic requires the pinned reference_model_root or ATLAS_PENGUIN_ROOT")
+    return root
+
+
 def _rules(target_rules, *, contraction, k_extent=None):
     if not isinstance(target_rules, Mapping):
         raise ValueError("device arithmetic requires declared target rules")
-    if target_rules.get("npu_model_revision") not in {MODEL_REVISION, MODEL_REVISION[:7]}:
-        raise ValueError("device arithmetic requires pinned npu_model " + MODEL_REVISION)
+    pins = {MODEL_REVISION, MODEL_REVISION[:7]}
+    if target_rules.get("reference_model_revision") not in pins:
+        raise ValueError(f"device arithmetic requires pinned {REFERENCE_MODEL} reference_model_revision "
+                         f"{MODEL_REVISION}")
     if target_rules.get("numerics") != "rtl":
         raise ValueError("device arithmetic requires explicit numerics=rtl")
     unit = target_rules.get("selected_unit")
@@ -367,10 +416,7 @@ def _rules(target_rules, *, contraction, k_extent=None):
             raise ValueError("device contraction needs declared k_order=ascending-k32")
     else:
         unit = None
-    root = target_rules.get("npu_model_root") or os.environ.get("ATLAS_NPU_MODEL_ROOT")
-    if not root:
-        raise ValueError("device arithmetic requires the pinned npu_model_root")
-    root, hashes = _authenticate(root)
+    root, hashes = _authenticate(_root(target_rules))
     _qualify(root, hashes, unit)
     return unit
 
@@ -378,78 +424,57 @@ def _rules(target_rules, *, contraction, k_extent=None):
 @lru_cache(maxsize=16)
 def _qualify(root, source_hashes, unit):
     """Cross-check independent integers with the chosen pinned RTL model path."""
-    old_path, old_bytecode = list(sys.path), sys.dont_write_bytecode
-    try:
-        sys.dont_write_bytecode = True
-        sys.path.insert(0, root)
-        module = importlib.import_module("npu_model.configs.numerics")
-        expected = Path(root) / "npu_model/configs/numerics.py"
-        if _safe_path(module.__file__) != expected:
-            raise ValueError("loaded npu_model differs from authenticated model root")
-        for name in ("npu_model", "npu_model.configs", "npu_model.configs.rtl_math"):
-            loaded = sys.modules[name]
-            relative = name.replace(".", "/")
-            relative += "/__init__.py" if hasattr(loaded, "__path__") else ".py"
-            if _safe_path(loaded.__file__) != Path(root) / relative:
-                raise ValueError("loaded model dependency differs from authenticated source: " + name)
-        import torch
-        torch.set_num_threads(1)
-        rtl = module.NUMERICS["rtl"]
-        if not isinstance(rtl, module.RtlNumerics):
-            raise ValueError("selected model numerics is not RtlNumerics")
-        # Every BF16 input encoding is checked at scale 1. Extra boundary scales
-        # exercise exponent clamping, flush, saturation, and RNE at a new shift.
-        all_bits = np.arange(65536, dtype=np.uint16)
-        bf = torch.from_numpy(all_bits).view(torch.bfloat16)
-        for scale in (0, 127, 254):
-            expected_codes = rtl.to_fp8(bf, scale).view(torch.uint8).numpy()
-            if not np.array_equal(pack_bf16(all_bits, scale), expected_codes):
-                raise ValueError("independent FP8 pack differs from pinned RTL model")
-        witnesses = 0
-        if unit is not None:
-            method = rtl.systolic_matmul if unit == "mxu0" else rtl.inner_product_matmul
-            rng = np.random.default_rng(0xA71A)
-            palette = np.array([0, 0x08, 0x18, 0x30, 0x38, 0x40, 0x77,
-                                0x80, 0x88, 0x98, 0xB0, 0xB8, 0xC0, 0xF7], np.uint8)
-            for k in (3, 32, 33, 65):
-                a = rng.choice(palette, (2, k))
-                b = rng.choice(palette, (k, 3))
-                # Tie witness gives 0x3f80 on MXU0 and 0x3f81 on MXU1.
-                a[0, :3], b[:3, 0] = [0x38, 0x18, 0x18], [0x38, 0x18, 0x18]
-                actual = matmul_codes(a, b, unit=unit)
-                partial = torch.zeros((2, 3), dtype=torch.bfloat16)
-                for start in range(0, k, 32):
-                    aa = np.zeros((2, 32), np.uint8)
-                    bb = np.zeros((32, 3), np.uint8)
-                    count = min(32, k - start)
-                    aa[:, :count], bb[:count, :] = a[:, start:start + count], b[start:start + count]
-                    partial = method(torch.from_numpy(aa).view(torch.float8_e4m3fn),
-                                     torch.from_numpy(bb).view(torch.float8_e4m3fn), partial)
-                expected_bits = partial.view(torch.uint16).numpy()
-                if not np.array_equal(actual, expected_bits):
-                    index = tuple(np.argwhere(actual != expected_bits)[0])
-                    raise ValueError(f"independent {unit} differs from pinned RTL model at K={k}, {index}")
-                witnesses += actual.size
-            tie_a = np.array([[0x38, 0x18, 0x18]], np.uint8)
-            tie_b = tie_a.T.copy()
-            expected_tie = 0x3f80 if unit == "mxu0" else 0x3f81
-            if matmul_codes(tie_a, tie_b, unit=unit).item() != expected_tie:
-                raise ValueError("selected-unit rounding witness failed")
-        return {"revision": MODEL_REVISION, "numerics": "rtl", "selected_unit": unit,
-                "k_order": K_ORDER if unit else None, "model_mismatches": 0,
-                "pack_encodings_checked": 65536 * 3, "contraction_cells_checked": witnesses,
-                "source_sha256": dict(zip(_MODEL_SOURCES, source_hashes, strict=True)),
-                "scope": "pinned-model-cross-check", "silicon_qualified": False}
-    finally:
-        sys.path[:] = old_path
-        sys.dont_write_bytecode = old_bytecode
+    penguin_model, numerics = penguin()
+    # penguin_numerics builds its C ABI against ATLAS_PENGUIN_ROOT, so that must be the authenticated root.
+    if penguin_model.penguin_root() != Path(root).resolve():
+        raise ValueError("reference_model_root differs from ATLAS_PENGUIN_ROOT, which penguin_numerics uses")
+    identity = penguin_model.penguin_identity(Path(root))
+    # Every BF16 input encoding is checked at scale 1. Extra boundary scales
+    # exercise exponent clamping, flush, saturation, and RNE at a new shift.
+    all_bits = np.arange(65536, dtype=np.uint16)
+    for scale in (0, 127, 254):
+        if not np.array_equal(pack_bf16(all_bits, scale), numerics.to_fp8(all_bits, scale)):
+            raise ValueError("independent FP8 pack differs from pinned RTL model")
+    witnesses = 0
+    if unit is not None:
+        rng = np.random.default_rng(0xA71A)
+        palette = np.array([0, 0x08, 0x18, 0x30, 0x38, 0x40, 0x77,
+                            0x80, 0x88, 0x98, 0xB0, 0xB8, 0xC0, 0xF7], np.uint8)
+        for k in (3, 32, 33, 65):
+            a = rng.choice(palette, (2, k))
+            b = rng.choice(palette, (k, 3))
+            # Tie witness gives 0x3f80 on MXU0 and 0x3f81 on MXU1.
+            a[0, :3], b[:3, 0] = [0x38, 0x18, 0x18], [0x38, 0x18, 0x18]
+            actual = matmul_codes(a, b, unit=unit)
+            # The model's instruction: one zero-padded K32 chunk at a time, continuing the BF16 accumulator.
+            expected_bits = np.zeros((2, 3), np.uint16)
+            for start in range(0, k, 32):
+                aa = np.zeros((2, 32), np.uint8)
+                bb = np.zeros((32, 3), np.uint8)
+                count = min(32, k - start)
+                aa[:, :count], bb[:count, :] = a[:, start:start + count], b[start:start + count]
+                expected_bits = numerics.matmul(unit, aa, bb, expected_bits)
+            if not np.array_equal(actual, expected_bits):
+                index = tuple(np.argwhere(actual != expected_bits)[0])
+                raise ValueError(f"independent {unit} differs from pinned RTL model at K={k}, {index}")
+            witnesses += actual.size
+        tie_a = np.array([[0x38, 0x18, 0x18]], np.uint8)
+        tie_b = tie_a.T.copy()
+        expected_tie = 0x3f80 if unit == "mxu0" else 0x3f81
+        if matmul_codes(tie_a, tie_b, unit=unit).item() != expected_tie:
+            raise ValueError("selected-unit rounding witness failed")
+    return {"reference_model": REFERENCE_MODEL, "revision": MODEL_REVISION, "numerics": "rtl",
+            "selected_unit": unit, "k_order": K_ORDER if unit else None, "model_mismatches": 0,
+            "pack_encodings_checked": 65536 * 3, "contraction_cells_checked": witnesses,
+            "source_sha256": dict(zip(_MODEL_SOURCES, source_hashes, strict=True)),
+            "binary_sha256": identity["binary_sha256"],
+            "scope": "pinned-model-cross-check", "silicon_qualified": False}
 
 
 def qualify(target_rules):
     """Authenticate and cross-check one explicitly selected unit, returning evidence."""
     _rules(target_rules, contraction=True)
-    root = target_rules.get("npu_model_root") or os.environ.get("ATLAS_NPU_MODEL_ROOT")
-    root, hashes = _authenticate(root)
+    root, hashes = _authenticate(_root(target_rules))
     return dict(_qualify(root, hashes, target_rules["selected_unit"].lower()))
 
 

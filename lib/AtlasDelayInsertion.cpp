@@ -225,14 +225,13 @@ struct InsertAtlasDelaysPass
   InsertAtlasDelaysPass() = default;
   InsertAtlasDelaysPass(const InsertAtlasDelaysPass &other) : PassWrapper(other) {}
   Option<std::string> provider{*this, "provider",
-                               llvm::cl::desc("Registered timing provider id (default: the retained atlas.timing_provider, else npu-model-rtl-match-v1)"),
+                               llvm::cl::desc("Registered timing provider id (default: the retained atlas.timing_provider, else atlas-static-timing-v1)"),
                                llvm::cl::init("")};
 
   StringRef getArgument() const final { return "insert-atlas-delays"; }
   StringRef getDescription() const final {
     return "Insert the minimum in-order delays of the selected timing "
-           "provider (default: the npu_model rtl-match model, ported from "
-           "atlas-compiler-experiments) into a stream without atlas.delay";
+           "provider (default: atlas-static-timing-v1) into a stream without atlas.delay";
   }
 
   void runOnOperation() override {

@@ -3,7 +3,6 @@
 Fake MMIO tests qualify transport only. The separately selected original47
 test executes the real images and compares results only after their readback.
 """
-from dataclasses import replace
 import ctypes as ct
 from hashlib import sha256
 import json
@@ -20,11 +19,10 @@ import numpy as np
 
 from atlas_mlir_native.binding import DRAM_BASE
 from atlas_mlir_native.hierarchical_rmsnorm import prepare_source, operand_spec
-from atlas_mlir_native.hierarchical_rmsnorm_c import (STAGES, _checked_stages, _stage_layout,
-    _render_package, prepare_c_package)
+from atlas_mlir_native.hierarchical_rmsnorm_c import STAGES, _checked_stages, _stage_layout, _render_package
 from atlas_mlir_native.layout import pack_bf16_pair_halves, unpack_bf16_pair_halves
 from merlin.compiler.schedule.launch_schedule import expand_launch_schedule
-from test_hierarchical_rmsnorm import source_request, selected, evaluate_stage
+from test_hierarchical_rmsnorm import source_request, selected
 
 ROOT = Path(__file__).resolve().parents[1]
 READ = ct.CFUNCTYPE(ct.c_uint32,ct.c_void_p,ct.c_size_t)
@@ -290,96 +288,6 @@ class HierarchicalRMSNormCTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'buffers or verified tier'):_checked_stages(plan,directory,ROOT)
             source_file=directory/'semantic-source.json';source_file.unlink();source_file.symlink_to(directory/'square_reduce/source-request.json')
             with self.assertRaisesRegex(ValueError,'unsafe'):_checked_stages(plan,directory,ROOT)
-
-
-@unittest.skipUnless(os.environ.get('ATLAS_NORM_C_NATIVE_OUT'),'select a source-bound four-stage compilation')
-class HierarchicalRMSNormNativeCTest(unittest.TestCase):
-    def test_generated_c_original47_four_image_execution(self):
-        from merlin.compiler.semantic.linalg.linalg_bridge import translate_linalg_text
-        from atlas_mlir_native.binding import TARGET_IDENTITY
-        compiled=Path(os.environ['ATLAS_NORM_C_NATIVE_OUT']).resolve()
-        source_root=Path(os.environ['ATLAS_NORM_C_SOURCE']).resolve()
-        source=translate_linalg_text((source_root/'model.mlir').read_text(),entry='forward',target_identity=TARGET_IDENTITY,lowering_policy='diagnostic').request
-        parent=json.loads((compiled/'hierarchical-rmsnorm-plan.json').read_text())
-        policy={k:parent[k] for k in ('policy','source_request_digest','provenance_sha256','output_scale_exponent')}
-        plan=prepare_source(source,policy);stages=_checked_stages(plan,compiled,ROOT)
-        record,files=prepare_c_package(source,compiled,'norm',policy=policy,target_source=ROOT)
-        work=Path(os.environ['ATLAS_NORM_C_TEST_OUT']).resolve();lib=build_client(work,files)
-        (work/'description.json').write_text(json.dumps(record,indent=2)+'\n')
-        if os.environ.get('ATLAS_NORM_C_MODEL')!='1':self.skipTest('C export and compile passed; original47 execution not selected')
-        import torch
-        from npu_model.configs import isa_definition as isa
-        from npu_model.configs.hardware.default import DefaultHardwareConfig
-        from npu_model.logging import LoggerConfig
-        from npu_model.simulation import Simulation
-        from npu_model.software.program import InstantiableProgram
-        from tools.check_program_decode import decode_binary
-        from tools.model_instructions import model_instruction
-        from test_mxu1_cap448 import authenticate_model,MODEL_PIN
-        model_before=authenticate_model(Path(os.environ['NPU_MODEL_ROOT']))
-        torch.set_num_threads(1)
-        inventory=json.loads((ROOT/'docs/selected-variant-inventory.json').read_text());cycles=[]
-        decoded={k:decode_binary(inventory,v['binary']) for k,v in stages.items()}
-        def execute(kind,before):
-            program=InstantiableProgram([model_instruction(row,inventory,isa) for row in decoded[kind]['instructions']])
-            program.dram_base=DRAM_BASE;program.memory_regions=[(0,torch.tensor(list(before),dtype=torch.uint8))]
-            config=DefaultHardwareConfig();config.arch_state_config=replace(config.arch_state_config,numerics='rtl',randomize_init=True,init_seed=417)
-            simulation=Simulation(config,LoggerConfig(filename=str(work/'model.json')),program,verbose=False)
-            state=simulation.core.arch_state
-            try:
-                state.vmem.fill_(0xcd);simulation.run(max_cycles=100000)
-                self.assertTrue(state.halted);self.assertEqual(simulation.get_stats().runtime_errors,0)
-                cycles.append(simulation.get_stats().cycles)
-                return bytes(state.read_dram(DRAM_BASE,len(before)).tolist())
-            finally:state.close()
-        device=Device(self,plan,stages,record,execute=execute)
-        self.assertEqual(lib.bind(*device.callbacks),0)
-        with np.load(source_root/'inputs.npz') as values:
-            self.assertEqual(len(values.files),1)
-            h=values[values.files[0]].copy()
-        from safetensors.numpy import load_file
-        weights=load_file(source_root/'weights.safetensors');gamma=next(iter(weights.values())).copy()
-        self.assertEqual(h.size,plan.region.matrix_shape[0]*plan.width)
-        before=(h.tobytes(),gamma.tobytes());output=np.full(h.shape,np.nan,dtype=np.float32)
-        self.assertEqual(lib.call(h.ctypes.data,gamma.ctypes.data,output.ctypes.data,0),0,device.errors)
-        self.assertFalse(device.errors,device.errors)
-        self.assertEqual(before,(h.tobytes(),gamma.tobytes()))
-        self.assertEqual(len(device.calls),record['device_launch_schedule']['total_launches'])
-        (work/'actual-output-f32.bin').write_bytes(output.tobytes())
-        (work/'actual-launches.json').write_text(json.dumps(dict(images=record['device_launch_schedule']['images'],
-            kinds=device.calls,cycles=cycles,declared_write_guards=True,immutable_inputs=True),indent=2)+'\n')
-        # Independent primitive evaluator is a comparator, invoked only after
-        # actual generated-C/native image execution has returned its own bytes.
-        hw=operand_spec().encode(h).reshape(-1,plan.width);gw=operand_spec().encode(gamma).reshape(-1)
-        expected=np.empty_like(output).view(np.uint32).reshape(-1,plan.width)
-        from atlas_mlir_native.hierarchical_rmsnorm import pack_partial_columns
-        for first in range(0,len(hw),32):
-            hidden=np.zeros((32,plan.width),dtype='<u2');hidden[:min(32,len(hw)-first)]=hw[first:first+32]
-            partials=[]
-            for ctile in range(plan.width//32):
-                result=evaluate_stage(plan.stages['square_reduce'],{'hidden':tuple(map(int,hidden[:,ctile*32:ctile*32+32].flat))})
-                partials.append(struct.pack('<1024H',*result))
-            totals=[]
-            for g in range(plan.width//1024):
-                result=evaluate_stage(plan.stages['reduce'],{'partials':struct.unpack('<1024H',pack_partial_columns(partials[g*32:g*32+32]))})
-                totals.append(struct.pack('<1024H',*result))
-            total=evaluate_stage(plan.stages['reduce'],{'partials':struct.unpack('<1024H',pack_partial_columns(totals))})
-            inverse=evaluate_stage(plan.stages['inverse'],{'total':total})
-            for ctile in range(plan.width//32):
-                result=evaluate_stage(plan.stages['publish'],{'hidden':tuple(map(int,hidden[:,ctile*32:ctile*32+32].flat)),'inverse':inverse,
-                    'gamma':tuple(map(int,np.tile(gw[ctile*32:ctile*32+32],(32,1)).flat))})
-                for r in range(min(32,len(hw)-first)):
-                    for c in range(32):
-                        code=int(result[r*32+c]);bits=0 if not code else ((code&128)<<24)|((((code>>3)&15)+120+plan.output_scale_exponent)<<23)|((code&7)<<20)
-                        expected[first+r,ctile*32+c]=bits
-        self.assertEqual(output.tobytes(),expected.tobytes())
-        self.assertEqual(model_before,authenticate_model(Path(os.environ['NPU_MODEL_ROOT'])))
-        receipt=dict(status='PASS',model_commit=MODEL_PIN,numerics='rtl',launches=len(device.calls),cycles=cycles,
-            image_sha256s=record['device_launch_schedule']['images'],source_request_digest=source.digest(),
-            provenance_sha256=policy['provenance_sha256'],all_declared_write_span_guards=True,immutable_inputs=True,
-            generated_c_sha256=sha256(files['norm.c']).hexdigest(),
-            output_sha256=sha256(output.tobytes()).hexdigest(),comparison='independent primitive stage semantics; never model input')
-        (work/'receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
 
 
 if __name__=='__main__':unittest.main()

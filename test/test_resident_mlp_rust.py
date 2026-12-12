@@ -38,13 +38,13 @@ def test_only_stages_without_mxu_can_inherit_the_retention_hint():
     assert joined.count('atlas.virtual_mxu_') == first.count('atlas.virtual_mxu_')
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_RUST_NPU_MODEL') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select Rust simulator and Atlas tools')
+@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
+                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
 def test_connected_mlp_one_image_matches_independent_intermediates(tmp_path, pipeline):
     from merlin.compiler.semantic.reference import TensorValue
     from tools.profile_resident_model import physical_bytes, reference_values
-    from rust_model import execute
+    from penguin_application import execute
 
     source = connected_request(288)
     abi = plan_abi(source)

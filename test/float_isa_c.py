@@ -5,7 +5,6 @@ BF16 nearest even, matching the unchanged npu_model primitives.
 Control flow executes an architectural delay slot; timing is not modeled.
 """
 import ctypes
-import gzip
 import hashlib
 import json
 import os
@@ -104,8 +103,12 @@ int execute(const void *left,const void *right,void *output,unsigned *status){
     subprocess.run(['cc','-std=c11','-O2','-shared','-fPIC',str(directory/'interpreter.c'),'-lm','-o',str(directory/'interpreter.so')],check=True,capture_output=True)
     library=ctypes.CDLL(str(directory/'interpreter.so'))
     if any(name.startswith('vpu_unary') for name in kinds):
-        model=Path(os.environ['ATLAS_NPU_MODEL_ROOT'])
-        tables=[ctypes.create_string_buffer(gzip.decompress((model/'npu_model/configs/data'/f'{name}.bin.gz').read_bytes())) for name in ('tanh','rcp')]
+        import numpy as np
+        import penguin_numerics
+        # Every BF16 code through penguin-perfmodel's rtl-math, the same 65,536-entry tables the RTL looks up.
+        codes=np.arange(65536,dtype=np.uint16)
+        tables=[ctypes.create_string_buffer(penguin_numerics.unary(name,codes).astype('<u2').tobytes())
+                for name in ('tanh','rcp')]
         library.initialize.argtypes=[ctypes.c_void_p,ctypes.c_void_p];library.initialize(*tables)
     function=library.execute
     function.argtypes=[ctypes.c_void_p,ctypes.c_void_p,ctypes.c_void_p,ctypes.POINTER(ctypes.c_uint)]

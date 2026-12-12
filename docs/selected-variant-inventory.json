@@ -3,10 +3,8 @@
   "scope": "selected RTL decoder semantic modes; parameter domains listed but not exhaustively qualified",
   "selected_sources": {
     "rtl_revision": "0079c0541111197741a231c002e3843fa6f545b2",
-    "model_revision": "5bb08624d6bdc05ee5ea6e6f73b9c44c02f1459d",
     "rtl_patterns": "src/main/scala/atlas/scalar/Instructions.scala",
-    "rtl_decode": "src/main/scala/atlas/scalar/IDecode.scala",
-    "model_classes": "npu_model/configs/isa_definition.py"
+    "rtl_decode": "src/main/scala/atlas/scalar/IDecode.scala"
   },
   "parameter_domains": {
     "mreg_0_63": "physical tensor register index; BF16 and FP8 views alias the same file",

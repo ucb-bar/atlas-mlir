@@ -51,13 +51,13 @@ def source(fmt, boundary):
             + '\n'.join(body) + '\n}}\n')
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_RUST_NPU_MODEL') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select Rust simulator and Atlas tools')
+@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
+                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline',['mandatory','optimized'])
 @pytest.mark.parametrize('fmt,boundary',[(fmt,boundary) for fmt in ('fp8','bf16')
                                        for boundary in ('none','copy','branch')] + [('bf16','pack')])
 def test_zero_reuse_and_clobbers_keep_every_output_padding_byte(tmp_path,pipeline,fmt,boundary):
-    from rust_model import execute
+    from penguin_application import execute
 
     machine,program = compile_fixture(source(fmt,boundary),pipeline=pipeline)
     zeros = [row for row in program['instructions'] if row['operation'] == 'atlas.vli'
@@ -136,8 +136,8 @@ def staging_source(formats,prefixes,barrier):
             + '\n'.join(body) + '\n}}\n')
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_RUST_NPU_MODEL') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select Rust simulator and Atlas tools')
+@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
+                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline',['mandatory','optimized'])
 @pytest.mark.parametrize('formats,prefixes,barrier',[
     ((fmt,)*3,prefixes,barrier) for fmt in ('fp8','bf16') for prefixes,barrier in (
@@ -146,7 +146,7 @@ def staging_source(formats,prefixes,barrier):
 ] + [(('fp8','bf16','fp8'),(32,96,128),'none'),
      (('bf16',)*3,(32,2048,32),'none')])
 def test_reused_staging_tail_reinitializes_after_shorter_writes_or_barriers(tmp_path,pipeline,formats,prefixes,barrier):
-    from rust_model import execute
+    from penguin_application import execute
 
     _,program = compile_fixture(staging_source(formats,prefixes,barrier),pipeline=pipeline)
     if pipeline == 'mandatory' and prefixes == (32,32,32) and barrier == 'none':

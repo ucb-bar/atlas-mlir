@@ -321,8 +321,8 @@ the result to BF16. Small inputs can become signed zero.
 
 The attributed implementation is `tanh_lane.py`; `reference.py` checks the
 typed primitive and its numerical attributes. All 65,280 finite BF16 encodings
-match the TANH RTL table in pinned `npu_model`
-`337e9f249f938a1dff007ddf8a763e5cd4b3aa2b`. Nonfinite encodings are outside
+match the TANH RTL table in penguin-perfmodel's rtl-math library
+(`penguin_numerics.unary`). Nonfinite encodings are outside
 the admitted domain. The compiler never imports this model table.
 
 A generated 144-byte native program passes two input panels on that model,
@@ -334,8 +334,8 @@ All 19 baseline cases and the additional tail-grid check pass in that run.
 This is bounded instruction evidence; it does not qualify the integrated SoC.
 
 Run `test_vpu_tanh_reference.py` with the selected Merlin/tools environment.
-Set `ATLAS_RUN_NPU_MODEL=1` and install the pinned model to include the
-exhaustive table check. This primitive does not admit source f32 tanh or GELU
+Set `ATLAS_PENGUIN_ROOT` to include the exhaustive table check against
+penguin-perfmodel's rtl-math. This primitive does not admit source f32 tanh or GELU
 automatically; source GELU requires the separate precision selection below.
 
 ### Bounded tanh-GELU
@@ -363,14 +363,12 @@ model's RTL table. Its source is the selected Atlas `VectorParam.scala` and
 `SquareCubeVec.scala`; see the attribution in the module.
 
 Native selection and the existing loop pipeline produce a 320-byte 32×32
-program, or 316-byte tail/rank-3 programs. Two model panels per shape pass
-output, input and guard checks. The same 32×32 image passes two standalone
-Verilator/AtlasCore panels at 1,015 core cycles each, alongside the 19 baseline
-cases. These are bounded kernel results, not full-model or FPGA qualification.
-Generated C/H also passes the pointwise launch test and RV64/lp64d compilation.
+program, or 316-byte tail/rank-3 programs. Panel output, input, and guard
+checks are NOT RUN on the pinned penguin-perfmodel build. Earlier standalone
+Verilator/AtlasCore runs passed two 32×32 panels at 1,015 core cycles each,
+alongside the 19 baseline cases.
 
-Run `test_gelu_precision.py`, `test_native_cube.py` and
-`test_pointwise_loop.py` with the selected tools and `ATLAS_RUN_NPU_MODEL=1`.
+Run `test_native_cube.py` with the selected tools and `ATLAS_PENGUIN_ROOT`.
 The scalar reference and model are verification dependencies, not compiler or
 deployment fallbacks. Original-model quality must be measured separately.
 
@@ -438,10 +436,7 @@ as `x*x` use one public input; the selected implementation can materialize it
 in two device buffers, and both transfers and workspaces remain accounted for.
 
 `test_bf16_pointwise.py` checks admission and application composition.
-`test_pointwise_loop.py` checks compiled C/H and actual instruction execution
-in the pinned `npu_model`, including tails, rank-three broadcast, shared inputs,
-repeated calls, invalid input codes and guard memory. Model cycles are separate
-from RTL or FPGA timing. The selected target's add/subtract precision and the
+The selected target's add/subtract precision and the
 full model's numerical quality remain separate obligations.
 
 ### Source float conversions
@@ -592,19 +587,9 @@ in addition to the separate CPU `*_WORKSPACE_BYTES`. Device reservation includes
 all row groups' inputs, constants, outputs and staging. Its C source builds for
 native C and RV64/lp64d; no host main or ELF is included.
 
-```sh
-MERLIN_NATIVE_ROOT=/path/to/merlin ATLAS_OOT_BIN_DIR=/path/to/atlas-build/bin \
-  ATLAS_RUN_NPU_MODEL=1 TMPDIR=/path/to/task/.tmp \
-  PYTHONPATH="$PWD/python:/path/to/merlin/src:/path/to/merlin:$PWD/test:/path/to/npu-model/source" \
-  python -m unittest test_guarded_softmax.WideGuardedSoftmaxTest -v
-```
-
-The test imports Torch and the selected model. To check the exported Shuttle
-object as well, set `MERLIN_RISCV_GCC` to an RV64 GCC supporting lp64d.
-
 Unit tests need Merlin and the built tools, no simulator. Compiled attention+MLP
 programs were checked with unmodified `npu_model` main
-`9e6313bddecb8ba936206eb347f5cd4e5335282c` and `numerics="rtl"`.
+`9e6313bddecb8ba936206eb347f5cd4e5335282c` and `numerics="rtl"`. The npu_model column is NOT RUN on penguin-perfmodel.
 "RTL core" is a standalone AtlasCore with a test-side TileLink DRAM responder.
 
 | Example | Unit tests | npu_model | RTL core | FPGA / SoC |
@@ -632,7 +617,7 @@ needs `ATLAS_M2M_PYTHON`, `ATLAS_M2M_ROOT`, `ATLAS_MERLIN_CAPTURE_WORKER` and `A
 
 ```sh
 MERLIN_NATIVE_ROOT=/path/to/merlin ATLAS_OOT_BIN_DIR=/path/to/atlas-build/bin \
-  PYTHONPATH="$PWD/python:/path/to/merlin/src:$PWD/test:/path/to/npu-model/source" \
+  PYTHONPATH="$PWD/python:/path/to/merlin/src:$PWD/test:$PWD/python/atlas_mlir/exactness" \
   python -m unittest test_native_binding -v
 ```
 

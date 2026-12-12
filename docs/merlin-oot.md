@@ -35,7 +35,7 @@ python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu \
 python -m pip check
 ```
 
-That extra pins the deployment revisions of Merlin and model2MLIR with xDSL 0.72.0. Keep the Torch 2.11 exporter
+That extra pins the deployment revisions of Merlin and model2MLIR with xDSL 0.75.0. Keep the Torch 2.11 exporter
 and the Python 3.14 numerical checker in their own environments. The standalone capture API uses
 `atlas-mlir[capture]` in a separate environment with xDSL 0.68.0. The manifest's build command uses CMake and
 the native OOT tools.
@@ -104,8 +104,8 @@ and re-encodes every emitted word against the selected design’s `isa.py`,
 checks forbidden instructions and compares the reset and continuation counts
 to the input tile graph. The device record includes the ISA digest and a mode
 histogram. The optional `tests/test_merlin_oot_model47.py` executes both the
-retained-accumulator and published-intermediate variants in the pinned
-instruction-model environment selected by `ATLAS_NPU_MODEL_ROOT` and compares
+retained-accumulator and published-intermediate variants on the pinned
+penguin-perfmodel selected by `ATLAS_PENGUIN_ROOT` and compares
 every output BF16 word and surrounding byte.
 
 ## Run the MXU0 image on the Atlas Arc core

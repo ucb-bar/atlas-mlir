@@ -15,8 +15,8 @@ from test_exponent_restoration import compile_fixture
 from test_quantized_prefix_reuse import memory_fixture
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_RUST_NPU_MODEL') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select Rust simulator and Atlas tools')
+@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
+                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
 @pytest.mark.parametrize('shape,policy', [
     ((1,1,32,(),'scalar','scalar',True), 'ordered'),
@@ -25,7 +25,7 @@ from test_quantized_prefix_reuse import memory_fixture
     ((3,35,65,(2,),'row','batch',False), 'ordered'),
 ])
 def test_mask_setup_preserves_scale_domains_tails_and_all_memory(tmp_path, pipeline, shape, policy):
-    from rust_model import execute
+    from penguin_application import execute
 
     original_entry = exponent_restoration._vector_entry
     def legacy_entry(**kwargs):

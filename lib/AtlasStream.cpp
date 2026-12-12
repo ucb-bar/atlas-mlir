@@ -359,7 +359,7 @@ FailureOr<AtlasStream> mlir::atlas::readAtlasStream(
     }
   }
 
-  // Unlike npu_model's all-zero reset, a restarted core keeps its registers.
+  // A restarted core keeps its registers.
   s.entry.assign(blocks, unknownRegs());
   std::vector<RegValues> &entry = s.entry;
   std::vector<bool> reached(blocks, false);
@@ -465,7 +465,7 @@ FailureOr<KnownWords> dramContract(const AtlasStream &s,
   Attribute raw = module->getAttr("atlas.dram_contract");
   if (!raw)
     return KnownWords{};
-  if (provider.id != kNpuModelTimingProviderId)
+  if (provider.id != kAtlasStaticTimingProviderId)
     return module.emitOpError("DRAM contracts require the built-in timing provider");
   auto contract = dyn_cast<DictionaryAttr>(raw);
   auto name = contract ? contract.getAs<StringAttr>("name") : StringAttr{};
@@ -729,7 +729,7 @@ LogicalResult mlir::atlas::checkAtlasDMACFG(
       work.emplace_back(block, state);
       return;
     }
-    if (provider.id != kNpuModelTimingProviderId) {
+    if (provider.id != kAtlasStaticTimingProviderId) {
       unsupportedWidening = true;
       return;
     }
@@ -1236,7 +1236,7 @@ FailureOr<TimingProvider> mlir::atlas::selectAtlasTimingProvider(
   auto retained = module->getAttrOfType<StringAttr>(kAtlasTimingProvider);
   if (!requested.empty() && retained && retained.getValue() != requested)
     return module.emitOpError("supplied timing policy disagrees with retained provider identity");
-  std::string id = !requested.empty() ? requested.str() : retained ? retained.getValue().str() : kNpuModelTimingProviderId.str();
+  std::string id = !requested.empty() ? requested.str() : retained ? retained.getValue().str() : kAtlasStaticTimingProviderId.str();
   auto provider = lookupTimingProvider(id, module);
   if (!provider.error.empty())
     return module.emitOpError(provider.error);
@@ -1271,7 +1271,7 @@ struct VerifyAtlasTimingPass
   VerifyAtlasTimingPass() = default;
   VerifyAtlasTimingPass(const VerifyAtlasTimingPass &other) : PassWrapper(other) {}
   Option<std::string> provider{*this, "provider",
-                               llvm::cl::desc("Registered timing provider id (default: the retained atlas.timing_provider, else npu-model-rtl-match-v1)"),
+                               llvm::cl::desc("Registered timing provider id (default: the retained atlas.timing_provider, else atlas-static-timing-v1)"),
                                llvm::cl::init("")};
   StringRef getArgument() const final { return "verify-atlas-timing"; }
   StringRef getDescription() const final {

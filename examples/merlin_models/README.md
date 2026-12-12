@@ -1,6 +1,6 @@
 # Full-model Atlas execution
 
-Each example executes a complete pretrained workload on one captured input. Live model values flow through every phase, including the inter-layer state, KV cache or denoising loop. The host executes the partition's remaining operations. Atlas contractions run emitted machine images on the pinned functional NPU model, with a qualified integer implementation of its MXU1 K32 operation.
+Each example executes a complete pretrained workload on one captured input. Live model values flow through every phase, including the inter-layer state, KV cache or denoising loop. The host executes the partition's remaining operations. Atlas contractions run emitted machine images on the pinned penguin-perfmodel reference, built with its RTL numerics, one launch per image (`tools/run_model_images.py`).
 
 | Workload | Computation | Source and independent check |
 |---|---|---|
@@ -10,7 +10,7 @@ Each example executes a complete pretrained workload on one captured input. Live
 
 The captured native phase programs, model2MLIR, compiled host/device regions, machine code and output receipts are available beneath `out/merlin-full-model` in the OOT worktree. Its `index.json` links the executed artifacts and records the simulator revision, the compiled image digests, launch counts and instruction counts. Source graphs for the language and policy models retain the association between the original Torch operator and each typed Atlas MLIR operation. The ResNet program contains a mixed host/device representation with all 54 accelerator sites.
 
-After generating the three example outputs, copy the simulator arithmetic qualification record into the experiment root as `qualification.json`. Run the following command in the OOT's frontend environment to check the source graph digests, machine images and ABIs, and compare complete tensors against the saved independent runs.
+After generating the three example outputs, set `ATLAS_PENGUIN_ROOT` to the clean penguin-perfmodel checkout that ran them. Run the following command in the OOT's frontend environment to check the source graph digests, machine images and ABIs, and compare complete tensors against the saved independent runs.
 
 ```sh
 python examples/merlin_models/check_results.py out/merlin-full-model

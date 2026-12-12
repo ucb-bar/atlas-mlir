@@ -14,7 +14,14 @@ from atlas_mlir_native.options import codegen_options
 from atlas_mlir_native.quantized_loop_c import _resident_runtime_receipt
 from atlas_mlir_native.resident_loop_publication import verify_resident_loop_runtime
 import test_resident_loop_image as fixture
-from test_resident_loop_c_application import renamed
+
+
+def renamed(source, prefix):
+    names = {node.id: prefix+node.id for node in source.nodes}
+    return replace(source, nodes=tuple(replace(node, id=names[node.id],
+        inputs=tuple(names[key] for key in node.inputs)) for node in source.nodes),
+        outputs=tuple(names[key] for key in source.outputs),
+        input_storages=tuple((names[key], value) for key, value in source.input_storages)), names
 
 
 def encoded(record):

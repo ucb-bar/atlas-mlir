@@ -505,7 +505,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             native_dir.mkdir()
             (native_dir / "host.llvm.mlir").write_bytes((directory / "host.llvm.mlir").read_bytes())
             record = json.loads((directory / "compile.json").read_text())
-            compiler = shlex.split(os.environ.get("ATLAS_MODEL_CHECKER_CC", "cc"))
+            compiler = shlex.split(os.environ.get("ATLAS_AUTHORED_HOST_CC", "cc"))
             triple = subprocess.check_output([*compiler, "-dumpmachine"], text=True).strip()
             native = link_input(native_dir, record, parameter_count=len(params) + bool(temporary_bytes),
                                 target_triple=triple, object_flags=_native_object_flags(triple, ops))

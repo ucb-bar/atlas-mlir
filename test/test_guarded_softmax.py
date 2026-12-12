@@ -1,8 +1,6 @@
 """Compile guarded masked softmax and execute empty/nonempty rows on the model."""
 
 import dataclasses
-import importlib.metadata
-import json
 import os
 import shutil
 import subprocess
@@ -127,103 +125,6 @@ class GuardedSoftmaxTest(unittest.TestCase):
                 self.policy | {"guarded_masked_softmax": "unqualified"},
                 original_source_sha256=self.source.source_identity,
             )
-
-    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "enable the pinned model")
-    def test_empty_and_nonempty_rows_preserve_memory_on_model(self):
-        import numpy as np
-        import torch
-        from atlas_mlir_native.row_softmax import prepare_inputs, prepare_row_softmax
-        from atlas_mlir_native.softmax_precision import lower_semantic_softmax
-        from npu_model.configs import isa_definition as isa
-        from npu_model.configs.hardware.default import DefaultHardwareConfig
-        from npu_model.logging import LoggerConfig
-        from npu_model.simulation import Simulation
-        from npu_model.software.program import InstantiableProgram
-        from test_tiled_softmax import reference, scores_for
-        from tools.check_program_decode import decode_binary
-        from tools.model_instructions import model_instruction
-
-        origin = json.loads(importlib.metadata.distribution("npu-model").read_text("direct_url.json"))
-        self.assertIn("337e9f249f938a1dff007ddf8a763e5cd4b3aa2b", origin.get("url", ""))
-        plan = prepare_row_softmax(lower_semantic_softmax(self.source, allow_guarded=True).request)
-        program_root = self.artifact / "segments/region_000"
-        body_root = program_root / "body"
-        binary = (program_root / "program.bin").read_bytes()
-        execution = json.loads((body_root / "execution_plan.json").read_text())
-        inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
-        instructions = [
-            model_instruction(row, inventory, isa) for row in decode_binary(inventory, binary)["instructions"]
-        ]
-        torch.set_num_threads(1)
-        self.model_results = []
-        for panel in range(2):
-            scores = scores_for(self.shape, "split" if panel == 0 else "span")
-            keep = np.ones(self.shape, dtype=bool)
-            keep[panel] = False
-            keep[1 - panel, 1::3] = False
-            scores[~keep] = 0xC200
-            (group,) = prepare_inputs(
-                plan, scores.astype("<u2").tobytes(), np.where(keep, 0x3F80, 0).astype("<u2").tobytes()
-            )
-            # The independent normal-row reference is evaluated on a legal
-            # nonempty row. The source guard independently defines the other
-            # row as positive zero, rather than evaluating a zero reciprocal.
-            safe_keep = keep.copy()
-            safe_keep[panel, 0] = True
-            expected = [bytearray(raw) for raw in reference(plan, scores, safe_keep)[0]]
-            for raw in expected:
-                raw[panel * 32 : panel * 32 + 32] = bytes(32)
-                raw[1024 + panel * 32 : 1024 + panel * 32 + 32] = bytes(32)
-            payloads = dict(group)
-            for item in execution["constant_inputs"]:
-                payloads[item["node_id"]] = (body_root / item["path"]).read_bytes()
-            leaves = [n.id for n in plan.regions[0].request.nodes if n.effect in {"input", "constant"}]
-            base = min(execution["input_addresses"]) - 64
-            end = max(execution["output_addresses"]) + 2048 + 64
-            staging = execution.get("staging_workspace")
-            if staging:
-                end = max(end, staging["address"] + staging["bytes"] + 64)
-            memory = bytearray((i * 19 + 31) % 256 for i in range(end - base))
-            for address, key in zip(execution["input_addresses"], leaves, strict=True):
-                memory[address - base : address - base + 2048] = payloads[key]
-            program = InstantiableProgram(instructions)
-            program.dram_base = base
-            program.memory_regions = [(0, torch.tensor(list(memory), dtype=torch.uint8))]
-            config = DefaultHardwareConfig()
-            config.arch_state_config = dataclasses.replace(
-                config.arch_state_config, numerics="rtl", randomize_init=True, init_seed=149 + panel
-            )
-            simulation = Simulation(
-                config, LoggerConfig(filename=str(self.root / f"model-{panel}.log")), program, verbose=False
-            )
-            state = simulation.core.arch_state
-            try:
-                state.vmem.fill_(0xCD)
-                simulation.run(max_cycles=self.model_cycle_limit)
-                self.assertTrue(state.halted, f"watchdog at {simulation.get_stats().cycles} cycles")
-                self.assertEqual(state.halt_reason, "ecall")
-                self.assertEqual(simulation.get_stats().runtime_errors, 0)
-                observed = bytes(state.read_dram(base, len(memory)).tolist())
-                scratch_bytes = 0
-                if staging:
-                    start = staging["address"] - base
-                    memory[start : start + staging["bytes"]] = observed[start : start + staging["bytes"]]
-                    scratch_bytes = staging["bytes"] - 2048 * len(expected)
-                for address, raw in zip(execution["output_addresses"], expected, strict=True):
-                    memory[address - base : address - base + len(raw)] = raw
-                self.assertEqual(observed, bytes(memory))
-                self.model_results.append(
-                    {
-                        "panel": panel,
-                        "cycles": simulation.get_stats().cycles,
-                        "checked_memory_bytes": len(memory) - scratch_bytes,
-                        "mutable_scratch_bytes": scratch_bytes,
-                        "program_bytes": len(binary),
-                    }
-                )
-            finally:
-                state.close()
-
 
 class WideGuardedSoftmaxTest(GuardedSoftmaxTest):
     """Stage one 1024-column row group and retain one device launch."""

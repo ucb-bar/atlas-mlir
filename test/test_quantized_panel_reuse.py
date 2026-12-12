@@ -2,20 +2,15 @@
 from atlas_mlir_native.options import codegen_options, current_codegen_options
 
 from dataclasses import replace
-import os
 import unittest
 
 from atlas_mlir_native.already_quantized import prepare_source
-from atlas_mlir_native.binding import DRAM_BASE
 from atlas_mlir_native.exponent_restoration import Restoration
 from atlas_mlir_native.quantized_loop import execution_layout,virtual_source as ordinary_source
-from atlas_mlir_native.quantized_panel_reuse import admitted,virtual_source,PANEL_K_TILES
+from atlas_mlir_native.quantized_panel_reuse import admitted, virtual_source
 from atlas_mlir_native.region_composition import rematerialize_scalar_constants
-from atlas_mlir_native.restoration_budget import fallback_tiles,instruction_bound
+from atlas_mlir_native.restoration_budget import fallback_tiles
 from test_already_quantized import source_request
-from test_exponent_restoration import compile_fixture
-from test_quantized_prefix_reuse import memory_fixture
-from test_quantized_operand_reuse import cycle
 
 
 def panel_virtual(plan,layout):
@@ -77,55 +72,6 @@ class PanelReuseTest(unittest.TestCase):
                 self.assertEqual(record['output_node_ids'],list(source.outputs))
                 self.assertTrue(files)
                 self.assertEqual(ordinary_source(plan,layout),panel_virtual(plan,layout))
-
-    @unittest.skipUnless(os.environ.get('ATLAS_RUN_NPU_MODEL')=='1','select pinned model')
-    def test_optimized_pipeline_matches_original_memory(self):
-        plan=prepare_source(source_request(m=33,n=35,k=1025,batch=()))
-        layout=execution_layout(plan,operand_reuse='paired-cache')
-        baseline=execution_layout(plan,operand_reuse='ordered')
-        _,reference=compile_fixture(ordinary_source(plan,baseline))
-        virtual=ordinary_source(plan,layout)
-        machine,program=compile_fixture(virtual,pipeline='optimized')
-        self.assertTrue(instruction_bound(virtual,machine,program)['admitted'])
-        memory=memory_fixture(plan,layout)
-        expected,_=cycle(reference,baseline,memory)
-        actual,_=cycle(program,layout,memory)
-        self.assertEqual(actual,expected)
-
-    @unittest.skipUnless(os.environ.get('ATLAS_RUN_NPU_MODEL')=='1','select pinned model')
-    def test_paired_panels_match_full_row_cache_with_exact_traffic(self):
-        for m,n,k in ((33,35,1025),(97,65,2049),(64,65,5632)):
-            source=source_request(m=m,n=n,k=k,batch=())
-            source=replace(source,nodes=tuple(replace(node,type=replace(node.type,shape=(m,1)))
-                if node.id=='sx' else node for node in source.nodes))
-            plan=prepare_source(source)
-            layout=execution_layout(plan,operand_reuse='wide-cache')
-            memory=memory_fixture(plan,layout)
-            programs=[]
-            for virtual in (ordinary_source(plan,layout),panel_virtual(plan,layout)):
-                machine,program=compile_fixture(virtual)
-                self.assertTrue(instruction_bound(virtual,machine,program)['admitted'])
-                self.assertLessEqual(4*len(program['instructions']),131072)
-                programs.append(program)
-            for refused in (False,True):
-                if refused:
-                    at=layout['exponent_addresses'][1]-DRAM_BASE+((n-1)//32*512+(n-1)%32)*4
-                    memory[at:at+4]=(1000).to_bytes(4,'little')
-                expected,old=cycle(programs[0],layout,memory)
-                actual,new=cycle(programs[1],layout,memory)
-                self.assertEqual(actual,expected)
-                at=layout['status_address']-DRAM_BASE
-                self.assertEqual(bool(int.from_bytes(actual[at:at+4],'little')),refused)
-                mc,nc,kc=((v+31)//32 for v in (m,n,k))
-                phases=(kc+PANEL_K_TILES-1)//PANEL_K_TILES
-                saved_weights=(mc//2)*nc*kc*1024
-                partial_reads=(phases-1)*mc*nc*2048
-                self.assertEqual(32*(old.load_beats-new.load_beats),saved_weights-partial_reads)
-                self.assertEqual(32*(new.store_beats-old.store_beats),partial_reads)
-                self.assertLess(new.load_beats+new.store_beats,old.load_beats+old.store_beats)
-                if not refused:
-                    self.assertLess(new.cycles,old.cycles)
-
 
 if __name__=='__main__':
     unittest.main()

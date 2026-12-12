@@ -57,10 +57,10 @@ def _tile(entries: tuple[tuple[int, int, int], ...]) -> bytes:
 
 class MXUReferenceTest(unittest.TestCase):
     def test_typed_mxu_matches_selected_assembler_and_llvm_object(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
+        root = os.environ.get("ATLAS_RTL_ROOT")
         if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
-        reference = assembler.assemble((pathlib.Path(root) / ASSEMBLY).read_text())
+            self.skipTest("set ATLAS_RTL_ROOT for the Atlas checkout's baremetal assembly")
+        reference = assembler.assemble((pathlib.Path(root) / "baremetal" / ASSEMBLY).read_text())
         emitted = _emitted()
         self.assertEqual(len(emitted), 35)
         self.assertEqual(emitted, tuple(reference[:len(emitted)]))

@@ -116,7 +116,7 @@ and branch relaxation; see [instruction memory](instruction-memory.md). Other in
 
 Build as in the [README](../README.md#build). Tests need
 [`requirements-virtual-evaluator.txt`](../tools/requirements-virtual-evaluator.txt)
-and `npu_model` on `PYTHONPATH`; driver tests are in
+and, for the tile arithmetic, `ATLAS_PENGUIN_ROOT` as that file says; driver tests are in
 [`test_lower_atlas_program.py`](../test/test_lower_atlas_program.py).
 
 ## Virtual IR and the SSA interpreter
@@ -340,8 +340,8 @@ Editing words inside the final inline-assembly string skips every check.
   two accumulators per unit within a block.
 - Outside analyzed scalar loops, a DMA transfer is always completed before a
   branch, a branch target, or the halt, even when overlap would be safe.
-- Delays come from npu-model's `rtl-match` timing rules, not RTL
-  measurements; a delay alone does not prove an MXU result or DMA is ready.
+- The default timing provider, `atlas-static-timing-v1`, supplies modeled
+  delays. A delay alone does not prove an MXU result or DMA is ready.
   The hand-written machine examples (`handoff_*_tile.mlir`) use hand-picked
   delays instead.
 - The evaluator runs a subset of VPU kinds and is tested on finite,

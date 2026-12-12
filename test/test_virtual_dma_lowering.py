@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from itertools import product
 import json
-import os
 from pathlib import Path
 import re
 import tempfile
@@ -755,9 +754,6 @@ class VirtualDMALoweringTest(unittest.TestCase):
                 self.assertEqual(object_words(machine), emitted(machine))
 
     def test_selected_assembler_matches_dma_and_vector_words(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
         for fmt in ("fp8", "bf16"):
             for entry in instructions(lower(copy(fmt))):
                 operation, fields = entry["operation"], entry["fields"]

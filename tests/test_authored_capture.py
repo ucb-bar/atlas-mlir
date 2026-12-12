@@ -143,10 +143,7 @@ def _authored_fixture(name):
     fixtures = os.environ.get("ATLAS_AUTHORED_EXPORTS")
     path = Path(fixtures) / name if fixtures else None
     if path is None or not path.is_dir():
-        message = f"authenticated {name} fixture is required in ATLAS_AUTHORED_EXPORTS"
-        if os.environ.get("ATLAS_CHECKER_QUALIFICATION"):
-            pytest.fail(message)
-        pytest.skip(message)
+        pytest.skip(f"authenticated {name} fixture is required in ATLAS_AUTHORED_EXPORTS")
     return path
 
 

@@ -4,8 +4,8 @@ These adapters implement selected pointwise, exponential, and reduction
 instruction sequences by source operation kind. Plain VPU F32 operands narrow
 with RNE and results carry widened BF16 words. Exact-float routes instead
 preserve the source operation's single RNE rounding boundary. Reduction tiles use the model's adjacent FP32
-tree, BF16 RNE readout and left-to-right, seeded RTL add continuation. Torch is
-used here only for model storage conversion and authenticated model API calls.
+tree, BF16 RNE readout and left-to-right, seeded RTL add continuation. The RTL
+arithmetic is the pinned penguin-perfmodel rtl-math (penguin_numerics), on raw BF16 bits.
 """
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from functools import lru_cache
 import operator
 from pathlib import Path
 import subprocess
-import sys
 
 import numpy as np
 
@@ -46,20 +45,55 @@ def handles(target):
 @lru_cache(maxsize=8)
 def _pinned_table(root, name):
     return subprocess.check_output(["git", "-C", root, "show",
-                                   f"{device.MODEL_REVISION}:npu_model/configs/data/{name}.bin.gz"])
+                                   f"{device.MODEL_REVISION}:rtl-math/src/tables/{name}.bin"])
+
+
+class _PenguinRtl:
+    """penguin_numerics on raw BF16 words: row sums and row extrema keep
+    their reduced axis, and an extremum is the ordered-bit binary min/max folded left to right (the order is
+    total, so the fold order cannot change the result)."""
+
+    def __init__(self, numerics):
+        self._numerics = numerics
+
+    def add(self, a, b):
+        return self._numerics.binary("add", a, b)
+
+    def sub(self, a, b):
+        return self._numerics.binary("sub", a, b)
+
+    def mul(self, a, b):
+        return self._numerics.binary("mul", a, b)
+
+    def maximum(self, a, b):
+        return self._numerics.binary("max", a, b)
+
+    def unary(self, name, x):
+        return self._numerics.unary(name, x)
+
+    def row_sum(self, x):
+        x = np.asarray(x, np.uint16)
+        return self._numerics.row_sum(x.reshape(-1, x.shape[-1])).reshape((*x.shape[:-1], 1))
+
+    def amax(self, x, dim):
+        x = np.moveaxis(np.asarray(x, np.uint16), dim, -1)
+        result = x[..., :1]
+        for index in range(1, x.shape[-1]):
+            result = self._numerics.binary("max", result, x[..., index:index + 1])
+        return np.moveaxis(result, -1, dim)
 
 
 def _rtl(rules, unaries=()):
     device._rules(rules, contraction=False)
-    module = sys.modules["npu_model.configs.numerics"]
-    root = str(Path(module.__file__).parents[2])
+    _, numerics = device.penguin()
+    root = device._authenticate(device._root(rules))[0]
     for name in unaries:
         if name not in {"rcp", "sqrt", "exp", "relu"}:
             raise ValueError("unsupported placed-device unary table")
-        path = device._safe_path(Path(root) / f"npu_model/configs/data/{name}.bin.gz")
+        path = device._safe_path(Path(root) / f"rtl-math/src/tables/{name}.bin")
         if path.read_bytes() != _pinned_table(root, name):
             raise ValueError("device unary table differs from pinned model: " + name)
-    return module.NUMERICS["rtl"]
+    return _PenguinRtl(numerics)
 
 
 def _narrow(raw):
@@ -105,14 +139,13 @@ def _normal_result(bits):
     return bits
 
 
-def _torch_bf16(bits):
-    import torch
-    return torch.from_numpy(np.array(bits, np.uint16, copy=True, order="C")).view(torch.bfloat16)
+def _words(bits):
+    """Owned contiguous raw BF16 words."""
+    return np.array(bits, np.uint16, copy=True, order="C")
 
 
 def _bits(value):
-    import torch
-    return value.contiguous().view(torch.uint16).numpy().copy()
+    return np.array(value, np.uint16, copy=True)
 
 
 def _pack(bits, dtype):
@@ -124,7 +157,7 @@ def _pointwise(rtl, operation, operands):
     operands = [_bounded(value, positive=(operation == "div" and index == 1))
                 for index, value in enumerate(operands)]
     operands = np.broadcast_arrays(*operands)
-    values = [_torch_bf16(value) for value in operands]
+    values = [_words(value) for value in operands]
     if operation in {"add", "sub", "mul"}:
         result = getattr(rtl, operation)(*values)
     elif operation == "div":
@@ -155,12 +188,12 @@ def _reduction_operand(bits, policy):
 def _sum(rtl, bits, policy):
     bits = _reduction_operand(bits, policy)
     # The incoming instruction accumulator is an explicit positive-zero seed.
-    total = _torch_bf16(np.zeros((*bits.shape[:-1], 1), np.uint16))
+    total = _words(np.zeros((*bits.shape[:-1], 1), np.uint16))
     for start in range(0, bits.shape[-1], 32):
         width = min(32, bits.shape[-1] - start)
         tile = np.zeros((*bits.shape[:-1], 32), np.uint16)
         tile[..., :width] = bits[..., start:start + width]
-        partial = rtl.row_sum(_torch_bf16(tile))
+        partial = rtl.row_sum(_words(tile))
         if policy == NONNEGATIVE_REDUCTION_POLICY:
             _reduction_operand(_bits(partial), policy)
         total = rtl.add(total, partial)
@@ -339,10 +372,10 @@ def _softmax(target, args, kwargs, rules, *, masked):
         valid = np.zeros(tile.shape, bool)
         valid[..., :width] = keep[..., start:start + width]
         tile[..., :width] = np.where(valid[..., :width], bits[..., start:start + width], 0xc200)
-        tensor = _torch_bf16(tile)
+        tensor = _words(tile)
         tiles.append(tensor)
         widths.append(width)
-        masks.append(_torch_bf16(np.where(valid, 0x3f80, 0).astype(np.uint16)))
+        masks.append(_words(np.where(valid, 0x3f80, 0).astype(np.uint16)))
         maxima.append(rtl.amax(tensor, -1))
     maximum = maxima[0]
     for partial in maxima[1:]:
@@ -442,10 +475,10 @@ def call(target, args, kwargs, rules):
         result = _pointwise(rtl, "mul", [bits, bits])
     elif operation in {"exp", "relu"}:
         _bounded(bits, exponential=operation == "exp")
-        result = _bits(rtl.unary(operation, _torch_bf16(bits)))
+        result = _bits(rtl.unary(operation, _words(bits)))
     elif operation == "silu":
         _bounded(bits)  # sigmoid route's normal input floor, 2**-63
-        exponential = _bits(rtl.unary("exp", _torch_bf16(_bounded(bits ^ np.uint16(0x8000), exponential=True))))
+        exponential = _bits(rtl.unary("exp", _words(_bounded(bits ^ np.uint16(0x8000), exponential=True))))
         denominator = _pointwise(rtl, "add", [np.asarray(0x3f80, np.uint16), exponential])
         result = _pointwise(rtl, "div", [bits, denominator])
     else:

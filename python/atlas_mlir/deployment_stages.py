@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .deploy import Refusal, digest
+from .exactness.penguin_model import PENGUIN_PIN
 
 
 def _host_math(out):
@@ -88,7 +89,7 @@ def _evaluate(out, destination, log, inputs=None):
 def reference(context):
     """Execute the source evaluator using authenticated placement metadata only."""
     out = context['out']
-    selected = dict(npu_model_revision='b97b2f5a97e432141c4ef8504bec396651d77a8f',
+    selected = dict(reference_model='penguin-perfmodel', reference_model_revision=PENGUIN_PIN,
                     numerics='rtl', k_order='ascending-k32',
                     host_order={'default': 'lexicographic-f32', 'aten.mean.dim': 'torch-2.11-cpu-f32-sum-v1',
                                 'aten.conv2d.default': 'lexicographic-f32', 'aten.conv2d.padding': 'lexicographic-f32'})
@@ -101,14 +102,11 @@ def reference(context):
 
 
 def evaluate_authored(source, rules, destination, log, binding, binding_sha256):
-    from .deployment_gate import checker_environment
-
     interpreter = os.environ.get('ATLAS_MODEL_CHECKER_PYTHON', sys.executable)
     command = [interpreter, '-m', 'atlas_mlir_native.reference_eval', str(source), '--evaluate-export',
                '--target-rules', str(rules), '--out', str(destination),
                '--export-capture-binding', str(binding), '--receipt-sha256', binding_sha256]
     with log.open('w') as stream:
-        result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT,
-                                env=checker_environment(os.environ))
+        result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT)
     if result.returncode:
         raise Refusal(f'independent source reference failed; see {log}')

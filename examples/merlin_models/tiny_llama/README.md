@@ -14,7 +14,7 @@ python examples/merlin_models/tiny_llama/compose_native.py "$out" "$out/native-s
 
 ## Replay
 
-Select the atlas-torchao source revision `6400f1258dadc7c14ce623320062adda42cd826f`, the TinyLlama-1.1B-Chat-v1.0 checkpoint revision `fe8a4ea1ffedaf415f4da2f062534de366a451e6`, the source and simulator environments, and an empty output directory. The following commands use the model2MLIR Python environment. Set `ATLAS_MODEL_CHECKER_PYTHON`, `NPU_MODEL_ROOT` and `ATLAS_CHECKER_QUALIFICATION` to the Python interpreter, source tree and passing qualification receipt of the pinned Atlas model. Point `ATLAS_TORCHAO_ROOT` at the source checkout and `PYTHONPATH` at its `src` directory, the OOT `python` directory, model2MLIR and Merlin `src`.
+Select the atlas-torchao source revision `6400f1258dadc7c14ce623320062adda42cd826f`, the TinyLlama-1.1B-Chat-v1.0 checkpoint revision `fe8a4ea1ffedaf415f4da2f062534de366a451e6`, the source and simulator environments, and an empty output directory. The following commands use the model2MLIR Python environment. Set `ATLAS_MODEL_CHECKER_PYTHON` to the checker's Python interpreter and `ATLAS_PENGUIN_ROOT` to the pinned penguin-perfmodel checkout, built with `--features rtl-numerics`. Point `ATLAS_TORCHAO_ROOT` at the source checkout and `PYTHONPATH` at its `src` directory, the OOT `python` directory, model2MLIR and Merlin `src`.
 
 ```sh
 model=$atlas_oot/examples/merlin_models/tiny_llama

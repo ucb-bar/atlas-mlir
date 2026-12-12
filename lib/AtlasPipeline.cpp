@@ -35,7 +35,7 @@ struct FinalizeAtlasMandatoryCompilationPass
     auto state = module->getAttrOfType<StringAttr>(kAtlasTimingState);
     auto provider = module->getAttrOfType<StringAttr>(kAtlasTimingProvider);
     if (!state || state.getValue() != "timed" || !provider ||
-        provider.getValue() != timing::kNpuModelTimingProviderId) {
+        provider.getValue() != timing::kAtlasStaticTimingProviderId) {
       module.emitError("mandatory finalization requires a timed built-in generated stream");
       return signalPassFailure();
     }

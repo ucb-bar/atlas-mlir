@@ -6,8 +6,7 @@ import unittest
 from atlas_mlir.deployment_gate import CHECKER
 
 # The interfaces python/atlas_mlir/exactness/README.md declares, besides the standard library and its siblings.
-DECLARED = ('numpy', 'torch', 'npu_model', 'merlin.runtime.uniform_sparse_memory', 'tools.check_program_decode',
-            'tools.model_instructions')
+DECLARED = ('numpy', 'merlin.runtime.host_math_supplier', 'tools.check_program_decode', 'tools.model_instructions')
 
 
 def imported(path):
@@ -25,7 +24,7 @@ class ExactnessImportsTest(unittest.TestCase):
     def test_only_siblings_and_declared_interfaces_are_imported(self):
         sources = sorted(CHECKER.glob('*.py'))
         siblings = {path.stem for path in sources}
-        self.assertTrue({'check_model', 'functional_runtime', 'model_runtime', 'qualified_native_dot'} <= siblings)
+        self.assertTrue({'check_model', 'model_runtime', 'penguin_model', 'penguin_runtime', 'sources'} <= siblings)
         for path in sources:
             for name in imported(path):
                 with self.subTest(file=path.name, module=name):

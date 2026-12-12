@@ -19,11 +19,18 @@ jobs:
         shell: bash -el {0}
     steps:
       - uses: actions/checkout@v4
+      - name: Read the penguin-perfmodel pin from the exactness checker
+        id: penguin
+        run: echo "revision=$(cd python/atlas_mlir/exactness && python3 -B -c 'import penguin_model; print(penguin_model.PENGUIN_PIN)')" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
-          repository: ucb-ee194-tapeout/npu_model
-          ref: b97b2f5a97e432141c4ef8504bec396651d77a8f
-          path: out/package-model
+          repository: ucb-ee194-tapeout/penguin-perfmodel
+          ref: ${{ steps.penguin.outputs.revision }}
+          path: out/package-penguin
+      - name: Build the penguin-perfmodel reference model with the RTL's numerics
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo build --release --locked --features rtl-numerics --manifest-path out/package-penguin/Cargo.toml
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
@@ -65,13 +72,12 @@ jobs:
           git rev-parse HEAD > SOURCE_REVISION
           python -m pip install build
           python -m build
-      - name: Build and test compiler with the updated numerical model
+      - name: Build and test compiler with the penguin-perfmodel reference model
         run: |
           "$MODEL_PYTHON" -m pip install dist/*.whl "xdsl==0.68.0" "merlin[semantic-search] @ https://github.com/ucb-bar/merlin/archive/$MERLIN_REVISION.zip" pytest tabulate
           "$MODEL_PYTHON" -m pip install torch==2.11.0+cpu --index-url https://download.pytorch.org/whl/cpu
-          "$MODEL_PYTHON" -m pip install --no-deps --editable 'git+https://github.com/ucb-ee194-tapeout/npu_model@b97b2f5a97e432141c4ef8504bec396651d77a8f#egg=npu-model'
           "$MODEL_PYTHON" -m pip install "${{ steps.pins.outputs.m2m_requirement }}"
-          cmake -S . -B build -G Ninja -DMLIR_DIR="$CONDA_PREFIX/lib/cmake/mlir" -DPython3_EXECUTABLE="$MODEL_PYTHON" -DATLAS_NPU_MODEL_ROOT="$GITHUB_WORKSPACE/out/package-model"
+          cmake -S . -B build -G Ninja -DMLIR_DIR="$CONDA_PREFIX/lib/cmake/mlir" -DPython3_EXECUTABLE="$MODEL_PYTHON" -DATLAS_PENGUIN_ROOT="$GITHUB_WORKSPACE/out/package-penguin"
           cmake --build build --parallel 2
           PYTHONPATH="$GITHUB_WORKSPACE/out/package-merlin/src:$GITHUB_WORKSPACE/out/package-merlin" ctest --test-dir build --output-on-failure --parallel 2 -E 'atlas-python-test_virtual_evaluator'
       - uses: actions/upload-artifact@v4
@@ -123,16 +129,25 @@ jobs:
         with:
           name: atlas-mlir-linux-x86_64
           path: dist
-      - name: Install pinned CPU numerical model
+      - name: Read the penguin-perfmodel pin from the exactness checker
+        id: penguin
+        run: echo "revision=$(cd python/atlas_mlir/exactness && python3 -B -c 'import penguin_model; print(penguin_model.PENGUIN_PIN)')" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ucb-ee194-tapeout/penguin-perfmodel
+          ref: ${{ steps.penguin.outputs.revision }}
+          path: out/package-penguin
+      - name: Install the compiler and build the penguin-perfmodel reference model
         run: |
           python -m pip install dist/*.whl "xdsl==0.68.0" "merlin[semantic-search] @ https://github.com/ucb-bar/merlin/archive/$MERLIN_REVISION.zip" pytest tabulate
           python -m pip install torch==2.11.0+cpu --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install --no-deps --editable 'git+https://github.com/ucb-ee194-tapeout/npu_model@b97b2f5a97e432141c4ef8504bec396651d77a8f#egg=npu-model'
-      - name: Requalify the CPU model with emitted programs
+          rustup toolchain install stable --profile minimal
+          cargo build --release --locked --features rtl-numerics --manifest-path out/package-penguin/Cargo.toml
+      - name: Check the reference model and its numerics with emitted programs
         env:
-          ATLAS_RUN_NPU_MODEL: '1'
+          ATLAS_PENGUIN_ROOT: ${{ github.workspace }}/out/package-penguin
         run: |
           export ATLAS_OOT_BIN_DIR="$(python -c 'from atlas_mlir.toolchain import bin_dir; print(bin_dir())')"
           export TMPDIR="$RUNNER_TEMP/atlas-work"
           mkdir -p "$TMPDIR"
-          python -m pytest test/test_model_provenance.py test/test_virtual_evaluator*.py test/test_spill_model_execution.py -q --basetemp "$TMPDIR/pytest-numerical"
+          python -m pytest test/test_penguin_reference.py test/test_virtual_evaluator*.py -q --basetemp "$TMPDIR/pytest-numerical"

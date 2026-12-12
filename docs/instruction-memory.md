@@ -52,7 +52,7 @@ The execution plan's `codegen` record includes the requested and effective opera
 
 C export uses the authenticated execution policy rather than the current compiler options. It recomputes the panel metadata and typed source, checks the resident provider fingerprint, and rejects inconsistent policy metadata even when its artifact hashes have been recomputed.
 
-The portable numerical regression is `test_resident_looped_mnk`. With compiler tools and the pinned npu_model checkout configured, set `ATLAS_RUN_NPU_MODEL=1` and `NPU_MODEL_ROOT` to the selected model checkout, then run the module from `test/`. It checks independent ordered arithmetic for two K panels, cancellation, external BF16 seeds, final-only ReLU, padded output lanes, unchanged operands, and surrounding DRAM guards.
+The numerical regression is `test_looped_mnk.test_full_output_buffers_inputs_and_guards`. With `ATLAS_PENGUIN_ROOT` set, it runs each looped contraction once on penguin-perfmodel (interlocked) and checks the full output, unchanged inputs, and guard bytes, including tie and cancellation panels and a source-bound contraction. The module imports the Merlin frontend API, so CTest registers it only with `ATLAS_MERLIN_FRONTEND_SRC` (see the README).
 
 ## Measure variants
 

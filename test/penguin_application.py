@@ -1,11 +1,12 @@
-"""Run a compiler-emitted program in the explicitly selected Rust model."""
+"""Run compiler-emitted programs on penguin-perfmodel (ATLAS_PENGUIN_ROOT), one launch per image."""
 import json
-import os
 import subprocess
+
+import penguin_model
 
 
 class Application:
-    """Execute exported application C with synchronous Rust-backed MMIO.
+    """Execute exported application C with synchronous penguin-perfmodel-backed MMIO.
 
     Device cycles exclude host transfers, image loading and callback overhead.
     Only the ordinary reset-entry runtime is modeled here.
@@ -119,29 +120,15 @@ uint64_t launches(void) {{return host.launches;}}
 
 
 def execute(physical, memory, base, destination):
+    """One launch on penguin-perfmodel: MEMORY preloaded at BASE, read back after the program halts at ECALL."""
     destination.mkdir(parents=True)
-    (destination / 'input.bin').write_bytes(memory)
-    bundle = dict(schema_version=1,
-                  words=[row['word_u32'] for row in physical['instructions']],
-                  config=dict(numerics='rtl', pack_layout='register_rows',
-                              dram_base=base, dram_size=len(memory)),
-                  memory_regions=[dict(address=base, file='input.bin')])
-    program = destination / 'program.json'
-    program.write_text(json.dumps(bundle)+'\n')
-    state = destination / 'state'
-    result = subprocess.run([os.environ['ATLAS_RUST_NPU_MODEL'], str(program),
-                             '--compute', 'cpu', '--max-cycles', '100000000',
-                             '--dump-state', str(state)],
-                            capture_output=True, text=True, timeout=120)
-    assert result.returncode == 0, result.stderr + result.stdout
-    stats = json.loads(result.stdout)
-    assert stats['completed'], stats
-    assert stats['pack_layout'] == 'register_rows', stats
+    binary = b''.join(row['word_u32'].to_bytes(4, 'little') for row in physical['instructions'])
+    run, memory = penguin_model.run_at(binary, base, memory, interlocked=True, max_cycles=100_000_000,
+                                       scratch=destination)
+    assert run.halted and run.halt == 'ecall', (run.stop, run.halt, run.error)
+    dram = [row for row in run.dma if row['mem'] == 'dram']
+    stats = dict(cycles=run.cycles, total_instructions=run.instructions,
+                 dram_read_bytes=sum(row['bytes'] for row in dram if row['op'] == 'load'),
+                 dram_write_bytes=sum(row['bytes'] for row in dram if row['op'] == 'store'))
     (destination / 'stats.json').write_text(json.dumps(stats, indent=2) + '\n')
-    first = base - base % 4096
-    pages = []
-    for address in range(first, base + len(memory), 4096):
-        path = state / f'dram_{address:016x}.bin'
-        pages.append(path.read_bytes() if path.exists() else bytes(4096))
-    actual = b''.join(pages)[base-first:base-first+len(memory)]
-    return actual, stats
+    return memory, stats

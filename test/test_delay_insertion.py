@@ -1,4 +1,4 @@
-"""insert-atlas-delays: minimum delays from the ported npu_model timing model."""
+"""insert-atlas-delays: minimum delays from the Atlas timing model."""
 
 from __future__ import annotations
 

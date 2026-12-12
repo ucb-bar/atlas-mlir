@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execute a captured single-image graph through generated C and npu_model.
+"""Execute a captured single-image graph through generated C and the pinned penguin-perfmodel.
 
 This is an evaluation tool. Reference callbacks and runtime samples never enter
 ordinary compilation. Host nanoseconds describe this native callback harness;
@@ -8,9 +8,7 @@ they are not Shuttle cycles or FPGA launch latency.
 
 import argparse
 import ctypes
-import dataclasses
 import hashlib
-import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -71,7 +69,6 @@ def reference_outputs(request, arguments):
 
 def measure(args):
     import numpy as np
-    import torch
     from merlin.frontends.compile_inputs import (
         load_compile_inputs,
         load_lifted_argument_bytes,
@@ -79,26 +76,13 @@ def measure(args):
     from merlin.semantic_compiler.model import KernelRequest
     from merlin.semantic_compiler.precision_values import FloatBoundarySpec
     from merlin.semantic_compiler.reference import TensorValue
-    from npu_model.configs import isa_definition as isa
-    from npu_model.configs.hardware.default import DefaultHardwareConfig
-    from npu_model.logging import LoggerConfig
-    from npu_model.simulation import Simulation
-    from npu_model.software.program import InstantiableProgram
     from tools.atlas_graph_model_bridge import prepare, prepare_c_package
     from tools.check_program_decode import decode_binary
-    from tools.model_instructions import model_instruction
 
-    revision = "337e9f249f938a1dff007ddf8a763e5cd4b3aa2b"
-    origin = json.loads(
-        importlib.metadata.distribution("npu-model").read_text("direct_url.json")
-        or "{}"
-    )
-    if (
-        revision not in origin.get("url", "")
-        and origin.get("vcs_info", {}).get("commit_id") != revision
-    ):
-        raise ValueError("install the pinned model revision")
-    torch.set_num_threads(1)
+    sys.path.insert(0, str(ROOT / "python/atlas_mlir/exactness"))
+    import penguin_model
+
+    identity = penguin_model.penguin_identity()
     root = args.compiled
     binary = (root / "program.bin").read_bytes()
     manifest = json.loads((root / "manifest.json").read_text())
@@ -220,10 +204,7 @@ uint64_t counter(unsigned n) {
     library.counter.argtypes = [ctypes.c_uint]
     library.counter.restype = ctypes.c_uint64
     inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
-    instructions = [
-        model_instruction(row, inventory, isa)
-        for row in decode_binary(inventory, binary)["instructions"]
-    ]
+    decode_binary(inventory, binary)  # every word decodes as a selected variant
     base = min(execution["input_addresses"] + execution["output_addresses"]) - 64
     end = max(execution["input_addresses"] + execution["output_addresses"]) + 2112
     memory = bytearray((i * 17 + 31) % 256 for i in range(end - base))
@@ -233,6 +214,7 @@ uint64_t counter(unsigned n) {
         "starts": 0,
         "simulation_ns": 0,
         "cycles": 0,
+        "busy_cycles": {},
     }
     words, errors = {}, []
 
@@ -265,43 +247,28 @@ uint64_t counter(unsigned n) {
             if loaded != binary:
                 raise ValueError("runtime launched different IMEM bytes")
             control.update(running=True, polls=0, starts=control["starts"] + 1)
-            program = InstantiableProgram(instructions)
-            program.dram_base = base
             initial = bytes(memory)
-            program.memory_regions = [
-                (0, torch.tensor(list(memory), dtype=torch.uint8))
-            ]
-            config = DefaultHardwareConfig()
-            config.arch_state_config = dataclasses.replace(
-                config.arch_state_config,
-                numerics="rtl",
-                randomize_init=True,
-                init_seed=317 + control["starts"],
+            kind, at = penguin_model.bus_target(base, len(memory))
+            run = penguin_model.run_program(
+                binary,
+                interlocked=True,
+                max_cycles=1000000,
+                trace=True,
+                **{kind: [(at, initial)], f"dump_{kind}": [(at, len(memory))]},
             )
-            simulation = Simulation(
-                config,
-                LoggerConfig(filename=str(work / f"model-{control['starts']}.log")),
-                program,
-                verbose=False,
-            )
-            state = simulation.core.arch_state
-            try:
-                state.vmem.fill_(0xCD)
-                simulation.run(max_cycles=1000000)
-                stats = simulation.get_stats()
-                if not state.halted or stats.runtime_errors:
-                    raise ValueError("device program did not halt correctly")
-                observed = bytes(state.read_dram(base, len(memory)).tolist())
-                untouched = bytearray(observed)
-                for destination in execution["output_addresses"]:
-                    start = destination - base
-                    untouched[start : start + 2048] = initial[start : start + 2048]
-                if untouched != initial:
-                    raise ValueError("input or guard memory changed")
-                memory[:] = observed
-                control["cycles"] = stats.cycles
-            finally:
-                state.close()
+            (work / f"model-{control['starts']}.log").write_text(run.trace or "")
+            if not run.halted or run.halt != "ecall":
+                raise ValueError("device program did not halt correctly")
+            observed = getattr(run, kind)[0]
+            untouched = bytearray(observed)
+            for destination in execution["output_addresses"]:
+                start = destination - base
+                untouched[start : start + 2048] = initial[start : start + 2048]
+            if untouched != initial:
+                raise ValueError("input or guard memory changed")
+            memory[:] = observed
+            control["cycles"] = run.cycles
+            control["busy_cycles"] = run.busy_cycles()
         except Exception as error:
             errors.append(str(error))
         finally:
@@ -391,6 +358,7 @@ uint64_t counter(unsigned n) {
                 )
         row = {
             "device_cycles": control["cycles"],
+            "unit_busy_cycles": control["busy_cycles"],
             "host_ns": elapsed - simulation_ns,
             "load_ns": after[0] - before[0],
             "start_ns": after[1] - before[1] - simulation_ns,
@@ -412,12 +380,14 @@ uint64_t counter(unsigned n) {
         "program_sha256": hashlib.sha256(binary).hexdigest(),
         "correctness": "passed",
         "device_cycles": [r["device_cycles"] for r in measured],
+        "unit_busy_cycles": [r["unit_busy_cycles"] for r in measured],
         "warm_host_ticks": [r["host_ns"] for r in measured],
         "host_clock_unit": "nanoseconds",
         "host_platform": platform.machine(),
         "samples": samples,
-        "execution_tier": "npu_model_with_native_C_dispatch",
-        "model_revision": revision,
+        "execution_tier": "penguin-perfmodel_with_native_C_dispatch",
+        "model_revision": identity["revision"],
+        "reference_model": identity,
         "host_timing": "native callback harness; synchronous simulator interval excluded; not Shuttle or FPGA latency",
         "checks": {
             "input_sets": 2,

@@ -102,7 +102,8 @@ class AuthoredStages:
         out = context['out']
         root = out / 'reference'
         rules = out / 'target-rules.json'
-        selected = dict(npu_model_revision=MODEL_REVISION, numerics='rtl', k_order='ascending-k32',
+        selected = dict(reference_model='penguin-perfmodel', reference_model_revision=MODEL_REVISION, numerics='rtl',
+                        k_order='ascending-k32',
                         selected_unit='mxu1', execution='host', silu='merlin-host-math-v1',
                         host_order={
                             'default': 'lexicographic-f32',

@@ -1,0 +1,42 @@
+{
+  "static": {
+    "count": 32,
+    "input_bytes": 64,
+    "workspace_bytes": 128,
+    "code_offset": 64,
+    "exponent_offset": 96,
+    "exponent_bytes": 32,
+    "codes": "00000000407e7e7e7efe7efe000000000000407e7e7e7efe7efe000000000000",
+    "exponents": "81ffffff"
+  },
+  "head": {
+    "count": 64,
+    "input_bytes": 128,
+    "workspace_bytes": 224,
+    "code_offset": 128,
+    "exponent_offset": 192,
+    "exponent_bytes": 32,
+    "codes": "000000000000000078f87efe0000000000000000000078f87efe0000000000000000000078f87efe0000000000000000000078f87efe00000000000000000000",
+    "exponents": "78000000"
+  },
+  "finite_head_block": {
+    "count": 96,
+    "input_bytes": 192,
+    "workspace_bytes": 320,
+    "code_offset": 192,
+    "exponent_offset": 288,
+    "exponent_bytes": 32,
+    "codes": "000000000000000078f8000000000000000078f8000000000000000078f8000000000000000078f8000000000000000078f8000000000000000078f8000000000000000078f8000000000000000078f8000000000000000078f8000000000000",
+    "exponents": "78000000"
+  },
+  "ref_head": {
+    "count": 96,
+    "input_bytes": 192,
+    "workspace_bytes": 320,
+    "code_offset": 192,
+    "exponent_offset": 288,
+    "exponent_bytes": 32,
+    "codes": "00000000000000007efe7efe000000000000000000007efe7efe000000000000000000007efe7efe000000000000000000007efe7efe000000000000000000007efe7efe000000000000000000007efe7efe000000000000000000007efe7efe",
+    "exponents": "77000000"
+  }
+}

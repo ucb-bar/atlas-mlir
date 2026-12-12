@@ -1,7 +1,6 @@
 """Exact binary lane grouping preserves rejection and publication boundaries."""
 
 from dataclasses import replace
-import os
 import unittest
 from atlas_mlir_native.options import CodegenOptions, codegen_options, current_codegen_options
 from test_exact_float_device import request, scalar_execute, host_reference
@@ -18,7 +17,6 @@ class BinaryLaneGroupTest(unittest.TestCase):
 
     def test_grouping_requires_explicit_option(self):
         from atlas_mlir_native.exact_float_device import prepare_plan, virtual_program
-        from merlin.compiler.semantic.target_binding import NativeCompilationError
         plan = prepare_plan(request('bf16_add', 1024))
         grouped = virtual_program(plan)
         with codegen_options(replace(current_codegen_options(), exact_binary_lane_groups=False)):

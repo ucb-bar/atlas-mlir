@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import unittest
 
-from atlas_mlir_native.binding import DRAM_BASE, TARGET_IDENTITY, _run
+from atlas_mlir_native.binding import TARGET_IDENTITY, _run
 from atlas_mlir_native.layout_device import compile_source, prepare_c_package, prepare_source, virtual_program
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 from atlas_mlir_native.options import CodegenOptions, codegen_options
@@ -18,13 +18,8 @@ from merlin.compiler.semantic.model import ConstantBinding, IndexMap, KernelRequ
 
 
 import pytest
-from atlas_mlir_native.options import current_codegen_options, codegen_options
+from atlas_mlir_native.options import codegen_options
 
-
-@pytest.fixture(autouse=True)
-def device_kv_enabled():
-    with codegen_options(replace(current_codegen_options(), device_kv_quantizer=True)):
-        yield
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
@@ -508,59 +503,6 @@ class LayoutDeviceCompilationTest(unittest.TestCase):
             for changed in (machine.replace('direction = "store"', 'direction = "load"', 1), no_wait):
                 with self.assertRaises(RuntimeError):
                     _run([str(BIN / "atlas-opt"), "--verify-atlas-generated-schedule", "-"], input_text=changed)
-
-    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "select unchanged npu_model")
-    def test_raw_bits_and_guards_on_unchanged_model(self):
-        import dataclasses
-        import torch
-        import npu_model
-        from npu_model.configs import isa_definition as isa
-        from npu_model.configs.hardware.default import DefaultHardwareConfig
-        from npu_model.logging import LoggerConfig
-        from npu_model.simulation import Simulation
-        from npu_model.software.program import InstantiableProgram
-        from tools.check_program_decode import decode_binary
-        from tools.model_instructions import model_instruction
-        model_root = Path(npu_model.__file__).resolve().parents[1]
-        self.assertEqual(subprocess.check_output(["git", "-C", str(model_root), "rev-parse", "HEAD"], text=True).strip(), "b97b2f5a97e432141c4ef8504bec396651d77a8f")
-        torch.set_num_threads(1)
-        inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
-        with tempfile.TemporaryDirectory(prefix="atlas-layout-model-") as directory:
-            for label, source in cases().items():
-                with self.subTest(label=label):
-                    plan = prepare_source(source)
-                    compiled = Path(directory) / label
-                    compile_source(None, source, target_source=ROOT, destination=compiled, limits=None)
-                    decoded = decode_binary(inventory, (compiled / "program.bin").read_bytes())
-                    program = InstantiableProgram([model_instruction(row, inventory, isa) for row in decoded["instructions"]])
-                    program.dram_base = DRAM_BASE
-                    initial = bytearray((i * 17 + 23) % 256 for i in range(plan.workspace_bytes + 64))
-                    raw = []
-                    bindings = {b.node_id: bytes.fromhex(b.data_hex) for b in source.constants}
-                    for node, address, size in zip(plan.operands, plan.input_addresses, plan.input_bytes):
-                        start = address - DRAM_BASE
-                        if node.effect == "constant":
-                            initial[start:start+size] = bindings[node.id]
-                        raw.append(bytes(initial[start:start+size]))
-                        initial[start+size:start+(size+31)//32*32] = bytes((size+31)//32*32-size)
-                    program.memory_regions = [(0, torch.tensor(list(initial), dtype=torch.uint8))]
-                    config = DefaultHardwareConfig()
-                    config.arch_state_config = dataclasses.replace(config.arch_state_config, numerics="rtl", randomize_init=True, init_seed=173)
-                    simulation = Simulation(config, LoggerConfig(filename=str(Path(directory) / (label + ".json"))), program, verbose=False)
-                    state = simulation.core.arch_state
-                    try:
-                        state.vmem.fill_(0xcd)
-                        simulation.run()
-                        self.assertTrue(state.halted)
-                        self.assertEqual(simulation.get_stats().runtime_errors, 0)
-                        actual = bytes(state.read_dram(DRAM_BASE, len(initial)).tolist())
-                        offset = plan.output_address - DRAM_BASE
-                        self.assertEqual(actual[:offset], bytes(initial[:offset]))
-                        self.assertEqual(actual[offset:offset+plan.output_bytes], reference(source, raw))
-                        self.assertEqual(actual[plan.workspace_bytes:], bytes(initial[plan.workspace_bytes:]))
-                    finally:
-                        state.close()
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -230,7 +230,7 @@ class ModelExecutor:
             raise ValueError("operand bytes are outside the selected FP8 contract")
         images = [str(self._image(count, seeded)) for count, seeded in self.geometry.segments(k)]
         if self._process is None:
-            python = os.environ.get("ATLAS_MODEL_CHECKER_PYTHON") or os.environ["NPU_PYTHON"]
+            python = os.environ["ATLAS_MODEL_CHECKER_PYTHON"]
             self._process = subprocess.Popen(
                 [python, str(ROOT / "tools/run_model_images.py")],
                 stdin=subprocess.PIPE,
@@ -271,7 +271,7 @@ class ModelExecutor:
 
     def receipt(self):
         return {
-            "engine": "npu_model physical instruction exec, batched independent functional states",
+            "engine": "penguin-perfmodel physical image execution, one launch per image",
             "design_sha256": self.design.sha256,
             "tile_abi": asdict(self.geometry),
             "contractions": len(self._runs),

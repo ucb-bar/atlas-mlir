@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import os
 import pathlib
 import random
@@ -525,17 +524,17 @@ class AtlasDialectTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count(".word"), 98)
 
-    def test_pinned_model_encoding_differences_are_visible(self) -> None:
+    def test_reference_model_encodings_match_the_rtl(self) -> None:
+        """penguin-perfmodel's ISA table (src/isa/instructions.rs) carries the RTL's major encodings. The retired npu_model
+        b97b2f5 differed here (VSQUARE_BF16 funct7 0x4E, VCUBE_BF16 0x4F, DMA config funct7 1); penguin and the RTL agree."""
         rtl_root = os.environ.get("ATLAS_RTL_ROOT")
-        model_root = os.environ.get("ATLAS_MODEL_ROOT")
-        if not (rtl_root and model_root):
-            self.skipTest("set ATLAS_RTL_ROOT and ATLAS_MODEL_ROOT for source comparison")
+        penguin_root = os.environ.get("ATLAS_PENGUIN_ROOT")
+        if not (rtl_root and penguin_root):
+            self.skipTest("set ATLAS_RTL_ROOT and ATLAS_PENGUIN_ROOT for source comparison")
         rtl_text = (
             pathlib.Path(rtl_root) / "src/main/scala/atlas/scalar/Instructions.scala"
         ).read_text()
-        model_text = (
-            pathlib.Path(model_root) / "npu_model/configs/isa_definition.py"
-        ).read_text()
+        model_text = (pathlib.Path(penguin_root) / "src/isa/instructions.rs").read_text()
         rtl = {
             name: int(bits.replace("_", "")[:7], 2)
             for name, bits in re.findall(
@@ -543,23 +542,16 @@ class AtlasDialectTest(unittest.TestCase):
             ) if "?" not in bits.replace("_", "")[:7]
         }
         model = {
-            node.name: {
-                keyword.arg: ast.literal_eval(keyword.value)
-                for keyword in node.keywords if keyword.arg in ("funct3", "funct7")
-            }
-            for node in ast.parse(model_text).body if isinstance(node, ast.ClassDef)
+            re.sub(r"(?<!^)(?=[A-Z])", "_", name).upper(): int(funct7, 2)
+            for name, funct7 in re.findall(r"^\s*(\w+)\s*=\s*\"[^\"]+\",.*?funct7:\s*0b([01]+)", model_text, re.M)
         }
-        self.assertEqual(model["VSQUARE_BF16"]["funct7"], 0x4E)
-        self.assertEqual(rtl["VSQUARE_BF16"], 0x46)
-        self.assertEqual(model["VCUBE_BF16"]["funct7"], 0x4F)
-        self.assertEqual(rtl["VCUBE_BF16"], 0x47)
-        self.assertEqual(model["DMA_CONFIG_CH0"]["funct7"], 1)
-        self.assertEqual(rtl["DMA_CONFIG_ANY"], 0)
-        self.assertEqual(model["CSRRCI"]["funct3"], 4)
+        self.assertEqual((model["VSQUARE_BF16"], rtl["VSQUARE_BF16"]), (0x46, 0x46))
+        self.assertEqual((model["VCUBE_BF16"], rtl["VCUBE_BF16"]), (0x47, 0x47))
+        self.assertEqual((model["DMA_CONFIG"], rtl["DMA_CONFIG_ANY"]), (0, 0))
+        shared = sorted(set(model) & set(rtl))
+        self.assertGreater(len(shared), 20)
+        self.assertEqual({name: model[name] for name in shared}, {name: rtl[name] for name in shared})
         self.assertIn("111?????1110011", rtl_text)
-        isa_type_text = (pathlib.Path(model_root) / "npu_model/isa.py").read_text()
-        self.assertIn("_mask(vs2, 5)", isa_type_text)
-        self.assertIn("_mask(vs1, 7)", isa_type_text)
 
 
 if __name__ == "__main__":

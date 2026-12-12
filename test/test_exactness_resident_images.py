@@ -1,11 +1,12 @@
 """The checker's resident-image form: every start is bound to its published image and entry word.
 
 The images here write no memory, so every output buffer holds the same bytes whichever image runs, and a refusal can
-only come from the start's binding, never from an output comparison. npu_model is imported in each test, so an
-interpreter that cannot import it fails these tests instead of collection.
+only come from the start's binding, never from an output comparison. Every launch executes on penguin-perfmodel through
+the EXACT gate's PenguinFunctionalRuntime (requires ATLAS_PENGUIN_ROOT); programs are encoded here.
 """
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -16,13 +17,33 @@ IMEM, START, STATUS = 0x20000, 0x40018, 0x40008
 PLAN = dict(output_addresses=[BASE + 64], output_bytes=4, input_addresses=[BASE], input_payload_bytes=[4])
 
 
-def isa():
-    from npu_model.configs import isa_definition
-    return isa_definition
+needs_penguin = pytest.mark.skipif(not os.environ.get("ATLAS_PENGUIN_ROOT"), reason="ATLAS_PENGUIN_ROOT is unset")
+
+
+class isa:
+    """The five Atlas encodings these programs use; branch and jump immediates are 2 per instruction."""
+
+    @staticmethod
+    def ADDI(rd, rs1, imm):
+        return (imm & 0xFFF) << 20 | rs1 << 15 | rd << 7 | 0x13
+
+    @staticmethod
+    def BEQ(rs1, rs2, imm):
+        return ((imm >> 12 & 1) << 31 | (imm >> 5 & 0x3F) << 25 | rs2 << 20 | rs1 << 15
+                | (imm >> 1 & 0xF) << 8 | (imm >> 11 & 1) << 7 | 0x63)
+
+    @staticmethod
+    def JAL(rd, imm):
+        return ((imm >> 20 & 1) << 31 | (imm >> 1 & 0x3FF) << 21 | (imm >> 11 & 1) << 20 | (imm >> 12 & 0xFF) << 12
+                | rd << 7 | 0x6F)
+
+    @staticmethod
+    def ECALL():
+        return 0x73
 
 
 def encode(*instructions):
-    return [instruction.to_bytecode() for instruction in instructions]
+    return list(instructions)
 
 
 def raw(words):
@@ -32,7 +53,7 @@ def raw(words):
 def images():
     """Trip 0 and trip 1 of one program, differing in two operand-address words, and a program with a relocated
     branch and its delay slot, plus programs that leave their body backward, into the entry sequence, and forward."""
-    i = isa()
+    i = isa
     trip = lambda low, high: encode(i.ADDI(rd=5, rs1=0, imm=low), i.ADDI(rd=6, rs1=0, imm=high), i.ECALL())
     return dict(
         a0=trip(64, 128), a1=trip(320, 384),
@@ -44,7 +65,7 @@ def images():
 
 
 def jump(entry):
-    return isa().JAL(rd=0, imm=2 * entry).to_bytecode()
+    return isa.JAL(rd=0, imm=2 * entry)
 
 
 NOP = 0x13
@@ -73,12 +94,10 @@ class Host:
 
 
 @pytest.fixture
-def make(tmp_path, monkeypatch):
-    import functional_runtime
-    import model_runtime
-
-    monkeypatch.setattr(model_runtime, "authenticate_model", lambda _: {})
-    monkeypatch.setattr(functional_runtime, "authenticate_model", lambda _: {})
+def make(tmp_path):
+    if not os.environ.get("ATLAS_PENGUIN_ROOT"):
+        pytest.skip("ATLAS_PENGUIN_ROOT is unset")
+    import penguin_runtime
     words = images()
     digests = {name: hashlib.sha256(raw(image)).hexdigest() for name, image in words.items()}
     counter = iter(range(1000))
@@ -87,9 +106,9 @@ def make(tmp_path, monkeypatch):
         published = [raw(image) for image in words.values()]
         resident = None if schedule is None else dict(
             starts=[(digests[name], entry) for name, entry in schedule], imem_words=imem_words)
-        runtime = functional_runtime.FunctionalModelRuntime(
-            ROOT, ROOT, published, tmp_path / f"execution-{next(counter)}", memory_base=BASE, memory_bytes=256,
-            image_plans={digest: PLAN for digest in digests.values()}, resident_images=resident)
+        runtime = penguin_runtime.PenguinFunctionalRuntime(
+            ROOT, None, published, tmp_path / f"execution-{next(counter)}", memory_base=BASE, memory_bytes=256,
+            image_plans={digest: PLAN for digest in digests.values()}, resident_images=resident, max_cycles=100000)
         return runtime, Host(runtime), words, digests
 
     return build
@@ -114,8 +133,9 @@ def test_multi_trip_execution_with_changing_addresses_and_a_relocated_branch(mak
     record = runtime.finish()
     assert [(row["image_sha256"], row["imem_entry"]) for row in record["launches"]] == [
         (digests["a0"], 2), (digests["branch"], 5), (digests["a1"], 2), (digests["branch"], 5)]
-    # Jump, delay slot, and body: the branch program executes ADDI, BEQ, its delay slot, and ECALL.
-    assert [row["instructions"] for row in record["launches"]] == [5, 6, 5, 6]
+    # Jump and delay slot, then ADDI ADDI for a0/a1 or ADDI BEQ, its delay slot for the branch program. penguin-perfmodel
+    # does not count the halting ECALL.
+    assert [row["instructions"] for row in record["launches"]] == [4, 5, 4, 5]
     assert record["imem_residency"]["imem_words_written"] == 3 + 5 + 2 * 4 + 2
 
 
@@ -175,13 +195,13 @@ def test_overwrite_between_starts_refuses_until_the_exact_words_return(make):
 def test_delay_slot_that_is_not_a_nop_refuses(make):
     _, host, words, _ = make([("a0", 2)])
     host.put(2, words["a0"])
-    host.select(2, delay=isa().ADDI(rd=1, rs1=0, imm=1).to_bytecode())
+    host.select(2, delay=isa.ADDI(rd=1, rs1=0, imm=1))
     assert "delay slot, is not a NOP" in host.start()[0]
 
 
 @pytest.mark.parametrize("name,entry,message", [
-    ("backward", 4, "left the launched image backward"),
-    ("backward", 2, "re-entered the IMEM entry sequence"),
+    pytest.param("backward", 4, "left the launched image backward"),
+    pytest.param("backward", 2, "re-entered the IMEM entry sequence"),
     ("forward", 4, "failed to halt normally"),
 ])
 def test_execution_leaving_the_body_refuses(make, name, entry, message):
@@ -254,7 +274,7 @@ STARTS = [[0, 2], [1, 5], [2, 8], [2, 8]]
 
 
 def test_schedule_binds_every_launching_call_to_its_compiled_programs():
-    from functional_runtime import resident_schedule
+    from penguin_runtime import resident_schedule
 
     assert resident_schedule(deployment(IMAGES, STARTS, REGIONS, CALLS)) == dict(
         starts=[("b", 2), ("c", 5), ("a", 8), ("a", 8)], imem_words=64)
@@ -284,7 +304,7 @@ def test_schedule_binds_every_launching_call_to_its_compiled_programs():
 
 def test_host_that_swaps_two_unscheduled_calls_images_refuses(make):
     """The host runs call 2's image for call 1 and the reverse: equal counts and equal outputs, refused at start 1."""
-    from functional_runtime import resident_schedule
+    from penguin_runtime import resident_schedule
 
     runtime, host, words, digests = make([("a0", 2), ("branch", 5)])
     regions = [dict(context_index=1, launches_per_invocation=1), dict(context_index=2, launches_per_invocation=1)]

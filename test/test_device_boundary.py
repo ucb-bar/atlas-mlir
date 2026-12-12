@@ -1,17 +1,17 @@
 """Packed-tensor device boundary layouts and admission on the original model."""
 from pathlib import Path
+import hashlib
 import json
 import os
-import subprocess
-import tempfile
 import unittest
 
 import numpy as np
 
+import penguin_model
 from atlas_mlir_native.binding import DRAM_BASE
 from atlas_mlir_native.device_boundary import page_count, virtual_transition
 from atlas_mlir_native.resident_graph import compose_fragments
-from test_exponent_restoration import BIN, ROOT, compile_fixture
+from test_exponent_restoration import BIN, compile_fixture
 
 RANGES=((0,0),(0x3f00,0x4080),(0x8000,0x8000),(0xbf00,0xc080))
 
@@ -61,7 +61,7 @@ class DeviceBoundaryTest(unittest.TestCase):
                 self.assertTrue(program['instructions'])
                 self.assertIn('atlas.exponent_scratch = "status"',source)
 
-    @unittest.skipUnless(os.environ.get('ATLAS_RUN_NPU_MODEL')=='1','select pinned npu_model explicitly')
+    @unittest.skipUnless((BIN/'atlas-opt').is_file(),'Atlas compiler binaries unavailable')
     def test_layout_admission_zero_canonicalization_padding_and_guard_bytes(self):
         groups=[]
         source_address=DRAM_BASE+2048;destination_address=DRAM_BASE+0x10000;status=DRAM_BASE+0x18000
@@ -105,15 +105,23 @@ class DeviceBoundaryTest(unittest.TestCase):
         at=status-DRAM_BASE;expected[at:at+2048]=int(rejected).to_bytes(4,'little')+bytes(2044)
         binary=b''.join(row['word_u32'].to_bytes(4,'little') for row in program['instructions'])
         groups.append(dict(kind='composed_status_carry',binary=binary.hex(),cases=[dict(label='first_bad_then_good',memory=memory.hex(),expected_memory=expected.hex())]))
-        with tempfile.TemporaryDirectory(prefix='atlas-device-boundary-') as directory:
-            directory=Path(directory);spec=directory/'spec.json';receipt=directory/'receipt.json'
-            spec.write_text(json.dumps(groups))
-            process=subprocess.run([os.environ['IMPORT_MODEL_PYTHON'],str(Path(__file__).with_name('device_boundary_model.py')),
-                str(spec),str(receipt),str(ROOT)],capture_output=True,text=True,timeout=180)
-            self.assertEqual(process.returncode,0,process.stdout+process.stderr)
-            output=os.environ.get('ATLAS_BOUNDARY_RECEIPT')
-            if output:Path(output).write_bytes(receipt.read_bytes())
-
+        # Every case runs on penguin-perfmodel (interlocked) and the
+        # whole DRAM window is compared byte for byte.
+        receipts=[]
+        for group in groups:
+            binary=bytes.fromhex(group['binary'])
+            for case in group['cases']:
+                memory=bytes.fromhex(case['memory']);expected=bytes.fromhex(case['expected_memory'])
+                with self.subTest(kind=group['kind'],case=case['label']):
+                    run=penguin_model.run_program(binary,dram=[(DRAM_BASE,memory)],dump_dram=[(DRAM_BASE,len(memory))],
+                                                  max_cycles=2000000,interlocked=True)
+                    self.assertTrue(run.halted,f'{run.stop} {run.halt} {run.error}')
+                    actual=run.dram[0]
+                    self.assertEqual(actual,expected,(group['kind'],case['label'],next(((i,a,b) for i,(a,b) in enumerate(zip(actual,expected)) if a!=b),None)))
+                    receipts.append(dict(kind=group['kind'],case=case['label'],instructions=run.instructions,cycles=run.cycles,
+                                         program_words=len(binary)//4,binary_sha256=hashlib.sha256(binary).hexdigest()))
+        output=os.environ.get('ATLAS_BOUNDARY_RECEIPT')
+        if output:Path(output).write_text(json.dumps(dict(cases=receipts,model=penguin_model.penguin_identity(require_pin=False)),indent=2)+'\n')
 
 if __name__=='__main__':
     unittest.main()

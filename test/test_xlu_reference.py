@@ -38,9 +38,6 @@ def _finite_tile() -> bytes:
 
 class XLUReferenceTest(unittest.TestCase):
     def test_selected_assembler_and_llvm_object_words(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
         emitted = _emitted()
         self.assertEqual(len(emitted), 29)
         self.assertEqual(emitted, tuple(assembler.assemble(ASSEMBLY.read_text())))

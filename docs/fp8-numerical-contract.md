@@ -206,7 +206,7 @@ Separate device-region instruction simulation now runs the actual emitted
 K32/K64 binaries on pinned npu_model b97b2f5 with numerics='rtl', matching the
 entire guarded arena on admitted nonzero inputs. The model DRAM window base is
 configured to match compiled addresses. This is a functional numerical model,
-not fresh RTL simulation or hardware. Executed activation mutations change the
+not fresh RTL simulation or hardware. This run was measured on npu_model b97b2f5 and is NOT RUN on penguin-perfmodel. Executed activation mutations change the
 outputs. Individual exponent and restored-overflow refusals set status1 and may
 write device staging output. Atomic public publication is the host status guard's
 obligation; temporary device output has no unchanged-on-failure promise. The

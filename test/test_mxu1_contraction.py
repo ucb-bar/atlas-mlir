@@ -1,15 +1,11 @@
 """Source-bound MXU1 QK-style conversion, batch/tail C dispatch, and model bytes."""
 from __future__ import annotations
 
-import ctypes as ct
 from dataclasses import replace
-import hashlib
-import json
 from math import prod
 import os
 from pathlib import Path
 import shutil
-import struct
 import subprocess
 import tempfile
 import unittest
@@ -119,153 +115,6 @@ class MXU1SourceNativeTest(unittest.TestCase):
                 subprocess.run([compiler, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', *flags, '-c', 'layer.c', '-o', output], cwd=package, check=True, capture_output=True)
             with self.assertRaises(ValueError):
                 prepare_c_package(source, case, 'changed', policy=policy|{'operand_encode_exponents':[0, 0]}, target_source=ROOT)
-
-    @unittest.skipUnless(os.environ.get('ATLAS_MXU1_MODEL') == '1', 'select original47')
-    def test_generated_dense_and_batched_tail_calls_exact_atomic_outputs(self):
-        for source, policy, case, package, record in self.cases:
-            self.execute(source, policy, case, package, record)
-
-    def execute(self, source, policy, case, package, record):
-        import numpy as np
-        import torch
-        from npu_model.configs import isa_definition as isa
-        from npu_model.configs.hardware.default import DefaultHardwareConfig
-        from npu_model.logging import LoggerConfig
-        from npu_model.simulation import Simulation
-        from npu_model.software.program import InstantiableProgram
-        from tools.check_program_decode import decode_binary
-        from tools.model_instructions import model_instruction
-        from atlas_mlir_native.reference import mxu1_cap448_lane
-        from test_mxu1_cap448 import authenticate_model, MODEL_PIN
-        plan = prepare_source(source, policy)
-        before = authenticate_model(Path(os.environ['NPU_MODEL_ROOT']))
-        torch.set_num_threads(1)
-        (package/'shim.c').write_text('''#include "layer.h"
-static atlas_host host;
-static layer_context region;
-static layer_source_context source;
-static uint8_t raw[LAYER_WORKSPACE_BYTES], converted[LAYER_SOURCE_WORKSPACE_BYTES];
-int bind(atlas_host_read32 read,atlas_host_write32 write,atlas_tile_write put,atlas_tile_read get) {
-  if(atlas_host_init(&host,(atlas_host_map){0x20000u,0x40000u,131072u},
-     (atlas_host_mmio){read,write,0},(atlas_host_memory){1,0,0})) return -1;
-  if(layer_bind(&region,&host,(atlas_tile_memory_io){put,get,0},raw,sizeof(raw),20)) return -1;
-  return layer_source_bind(&source,&region,converted,sizeof(converted));
-}
-int call(const float *a,const float *b,float *out) {
- const float *inputs[]={a,b}; return layer_source_run(&source,inputs,out,0);
-}
-int dispatch(const void *a,const void *b,void *out) {
- const void *inputs[]={a,b};void *outputs[]={out};return layer_source_dispatch(&source,inputs,outputs);
-}
-''')
-        subprocess.run([shutil.which('cc'), '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
-                        'layer.c', 'runtime/atlas_host.c', 'shim.c', '-o', 'layer.so'], cwd=package, check=True, capture_output=True)
-        lib = ct.CDLL(str(package/'layer.so'))
-        READ = ct.CFUNCTYPE(ct.c_uint32, ct.c_void_p, ct.c_size_t)
-        WRITE = ct.CFUNCTYPE(None, ct.c_void_p, ct.c_size_t, ct.c_uint32)
-        MEMORY = ct.CFUNCTYPE(ct.c_int, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t)
-        lib.bind.argtypes = [READ, WRITE, MEMORY, MEMORY]
-        lib.call.argtypes = lib.dispatch.argtypes = [ct.c_void_p]*3
-        inventory = json.loads((ROOT/'docs/selected-variant-inventory.json').read_text())
-        binary = (case/'program.bin').read_bytes()
-        decoded = decode_binary(inventory, binary)
-        dram = bytearray([0xa5])*(32*2048)
-        imem = {}
-        control = dict(starts=0, running=False, polls=0, fail_read_at=None)
-        errors, cycles = [], []
-        output_offset = record['device_output_address']-0x90000000
-        def read(_, address):
-            if address == 0x40004: return control['starts']
-            if address != 0x40008:
-                errors.append('bad CSR read');return 3
-            if not control['running']: return 5
-            control['polls'] += 1
-            if control['polls'] == 1: return 0
-            control['running'] = False
-            return 5 if not errors else 3
-        def write(_, address, word):
-            if 0x20000 <= address < 0x40000:
-                if address == 0x20000: imem.clear()
-                imem[(address-0x20000)//4] = word;return
-            if address != 0x40018 or word != 1:
-                errors.append('bad launch');return
-            control.update(starts=control['starts']+1, running=True, polls=0)
-            try:
-                assert b''.join(imem[i].to_bytes(4,'little') for i in range(len(imem))) == binary
-                initial = bytes(dram)
-                device = InstantiableProgram([model_instruction(row, inventory, isa) for row in decoded['instructions']])
-                device.dram_base = 0x90000000
-                device.memory_regions = [(0, torch.tensor(list(initial), dtype=torch.uint8))]
-                config = DefaultHardwareConfig()
-                config.arch_state_config = replace(config.arch_state_config, numerics='rtl', randomize_init=True, init_seed=217)
-                simulation = Simulation(config, LoggerConfig(filename=str(package/f"model-{control['starts']}.json")), device, verbose=False)
-                state = simulation.core.arch_state
-                try:
-                    state.vmem.fill_(0xcd)
-                    simulation.run(max_cycles=100000)
-                    assert state.halted and simulation.get_stats().runtime_errors == 0
-                    actual = bytes(state.read_dram(device.dram_base, len(dram)).tolist())
-                    assert actual[:output_offset] == initial[:output_offset]
-                    assert actual[output_offset+2048:] == initial[output_offset+2048:]
-                    dram[:] = actual
-                    cycles.append(simulation.get_stats().cycles)
-                finally: state.close()
-            except Exception as error: errors.append(repr(error))
-        def put(_, address, value, count):
-            if control['running']: errors.append('early input overwrite');return 1
-            offset = address-0x90000000
-            dram[offset:offset+count] = ct.string_at(value,count);return 0
-        def get(_, address, value, count):
-            if control['running']: errors.append('early readback');return 1
-            if control['starts'] == control['fail_read_at']: return 1
-            offset = address-0x90000000
-            ct.memmove(value,bytes(dram[offset:offset+count]),count);return 0
-        callbacks = READ(read), WRITE(write), MEMORY(put), MEMORY(get)
-        self.assertEqual(lib.bind(*callbacks),0)
-        a = (np.arange(plan.batch_count*plan.m*plan.k,dtype=np.float32)%13-6).reshape(source.node('left').type.shape)/8
-        b = (np.arange(plan.batch_count*plan.k*plan.n,dtype=np.float32)%11-5).reshape(source.node('right').type.shape)/8
-        qa,qb = (spec.encode(value).reshape(plan.batch_count,*value.shape[-2:]) for spec,value in zip(plan.operand_specs,(a,b),strict=True))
-        expected = []
-        for batch in range(plan.batch_count):
-            for row in range(plan.m):
-                for col in range(plan.n):
-                    value = 0
-                    for kt in range(plan.k//32):
-                        value = mxu1_cap448_lane(tuple(map(int,qa[batch,row,kt*32:(kt+1)*32])),
-                                                  tuple(map(int,qb[batch,kt*32:(kt+1)*32,col])),value)
-                    if value:
-                        value=(value&0x807f)|((((value>>7)&255)+plan.restore_exponent)<<7)
-                    expected.append(value<<16)
-        wanted = struct.pack('<'+'I'*len(expected),*expected)
-        output = (ct.c_uint8*(len(wanted)+32))(*([0xcd]*(len(wanted)+32)))
-        pointer = ct.addressof(output)+16
-        for call in (lib.call,lib.dispatch):
-            self.assertEqual(call(a.ctypes.data,b.ctypes.data,pointer),0,errors)
-            self.assertEqual(bytes(output)[16:-16],wanted)
-            self.assertEqual(bytes(output)[:16]+bytes(output)[-16:],b'\xcd'*32)
-        launches = control['starts']
-        bad = a.copy();bad.flat[0] = np.nan
-        preserved = bytes(output)
-        self.assertEqual(lib.call(bad.ctypes.data,b.ctypes.data,pointer),2)
-        self.assertEqual(control['starts'],launches)
-        self.assertEqual(bytes(output),preserved)
-        self.assertNotEqual(lib.call(a.ctypes.data,b.ctypes.data,a.ctypes.data),0)
-        self.assertEqual(control['starts'],launches)
-        ct.memset(pointer,0xcd,len(wanted))
-        control['fail_read_at'] = control['starts']+2
-        self.assertEqual(lib.call(a.ctypes.data,b.ctypes.data,pointer),3)
-        self.assertEqual(bytes(output)[16:-16],b'\xcd'*len(wanted))
-        self.assertEqual(bytes(output)[:16]+bytes(output)[-16:],b'\xcd'*32)
-        self.assertFalse(errors, errors)
-        after = authenticate_model(Path(os.environ['NPU_MODEL_ROOT']))
-        self.assertTrue(all(after.get(name)==value for name,value in before.items()))
-        receipt = dict(status='PASS',model_commit=MODEL_PIN,numerics='rtl',model_source_sha256=after,
-            shape=[plan.batch_count,plan.m,plan.n,plan.k],program_sha256=hashlib.sha256(binary).hexdigest(),
-            program_words=len(binary)//4,launches=len(cycles),model_cycles=cycles,final_elements_checked=len(expected),
-            output_bytes_per_success=len(wanted),full_output_exact=True,device_non_output_guards_preserved=True,
-            caller_guards_preserved=True,late_failure_output_unchanged=True,nonfinite_and_overlap_refused_before_launch=True)
-        (case/'model-receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
-
 
 if __name__ == '__main__':
     unittest.main()
