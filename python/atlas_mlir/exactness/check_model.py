@@ -189,6 +189,24 @@ def check_resident_counters(label, published, execution, counters):
         raise AssertionError(f"{label}: resident IMEM counters differ from the deployment record")
 
 
+def device_initial_loads(deployment, device, arena=b""):
+    """Seed the functional device's separate memory with the board's immutable load."""
+    size = device["bytes"]
+    if arena:
+        row, data = deployment["resident"], arena
+        capacity = size + len(arena)
+    elif any("table_parameter" in call for call in deployment.get("calls", ())):
+        row = deployment["parameters"]
+        data = ct.string_at(row["address"], row["bytes"])
+        if digest(data) != row["sha256"]:
+            raise AssertionError("loaded gather parameters differ from the deployment")
+        size, capacity = row["address"] - device["address"], size
+    else:
+        return size, {}
+    return size, dict(immutable_loads=[(row["address"], data)], capacity_base=device["address"],
+                      capacity_bytes=capacity)
+
+
 def run_case(label, payload, library, deployment, images, plans, expected, output, fill=b"\0", arena=b"", *,
              atlas_root):
     from penguin_runtime import PenguinFunctionalRuntime, resident_schedule
@@ -218,13 +236,12 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
     residency = resident_schedule(deployment)
     placement = deployment.get("placement")
     memory = {None: None, "onchip": "vmem", "oot_fixed_window": "dram"}[placement]
+    staging_bytes, initial_loads = device_initial_loads(deployment, device, arena)
     runtime = PenguinFunctionalRuntime(atlas_root, None,
-        images, output / "execution", memory_base=device["address"], memory_bytes=device["bytes"], image_plans=plans,
+        images, output / "execution", memory_base=device["address"], memory_bytes=staging_bytes, image_plans=plans,
         dma_memory=memory, deployment=deployment,
         max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True,
-        # The device reads the resident arena in place, so the model's device memory starts with it loaded.
-        **(dict(immutable_loads=[(deployment["resident"]["address"], arena)], capacity_base=device["address"],
-                capacity_bytes=device["bytes"] + len(arena)) if arena else {}),
+        **initial_loads,
         **(dict(resident_images=residency) if residency else {}))
     library.model_bind.argtypes = [type(callback) for callback in runtime.callbacks]
     library.model_bind.restype = library.model_run.restype = ct.c_int

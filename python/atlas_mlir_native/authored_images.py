@@ -112,14 +112,27 @@ class ImageTiles(dict):
         super().__init__()
         self.selection = selection
         self.building = building
+        self.parameter_images = {}
 
-    def image(self, key, build):
-        if key not in self:
+    def image(self, key, build, *, parameter=None):
+        placed_key = (*key, parameter) if parameter is not None else key
+        if placed_key not in self:
             if self.building:
                 image = self.selection._prove(key, build)
             elif key in self.selection._refusals:
                 raise ValueError(self.selection._refusals[key])
             else:
                 image = self.selection._images[key]
-            self[key] = (len(self), *image)
-        return self[key]
+            self[placed_key] = (len(self), *image)
+            if parameter is not None:
+                self.parameter_images[placed_key] = (key, parameter, build)
+        return self[placed_key]
+
+    def bind_parameters(self, base, offsets):
+        for placed_key, (key, parameter, build) in self.parameter_images.items():
+            address = base + offsets[parameter]
+            index, _, (_, outputs), _, _ = self[placed_key]
+            image = self.selection._prove((*key, address), lambda work: build(work, address))
+            if outputs != image[1][1]:
+                raise ValueError("binding a parameter changed the planned staging footprint")
+            self[placed_key] = (index, *image)

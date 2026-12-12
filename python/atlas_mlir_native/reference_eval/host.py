@@ -53,7 +53,7 @@ _EXTRA = {"aten.rsub.Scalar", "aten.reciprocal.default", "aten.flatten.using_int
           "aten.repeat.default", "aten.repeat_interleave.self_int",
           "aten.broadcast_tensors.default", "aten.im2col.default", "aten.cumsum.default",
           "aten.to.device", "aten.max_pool2d.default", "aten.batch_norm.default", "aten.dropout.default",
-          "aten.index.Tensor", "aten.argmax.default"}
+          "aten.index.Tensor", "aten.argmax.default", "aten.diff.default"}
 
 
 def handles(target):
@@ -741,6 +741,27 @@ def _extra(target, args, kwargs, rules):
             return tuple(Tensor(value.raw, value.dtype) for _ in range(chunks))
         step = (size + chunks - 1) // chunks
         return _split_by_step(value, dim, step)
+    if target == "aten.diff.default":
+        names = ("n", "dim", "prepend", "append")
+        _signature(args, kwargs, 1, 5, names)
+        supplied = dict(zip(names, args[1:]))
+        if supplied.keys() & kwargs.keys():
+            raise ValueError("duplicate diff argument")
+        options = {"n": 1, "dim": -1, "prepend": None, "append": None} | supplied | kwargs
+        value = _tensor(args[0])
+        if value.dtype != "i64" or type(options["n"]) is not int or options["n"] != 1:
+            raise ValueError("diff requires first-order signed INT64 difference")
+        axis = _axis(options["dim"], value.raw.ndim)
+        endpoints = {}
+        for key in ("prepend", "append"):
+            if options[key] is not None:
+                part = _tensor(options[key])
+                if (part.dtype != value.dtype or part.raw.ndim != value.raw.ndim
+                        or part.raw.shape[:axis] != value.raw.shape[:axis]
+                        or part.raw.shape[axis + 1:] != value.raw.shape[axis + 1:]):
+                    raise ValueError("diff endpoint differs from the source dtype or shape")
+                endpoints[key] = part.raw
+        return Tensor(np.diff(value.raw, axis=axis, **endpoints), value.dtype)
     _signature(args, kwargs, 1, {"aten.flatten.using_ints": 3, "aten.expand_as.default": 2,
                                 "aten.split.Tensor": 3, "aten.min.dim": 3,
                                 "aten.cumsum.default": 2}.get(target, 1),

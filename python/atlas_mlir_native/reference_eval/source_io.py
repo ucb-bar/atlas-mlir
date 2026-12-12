@@ -67,6 +67,13 @@ def export_capture_rules(path, binding_sha256, inventory, nodes):
     if not isinstance(orders, dict):
         raise ValueError("authored capture has no authenticated host orders")
     from .evaluator import _sites
+    from .constant_rows import authenticate_constant_rows
+    from .gather_rows import authenticate_gather_rows
+
+    atlas = record.get("adapter", {}).get("atlas", {})
+    if atlas.get("folded_constants") or atlas.get("static_gathers"):
+        constants = authenticate_constant_rows(nodes, atlas.get("folded_constants", {}))
+        authenticate_gather_rows(nodes, atlas.get("static_gathers", {}), constants)
 
     targets = {site: node["target"] for node in nodes if node["op"] == "call_function"
                for site in (node["id"], *_sites(node))}

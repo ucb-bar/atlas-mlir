@@ -25,11 +25,31 @@ Authored quantization and the virtual quantizer diagnostic use `TileReduction` i
 
 Authored softmax, LayerNorm, and single-site RMSNorm require the captured chip BF16 policy and a matched source computation. Their caller validates the axis or normalized suffix, selects the affine operands, resolves epsilon, and lays the inputs out as logical groups. The shared staged plan packs widths through 32 one group per tile row and gives each wider group ceil(width / 1024) consecutive tiles. Each reduction pads its own logical lanes. The second LayerNorm sum restores zero in the tail after squaring the centered input. The authored rows use the shared staged builder and logical evaluator.
 
+The authored layout rows bind saved `permute`, `transpose`, and `cat` operations to their imported operands, results, and axes. BF16 permutations and BF16 or FP32 concats use counted, aligned DMA runs that preserve whole elements. An aligned uint8 swap of the last two physical axes uses counted 32×32 XLU tiles. If the full XLU image exceeds the per-launch instruction budget, Atlas can prove a smaller image and dispatch it on disjoint batches of complete matrices. A live layout moves only after the image passes the memory window, instruction, and timing checks. The shared reference source check verifies the claims and evaluates the saved layout on its logical element bits.
+
 Atlas supplies the region plan today through a priority order and a selected fusion list. That grouping is temporary. Its replacement is declared implementation families with Merlin selecting the cover.
 
 Authored casts use the imported ATen operation with a parallel identity map, one typed `arith.truncf` or `arith.extf`, and a fresh result. The exact-float publisher bounds and checks each slice with the same native emitter used for standalone exact-float requests. Atlas uses unsigned word arithmetic for FP32-to-BF16 round-to-nearest-even and canonicalizes FP32 NaNs to C10's `0x7fc0`. BF16-to-FP32 shifts the raw word left by 16, preserving NaN payloads and signed zeros. Merlin keeps slice results in its application workspace until the full invocation succeeds.
 
+An authenticated cast can share an authored FP32 pointwise image when its widened
+result feeds only that row or the row's FP32 result feeds only the narrowing
+cast. The image reads or writes dense BF16 at that boundary and uses the
+standalone conversion arithmetic. The compiler commits the coverage only after
+the folded image passes the DMA, timing, memory and instruction-count checks.
+
 ## Numerics
+
+Authored FP32 addition lowers to scalar integer instructions. Capture binds both saved tensor operands
+and the static broadcast maps. Placement requires the same operands and an ordinary parallel add, with
+only the importer's exact BF16 promotion allowed when one operand is BF16. The image widens such a
+word by shifting it left 16 bits, aligns the operands with guard, round and sticky bits, and rounds once
+to nearest, ties to even. Signed zero, subnormals and finite overflow follow FP32 arithmetic. NaN
+operands and opposite infinities set the device status and the caller refuses the result. The terminal
+QK image retains its BF16 transport, while the separate add handles general FP32 results and projected
+mask loads. Subtraction uses the same image arithmetic with the right operand sign bit inverted.
+Projected FP32 multiplication retains the complete 48-bit significand product in two scalar words. It then rounds
+once after normalization and, for a subnormal result, exponent adjustment. It refuses NaN operands
+and zero times infinity. Binary rows preserve the source's individual rounding points.
 
 Authored activation quantize places fixed tensor scales and BF16 dynamic head scales with `ref` arithmetic and `uint8` codes on Atlas. For a static FP32 source, each tile rounds the original FP32 words to BF16 with ties to even and canonicalizes NaNs before PACK. The chunks all use the declared tensor exponent and stitch the codes in source order.
 
@@ -38,6 +58,8 @@ A dynamic launch carries at most 256 heads. When a whole head exceeds the launch
 Each image must pass the lowered functional instruction proof before device placement (1,000,000 instructions by default). The host packer handles plans that fail qualification and dynamic tensor scales.
 
 Each admitted device route declares its arithmetic, and admission refuses inputs outside the declared domain. Authored MXU1 contractions keep the ascending K32 order and the BF16 readout after each K32 step. The final image multiplies the raw readout by the BF16 power-of-two scale and applies any intrinsic bias with truncating BF16 add. QK, PV, and bias-free linears with an FP32 result widen the scaled BF16 words to FP32. The first image that needs a scale or bias slice DMA-loads its 32 BF16 channels from the declared device window and broadcasts the words into a program VMEM slot. Terminal images for the slice's row tiles reuse the slot. The [numerical contract](fp8-numerical-contract.md#authored-deployment-readout) defines the admitted exponents and results. The [K32 domain proof](already-quantized-k32-domain.md) bounds every intermediate readout, and the [PACK scale audit](pack-scale-domain.md) covers the raw scale codes.
+
+When an authenticated FP32 multiply by `0.125` is the sole reader of a QK result, the terminal image still rounds the intrinsic scale to BF16 first. The scalar core then subtracts three from the exponent of each finite readout word with a biased exponent of at least four. This preserves the sign and all significand bits, so widening the resulting words gives the exact FP32 product. Signed zeros pass unchanged. Any other word signals the existing readout refusal. A finite product cannot overflow because the scale is less than one.
 
 No schedule on this page changes arithmetic. Each one changes only where operands live or how often they are loaded, and each candidate still passes the instruction-memory, allocation, DMA, timing, and publication checks that the default schedule passes. A candidate that fails a check is refused, not relaxed.
 

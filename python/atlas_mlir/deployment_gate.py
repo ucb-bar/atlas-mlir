@@ -196,6 +196,20 @@ def _reference(context, deployment):
     return record, expected_hashes
 
 
+def _copy_evaluator(record, root, destination):
+    """Copy the evaluator files the reference recorded, refusing any that changed since it ran."""
+    if not record.get('implementation_sha256'):
+        raise Refusal('independent evaluator implementation identity missing')
+    for name, expected in record['implementation_sha256'].items():
+        source = _member(root, name)
+        if digest(source) != expected:
+            raise Refusal('independent evaluator source changed')
+        target = _member(destination, name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source.read_bytes())
+    return record['implementation_sha256']
+
+
 def bind(context):
     """Publish a checker bundle without modifying the verified application."""
     prepared = prepare_binding(context)
@@ -253,17 +267,9 @@ def bind(context):
     evaluator_root = session.evaluator.parent if session else Path(reference_eval.__file__).parents[1]
     members = {'expected.npz': digest(reference / 'expected.npz'),
                'source-reference.json': digest(reference / 'source-reference.json')}
-    if not record.get('implementation_sha256'):
-        raise Refusal('independent evaluator implementation identity missing')
-    for name, expected in record['implementation_sha256'].items():
-        source = _member(evaluator_root, name)
-        if digest(source) != expected:
-            raise Refusal('independent evaluator source changed')
-        destination = _member(reference / 'evaluator', name)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(source.read_bytes())
+    for name, expected in _copy_evaluator(record, evaluator_root, reference / 'evaluator').items():
         members['evaluator/' + name] = expected
-        hashes[str(source)] = expected
+        hashes[str(_member(evaluator_root, name))] = expected
     _write(reference / 'reference.json', dict(record, evaluator_members=members))
     _write(bundle / 'binding.json', dict(settings=context['settings'],
         source_application_manifest_sha256=digest(application / 'manifest.json'),

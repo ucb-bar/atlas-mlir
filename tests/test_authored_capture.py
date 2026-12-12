@@ -5,11 +5,15 @@ import os
 import operator
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 from atlas_m2m_adapter.adapter import _authored_operand_source
-from atlas_mlir_native.authored_capture import _host_orders, _norm_literals, _staged_source_sites, capture_authored
+from atlas_mlir_native.authored_capture import (
+    _affine_view_sites, _concat_sites, _host_orders, _live_export_nodes, _norm_literals, _permutation_sites,
+    _staged_source_sites, capture_authored,
+)
 from atlas_mlir_native.mixed import compile_mixed, load_mixed
 from atlas_mlir_native.mixed_authored import AuthoredSource, staged_match
 from atlas_mlir_native.model_import import decompositions
@@ -25,8 +29,17 @@ from m2m import convert
 from m2m.ir import cpu_reduction
 from m2m.ir.text import parse_module
 from xdsl.dialects.arith import AddfOp, ConstantOp, MulfOp, SubfOp
-from xdsl.dialects.builtin import FloatAttr, ModuleOp, StringAttr, f32
+from xdsl.dialects.builtin import DenseArrayBase, FloatAttr, ModuleOp, StringAttr, f32, i64
 from xdsl.dialects.tensor import ExtractOp
+
+
+def _layout_selection(proof):
+    from atlas_mlir_native.authored_application import _layout_phase
+
+    def allows(phase, *args, **kwargs):
+        return phase is not _layout_phase or proof(*args)
+
+    return SimpleNamespace(allows=allows, onchip=False, excluded=set(), optional={})
 
 
 def test_power_literal_qualifies_only_bf16_rows():
@@ -40,6 +53,182 @@ def test_power_literal_qualifies_only_bf16_rows():
     marked, = (op for op in result.module.walk() if "m2m.literal.exponent" in op.attributes)
     assert str(marked.results[0].type.element_type) == "bf16"
     assert marked.attributes["m2m.literal.exponent"] == StringAttr("2")
+
+
+@pytest.mark.parametrize(("dtype", "shape", "axes"), [
+    (torch.bfloat16, (2, 2, 16), (0, 1)),
+    (torch.uint8, (2, 32, 32), (1, 2)),
+])
+def test_authored_transpose_binds_imported_source_edges_and_axes(tmp_path, dtype, shape, axes):
+    from m2m.api import _convert_exported_program
+    from m2m.ir.text import module_to_text
+
+    class Swap(torch.nn.Module):
+        def forward(self, x, other):
+            return x.transpose(*(axis - len(shape) for axis in axes)), other
+
+    inputs = (torch.ones(shape, dtype=dtype), torch.zeros(shape, dtype=dtype))
+    saved = torch.export.export(Swap(), inputs)
+    sites = _permutation_sites(_live_export_nodes(saved))
+    site, = sites
+    source_results = ((site, 0), (sites[site]["operand"], 0))
+    module = _convert_exported_program(saved, inputs, conv_lowering=None, decompositions=decompositions(),
+                                       source_results=source_results).module
+    path = tmp_path / "program.mlir"
+    receipt = {"atlas": {"calls": [], "permutation_sites": sites}}
+
+    def placements(candidate, proof=lambda *_: True):
+        path.write_text(module_to_text(candidate))
+        program = AuthoredSource(path, arguments=(), values=(), receipt=receipt, image_selection=_layout_selection(proof))
+        return [command["op"] for command in program.commands if command["target"] == "device"]
+
+    assert placements(module) == ["aten.permute.default"]
+    assert placements(module, proof=lambda *_: None) == []
+    for edit in ("axes", "operand"):
+        changed = module.clone()
+        op, = (op for op in changed.walk() if op.name == "linalg.transpose")
+        if edit == "axes":
+            op.properties["permutation"] = DenseArrayBase.from_list(i64, [0, 1, 2])
+        else:
+            op.operands[0] = op.parent.args[1]
+        changed.verify()
+        assert placements(changed) == []
+
+
+def test_authored_dead_transpose_chain_stays_out_of_placement(tmp_path):
+    class DeadSwaps(torch.nn.Module):
+        def forward(self, x, y):
+            x.transpose(0, 1).transpose(1, 2).relu()
+            return y.relu()
+
+    inputs = (torch.ones((2, 3, 4, 16), dtype=torch.bfloat16), torch.ones(16, dtype=torch.bfloat16))
+    saved = torch.export.export(DeadSwaps(), inputs)
+    sites = _permutation_sites(saved.graph.nodes)
+    assert len(sites) == 2
+    assert _permutation_sites(_live_export_nodes(saved)) == {}
+    source_results = {(name, 0) for site, binding in sites.items() for name in (site, binding["operand"])}
+    _assert_dead_layouts_stay_host(tmp_path, saved, inputs, source_results, {"permutation_sites": sites})
+
+
+def _assert_dead_layouts_stay_host(tmp_path, saved, inputs, source_results, sites):
+    from m2m.api import _convert_exported_program
+    from m2m.ir.text import module_to_text
+
+    # Emulate an older capture that retained the dead layout source bindings.
+    module = _convert_exported_program(saved, inputs, conv_lowering=None, decompositions=decompositions(),
+                                       source_results=tuple(sorted(source_results))).module
+    path = tmp_path / "program.mlir"
+    path.write_text(module_to_text(module))
+    program = AuthoredSource(path, arguments=(), values=(), receipt={"atlas": {"calls": [], **sites}},
+                             image_selection=_layout_selection(lambda *_: pytest.fail("a dead layout reached proof")))
+    assert [command["op"] for command in program.commands if command["target"] == "device"] == ["aten.relu.default"]
+
+
+def test_authored_concat_binds_ordered_typed_operands(tmp_path):
+    from m2m.api import _convert_exported_program
+    from m2m.ir.text import module_to_text
+
+    class Join(torch.nn.Module):
+        def forward(self, x, y):
+            return torch.cat((x, y), dim=-1)
+
+    inputs = (torch.zeros((2, 16), dtype=torch.bfloat16), torch.ones((2, 16), dtype=torch.bfloat16))
+    saved = torch.export.export(Join(), inputs)
+    sites = _concat_sites(_live_export_nodes(saved))
+    (site, binding), = sites.items()
+    source_results = tuple((name, 0) for name in (site, *binding["operands"]))
+    module = _convert_exported_program(saved, inputs, conv_lowering=None, decompositions=decompositions(),
+                                       source_results=source_results).module
+    path = tmp_path / "program.mlir"
+    receipt = {"atlas": {"calls": [], "concat_sites": sites}}
+
+    def placements(candidate):
+        path.write_text(module_to_text(candidate))
+        program = AuthoredSource(path, arguments=(), values=(), receipt=receipt, image_selection=_layout_selection(lambda *_: True))
+        return [command["op"] for command in program.commands if command["target"] == "device"]
+
+    assert placements(module) == ["aten.cat.default"]
+    op, = (op for op in module.walk() if op.name == "tensor.concat")
+    op.operands = tuple(reversed(op.operands))
+    module.verify()
+    assert placements(module) == []
+
+
+def test_authored_dead_concat_chain_stays_out_of_placement(tmp_path):
+    class DeadConcats(torch.nn.Module):
+        def forward(self, x, y, z):
+            torch.cat((torch.cat((x, y), dim=-1), x), dim=-1)
+            return z.relu()
+
+    inputs = tuple(torch.ones((2, 16), dtype=torch.bfloat16) for _ in range(3))
+    saved = torch.export.export(DeadConcats(), inputs)
+    sites = _concat_sites(saved.graph.nodes)
+    assert len(sites) == 2
+    assert _concat_sites(_live_export_nodes(saved)) == {}
+    source_results = {(name, 0) for site, binding in sites.items() for name in (site, *binding["operands"])}
+    _assert_dead_layouts_stay_host(tmp_path, saved, inputs, source_results, {"concat_sites": sites})
+
+
+def test_repeated_concat_uses_one_input_port(tmp_path):
+    from m2m.api import _convert_exported_program
+    from m2m.ir.text import module_to_text
+
+    class Join(torch.nn.Module):
+        def forward(self, x):
+            return torch.cat((x, x), dim=-1)
+
+    inputs = (torch.zeros((2, 8), dtype=torch.float32),)
+    saved = torch.export.export(Join(), inputs)
+    sites = _concat_sites(_live_export_nodes(saved))
+    (site, binding), = sites.items()
+    (operand,) = set(binding["operands"])
+    module = _convert_exported_program(saved, inputs, conv_lowering=None, decompositions=decompositions(),
+                                       source_results=((site, 0), (operand, 0))).module
+    path = tmp_path / "program.mlir"
+    path.write_text(module_to_text(module))
+    source = AuthoredSource(path, arguments=(), values=(), receipt={"atlas": {"calls": [], "concat_sites": sites}},
+                            image_selection=_layout_selection(lambda *_: True))
+    (op,) = source.layouts
+    assert source.layout_inputs[op] == (op.operands[0],)
+    (_, _, segments), parts = source.layouts[op]
+    assert parts == 1
+    assert [segment["input"] for segment in segments] == [0, 0]
+    assert [segment["output_offset"] for segment in segments] == [0, 32]
+
+
+def test_affine_prefix_view_materializes_through_the_layout_gate(tmp_path):
+    from m2m.api import _convert_exported_program
+    from m2m.ir.text import module_to_text
+
+    class Prefix(torch.nn.Module):
+        def forward(self, x):
+            return x[..., :177].unsqueeze(1)
+
+    inputs = (torch.zeros((1, 50, 227), dtype=torch.bfloat16),)
+    saved = torch.export.export(Prefix(), inputs)
+    sites = _affine_view_sites(_live_export_nodes(saved), {})
+    assert set(sites) == {"slice_1", "unsqueeze"}
+    source_results = {(name, 0) for site, binding in sites.items() for name in (site, binding["operand"])}
+    module = _convert_exported_program(saved, inputs, conv_lowering=None, decompositions=decompositions(),
+                                       source_results=tuple(sorted(source_results))).module
+    path = tmp_path / "program.mlir"
+    path.write_text(module_to_text(module))
+
+    def compile_with_gate(proved):
+        return AuthoredSource(path, arguments=(), values=(), receipt={"atlas": {"calls": [], "affine_view_sites": sites}},
+                              image_selection=_layout_selection(lambda *_: proved))
+
+    refused = compile_with_gate(False)
+    assert not refused.layouts
+    assert all(command["target"] == "host" for command in refused.commands)
+
+    selected = compile_with_gate(True)
+    (command,) = [command for command in selected.commands if command["target"] == "device"]
+    assert command["op"] == "aten.unsqueeze.default"
+    (_, claim, segments), parts = selected.layouts[selected.nodes[command["key"]]]
+    assert parts == 1 and claim["source_families"] == {"slice_1": "materialize_slice"}
+    assert [segment["counts"] for segment in segments] == [[3], [1]]
+    assert [segment["rows"] for segment in segments] == [16, 2]
 
 
 @pytest.mark.parametrize("precision", [None, "chip_bf16"])
@@ -202,8 +391,7 @@ def test_identity_operand_keeps_tuple_producer_and_result():
 def _authored_fixture(name):
     fixtures = os.environ.get("ATLAS_AUTHORED_EXPORTS")
     path = Path(fixtures) / name if fixtures else None
-    if path is None or not path.is_dir():
-        pytest.skip(f"authenticated {name} fixture is required in ATLAS_AUTHORED_EXPORTS")
+    assert path is not None and path.is_dir(), f"authenticated {name} fixture is required in ATLAS_AUTHORED_EXPORTS"
     return path
 
 

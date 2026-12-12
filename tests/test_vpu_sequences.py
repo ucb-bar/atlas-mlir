@@ -76,8 +76,33 @@ def test_tensor_subtraction_uses_its_family_row(penguin_rules):
     np.testing.assert_array_equal(placed.call(target, [x, w], {}, penguin_rules).raw, [0x4000])
 
 
+def test_qk_scale_claim_and_fp32_domain(penguin_rules):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    node = dict(id="scale", target="aten.mul.Tensor", args=[{"value_id": "qk"}, 0.125],
+                results=[dict(id="value:scale", dtype="float32", shape=[1, 4], device="cpu")])
+    rules = {**penguin_rules, "device_source_sites": {"scale": "qk_scale"}}
+    producers = {"qk": {"target": "atlas.qk_matmul.default"}}
+    words = np.array([[0, 0x80000000, 0x02000000, 0xff7f0000]], np.uint32)
+    args = [Tensor(words, "f32"), 0.125]
+    selected = evaluator._device_site_rules(node, rules, args, {}, producers, {})
+    np.testing.assert_array_equal(placed.call(node["target"], args, {}, selected).raw,
+                                  [[0, 0x80000000, 0x00800000, 0xfdff0000]])
+    for invalid in (0.12500000000000003, 0.25, {"value_id": "resolved_scalar"}):
+        with pytest.raises(ValueError, match="FP32 QK source and literal"):
+            evaluator._device_site_rules({**node, "args": [node["args"][0], invalid]},
+                                         rules, args, {}, producers, {})
+    with pytest.raises(ValueError, match="FP32 QK source and literal"):
+        evaluator._device_site_rules(node, rules, args, {}, {"qk": {"target": "aten.mm.default"}}, {})
+    for value in (0x02000001, 0x01ff0000, 0x00010000, 0xff800000, 0x7fa10000):
+        exceptional = words.copy()
+        exceptional[0, 0] = value
+        with pytest.raises(ValueError, match="widened finite BF16"):
+            placed.call(node["target"], [Tensor(exceptional, "f32"), 0.125], {}, selected)
+
+
 def test_row_targets_leave_the_per_target_maps():
-    sources = {row.source for row in FAMILIES if row.source}
+    sources = {row.source for row in FAMILIES if row.source and not row.transport}
     assert not sources & (placed._BINARY.keys() | placed._UNARY.keys())
     assert all(placed.handles(source) for source in sources)
 
@@ -116,12 +141,12 @@ def test_device_sites_take_their_row_and_check_its_source(penguin_rules):
             "results": [{"id": "value:relu", "dtype": "bf16", "shape": [1]}]}
     args = [Tensor(np.array([0x3f80], np.uint16), "bf16")]
     producers = {"value:x": source}
-    assert evaluator._device_site_rules(relu, sites, args, producers, {})["execution"] == "device"
-    assert evaluator._device_site_rules(source, sites, args, producers, {}) is None
+    assert evaluator._device_site_rules(relu, sites, args, {}, producers, {})["execution"] == "device"
+    assert evaluator._device_site_rules(source, sites, args, {}, producers, {}) is None
     with pytest.raises(ValueError, match="operand comes from an Atlas device operation"):
-        evaluator._device_site_rules(relu, sites, args, {"value:x": {**source, "target": "atlas.qk_matmul.default"}}, {})
+        evaluator._device_site_rules(relu, sites, args, {}, {"value:x": {**source, "target": "atlas.qk_matmul.default"}}, {})
     with pytest.raises(ValueError, match="differs from family row"):
-        evaluator._device_site_rules({**relu, "target": "aten.add.Tensor"}, sites, args, producers, {})
+        evaluator._device_site_rules({**relu, "target": "aten.add.Tensor"}, sites, args, {}, producers, {})
     with pytest.raises(ValueError, match="not in the source graph"):
         evaluator.evaluate([{"id": "x", "op": "placeholder"}], {}, {}, sites)
 
@@ -169,20 +194,20 @@ def test_contraction_fed_standalone_source_requires_admitted_bf16_operands(pengu
     result = {"id": "value:math", "dtype": "bf16", "shape": [1]}
     node = {"target": target, "args": [{"value_id": ref} for ref in sources], "results": [result]}
     args = [Tensor(np.array([word], np.uint16), "bf16") for word in words]
-    selected = evaluator._device_site_rules(node, rules, args, producers, {})
+    selected = evaluator._device_site_rules(node, rules, args, node.get("kwargs", {}), producers, {})
     np.testing.assert_array_equal(evaluator._call(target, args, {}, selected).raw, [expected])
 
     f32 = Tensor(np.zeros(1, np.uint32), "f32")
     with pytest.raises(ValueError, match="operands must have the BF16 result's dtype"):
-        evaluator._device_site_rules(node, rules, [f32, *args[1:]], producers, {})
+        evaluator._device_site_rules(node, rules, [f32, *args[1:]], {}, producers, {})
     wrong_shape = Tensor(np.zeros((1, 1), np.uint16), "bf16")
     with pytest.raises(ValueError, match="operand maps differ from the admitted source shapes"):
-        evaluator._device_site_rules(node, rules, [wrong_shape, *args[1:]], producers, {})
+        evaluator._device_site_rules(node, rules, [wrong_shape, *args[1:]], {}, producers, {})
     with pytest.raises(ValueError, match="requires BF16 tensors"):
         evaluator._call(target, [f32, *args[1:]], {}, selected)
     node["results"] = [{**result, "dtype": "f32"}]
     with pytest.raises(ValueError, match="requires one CPU BF16 source result"):
-        evaluator._device_site_rules(node, rules, args, producers, {})
+        evaluator._device_site_rules(node, rules, args, node.get("kwargs", {}), producers, {})
 
 
 @pytest.mark.parametrize("name, shape, side_shape, projection", [
@@ -209,15 +234,15 @@ def test_standalone_projection_claims_check_source_order_and_shapes(
         maps.reverse()
     rules = {**penguin_rules, "execution": "host", "device_source_sites": {"math": name}}
     selected = evaluator._device_site_rules(
-        node, {**rules, "device_source_operand_maps": {"math": maps}}, args, producers, {})
+        node, {**rules, "device_source_operand_maps": {"math": maps}}, args, {}, producers, {})
     np.testing.assert_array_equal(evaluator._call(target, args, {}, selected).raw, np.broadcast_to(side, shape))
     for invalid in ({}, {"math": maps[::-1]}, {"math": None}):
         with pytest.raises(ValueError, match="operand maps differ from the admitted source shapes"):
-            evaluator._device_site_rules(node, {**rules, "device_source_operand_maps": invalid}, args, producers, {})
+            evaluator._device_site_rules(node, {**rules, "device_source_operand_maps": invalid}, args, {}, producers, {})
     args[0 if reverse else 1] = Tensor(np.ones((*shape[:-1], 1), np.uint16), "bf16")
     with pytest.raises(ValueError, match="operand maps differ from the admitted source shapes"):
         evaluator._device_site_rules(
-            node, {**rules, "device_source_operand_maps": {"math": maps}}, args, producers, {})
+            node, {**rules, "device_source_operand_maps": {"math": maps}}, args, {}, producers, {})
 
 
 @pytest.mark.parametrize("maps", [
@@ -234,7 +259,7 @@ def test_standalone_projection_claims_require_integer_axes(maps):
     args = [Tensor(np.zeros((2, 3), np.uint16), "bf16") for _ in refs]
     rules = {"device_source_sites": {"math": "add"}, "device_source_operand_maps": {"math": maps}}
     with pytest.raises(ValueError, match="operand maps differ from the admitted source shapes"):
-        evaluator._device_site_rules(node, rules, args, producers, {})
+        evaluator._device_site_rules(node, rules, args, {}, producers, {})
 
 
 def test_standalone_literal_claim_checks_bf16_source_and_runs_selected_row(penguin_rules):
@@ -249,7 +274,7 @@ def test_standalone_literal_claim_checks_bf16_source_and_runs_selected_row(pengu
     literal = {"operand": 1, "dtype": "bf16", "bits": 0x3fc0}
     rules = {**penguin_rules, "device_source_sites": {"math": "add"}}
     declared = {**rules, "device_source_literals": {"math": literal}}
-    selected = evaluator._device_site_rules(node, declared, [lhs, 1.5], producers, {})
+    selected = evaluator._device_site_rules(node, declared, [lhs, 1.5], {}, producers, {})
     np.testing.assert_array_equal(evaluator._call(target, [lhs, 1.5], {}, selected).raw, [0x4060])
     with pytest.raises(ValueError, match="literal claims require device-placed source sites"):
         evaluator.evaluate([], {}, {}, {"source_literal": literal})
@@ -257,15 +282,15 @@ def test_standalone_literal_claim_checks_bf16_source_and_runs_selected_row(pengu
     for changed in ({**literal, "bits": 0x3f80}, {**literal, "dtype": "f32"}, None):
         with pytest.raises(ValueError, match="BF16 source value or dtype"):
             evaluator._device_site_rules(
-                node, {**rules, "device_source_literals": {"math": changed}}, [lhs, 1.5], producers, {})
+                node, {**rules, "device_source_literals": {"math": changed}}, [lhs, 1.5], {}, producers, {})
     for rhs in (1.702, refs):
         with pytest.raises(ValueError, match="BF16 source value or dtype"):
-            evaluator._device_site_rules({**node, "args": [refs, rhs]}, declared, [lhs, rhs], producers, {})
+            evaluator._device_site_rules({**node, "args": [refs, rhs]}, declared, [lhs, rhs], {}, producers, {})
     with pytest.raises(ValueError, match="operands must have the BF16 result's dtype"):
-        evaluator._device_site_rules(node, declared, [Tensor(np.zeros(1, np.uint32), "f32"), 1.5], producers, {})
+        evaluator._device_site_rules(node, declared, [Tensor(np.zeros(1, np.uint32), "f32"), 1.5], {}, producers, {})
     with pytest.raises(ValueError, match="requires one CPU BF16 source result"):
         evaluator._device_site_rules(
-            {**node, "results": [{**result, "dtype": "f32"}]}, declared, [lhs, 1.5], producers, {})
+            {**node, "results": [{**result, "dtype": "f32"}]}, declared, [lhs, 1.5], {}, producers, {})
 
 
 def test_standalone_literal_claim_refuses_scalar_mul_with_fp32_opmath():
@@ -279,7 +304,7 @@ def test_standalone_literal_claim_refuses_scalar_mul_with_fp32_opmath():
     rules = {"device_source_sites": {"math": "mul"},
              "device_source_literals": {"math": {"operand": 1, "dtype": "bf16", "bits": 0x3fc0}}}
     with pytest.raises(ValueError, match="requires BF16 scalar computation"):
-        evaluator._device_site_rules(node, rules, args, producers, {})
+        evaluator._device_site_rules(node, rules, args, {}, producers, {})
 
 
 @pytest.mark.parametrize(("name", "producer_target", "literals", "kwargs", "word", "expected"), [
@@ -300,7 +325,7 @@ def test_standalone_device_site_admits_selected_source_row(penguin_rules, name, 
     producers = {"value:x": {"id": "x", "target": producer_target, "results": [{"id": "value:x"}]}}
     x = Tensor(np.array([word], np.uint16), "bf16")
     args = [x, *literals]
-    selected = evaluator._device_site_rules(node, rules, args, producers, {})
+    selected = evaluator._device_site_rules(node, rules, args, node.get("kwargs", {}), producers, {})
     assert selected["source_family"] == name
     np.testing.assert_array_equal(evaluator._call(target, args, kwargs, selected).raw, [expected])
 

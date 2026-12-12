@@ -115,7 +115,7 @@ class LayoutDeviceRecognitionTest(unittest.TestCase):
                         self.assertEqual(reference(source,[raw]),raw)
 
     def test_ragged_xlu_packs_arbitrary_bytes_without_padding(self):
-        from atlas_mlir_native.layout_device import _ragged_transpose_words, _ragged_transpose_tile_words
+        from atlas_mlir_native.layout_transport import _ragged_transpose_words, _ragged_transpose_tile_words
         for rows in (1, 2, 3, 31, 33, 34, 35, 65, 66, 163, 255, 400, 511):
             raw = bytes((i * 37 + i // 64 * 11) % 256 for i in range(rows * 64))
             actual = bytearray()

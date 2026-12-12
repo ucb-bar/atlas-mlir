@@ -84,11 +84,11 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
     geometry = TileABI.selected(design, binaries, mapping=mapping)
     readout = context.get("atlas_authored_readout")
     load_sides = context.get("atlas_load_sides", 0)
-    if readout not in (None, "partial", "scale", "bias"):
+    if readout not in (None, "partial", "scale", "bias", "qk_scale"):
         raise ValueError("unsupported authored contraction readout")
     if type(load_sides) is not int or not 0 <= load_sides <= 3 or (load_sides and readout is None):
         raise ValueError("unsupported authored side load mask")
-    if readout in ("scale", "bias"):
+    if readout in ("scale", "bias", "qk_scale"):
         products["VMUL_BF16"] = 1
         products["VADD_BF16"] = int(readout == "bias")
     if context.get("atlas_placement") == "onchip":

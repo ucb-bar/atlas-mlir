@@ -205,8 +205,10 @@ def _result(value, tensor_values):
     kind, item = _union(value)
     if kind == "as_tensor":
         name = item["name"]
-        dtype, _, _, shape = _meta(tensor_values[name])
-        return {"id": _value_id(name), "dtype": dtype, "shape": shape, "device": "cpu"}
+        metadata = tensor_values[name]
+        dtype, _, _, shape = _meta(metadata)
+        return {"id": _value_id(name), "dtype": dtype, "shape": shape, "device": "cpu",
+                "storage_offset": _integer(metadata["storage_offset"])}
     if kind in {"as_sym_int", "as_sym_bool", "as_sym_float"}:
         subkind, name = _union(item)
         if subkind == "as_name":

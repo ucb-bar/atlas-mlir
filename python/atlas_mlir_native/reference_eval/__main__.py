@@ -12,6 +12,11 @@ from . import EvaluationError, evaluate, inspect_ops
 from .source_io import capture_inputs, capture_sources, checked_path, digest, export_capture_rules, export_nodes, safetensor_constants
 
 
+EVALUATOR_FILES = ("__init__.py", "evaluator.py", "source_io.py", "__main__.py", "host.py", "device.py", "export_io.py", "target_rules.py", "compare.py", "decisions.py", "placed_device.py", "stages.py", "coverage.py", "constant_rows.py", "gather_rows.py")
+IMPLEMENTATION = ("__init__.py", "affine_layout.py", "authored_readout.py", "export_loader.py", "families.py", "layout_transport.py",
+                  *(f"reference_eval/{file}" for file in EVALUATOR_FILES))
+
+
 class _Audited(Exception):
     """An audit ends the capture branch without reference outputs."""
 
@@ -40,9 +45,7 @@ def main():
     if args.target_rules:
         record["target_rules_sha256"] = digest(args.target_rules)
     package = Path(__file__).parents[1]
-    evaluator_files = ("__init__.py", "evaluator.py", "source_io.py", "__main__.py", "host.py", "device.py", "export_io.py", "target_rules.py", "compare.py", "decisions.py", "placed_device.py", "stages.py", "coverage.py")
-    implementation_hashes = {name: digest(package / name)
-                             for name in ("authored_readout.py", "families.py", *(f"reference_eval/{file}" for file in evaluator_files))}
+    implementation_hashes = {name: digest(package / name) for name in IMPLEMENTATION}
     outputs = None
     comparison = None
     decisions = None

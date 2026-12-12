@@ -46,20 +46,20 @@ def test_authored_cast_uses_the_shared_source_claim_check(name, target):
     node, args = cast_to(dst)
     producers = {ref: {"results": [{"id": ref}]}}
     rules = {"device_source_sites": {"cast": name}}
-    selected = _device_site_rules(node, rules, args, producers, {})
+    selected = _device_site_rules(node, rules, args, node["kwargs"], producers, {})
     assert selected["source_family"] == name
     with pytest.raises(ValueError, match="dtype differs from the selected row"):
         wrong, wrong_args = cast_to(src)
-        _device_site_rules(wrong, rules, wrong_args, producers, {})
+        _device_site_rules(wrong, rules, wrong_args, wrong["kwargs"], producers, {})
     with pytest.raises(ValueError, match="operand maps differ"):
         forged = {**rules, "device_source_operand_maps": {"cast": [[False]]}}
-        _device_site_rules(node, forged, args, producers, {})
+        _device_site_rules(node, forged, args, node["kwargs"], producers, {})
 
 
 @pytest.mark.skipif(not os.getenv("ATLAS_PENGUIN_ROOT") or not os.getenv("ATLAS_OOT_BIN_DIR"),
                     reason="requires pinned Penguin and Atlas tools")
 @pytest.mark.parametrize(("name", "cap"), (("f32_to_bf16", 26_112), ("bf16_to_f32", 43_520)))
-def test_authored_cast_images_run_full_slices_and_tail(name, cap):
+def test_authored_cast_images_run_full_slices_and_tail(tmp_path, name, cap):
     from atlas_mlir.deploy_authored import deployment_design
     from atlas_mlir.exactness.penguin_model import penguin_identity, run_at
     from atlas_mlir.toolchain import bin_dir
@@ -68,7 +68,6 @@ def test_authored_cast_images_run_full_slices_and_tail(name, cap):
 
     binaries = bin_dir()
     design = deployment_design(None)
-    tiles = ImageSelection(design, binaries).candidates
     row = source_family("aten.to.dtype", name)
     if name == "f32_to_bf16":
         inputs = np.resize(NARROW_WORDS, cap + 35)
@@ -80,6 +79,7 @@ def test_authored_cast_images_run_full_slices_and_tail(name, cap):
         outputs = inputs.astype(np.uint32) << 16
         byte_in_slice = 0
         byte_in_result = 2
+    tiles = ImageSelection(design, binaries).candidates
     binary = penguin_identity()["binary"]
     _, launches, traffic = _cast_phase(tiles, row, (inputs.size,), "test_cast")
     assert len(launches) == -(-inputs.size // cap) and len(tiles) == 2
@@ -113,3 +113,119 @@ def test_authored_cast_images_run_full_slices_and_tail(name, cap):
             assert negative[flag:flag + 32] == bytes(32)
             assert negative[:32] == negative[-32:] == guard
     assert tuple(observed) == traffic
+
+
+@pytest.mark.parametrize("refusal", (None, "extra_reader", "source_binding", "image"))
+def test_fp32_cast_fold_requires_exact_edges_and_image_proof(tmp_path, refusal):
+    from m2m.ir.decompositions import _elementwise
+    from xdsl.dialects import arith, builtin, func
+    from xdsl.ir import Block, Region
+    from xdsl.printer import Printer
+
+    from atlas_mlir_native.mixed_authored import AuthoredSource
+
+    shape = (4, 8)
+    bf16 = builtin.TensorType(builtin.bf16, shape)
+    f32 = builtin.TensorType(builtin.f32, shape)
+    block = Block(arg_types=(bf16, f32))
+    left, right = block.args
+    str_attr = builtin.StringAttr
+    array = builtin.ArrayAttr
+
+    def result_binding(name, position=0):
+        return builtin.DictionaryAttr({
+            "site": str_attr(name),
+            "index": builtin.IntegerAttr(0, 64),
+            "position": builtin.IntegerAttr(position, 64),
+        })
+
+    def row(name, target, inputs, kind, compute):
+        def body(values, _):
+            insn = compute(*values)
+            return [insn], insn.results[0]
+        ops, value = _elementwise(inputs, kind, body)
+        ops[-1].attributes.update({
+            "prov.aten": str_attr(target),
+            "prov.original_sites": array([str_attr(name)]),
+            "prov.source_results": array([result_binding(name)]),
+        })
+        block.add_ops(ops)
+        return value
+
+    widened = row("widen", "aten.to.dtype", [left], f32, lambda value: arith.ExtFOp(value, builtin.f32))
+    summed = row("sum", "aten.add.Tensor", [widened, right], f32, arith.AddfOp)
+    narrowed = row("narrow", "aten.to.dtype", [summed], bf16, lambda value: arith.TruncFOp(value, builtin.bf16))
+    returns = [narrowed, summed, widened] if refusal == "extra_reader" else [narrowed]
+    block.add_op(func.ReturnOp(*returns))
+    source = func.FuncOp("forward", ([bf16, f32], [value.type for value in returns]), Region(block))
+    source.attributes["prov.source_results"] = array([result_binding("left"), result_binding("right", 1)])
+    path = tmp_path / "source.mlir"
+    with path.open("w") as stream:
+        Printer(stream=stream, print_generic_format=True).print_op(builtin.ModuleOp([source]))
+
+    binding = {"atlas": {"calls": [], "fp32_binary_sites": {
+        "sum": dict(family="fp32_add", maps=[[0, 1], [0, 1]], operands=["widen", "right"], types=["f32", "f32"]),
+    }, "fp32_cast_sites": {
+        "widen": dict(family="bf16_to_f32", shape=shape, operand="left",
+                      sole_reader="elsewhere" if refusal == "source_binding" else "sum"),
+        "narrow": dict(family="f32_to_bf16", shape=shape, operand="sum",
+                       operand_single_use=refusal != "source_binding"),
+    }}}
+
+    class Selection:
+        onchip = False
+
+        def __init__(self):
+            self.excluded = set()
+            self.optional = {}
+
+        def allows(self, builder, *args, **_kwargs):
+            return refusal != "image" or builder.__name__ != "_fp32_phase" or args[1].results[0].type == f32
+
+    adapter = AuthoredSource(path, arguments=(), values=(), receipt=binding, image_selection=Selection())
+    selected = [command for command in adapter.commands if command["target"] == "device"]
+    if refusal is None:
+        command, = selected
+        assert command["op"] == "vpu.fp32_add" and command["reads"] == ["arg0", "arg1"]
+        assert adapter.slots[command["writes"][0]].type == bf16
+        assert len(adapter.fp32_casts[adapter.nodes[command["key"]]]) == 2
+    else:
+        assert [command["op"] for command in selected] == ["vpu.bf16_to_f32", "vpu.fp32_add", "aten.to.dtype"]
+        assert not adapter.fp32_casts
+
+
+@pytest.mark.skipif(not os.getenv("ATLAS_PENGUIN_ROOT") or not os.getenv("ATLAS_OOT_BIN_DIR"),
+                    reason="requires pinned Penguin and Atlas tools")
+def test_fp32_image_widens_load_and_narrows_store_with_rne(tmp_path):
+    from pathlib import Path
+
+    from atlas_mlir.deploy_authored import deployment_design
+    from atlas_mlir.exactness.penguin_model import penguin_identity, run_program
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.families import FP32_ADD
+    from atlas_mlir_native.fp32_image import compile_image
+    from atlas_mlir_native.tile_abi import TileABI
+
+    design, binaries = deployment_design(None), bin_dir()
+    geometry = TileABI.selected(design, binaries)
+    image, (inputs, (result, status)) = compile_image(
+        FP32_ADD, geometry, 1, (2, 4), design, binaries, tmp_path / "folded", narrow=True)
+    count = result["bytes"] // 2
+    left = np.zeros(count, dtype="<u2")
+    left[19:22] = [0x8000, 0x3f80, 0xbf80]
+    right = np.resize(NARROW_WORDS[:19], count).astype("<u4")
+    right[19:22] = [0x80000000, 0x3b800000, 0xbb800000]
+    expected = np.resize(NARROW_EXPECTED[:19], count).astype("<u2")
+    expected[2:count:19] = 0
+    expected[19:22] = [0x8000, 0x3f80, 0xbf80]
+    binary = Path(penguin_identity()["binary"])
+    for changed in (False, True):
+        if changed:
+            left.view("u1")[20 * 2] ^= 1
+            expected[20] = 0x3f82
+        run = run_program(image, binary=binary, scratch=tmp_path, interlocked=True,
+                          dram=[(port["address"], words.tobytes())
+                                for port, words in zip(inputs, (left, right), strict=True)],
+                          dump_dram=[(port["address"], port["bytes"]) for port in (result, status)])
+        assert run.halted and run.dram == [expected.tobytes(), bytes(32)]
+        assert sum(event["bytes"] for event in run.dma if event["op"] == "store") == result["bytes"] + 32

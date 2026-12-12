@@ -81,7 +81,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   Option<uint64_t> windowBase{*this, "window-base", llvm::cl::init(AtlasBoundaryABI::kTileInputBase),
                               llvm::cl::desc("Start of the selected device window")};
   Option<std::string> readout{*this, "authored-readout",
-                              llvm::cl::desc("Packed contraction boundary with partial, scale, or bias readout")};
+                              llvm::cl::desc("Packed contraction boundary and terminal arithmetic")};
   Option<unsigned> loadSides{*this, "load-sides", llvm::cl::init(0),
                              llvm::cl::desc("Resident side slots initialized by this image (bit mask)")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
@@ -118,14 +118,15 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       retainedPartials.insert(entry.second);
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
     const bool packed = !readout.empty();
+    const bool scoreScale = readout == "qk_scale";
     if (loadSides >= (1u << kAtlasContractionSideSlots) || (!packed && loadSides) ||
         (packed &&
         (source.getNumResults() != 1 || !ret.getOperand(0).getDefiningOp<MXU1MatmulOp>() ||
-         (readout != "partial" && readout != "scale" && readout != "bias")))) {
+         (readout != "partial" && readout != "scale" && readout != "bias" && !scoreScale)))) {
       source.emitError("invalid authored contraction readout");
       return signalPassFailure();
     }
-    const unsigned sideCount = readout == "bias" ? 2 : readout == "scale" ? 1 : 0;
+    const unsigned sideCount = readout == "bias" ? 2 : (readout == "scale" || scoreScale);
     AtlasBoundaryABI abi;
     abi.inputBase = windowBase;
     abi.inputSlots = source.getNumArguments();
@@ -197,6 +198,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       sideSlots.push_back(slot("bf16", kAtlasBF16TileWords,
           kAtlasContractionSideWord + index * kAtlasBF16TileWords,
           loadSides & (1u << index) ? "contraction_side_init" : "contraction_side", true));
+    Value scoreScratch = scoreScale ? slot("bf16", kAtlasBF16TileWords, -1, "scratch", false) : Value();
     llvm::DenseMap<Value, Value> results;
     SmallVector<Value> weights, partials;
     auto constant = [&](uint64_t value) {
@@ -344,6 +346,55 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       if (sideCount == 2) {
         auto bias = side(1);
         value = VirtualVPUBinaryOp::create(b, loc, bf16, value, bias, b.getStringAttr("add")).getDst();
+      }
+      if (scoreScale) {
+        // A finite widened BF16 word with exponent >= 4 scales exactly by
+        // 2^-3. Send inadmissible words through the existing readout refusal.
+        state = VirtualSaveOp::create(b, loc, token, state, scoreScratch, value).getNext();
+        auto *header = new Block(), *body = new Block(), *exit = new Block();
+        for (auto *block : {header, body, exit}) {
+          lowered.getBody().push_back(block);
+          block->addArgument(token, loc);
+        }
+        Value index = header->addArgument(b.getI32Type(), loc);
+        auto zero = constant(0), one = constant(1), size = constant(kAtlasBF16TileWords);
+        auto signMask = constant(0x8000), magnitudeMask = constant(0x7fff);
+        auto minimum = constant(0x0200), range = constant(0x7f80 - 0x0200);
+        auto delta = constant(0x0180), rejected = constant(0x7fc0);
+        cf::BranchOp::create(b, loc, header, ValueRange{state, zero});
+        b.setInsertionPointToStart(header);
+        auto more = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, index, size);
+        cf::CondBranchOp::create(b, loc, more, body, ValueRange{header->getArgument(0)},
+                                exit, ValueRange{header->getArgument(0)});
+        b.setInsertionPointToStart(body);
+        state = body->getArgument(0);
+        auto pair = VirtualSlotLoadOp::create(b, loc, token, b.getI32Type(), state, scoreScratch, "lw", 0, index);
+        auto andBits = [&](Value a, Value d) -> Value { return arith::AndIOp::create(b, loc, a, d); };
+        auto orBits = [&](Value a, Value d) -> Value { return arith::OrIOp::create(b, loc, a, d); };
+        auto sub = [&](Value a, Value d) -> Value { return arith::SubIOp::create(b, loc, a, d); };
+        auto mask = [&](arith::CmpIPredicate kind, Value a, Value d) -> Value {
+          Value bit = arith::CmpIOp::create(b, loc, kind, a, d);
+          return sub(zero, arith::ExtUIOp::create(b, loc, b.getI32Type(), bit));
+        };
+        auto scaleWord = [&](Value word) -> Value {
+          Value magnitude = andBits(word, magnitudeMask);
+          Value normal = mask(arith::CmpIPredicate::ult, sub(magnitude, minimum), range);
+          Value signedZero = mask(arith::CmpIPredicate::eq, magnitude, zero);
+          Value exceptional = arith::XOrIOp::create(b, loc, orBits(normal, signedZero), constant(0xffffffff));
+          return orBits(andBits(word, signMask),
+                        orBits(andBits(sub(magnitude, delta), normal), andBits(rejected, exceptional)));
+        };
+        Value shift = constant(16);
+        Value low = scaleWord(pair.getValue());
+        Value high = scaleWord(arith::ShRUIOp::create(b, loc, pair.getValue(), shift));
+        Value scaled = orBits(low, arith::ShLIOp::create(b, loc, high, shift));
+        state = VirtualSlotStoreOp::create(b, loc, token, pair.getNext(), scoreScratch, scaled, "sw", 0, index).getNext();
+        Value next = arith::AddIOp::create(b, loc, index, one);
+        cf::BranchOp::create(b, loc, header, ValueRange{state, next});
+        b.setInsertionPointToStart(exit);
+        auto restored = VirtualRestoreOp::create(b, loc, token, bf16, exit->getArgument(0), scoreScratch);
+        state = restored.getNext();
+        value = restored.getValue();
       }
       if (packed)
         state = VirtualDMAStoreBF16Op::create(b, loc, token, state, value,

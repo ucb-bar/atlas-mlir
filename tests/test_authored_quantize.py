@@ -92,6 +92,7 @@ def test_authored_quantizer_keeps_host_route_when_image_bound_fails(target, monk
                              attributes=attrs)
     design, _, binaries = target
     adapter = AuthoredSource.__new__(AuthoredSource)
+    adapter.gathers = {}
     adapter.image_selection = ImageSelection(design, binaries)
     assert adapter.target(op, op.name) == "device"
     failed = []
@@ -234,6 +235,7 @@ def test_split_head_proof_requires_both_images(target, monkeypatch):
                              result_types=[TensorType(i8, shape), TensorType(i32, (12, 1, 1))],
                              attributes=attrs)
     adapter = AuthoredSource.__new__(AuthoredSource)
+    adapter.gathers = {}
     adapter.image_selection = ImageSelection(design, binaries)
     assert adapter.target(op, op.name) == "device"
 

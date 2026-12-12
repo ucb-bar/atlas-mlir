@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from math import prod
 from typing import Any
 
 import contextvars
@@ -263,6 +264,31 @@ def _axis(value, rank, *, insert=False):
     return value % extent
 
 
+def permutation_axes(target, args, kwargs, rank):
+    """Resolve the static source axes in output-to-input order."""
+    if target == "aten.transpose.int":
+        _arity(args, kwargs, 3)
+        first, second = (_axis(axis, rank) for axis in args[1:])
+        axes = list(range(rank))
+        axes[first], axes[second] = axes[second], axes[first]
+        return tuple(axes)
+    _arity(args, kwargs, 2)
+    if not isinstance(args[1], (tuple, list)):
+        raise ValueError("permutation requires a static axis list")
+    axes = tuple(_axis(axis, rank) for axis in args[1])
+    if sorted(axes) != list(range(rank)):
+        raise ValueError("permutation must use every source axis once")
+    return axes
+
+
+def concat_axis(args, kwargs, rank):
+    """Resolve the static source concat axis, including the default."""
+    _arity(args, kwargs, 1, 2, ("dim",))
+    if len(args) == 2 and "dim" in kwargs:
+        raise ValueError("duplicate tensor sequence dimension")
+    return _axis(args[1] if len(args) == 2 else kwargs.get("dim", 0), rank)
+
+
 def _select_indices(shape, dim, index):
     axis = _axis(dim, len(shape))
     extent = shape[axis]
@@ -290,15 +316,18 @@ def _round_f32_to_bf16(raw):
     return (rounded >> np.uint32(16)).astype(np.uint16)
 
 
-_CAST_TARGETS = frozenset({"aten.to.dtype", "aten.to.dtype_layout", "aten._to_copy.default"})
+_CAST_TARGETS = frozenset({"aten.to.dtype", "aten.to.device", "aten.to.dtype_layout", "aten._to_copy.default"})
 
 
 def _conversion_dtype(target, args, kwargs):
     kwargs = dict(kwargs)
-    if target == "aten.to.dtype":
-        _arity(args, kwargs, 2, 5, ("non_blocking", "copy", "memory_format"))
-        dtype = args[1]
-        for key, value in zip(("non_blocking", "copy", "memory_format"), args[2:]):
+    if target in ("aten.to.dtype", "aten.to.device"):
+        positional = 3 if target == "aten.to.device" else 2
+        _arity(args, kwargs, positional, positional + 3, ("non_blocking", "copy", "memory_format"))
+        if target == "aten.to.device":
+            kwargs["device"] = str(args[1])
+        dtype = args[positional - 1]
+        for key, value in zip(("non_blocking", "copy", "memory_format"), args[positional:]):
             if key in kwargs:
                 raise ValueError("duplicate source conversion option")
             kwargs[key] = value
@@ -314,6 +343,19 @@ def _conversion_dtype(target, args, kwargs):
     return _dtype(dtype)
 
 
+def check_cast_source(row, node, args, kwargs, operand):
+    """Check the saved CPU conversion and its unchanged tensor shape."""
+    source_dtype, result_dtype, _ = row.cast
+    shape = _vpu_result_shape(node, dtype=result_dtype)
+    if (node["target"] not in _CAST_TARGETS or operand is None
+            or _dtype(operand[0]) != source_dtype or tuple(operand[1]) != shape
+            or (node["target"] not in ("aten.to.dtype", "aten.to.device") and kwargs.get("dtype") is None)):
+        raise ValueError("cast requires its selected source dtype and unchanged shape")
+    if _conversion_dtype(node["target"], args, kwargs) != result_dtype:
+        raise ValueError("standalone cast dtype differs from the selected row")
+    return shape
+
+
 def _convert(value, dtype, *, cast_policy=None):
     value, dtype = _tensor(value), _dtype(dtype)
     if value.dtype == dtype:
@@ -327,6 +369,8 @@ def _convert(value, dtype, *, cast_policy=None):
         return Tensor(raw != 0, "bool")
     if value.dtype == "i64" and dtype == "i32":
         return Tensor(value.raw.astype(np.int32), "i32")
+    if value.dtype == "u8" and dtype == "i64":
+        return Tensor(value.raw.astype(np.int64), "i64")
     if value.dtype in {"i64", "i32", "u8", "bool"} and dtype == "f32":
         return Tensor(value.raw.astype(np.float32), "f32")
     if value.dtype == "f32" and dtype == "bf16":
@@ -458,7 +502,7 @@ def _standalone_operand(argument, producers, values, row):
     return results[0]["id"] if len(results) == 1 else ref
 
 
-def _vpu_result_shape(node, *, staged, dtype="bf16"):
+def _vpu_result_shape(node, *, staged=False, dtype="bf16"):
     kind = "staged" if staged else "standalone"
     results = node["results"]
     expected_results = 3 if staged and node["target"] == "aten.native_layer_norm.default" else 1
@@ -469,7 +513,6 @@ def _vpu_result_shape(node, *, staged, dtype="bf16"):
     shape = tuple(results[0]["shape"])
     if any(type(size) is not int or size <= 0 for size in shape):
         raise ValueError(f"{kind} VPU row requires static positive tensor extents")
-
     return shape
 
 
@@ -482,6 +525,190 @@ def check_staged_source(node, data_shape, operand_dtypes):
         raise ValueError("staged VPU operands must have BF16 source dtype")
 
 
+def _layout_result(node):
+    results = node["results"]
+    if len(results) != 1 or node.get("result_container") or results[0].get("device") not in (None, "cpu"):
+        raise ValueError("device layout requires one CPU tensor result")
+    return tuple(results[0]["shape"]), _dtype(results[0]["dtype"])
+
+
+def _check_permutation_source(node, args, kwargs, target_rules):
+    from ..layout_transport import bf16_permutation_segment, byte_swap_segment
+
+    shape, dtype = _layout_result(node)
+    if not args or not isinstance(args[0], Tensor) or dtype not in {"bf16", "u8"} or args[0].dtype != dtype:
+        raise ValueError("device permutation requires matching BF16 or uint8 source boundaries")
+    input_shape = args[0].raw.shape
+    axes = permutation_axes(node["target"], args, kwargs, len(input_shape))
+    if tuple(input_shape[axis] for axis in axes) != shape:
+        raise ValueError("device permutation result differs from the source axes")
+    claims = target_rules.get("device_permutations", {})
+    sites = [site for site in _sites(node) if site in target_rules["device_source_sites"]]
+    claimed = claims.get(sites[0]) if len(sites) == 1 else None
+    if (not isinstance(claimed, list) or any(type(axis) is not int for axis in claimed)
+            or tuple(claimed) != axes):
+        raise ValueError("claimed device permutation differs from the saved source axes")
+    planner = byte_swap_segment if dtype == "u8" else bf16_permutation_segment
+    planner(input_shape, shape, axes)
+
+
+def _check_concat_source(node, args, kwargs, target_rules):
+    from ..layout_transport import aligned_concat_segments
+
+    shape, dtype = _layout_result(node)
+    width = {"bf16": 2, "f32": 4}.get(dtype)
+    if (width is None or not args or not isinstance(args[0], (tuple, list))
+            or any(not isinstance(arg, Tensor) or arg.dtype != dtype for arg in args[0])):
+        raise ValueError("device concat requires matching BF16 or FP32 operands")
+    if any(len(tuple(_references(operand))) != 1 for operand in node["args"][0]):
+        raise ValueError("device concat requires a source operand binding for each segment")
+    axis = concat_axis(args, kwargs, len(shape))
+    sites = [site for site in _sites(node) if site in target_rules["device_source_sites"]]
+    claim = target_rules.get("device_concat_axes", {}).get(sites[0]) if len(sites) == 1 else None
+    if type(claim) is not int or claim != axis:
+        raise ValueError("claimed device concat differs from the saved source axis")
+    aligned_concat_segments(tuple(arg.raw.shape for arg in args[0]), shape, axis, width)
+
+
+def _check_affine_view_source(node, args, kwargs, target_rules):
+    from ..affine_layout import view_geometry, view_segments
+
+    result, dtype = _layout_result(node)
+    target = node["target"]
+    operand = _tensor(args[0])
+    expected_dtype = "f32" if target == "aten.expand_as.default" else "bf16"
+    if dtype != expected_dtype or operand.dtype != dtype:
+        raise ValueError("materialized affine view has a different source element type")
+    literals = args[1:]
+    if target == "aten.expand_as.default" and len(literals) == 1:
+        literals = [_tensor(literals[0]).raw.shape]
+    geometry = view_geometry(target, operand.raw.shape, result, literals, kwargs)
+    claims = target_rules.get("device_affine_views", {})
+    sites = [site for site in _sites(node) if site in claims]
+    if len(sites) != 1 or list(geometry) != claims[sites[0]]:
+        raise ValueError("claimed materialized affine geometry differs from the saved source")
+    if target != "aten.unsqueeze.default":
+        view_segments(target, operand.raw.shape, result, geometry, operand.raw.itemsize)
+
+
+def _check_repeated_permutation(site, singleton, input_shape, expanded_shape, output_shape,
+                                producers, values, target_rules, single_reader):
+    from ..layout_transport import repeat_reshape_segment
+
+    if (singleton["target"] not in {"aten.unsqueeze.default", "aten.reshape.default", "aten.view.default"}
+            or singleton["id"] not in single_reader):
+        raise ValueError("folded repeat needs an exclusive order-preserving singleton insertion")
+    permuted_ref, = _references(singleton["args"][0])
+    permutation = producers[permuted_ref]
+    if _sites(permutation) != [site] or permutation["id"] not in single_reader:
+        raise ValueError("folded repeat needs the claimed permutation as its exclusive source")
+
+    repeat_axis = next(i for i, (before, after) in enumerate(zip(input_shape, expanded_shape)) if before != after)
+    permuted = values[permuted_ref]
+    if (permuted.dtype != "bf16"
+            or permuted.raw.shape != input_shape[:repeat_axis] + input_shape[repeat_axis + 1:]):
+        raise ValueError("folded repeat must insert the broadcast axis without changing logical order")
+    original_ref, = _references(permutation["args"][0])
+    axes = target_rules["device_permutations"][site]
+    repeat_reshape_segment(input_shape, expanded_shape, output_shape,
+                           permutation=(values[original_ref].raw.shape, tuple(axes)))
+
+
+def _check_repeat_reshape_source(node, args, kwargs, producers, values, target_rules, single_reader):
+    from ..layout_transport import repeat_reshape_source
+
+    _arity(args, kwargs, 2)
+    shape, dtype = _layout_result(node)
+    refs = tuple(_references(node["args"][0]))
+    expand = producers.get(refs[0]) if len(refs) == 1 else None
+    if expand is None or expand["target"] != "aten.expand.default" or expand["id"] not in single_reader:
+        raise ValueError("repeated reshape needs an authenticated expand operand with an exclusive reader")
+    expand_args = expand.get("args", [])
+    expand_kwargs = expand.get("kwargs", {})
+    _arity(expand_args, expand_kwargs, 2, allowed=("implicit",))
+    incoming = tuple(_references(expand_args[0]))
+    operand = values[incoming[0]] if len(incoming) == 1 else None
+    expanded = args[0]
+    if (dtype != "bf16" or not isinstance(operand, Tensor) or operand.dtype != dtype
+            or not isinstance(expanded, Tensor) or expanded.dtype != dtype
+            or expand_kwargs.get("implicit", False) is not False):
+        raise ValueError("repeated reshape requires BF16 source boundaries and an explicit expand")
+    claims = target_rules.get("device_repeat_reshape_inputs", {})
+    sites = [site for site in _sites(node) if site in target_rules["device_source_sites"]]
+    claim = claims.get(sites[0]) if len(sites) == 1 else None
+    if not isinstance(claim, list) or any(type(n) is not int for n in claim) or tuple(claim) != operand.raw.shape:
+        raise ValueError("claimed repeated reshape differs from the expand input shape")
+    repeat_reshape_source(operand.raw.shape, expanded.raw.shape, shape, expand_args[1], node["args"][1])
+    folded_site = target_rules.get("device_repeat_reshape_permutations", {}).get(sites[0])
+    if folded_site is not None:
+        _check_repeated_permutation(folded_site, producers[incoming[0]], operand.raw.shape, expanded.raw.shape,
+                                    shape, producers, values, target_rules, single_reader)
+
+
+def check_fp32_binary_source(row, node, operands, *, literal=None, exact_integer=False, producer_targets=()):
+    """Validate the saved, static FP32 boundary for a scalar-lowered binary row."""
+    from ..families import standalone_operand_maps
+
+    result_dtype = _dtype(node["results"][0]["dtype"])
+    shape = _vpu_result_shape(node, dtype=result_dtype)
+    kwargs = node.get("kwargs", {})
+    if not shape or len(operands) != 2 or not all(operands):
+        raise ValueError("FP32 row requires two operands and a non-scalar result")
+    types = tuple(_dtype(dtype) for dtype, _ in operands)
+    dims = tuple(tuple(dims) for _, dims in operands)
+    inplace_add = (node["target"] == "aten.add_.Tensor" and row.fp32_binary == "add"
+                   and result_dtype == "bf16" and types == ("bf16", "f32") and dims == (shape, shape))
+    if ((node["target"] != row.source and not inplace_add)
+            or kwargs.keys() - {name for name, _, _ in row.kwargs}
+            or any(type(kwargs.get(name, default)) not in (int, float) or kwargs.get(name, default) != required
+                   for name, required, default in row.kwargs)):
+        raise ValueError("FP32 binary row requires its declared source operation and modifiers")
+    maps = standalone_operand_maps(row, shape, dims)
+    identity = tuple(range(len(shape)))
+    head_projection = len(shape) == 4 and maps in (
+        (identity, (0, 1, None, 3)), ((0, 1, None, 3), identity))
+    projected_product = (maps is not None and literal is None and (
+        head_projection or all(axes != identity for axes in maps)
+        or any(axes != identity and target == "aten.exp2.default"
+               for axes, target in zip(maps, producer_targets))))
+    normal = (result_dtype == "f32" and "f32" in types and set(types) <= {"f32", "bf16"}
+              and (row.fp32_binary != "mul" or types == ("f32", "f32") and projected_product))
+    scalar_mul = (row.fp32_binary == "mul" and result_dtype == "bf16" and dims == (shape, ())
+                  and (types == ("bf16", "bf16") and literal is None
+                       or types == ("bf16", "f32") and literal is not None))
+    # The device converts the broadcast singleton directly from the full
+    # signed INT64 domain with RNE before the FP32 multiply.
+    integer_scalar = literal is None and prod(dims[0]) == 1 and dims[1] == shape
+    integer_mul = (row.fp32_binary == "mul" and result_dtype == "f32" and (exact_integer or integer_scalar)
+                   and types == ("i64", "f32"))
+    if maps is None or not (normal or scalar_mul or integer_mul or inplace_add):
+        raise ValueError("FP32 binary row requires its admitted static operand maps and types")
+    return maps
+
+
+def check_fp32_mul_one_source(node, operand, literal, producer_target):
+    """Bind the raw Python FP32 literal to a direct FP32 rotary trig result."""
+    from ..families import FP32_MUL_ONE
+
+    shape = _vpu_result_shape(node, dtype="f32")
+    if (node["target"] != FP32_MUL_ONE.source or node.get("kwargs")
+            or producer_target not in ("aten.sin.default", "aten.cos.default")
+            or operand is None or _dtype(operand[0]) != "f32" or operand[1] != shape
+            or type(literal) is not float or literal != FP32_MUL_ONE.literals[0][1]):
+        raise ValueError("FP32 rotary trig multiply requires the direct source and literal 1.0")
+
+
+def check_qk_scale_source(node, operand, literal, producer_target):
+    """Check the saved source boundary and the exact FP32 scalar opmath."""
+    from ..families import QK_SCALE
+
+    shape = _vpu_result_shape(node, dtype="f32")
+    if (node["target"] != QK_SCALE.source or producer_target != "atlas.qk_matmul.default"
+            or operand is None or _dtype(operand[0]) != "f32" or operand[1] != shape
+            or type(literal) is not float or literal != QK_SCALE.literals[0][1]):
+        raise ValueError("QK scale requires the matching FP32 QK source and literal 0.125")
+
+
 def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
     if row.plan == "staged_row":
         data_shape = args[0].raw.shape if args and isinstance(args[0], Tensor) else None
@@ -490,16 +717,16 @@ def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
 
     from ..families import bf16_literal_word, standalone_operand_maps
 
-    input_dtype, result_dtype = row.cast[:2] if row.cast else ("bf16", "bf16")
-    shape = _vpu_result_shape(node, staged=False, dtype=result_dtype)
+    input_dtype = row.cast[0] if row.cast else "bf16"
     count = len(row.inputs)
-    source_args, kwargs = node.get("args", ()), node.get("kwargs", {})
+    source_args, source_kwargs = node.get("args", ()), node.get("kwargs", {})
     if row.cast:
-        if _conversion_dtype(node["target"], args, kwargs) != result_dtype:
-            raise ValueError("standalone cast dtype differs from the selected row")
+        operand = (args[0].dtype, args[0].raw.shape) if args and isinstance(args[0], Tensor) else None
+        shape = check_cast_source(row, node, args, kwargs, operand)
     else:
-        _arity(args, kwargs, count + len(row.literals), allowed=tuple(name for name, _, _ in row.kwargs))
-        if any(kwargs.get(name, default) != expected for name, expected, default in row.kwargs):
+        shape = _vpu_result_shape(node)
+        _arity(args, source_kwargs, count + len(row.literals), allowed=tuple(name for name, _, _ in row.kwargs))
+        if any(source_kwargs.get(name, default) != expected for name, expected, default in row.kwargs):
             raise ValueError("standalone VPU row requires the declared source keyword values")
         if any(type(actual) not in (int, float) or actual != expected
                for actual, (_, expected) in zip(args[count:], row.literals, strict=True)):
@@ -555,8 +782,8 @@ def _claimed_device_row(node, target_rules, target):
     return None
 
 
-def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=None):
-    """Check authored VPU source types before selecting device arithmetic."""
+def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, single_reader=()):
+    """Check the claimed standalone implementation against the saved source."""
     target = node.get("target") or ""
     row = _claimed_device_row(node, target_rules, _out_of_place(target) or target)
     if row is None:
@@ -565,9 +792,17 @@ def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=No
     operand_maps = target_rules.get("device_source_operand_maps", {})
     literals = target_rules.get("device_source_literals", {})
     claimed_sites = [site for site in _sites(node) if site in operand_maps or site in literals]
-    if claimed_sites and (not row.lowered or len(claimed_sites) != 1):
+    if claimed_sites and (not (row.lowered or row.fp32_binary) or len(claimed_sites) != 1):
         raise ValueError("operand claim requires one standalone VPU source result")
-    if row.lowered or row.plan == "staged_row":
+    if row.name == "concat":
+        _check_concat_source(node, args, kwargs, target_rules)
+    elif row.name == "repeat_reshape":
+        _check_repeat_reshape_source(node, args, kwargs, producers, values, target_rules, single_reader)
+    elif row.transport == "affine_view":
+        _check_affine_view_source(node, args, kwargs, target_rules)
+    elif row.transport == "aligned_dma":
+        _check_permutation_source(node, args, kwargs, target_rules)
+    elif row.lowered or row.plan == "staged_row":
         claims = {}
         if claimed_sites:
             site, = claimed_sites
@@ -576,11 +811,72 @@ def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=No
             if site in literals:
                 claims["source_literal"] = literals[site]
         rules.update(_check_vpu_source(node, args, kwargs, producers, values, row, claims))
+    elif row.fp32_binary == "mul_one":
+        _arity(args, kwargs, 2)
+        source = args[0]
+        operand_ref, literal = node["args"]
+        ref, = _references(operand_ref)
+        operand = (source.dtype, source.raw.shape) if isinstance(source, Tensor) else None
+        if claimed_sites:
+            raise ValueError("FP32 multiply by one has a fixed identity operand map")
+        check_fp32_mul_one_source(node, operand, literal, producers[ref].get("target"))
+    elif row.fp32_binary == "integral_exp2":
+        _arity(args, kwargs, 1)
+        source = _tensor(args[0])
+        if (source.dtype != "f32" or source.raw.shape != _vpu_result_shape(node, dtype="f32")
+                or claimed_sites):
+            raise ValueError("integral exp2 requires one shape-preserving FP32 operand")
+    elif row.fp32_binary:
+        literal = (args[1] if len(args) == 2 and type(args[1]) in (int, float)
+                   and np.isfinite(args[1]) and abs(args[1]) <= np.finfo(np.float32).max else None)
+        exact_integer = all(np.all((value.raw >= -(1 << 24)) & (value.raw <= 1 << 24))
+                            for value in args if isinstance(value, Tensor) and value.dtype == "i64")
+        maps = check_fp32_binary_source(
+            row, node, tuple((value.dtype, value.raw.shape) if isinstance(value, Tensor) else
+                             ("f32", ()) if i == 1 and literal is not None else None
+                             for i, value in enumerate(args)), literal=literal, exact_integer=exact_integer,
+            producer_targets=tuple(producers.get(next(iter(_references(arg)), ""), {}).get("target")
+                                   for arg in node["args"]))
+        declared = operand_maps.get(claimed_sites[0]) if claimed_sites else None
+        identity = tuple(range(len(node["results"][0]["shape"])))
+        if (any(site in literals for site in claimed_sites)
+                or (declared is None and maps != (identity, identity))
+                or (declared is not None and (declared != [list(axes) for axes in maps]
+                                              or any(type(axis) is not int for axes in declared
+                                                     for axis in axes if axis is not None)))):
+            raise ValueError("FP32 binary row operand claim differs from the saved source")
+        rules["fp32_result_dtype"] = _dtype(node["results"][0]["dtype"])
+    elif row.name == "static_gather":
+        from .gather_rows import check_gather_call, gather_map
+
+        site, = _sites(node)
+        source, indices = check_gather_call(target, args, kwargs)
+        result, = node["results"]
+        mapping = gather_map(target, source.raw.shape, source.dtype, indices, tuple(result["shape"]))
+        if mapping != target_rules.get("device_gather_maps", {}).get(site):
+            raise ValueError("device gather map differs from the authenticated source")
+    elif row.name == "qk_scale":
+        _arity(args, kwargs, 2)
+        source = args[0]
+        operand_ref, literal = node["args"]
+        ref, = _references(operand_ref)
+        operand = (source.dtype, source.raw.shape) if isinstance(source, Tensor) else None
+        check_qk_scale_source(node, operand, literal, producers[ref].get("target"))
     return rules
 
 
 def _call(target, args, kwargs, target_rules=None, *, capture_order=None, require_capture_order=False):
     from . import host, device, placed_device
+    if (target_rules or {}).get("source_family") == "static_gather":
+        from .gather_rows import check_gather_call
+
+        source, indices = check_gather_call(target, args, kwargs)
+        for index, extent in zip(indices, source.raw.shape):
+            minimum = 0 if target == "aten.embedding.default" else -extent
+            if np.any((index < minimum) | (index >= extent)):
+                raise ValueError("gather index is outside the source table")
+        _route("placed_device")
+        return Tensor(source.raw[tuple(indices)].copy(order="C"), source.dtype)
     if capture_order is not None:
         _route("host")
         return host.call(target, args, kwargs, target_rules, capture_order=capture_order)
@@ -646,13 +942,8 @@ def _call(target, args, kwargs, target_rules=None, *, capture_order=None, requir
         _arity(args, kwargs, 3 if target == "aten.transpose.int" else 2, allowed=("implicit",) if target == "aten.expand.default" else ())
         if target == "aten.unsqueeze.default":
             raw = np.expand_dims(value.raw, _axis(args[1], value.raw.ndim, insert=True))
-        elif target == "aten.transpose.int":
-            raw = np.swapaxes(value.raw, _axis(args[1], value.raw.ndim), _axis(args[2], value.raw.ndim))
-        elif target == "aten.permute.default":
-            dims = tuple(_axis(x, value.raw.ndim) for x in args[1])
-            if len(dims) != value.raw.ndim or len(set(dims)) != len(dims):
-                raise ValueError("permutation must use every source axis once")
-            raw = value.raw.transpose(dims)
+        elif target in {"aten.transpose.int", "aten.permute.default"}:
+            raw = value.raw.transpose(permutation_axes(target, args, kwargs, value.raw.ndim))
         elif target in {"aten.reshape.default", "aten.view.default"}:
             if target == "aten.view.default" and not value.raw.flags.c_contiguous:
                 raise ValueError("noncontiguous source view has no admitted stride proof")
@@ -827,12 +1118,18 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
         raise ValueError(f"device-placed source sites are not in the source graph: {sorted(missing)}")
     operand_maps = (target_rules or {}).get("device_source_operand_maps", {})
     literals = (target_rules or {}).get("device_source_literals", {})
-    device_sites = ((target_rules or {}).get("device_source_sites") or {}).keys()
+    device_sites = (target_rules or {}).get("device_source_sites") or {}
     if not isinstance(operand_maps, Mapping) or operand_maps.keys() - device_sites:
         raise ValueError("operand map claims require device-placed source sites")
     if ("source_literal" in (target_rules or {}) or not isinstance(literals, Mapping)
             or literals.keys() - device_sites):
         raise ValueError("literal claims require device-placed source sites")
+    folds = (target_rules or {}).get("device_repeat_reshape_permutations", {})
+    if (not isinstance(folds, Mapping)
+            or any(device_sites.get(repeat) != "repeat_reshape" or not isinstance(permute, str)
+                   or device_sites.get(permute) != "permute" for repeat, permute in folds.items())
+            or len(set(folds.values())) != len(folds)):
+        raise ValueError("folded repeat claims require distinct device-placed permutation sites")
     token = _AUDIT.set(audit)
     try:
         result = _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisions, audit, env, owners, completed,
@@ -859,7 +1156,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                 raise ValueError(reason)
             op = node["op"]
             if op == "placeholder":
-                _device_site_rules(node, target_rules, (), producers, env)
+                _device_site_rules(node, target_rules, (), {}, producers, env, single_reader=single_reader)
                 _route("input")
                 value = _input(node, constants, inputs)
                 if node.get("input_kind") == "CONSTANT_TENSOR":
@@ -867,7 +1164,8 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
             else:
                 args = _resolve(node.get("args", []), env, owners)
                 kwargs = _resolve(node.get("kwargs", {}), env, owners)
-                placed = _device_site_rules(node, target_rules, args, producers, env, kwargs=kwargs)
+                placed = _device_site_rules(node, target_rules, args, kwargs, producers, env,
+                                            single_reader=single_reader)
                 writes = _writes(node.get("target"))
                 if (op == "call_function" and not writes and not _unrepeatable(node.get("target"))
                         and all(owners.get(ref, ref) in input_free
