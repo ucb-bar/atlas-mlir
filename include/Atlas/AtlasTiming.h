@@ -124,6 +124,9 @@ struct Footprint {
   int doneAge = 0;
   int dmaCycles = 0;
   std::string error;
+  std::optional<int> successorAge;
+
+  int lastAgeBeforeSuccessor() const { return successorAge.value_or(doneAge); }
 };
 
 Footprint footprintOf(const Instr &in, const RegValues &regs);

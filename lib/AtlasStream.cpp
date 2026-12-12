@@ -224,6 +224,20 @@ bool AtlasStream::endsInHalt(size_t block) const {
   return instrs[blockEnd(block) - 1].op->opClass == OpClass::Halt;
 }
 
+bool AtlasStream::usesSuccessorAge(size_t block) const {
+  if (endsInBranch(block)) {
+    size_t redirect = redirectOf(block);
+    if (!targetOf.lookup(ops[redirect]) ||
+        (instrs[redirect].op->opClass == OpClass::Branch && blockEnd(block) == ops.size()))
+      return false;
+  } else if (!fallsThrough(block)) {
+    return false;
+  }
+  return llvm::none_of(succs[block], [&](size_t successor) {
+    return instrs[starts[successor]].op->opClass == OpClass::Halt;
+  });
+}
+
 bool AtlasStream::fallsThrough(size_t block) const {
   return blockEnd(block) < ops.size() && !endsInBranch(block) &&
          !endsInHalt(block);
@@ -1023,7 +1037,7 @@ LogicalResult mlir::atlas::writeAtlasStream(ModuleOp module,
       if (Attribute value = owner->getAttr(name))
         padding->setAttr(name, value);
   };
-  auto emitDelays = [&](const DelayInsertion &insertion, Operation *owner) {
+  auto emitPadding = [&](const DelayInsertion &insertion, Operation *owner) {
     StringAttr reason = builder.getStringAttr(insertion.reason);
     for (uint32_t cycles : insertion.delays) {
       builder.setInsertionPointAfter(prev);
@@ -1033,6 +1047,14 @@ LogicalResult mlir::atlas::writeAtlasStream(ModuleOp module,
       carryCFGOwner(owner, delay);
       append(delay);
     }
+    if (insertion.guard) {
+      builder.setInsertionPointAfter(prev);
+      Operation *nop = createNop(builder, owner->getLoc(), state);
+      nop->setAttr("atlas.reason", builder.getStringAttr(
+                                       "a halt does not wait for a delay"));
+      carryCFGOwner(owner, nop);
+      append(nop);
+    }
   };
   bool fillSlots = !s.delaySlots && !timedBy.empty();
   size_t block = 0;
@@ -1040,16 +1062,7 @@ LogicalResult mlir::atlas::writeAtlasStream(ModuleOp module,
     size_t i = order[position];
     current = i;
     Operation *op = s.ops[i];
-    const DelayInsertion &insertion = before[i];
-    emitDelays(insertion, op);
-    if (insertion.guard) {
-      builder.setInsertionPointAfter(prev);
-      Operation *nop = createNop(builder, op->getLoc(), state);
-      nop->setAttr("atlas.reason", builder.getStringAttr(
-                                       "a halt does not wait for a delay"));
-      carryCFGOwner(op, nop);
-      append(nop);
-    }
+    emitPadding(before[i], op);
     append(op);
     // A block's trailing delays follow its last op and belong to it, so a
     // branch to the next block skips them.
@@ -1067,7 +1080,7 @@ LogicalResult mlir::atlas::writeAtlasStream(ModuleOp module,
         append(nop);
       }
       if (!after.empty())
-        emitDelays(after[block], op);
+        emitPadding(after[block], op);
       ++block;
     }
   }
@@ -1146,6 +1159,8 @@ LogicalResult mlir::atlas::verifyAtlasTimedStream(
     std::vector<Issued> issued;
     int cycle = 0;
     int drained = 0;
+    int boundaryDrain = 0;
+    bool useSuccessorAge = s.usesSuccessorAge(block);
     for (size_t i = s.starts[block]; i < s.blockEnd(block); ++i) {
       const Instr &in = s.instrs[i];
       Footprint f = provider.footprint(in, regs);
@@ -1153,6 +1168,8 @@ LogicalResult mlir::atlas::verifyAtlasTimedStream(
         return s.ops[i]->emitOpError(f.error);
       if (f.doneAge < 0 || f.doneAge >= std::numeric_limits<int>::max() - cycle)
         return s.ops[i]->emitOpError("timing provider completion age exceeds nonnegative cycle domain");
+      if (f.lastAgeBeforeSuccessor() < 0 || f.lastAgeBeforeSuccessor() > f.doneAge)
+        return s.ops[i]->emitOpError("timing provider successor age exceeds completion range");
       for (const Issued &prior : issued) {
         if (failed(budget.charge())) return failure();
         auto rule = provider.dependence(s.instrs[prior.index], prior.footprint, in, f);
@@ -1178,7 +1195,7 @@ LogicalResult mlir::atlas::verifyAtlasTimedStream(
         if (cycle < drained)
           return s.ops[i]->emitOpError("halt precedes completion of in-flight fixed-latency work");
       }
-      if (isControlFlow(*in.op) && int64_t(cycle) + 2 < drained)
+      if (isControlFlow(*in.op) && int64_t(cycle) + 2 < boundaryDrain)
         return s.ops[i]->emitOpError("redirect reaches a successor before fixed-latency work drains");
       std::string reservationError = table.reserve(in, f, cycle);
       if (reservationError.empty() && in.op->opClass == OpClass::DmaWait)
@@ -1187,6 +1204,8 @@ LogicalResult mlir::atlas::verifyAtlasTimedStream(
         return s.ops[i]->emitOpError(reservationError);
       issued.push_back({i, f, cycle});
       drained = std::max(drained, cycle + f.doneAge + 1);
+      int boundaryAge = useSuccessorAge ? f.lastAgeBeforeSuccessor() : f.doneAge;
+      boundaryDrain = std::max(boundaryDrain, cycle + boundaryAge + 1);
       applyScalar(in, regs);
       auto gap = provider.issueGap(in);
       if (!gap.error.empty())
@@ -1206,7 +1225,7 @@ LogicalResult mlir::atlas::verifyAtlasTimedStream(
             return s.ops[i]->emitOpError("timing provider boundary gap exceeds positive cycle domain");
           idle += gap.value;
         }
-      if (int64_t(drained) > int64_t(cycle) + idle)
+      if (int64_t(boundaryDrain) > int64_t(cycle) + idle)
         return s.ops[s.blockEnd(block) - 1]->emitOpError("fixed-latency work remains live across a block boundary or stream end");
     }
   }

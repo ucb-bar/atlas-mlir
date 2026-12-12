@@ -58,6 +58,7 @@ LogicalResult timeBlock(const AtlasStream &s, size_t block,
   if (!fault.empty())
     return ops[begin]->emitOpError(fault);
   int nextFree = 0;
+  bool useSuccessorAge = s.usesSuccessorAge(block);
 
   auto name = [&](size_t i) { return ops[i]->getName().getStringRef().str(); };
   auto earliest = [&](const Instr &in, const Footprint &f, int cycle,
@@ -74,7 +75,8 @@ LogicalResult timeBlock(const AtlasStream &s, size_t block,
   auto drained = [&] {
     int cycle = 0;
     for (const Issued &x : issued)
-      cycle = std::max(cycle, x.cycle + x.f.doneAge + 1);
+      cycle = std::max(cycle, x.cycle + 1 +
+                                  (useSuccessorAge ? x.f.lastAgeBeforeSuccessor() : x.f.doneAge));
     return cycle;
   };
   auto place = [&](size_t i, const Footprint &f, int cycle,
@@ -148,8 +150,8 @@ LogicalResult timeBlock(const AtlasStream &s, size_t block,
       Footprint sf = p.footprint(slot, after);
       if (!sf.error.empty())
         return ops[s.delaySlots ? slotIndex : i]->emitOpError(sf.error);
-      if (drained() - 2 > cycle) {
-        cycle = drained() - 2;
+      if (int successorDrain = drained() - 2; successorDrain > cycle) {
+        cycle = successorDrain;
         reason = "this block finishes before the branch's successors start";
       }
       auto fits = [&](int c) -> std::string {
@@ -194,11 +196,15 @@ LogicalResult timeBlock(const AtlasStream &s, size_t block,
 
   // A block that neither branches nor halts drains before the next block, or
   // the stream's end, as its own trailing delays.
-  if (!s.endsInBranch(block) && !s.endsInHalt(block) && drained() > nextFree)
-    after = {idleDelays(drained() - nextFree), false,
-             s.fallsThrough(block)
-                 ? "this block finishes before the next one starts"
-                 : "work finishes before the stream ends"};
+  if (!s.endsInBranch(block) && !s.endsInHalt(block)) {
+    bool fallsThrough = s.fallsThrough(block);
+    bool guard = fallsThrough && !useSuccessorAge;
+    int idle = drained() - nextFree;
+    if (idle > 0)
+      after = {idleDelays(idle - guard), guard,
+               fallsThrough ? "this block finishes before the next one starts"
+                            : "work finishes before the stream ends"};
+  }
   return success();
 }
 

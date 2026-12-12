@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -83,6 +84,20 @@ class DMARingCheckTest(unittest.TestCase):
 
     def test_a_terminal_redirect_requires_a_delay_slot(self) -> None:
         self.assert_refused([NOP, branch(-1)], 1, "redirect is missing its delay slot")
+
+    def test_a_delay_slot_cannot_hold_a_redirect_or_a_halt(self) -> None:
+        for word in (branch(1), HALT):
+            with self.subTest(word=word):
+                self.assert_refused([branch(2), word, HALT], 1, "a delay slot holds a redirect or a halt")
+
+    def test_an_undecodable_delay_slot_is_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "bad.bin"
+            image.write_bytes(branch(2).to_bytes(4, "little") + b"\xff" * 4)
+            result = subprocess.run([sys.executable, check_dma_ring.__file__, str(image)],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertTrue(result.stdout.startswith(f"UNREADABLE {image}: word 1:"), result.stdout)
 
     def test_a_branch_on_one_register_goes_one_way(self) -> None:
         beq = branch(4, lhs=0, rhs=0) & ~(1 << 12)

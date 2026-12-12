@@ -76,6 +76,10 @@ def cycles(fields: str) -> int:
     return int(re.search(r"cycles = (\d+)", fields).group(1))
 
 
+def push(unit: int, kind: str, src: int, slot: int) -> tuple[str, str]:
+    return ("mxu_push", f'kind = "{kind}", unit = {unit} : i32, src = {src} : i32, slot = {slot} : i32')
+
+
 class DelayInsertionTest(unittest.TestCase):
     def test_handoff_examples(self) -> None:
         for name in ("mlp", "attention"):
@@ -100,6 +104,110 @@ class DelayInsertionTest(unittest.TestCase):
                 checked = run(OPT, result.stdout, "--verify-atlas-machine-stream")
                 self.assertEqual(checked.returncode, 0, checked.stderr)
                 self.assertEqual(run(EMIT, result.stdout).returncode, 0)
+
+    def test_mxu0_matmul_accumulator_pair_floors(self) -> None:
+        def matmul(src: int, accumulate: str) -> tuple[str, str]:
+            return ("mxu_matmul", f"unit = 0 : i32, src = {src} : i32, weight_slot = 0 : i32, "
+                                  f"acc_slot = 0 : i32, accumulate = {accumulate}")
+
+        users = [(matmul(2, "false"), 64), (matmul(2, "true"), 64)]
+        users += [(("mxu_pop", f'format = "{fmt}", unit = 0 : i32, dst = 8 : i32, slot = 0 : i32, '
+                               "scale_reg = 0 : i32"), 64) for fmt in ("bf16", "fp8")]
+        users += [(("mxu_push", f'kind = "{kind}", unit = 0 : i32, src = 2 : i32, slot = 0 : i32'), 94)
+                  for kind in ("acc_bf16", "acc_fp8")]
+        for accumulate in ("false", "true"):
+            for user, floor in users:
+                with self.subTest(accumulate=accumulate, user=user):
+                    source = program([matmul(0, accumulate), user, ("trap", 'kind = "ecall"')])
+                    result = run(OPT, source, "--insert-atlas-delays")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    first, delay, second, *_ = stream(result.stdout)
+                    self.assertEqual([first[0], delay[0], second[0]], ["mxu_matmul", "delay", user[0]])
+                    self.assertEqual(cycles(delay[1]) + 2, floor)
+                    checked = run(OPT, result.stdout, "--verify-atlas-timing")
+                    self.assertEqual(checked.returncode, 0, checked.stderr)
+                    shortened = result.stdout.replace(f"cycles = {floor - 2} ", f"cycles = {floor - 3} ", 1)
+                    self.assertNotEqual(shortened, result.stdout)
+                    checked = run(OPT, shortened, "--verify-atlas-timing")
+                    self.assertNotEqual(checked.returncode, 0, checked.stderr)
+                    message = ("timing resource conflict: accumulator write 0 busy" if user[0] == "mxu_push"
+                               else f"requires {floor}, got {floor - 1}")
+                    self.assertIn(message, checked.stderr)
+
+    def test_mxu_single_port_push_streams(self) -> None:
+        for unit in (0, 1):
+            for kind, resource in (("acc_fp8", "accumulator"), ("weight_fp8", "weight")):
+                for target in (0, 1):
+                    with self.subTest(unit=unit, kind=kind, target=target):
+                        floor = 33 if unit == 1 and kind == "acc_fp8" and target == 0 else 32
+                        source = program([
+                            push(unit, kind, 0, 0), push(unit, kind, 2, target),
+                            ("trap", 'kind = "ecall"'),
+                        ])
+                        result = run(OPT, source, "--insert-atlas-delays")
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        first, delay, second, *_ = stream(result.stdout)
+                        self.assertEqual([first[0], delay[0], second[0]], ["mxu_push", "delay", "mxu_push"])
+                        self.assertEqual(cycles(delay[1]) + 2, floor)
+                        checked = run(OPT, result.stdout, "--verify-atlas-timing")
+                        self.assertEqual(checked.returncode, 0, checked.stderr)
+                        shortened = result.stdout.replace(f"cycles = {floor - 2} ", f"cycles = {floor - 3} ", 1)
+                        self.assertNotEqual(shortened, result.stdout)
+                        checked = run(OPT, shortened, "--verify-atlas-timing")
+                        self.assertNotEqual(checked.returncode, 0, checked.stderr)
+                        if floor == 33:
+                            self.assertIn("requires 33, got 32", checked.stderr)
+                        elif target != 0:
+                            self.assertIn(f"timing resource conflict: {resource} push stream {unit} busy", checked.stderr)
+
+    def test_mxu1_bf16_accumulator_push_pairs(self) -> None:
+        for first, second, target, floor in (
+            ("acc_bf16", "acc_fp8", 0, 33), ("acc_bf16", "acc_fp8", 1, 32),
+            ("acc_fp8", "acc_bf16", 0, 32), ("acc_bf16", "acc_bf16", 0, 32),
+        ):
+            with self.subTest(first=first, second=second, target=target):
+                source = program([push(1, first, 0, 0), push(1, second, 2, target), ("trap", 'kind = "ecall"')])
+                result = run(OPT, source, "--insert-atlas-delays")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([op for op, _, _ in stream(result.stdout)[:3]], ["mxu_push", "delay", "mxu_push"])
+                self.assertEqual(cycles(stream(result.stdout)[1][1]) + 2, floor)
+                checked = run(OPT, result.stdout, "--verify-atlas-timing")
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                shortened = result.stdout.replace(f"cycles = {floor - 2} ", f"cycles = {floor - 3} ", 1)
+                self.assertNotEqual(shortened, result.stdout)
+                checked = run(OPT, shortened, "--verify-atlas-timing")
+                self.assertNotEqual(checked.returncode, 0, checked.stderr)
+                if floor == 33:
+                    self.assertIn("requires 33, got 32", checked.stderr)
+
+    def test_accumulator_drains_before_branch_target(self) -> None:
+        matmul = ("mxu_matmul", "unit = 0 : i32, src = 0 : i32, weight_slot = 0 : i32, "
+                               "acc_slot = 0 : i32, accumulate = false")
+        for producer, unit, floor in (
+            (matmul, 0, 94),
+            (push(1, "acc_fp8", 0, 0), 1, 33),
+            (push(1, "acc_bf16", 0, 0), 1, 33),
+        ):
+            for schedule in ("--insert-atlas-delays", "--schedule-atlas-stream"):
+                with self.subTest(producer=producer, schedule=schedule):
+                    source = program([
+                        producer,
+                        ("branch", 'kind = "beq", lhs = 0 : i32, rhs = 0 : i32, offset_bytes = 4 : i32'),
+                        nop(), push(unit, "acc_fp8", 2, 0), ("trap", 'kind = "ecall"'),
+                    ])
+                    result = run(OPT, source, schedule)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    ops = stream(result.stdout)
+                    self.assertEqual([op for op, _, _ in ops[:5]],
+                                     [producer[0], "delay", "branch", "alu_imm", "mxu_push"])
+                    self.assertEqual(cycles(ops[1][1]) + 4, floor)
+                    checked = run(OPT, result.stdout, "--verify-atlas-timing")
+                    self.assertEqual(checked.returncode, 0, checked.stderr)
+                    shortened = result.stdout.replace(f"cycles = {floor - 4} ", f"cycles = {floor - 5} ", 1)
+                    self.assertNotEqual(shortened, result.stdout)
+                    checked = run(OPT, shortened, "--verify-atlas-timing")
+                    self.assertNotEqual(checked.returncode, 0, checked.stderr)
+                    self.assertIn("redirect reaches a successor before fixed-latency work drains", checked.stderr)
 
     def test_branches_keep_their_targets(self) -> None:
         loop = [

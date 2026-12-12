@@ -60,14 +60,15 @@ def checked_image(design, words, products, *, mapping=None, residency=()):
     return image, dict(sorted(counts.items())), acknowledged
 
 
-def virtual_to_image(work, lower, emit, design, policy, products, geometry, check_binary, *, mapping=None,
-                     residency=()):
+def virtual_to_image(work, lower, emit, design, policy, products, geometry, check_binary, check_delays, *,
+                     mapping=None, residency=()):
     """Lower `work/virtual.mlir` to a checked image in `work/program.bin`.
 
     `lower(src, dest, names)` runs atlas-opt in `work`, `policy` is the OOT
-    repository policy whose target passes and tile conversion run, and
-    `check_binary` is the DMA ring check. Returns the image, its words, its
-    instruction counts, and the residency the image acknowledges.
+    repository policy whose target passes and tile conversion run,
+    `check_binary` is the DMA ring check, and `check_delays` is the delay floor
+    check. Returns the image, its words, its instruction counts, and the
+    residency the image acknowledges.
     """
     lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes if p.after == "tile"])
     machine_passes = [p.name for p in policy.passes if p.after == "isa"]
@@ -83,5 +84,8 @@ def virtual_to_image(work, lower, emit, design, policy, products, geometry, chec
     dma = check_binary(image)
     if dma["status"] != "PASS":
         raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
+    late = check_delays(design, image)
+    if late:
+        raise ValueError(f"delay floor check failed: {late[0]}")
     (work / "program.bin").write_bytes(image)
     return image, words, counts, acknowledged

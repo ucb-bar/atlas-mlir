@@ -9,10 +9,10 @@ import struct
 import sys
 
 if __package__:
-    from .check_program_decode import _mask, _operands
+    from .check_program_decode import _mask, _operands, redirect_slot, redirect_target
     from .check_variant_inventory import INVENTORY
 else:
-    from check_program_decode import _mask, _operands
+    from check_program_decode import _mask, _operands, redirect_slot, redirect_target
     from check_variant_inventory import INVENTORY
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -94,21 +94,20 @@ def check_words(words: list[int], window: int, inventory: dict) -> dict:
         if operation not in ("atlas.branch", "atlas.jump"):
             work.append((pc + 1, after))
             continue
-        # A redirect's delay slot executes on both paths before control moves.
-        slot = pc + 1
-        if slot >= len(words):
-            return refused(pc, "redirect is missing its delay slot")
-        slot_operation, _ = at(slot)
-        if slot_operation in ("atlas.branch", "atlas.jump", "atlas.trap"):
+        try:
+            slot = redirect_slot(pc, len(words))
+        except ValueError as error:
+            return refused(pc, str(error))
+        if at(slot)[0] in ("atlas.branch", "atlas.jump", "atlas.trap"):
             return refused(slot, "a delay slot holds a redirect or a halt")
         after = step(slot, after)
         if isinstance(after, str):
             return refused(slot, after)
-        # The encoded displacement counts two units per instruction word, from the redirect itself.
         offset = fields["offset_bytes"] if operation == "atlas.branch" else fields["offset"]
-        target = pc + offset // 2
-        if not 0 <= target <= len(words):
-            return refused(pc, "redirect leaves the program")
+        try:
+            target = redirect_target(pc, len(words), offset)
+        except ValueError as error:
+            return refused(pc, str(error))
         # A branch comparing a register with itself always goes one way.
         same = operation == "atlas.branch" and fields["lhs"] == fields["rhs"]
         if not same or fields["kind"] in ("beq", "bge", "bgeu"):

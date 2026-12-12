@@ -35,6 +35,8 @@ struct AtlasStream {
   // The branch or jump that ends `block`, which endsInBranch.
   size_t redirectOf(size_t block) const;
   bool endsInHalt(size_t block) const;
+  // Halts and exits require work to reach its full completion age.
+  bool usesSuccessorAge(size_t block) const;
   bool fallsThrough(size_t block) const;
   // The analyzed loop that fills `block`, else null.
   const AtlasLoop *loop(size_t block) const;
