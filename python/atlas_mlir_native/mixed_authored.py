@@ -4,8 +4,9 @@ import json
 
 from xdsl.ir import BlockArgument
 
+from .families import DEVICE_OPS, family
 from .mixed_linalg import LinalgSource
-from .source_ops import Atlas, PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
+from .source_ops import Atlas
 
 
 def _literals(op):
@@ -15,10 +16,10 @@ def _literals(op):
 
 class TypedSource(LinalgSource):
     dialects = (Atlas,)
-    device_operations = (QLinearOp.name, QConv2DOp.name, QKMatmulOp.name, PVMatmulOp.name)
+    device_operations = DEVICE_OPS
 
     def implementation(self, op, decls):
-        if isinstance(op, (QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp, QuantizeActOp)):
+        if family(op.name) is not None:
             return op.name
         if op.name.startswith("atlas."):
             raise ValueError(f"unsupported authored mixed operation {op.name}")

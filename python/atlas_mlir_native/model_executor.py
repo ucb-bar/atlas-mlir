@@ -53,7 +53,7 @@ def _compiler_inputs():
     for name in ("atlas-opt", "atlas-emit"):
         inputs[name] = _digest(binaries / name)
     module_root = Path(__file__).resolve().parent
-    for name in ("model_executor.py", "mxu1_capture.py", "tile_abi.py"):
+    for name in ("device_image.py", "model_executor.py", "mxu1_capture.py", "tile_abi.py"):
         inputs[f"python/atlas_mlir_native/{name}"] = _digest(module_root / name)
     sources = [
         ROOT / "tools/compile.py",

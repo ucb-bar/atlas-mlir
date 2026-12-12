@@ -20,11 +20,12 @@ from atlas_mlir.toolchain import data_root
 
 from .authored_host import compile_region
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
+from .families import FAMILIES, family
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
-from .source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
+from .source_ops import PVMatmulOp, QConv2DOp, QuantizeActOp
 from .tile_abi import TileABI
 from .static_quantize import emit_pack
 
@@ -447,6 +448,40 @@ int merlin_deployment_run(void) {{
 """
 
 
+def _quantize_phase(entry, quantizer, writes):
+    fixed, groups = _quantizer_contract(quantizer)
+    return emit_pack(entry, count=prod(quantizer.input.type.get_shape()),
+                     fixed=fixed, groups=groups, dtype="bf16",
+                     code_index=writes.index(quantizer.results[0]),
+                     exponent_index=writes.index(quantizer.results[1]))
+
+
+def _attention_phase(design, geometry, adapter, operation, oot, tiles, onchip, entry):
+    shape = _attention_contract(operation)
+    batch, m, n, k = shape[:4]
+    selected = _tiles(design, geometry, k, oot, tiles, onchip=onchip)
+    return _attention(geometry, shape, selected, [key[0] for key in tiles], entry), (batch, m, n, len(selected))
+
+
+def _linear_phase(design, geometry, adapter, operation, oot, tiles, onchip, entry):
+    quantizer = operation.lhs_codes.owner
+    if not isinstance(quantizer, QuantizeActOp):
+        raise ValueError("authored linear requires a typed activation quantizer")
+    shape = _linear_contract(adapter, quantizer, operation)
+    m, n, k, _ = shape
+    selected = _tiles(design, geometry, k, oot, tiles, onchip=onchip)
+    return _linear(geometry, shape, operation, selected, [key[0] for key in tiles], entry), (1, m, n, len(selected))
+
+
+# Builders bound to family rows by name (families.py holds the rows as plain data).
+_HOST_BUILDERS = {"quantize_act": _quantize_phase}
+_DEVICE_BUILDERS = {"qlinear": _linear_phase, "qconv2d": _linear_phase,
+                    "qk_matmul": _attention_phase, "pv_matmul": _attention_phase}
+if (set(_HOST_BUILDERS) != {row.name for row in FAMILIES if row.placement == "host"}
+        or set(_DEVICE_BUILDERS) != {row.name for row in FAMILIES if row.placement == "device"}):
+    raise AssertionError("authored builders differ from the family table")
+
+
 def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None):
     adapter, manifest = mixed.adapter, mixed.manifest
     geometry = TileABI.selected(design, binaries)
@@ -463,36 +498,20 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         entry = f"atlas_phase_{index}"
         reads = [adapter.slots[key] for key in step.inputs]
         writes = [adapter.slots[key] for key in step.outputs]
-        if len(ops) == 1 and isinstance(ops[0], QuantizeActOp):
-            quantizer = ops[0]
-            fixed, groups = _quantizer_contract(quantizer)
-            sources.append(emit_pack(entry, count=prod(quantizer.input.type.get_shape()),
-                                     fixed=fixed, groups=groups, dtype="bf16",
-                                     code_index=writes.index(quantizer.results[0]),
-                                     exponent_index=writes.index(quantizer.results[1])))
+        row = family(ops[0].name) if len(ops) == 1 else None
+        if row is not None and row.placement == "host":
+            sources.append(_HOST_BUILDERS[row.name](entry, ops[0], writes))
             entries.append((entry, None))
         elif step.target == "device":
             if len(ops) != 1 or reads != list(ops[0].operands):
                 raise ValueError("authored contraction differs from placed operand order")
-            operation = ops[0]
-            if isinstance(operation, (QKMatmulOp, PVMatmulOp)):
-                shape = _attention_contract(operation)
-                batch, m, n, k = shape[:4]
-                selected = _tiles(design, geometry, k, out.parent / "oot", tiles, onchip=onchip)
-                sources.append(_attention(geometry, shape, selected, [key[0] for key in tiles], entry))
-            elif isinstance(operation, (QLinearOp, QConv2DOp)):
-                quantizer = operation.lhs_codes.owner
-                if not isinstance(quantizer, QuantizeActOp):
-                    raise ValueError("authored linear requires a typed activation quantizer")
-                shape = _linear_contract(adapter, quantizer, operation)
-                m, n, k, _ = shape
-                batch = 1
-                selected = _tiles(design, geometry, k, out.parent / "oot", tiles, onchip=onchip)
-                sources.append(_linear(geometry, shape, operation, selected, [key[0] for key in tiles], entry))
-            else:
+            if row is None or row.placement != "device":
                 raise ValueError("the Atlas device phase requires one typed contraction")
+            source, (batch, m, n, segments) = _DEVICE_BUILDERS[row.name](
+                design, geometry, adapter, ops[0], out.parent / "oot", tiles, onchip, entry)
+            sources.append(source)
             calls[index]["launches_per_invocation"] = (batch * -(-m // geometry.tile_m)
-                                                       * -(-n // geometry.tile_n) * len(selected))
+                                                       * -(-n // geometry.tile_n) * segments)
             entries.append((entry, None))
         else:
             directory = out.parent / f"host-{index}"
