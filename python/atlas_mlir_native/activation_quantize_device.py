@@ -6,11 +6,8 @@ from .binding import io_memory_base as selected_io_base
 from dataclasses import dataclass
 from math import prod
 from .binding import DRAM_BASE
+from .native_support import _aligned
 from .shared_dispatch_c import REGION_TYPES, guarded
-
-
-def _aligned(n, alignment=32):
-    return (n + alignment - 1) // alignment * alignment
 
 
 @dataclass(frozen=True)

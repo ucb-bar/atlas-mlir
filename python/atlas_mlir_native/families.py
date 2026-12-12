@@ -17,6 +17,10 @@ from math import isfinite, prod
 import struct
 
 
+PYTORCH_RNE = "pytorch-f32-to-bf16-rne-v1"
+RAW_BF16_WIDEN = "bf16-to-f32-raw-shift-v1"
+
+
 @dataclass(frozen=True)
 class Family:
     name: str
@@ -32,6 +36,7 @@ class Family:
     literals: tuple = ()
     standalone_device_producers: tuple = ()
     standalone_broadcast: bool = False
+    cast: tuple = ()  # input dtype, output dtype, exact float policy
     plan: str = ""
     axes: str = ""
     layout: str = ""
@@ -39,9 +44,13 @@ class Family:
     inputs: tuple = field(init=False, default=())
 
     def __post_init__(self):
-        if self.sequence or self.plan or self.params or self.axes or self.layout:
+        if self.cast:
+            if self.sequence or len(self.cast) != 3 or len(self.lowered) != 1:
+                raise ValueError(f"{self.name}: expected one standalone typed cast")
+            object.__setattr__(self, "inputs", ("x",))
+        elif self.sequence or self.plan or self.params or self.axes or self.layout:
             object.__setattr__(self, "inputs", check_sequence(self))
-        if self.lowered and bool(self.bound) == bool(self.arithmetic_sha256):
+        if self.lowered and not self.cast and bool(self.bound) == bool(self.arithmetic_sha256):
             raise ValueError(f"{self.name}: expected either a host bound or a full-word digest")
         if self.arithmetic_sha256 and (self.inputs != ("x",) or self.plan):
             raise ValueError(f"{self.name}: a full-word digest requires one BF16 input")
@@ -260,6 +269,12 @@ FAMILIES = (
     Family("qconv2d", "atlas.qconv2d"),
     Family("qk_matmul", "atlas.qk_matmul"),
     Family("pv_matmul", "atlas.pv_matmul"),
+    Family("f32_to_bf16", source="aten.to.dtype", lowered=(("arith.truncf", "linalg.yield"),),
+           cast=("f32", "bf16", PYTORCH_RNE),
+           standalone_device_producers=("qk_matmul", "pv_matmul")),
+    Family("bf16_to_f32", source="aten.to.dtype", lowered=(("arith.extf", "linalg.yield"),),
+           cast=("bf16", "f32", RAW_BF16_WIDEN),
+           standalone_device_producers=("qlinear", "qconv2d")),
     Family("quantize_act", "atlas.quantize_act", source="atlas.quantize_act.default",
            kwargs=(("rule", "ref", None), ("code_dtype", "uint8", None)), sequence=QUANTIZE_REDUCTIONS,
            plan="tile", axes=QUANTIZE_ROW.axes, layout="flat"),
@@ -378,6 +393,8 @@ _BY_IMPLEMENTATION = {vpu_implementation(row): row for row in FAMILIES if row.lo
 
 _BY_SOURCE["aten.softmax.int"] = _BY_SOURCE["aten._softmax.default"]
 _BY_SOURCE["aten.native_layer_norm.default"] = _BY_SOURCE["aten.layer_norm.default"]
+_BY_SOURCE["aten._to_copy.default"] = _BY_SOURCE["aten.to.dtype"]
+_BY_SOURCE["aten.to.dtype_layout"] = _BY_SOURCE["aten.to.dtype"]
 
 
 def bind_norm(row, epsilon, affine):

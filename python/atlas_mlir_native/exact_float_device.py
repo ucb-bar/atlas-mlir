@@ -7,13 +7,13 @@ validation; callers must discard the entire result on failure. Sign flips
 accept all encodings and preserve NaN payloads.
 """
 from .shared_dispatch_c import guarded
-from .binding import io_memory_base as selected_io_base
-
 from dataclasses import dataclass
 from math import prod
-from .binding import DRAM_BASE
-from .memory_windows import dma_span_in_window
-from .activation_quantize_device import _aligned
+
+from .families import PYTORCH_RNE, RAW_BF16_WIDEN
+from .memory_windows import dma_memory_windows, dma_span_in_window
+from .native_support import DRAM_BASE, TILE_BYTES, _aligned, io_memory_base as selected_io_base
+from .scalar_ssa import round_f32_to_bf16
 
 OPS = {"bf16_to_f32": (2,4,"bf16-to-f32-exact-v1"),
        "f32_to_bf16": (4,2,"f32-to-bf16-rne-v1"),
@@ -21,6 +21,8 @@ OPS = {"bf16_to_f32": (2,4,"bf16-to-f32-exact-v1"),
        "f32_neg": (4,4,"f32-sign-bit-flip-v1"),
        "bf16_add": (2,2,"ieee754-bf16-add-rne-v1"),
        "bf16_sub": (2,2,"ieee754-bf16-sub-rne-v1")}
+FULL_DOMAIN_CASTS = {"f32_to_bf16": PYTORCH_RNE, "bf16_to_f32": RAW_BF16_WIDEN}
+MAX_SOURCE_ELEMENTS = 1 << 27
 
 # Tile-aligned policies leave at least 3% of the unchanged instruction budget
 # unused in the checked conversion and sign-flip bodies. Binary operations
@@ -28,6 +30,13 @@ OPS = {"bf16_to_f32": (2,4,"bf16-to-f32-exact-v1"),
 MAX_LEAF_ELEMENTS = {"bf16_to_f32": 20480, "f32_to_bf16": 18432,
                      "bf16_neg": 43008, "f32_neg": 43008,
                      "bf16_add": 1024, "bf16_sub": 1024}
+
+# The verified compact cast CFG charges each complete DMA tile (including its
+# lane loop, DMA waits and branch delays). Reserve 128 words for entry, the
+# final loop exit and status publication to allow for address materialization.
+# These charges select a candidate; compilation proves each emitted leaf.
+CAST_TILE_INSTRUCTIONS = {PYTORCH_RNE: 19_525, RAW_BF16_WIDEN: 9_810}
+CAST_FIXED_INSTRUCTIONS = 128
 
 # Conservative scheduling envelope for private binary tiles, including the
 # scalar fallback. It only selects a candidate size: compilation and replay
@@ -83,11 +92,19 @@ static __attribute__((unused)) int atlas_float_dispatch(const atlas_float_plan *
 def max_leaf_elements(plan):
     """Scale the conservative slice policy; prove the actual image separately."""
     from .limits import DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit
+    from .options import current_codegen_options
+
     budget = functional_instruction_limit()
     if plan.private_output:
         tiles = max(1, (budget - PRIVATE_BINARY_FIXED_INSTRUCTIONS)
                     // PRIVATE_BINARY_TILE_INSTRUCTIONS)
         return tiles * PRIVATE_BINARY_TILE_ELEMENTS
+    tile_charge = CAST_TILE_INSTRUCTIONS.get(plan.numeric_semantics)
+    options = current_codegen_options()
+    if tile_charge is not None and options.native_pipeline == "mandatory" and not options.exact_float_unroll:
+        tiles = max(1, (budget - CAST_FIXED_INSTRUCTIONS) // tile_charge)
+        full_tile_lanes = TILE_BYTES // max(plan.width, plan.output_width)
+        return tiles * full_tile_lanes
     factor = max(1, budget // DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT)
     maximum = MAX_LEAF_ELEMENTS[plan.op] * factor
     if plan.op in ('bf16_add', 'bf16_sub'):
@@ -98,7 +115,12 @@ def max_leaf_elements(plan):
 
 def chunk_elements(plan):
     """Respect both the operation policy and the selected I/O window."""
-    available = plan.descriptor()["io_memory_bytes"] - 32
+    window_bytes = plan.descriptor()["io_memory_bytes"]
+    if plan.numeric_semantics in CAST_TILE_INSTRUCTIONS:
+        span_bytes = max((stop - plan.io_memory_base for start, stop in dma_memory_windows()
+                          if start <= plan.io_memory_base < stop), default=0)
+        window_bytes = min(window_bytes, span_bytes)
+    available = window_bytes - 32
     per_element = len(plan.operands) * plan.width + plan.output_width
     capacity = available // per_element
     capacity -= capacity % plan.tile_lanes
@@ -120,11 +142,18 @@ class FloatPlan:
     @property
     def op(self): return self.node.op
     @property
+    def numeric_semantics(self): return dict(self.node.attrs)["numeric_semantics"]
+    @property
+    def requires_preflight(self):
+        return not (self.op.endswith('_neg') or self.numeric_semantics in FULL_DOMAIN_CASTS.values())
+    @property
     def tile_lanes(self): return min(1024,2048//max(self.width,self.output_width),_aligned(self.count,32))
     @property
     def input_bytes(self): return _aligned(self.count,self.tile_lanes)*self.width
     @property
     def cached_tiles(self):
+        if self.repeated_input is None:
+            return 0
         from .float_operand_cache import cached_tiles
         return cached_tiles(self)
     @property
@@ -145,7 +174,7 @@ class FloatPlan:
     @property
     def workspace_bytes(self): return self.status_address+32-self.io_memory_base
     def descriptor(self):
-        from .binding import TILE_BYTES,dram_slots
+        from .native_support import TILE_BYTES,dram_slots
         return dict(operation=self.op,count=self.count,input_count=len(self.operands),right_input=[n.id for n in self.operands].index(self.node.inputs[-1]),source_request_digest=self.source.digest(),io_memory_bytes=dram_slots()*TILE_BYTES)
     def record(self):
         return dict(schema="atlas.exact_float.v1",
@@ -169,20 +198,22 @@ class FloatPlan:
 def prepare_source_plan(source, *, io_memory_base=None):
     """Validate logical source semantics before bounded physical slicing."""
     io_memory_base = selected_io_base() if io_memory_base is None else io_memory_base
-    from .binding import TARGET_IDENTITY
+    from .native_support import TARGET_IDENTITY
     from merlin.compiler.semantic.model import TensorType,pointwise_identity_maps
     pure=[n for n in source.nodes if n.effect=="pure"]
     if len(pure)!=1 or pure[0].op not in OPS: raise ValueError("exact float needs one supported operation")
     n=pure[0]; width,ow,policy=OPS[n.op]; keys=tuple(dict.fromkeys(n.inputs))
     binary=n.op in ("bf16_add","bf16_sub")
+    policies = (policy, FULL_DOMAIN_CASTS[n.op]) if n.op in FULL_DOMAIN_CASTS else (policy,)
     operands=tuple(source.node(k) for k in keys)
     if (source.target_identity!=TARGET_IDENTITY or source.lowering_policy!="diagnostic" or
         source.constants or source.physical_extents or source.boundary_layouts or source.output_layouts or
-        not n.type.shape or not 0<prod(n.type.shape)<1<<27 or len(n.inputs)!=(2 if binary else 1) or
+        not n.type.shape or not 0<prod(n.type.shape)<MAX_SOURCE_ELEMENTS or len(n.inputs)!=(2 if binary else 1) or
         source.outputs!=(n.id,) or source.output_storages!=("external",) or
         source.input_storages!=tuple((k,"external") for k in keys) or
         {v.id for v in source.nodes}!={*keys,n.id} or
-        n.type.numerical_policy!="raw-bit-pattern" or dict(n.attrs)!={"numeric_semantics":policy} or
+        n.type.numerical_policy!="raw-bit-pattern" or len(n.attrs)!=1 or n.attrs[0][0]!="numeric_semantics" or
+        n.attrs[0][1] not in policies or
         n.index_maps!=pointwise_identity_maps(len(n.type.shape),len(n.inputs)) or
         n.type.dtype!=("f32" if n.op=="bf16_to_f32" else "bf16" if n.op=="f32_to_bf16" else n.op.split("_")[0]) or
         any(v.op!="input" or v.effect!="input" or v.inputs or v.attrs or v.index_maps or
@@ -191,14 +222,14 @@ def prepare_source_plan(source, *, io_memory_base=None):
     plan=FloatPlan(source,n,operands,prod(n.type.shape),width,ow,io_memory_base)
     if type(io_memory_base) is not int or io_memory_base < 0 or io_memory_base % 32:
         raise ValueError("exact float buffers leave selected DMA memory windows")
-    from .binding import validate_explicit_io_base
+    from .native_support import validate_explicit_io_base
     validate_explicit_io_base(io_memory_base)
     return plan
 
 
 def prepare_plan(source, *, io_memory_base=None, private_output=False, input_layout=None, cache_input=False):
     """Admit a physical leaf only when its complete frame fits DMA memory."""
-    from .binding import dram_slots, TILE_BYTES
+    from .native_support import dram_slots, TILE_BYTES
 
     plan = prepare_source_plan(source, io_memory_base=io_memory_base)
     if type(private_output) is not bool or private_output and plan.op not in ('bf16_add', 'bf16_sub'):
@@ -225,8 +256,12 @@ def _compute(b,p,left,right=None):
     c=b.constant; op=b.binary
     if p.op=='bf16_to_f32': return op('shl',left,c(16))
     if p.op=='f32_to_bf16':
-        odd=op('and',op('shr',left,c(16)),c(1))
-        return op('shr',op('add',left,op('add',odd,c(32767))),c(16))
+        rounded = round_f32_to_bf16(b, left)
+        if p.numeric_semantics == PYTORCH_RNE:
+            magnitude=op('and',left,c(0x7fffffff))
+            nan=b.compare('ult',c(0x7f800000),magnitude)
+            return b.select(c(0x7fc0),rounded,nan)
+        return rounded
     if p.op.endswith('_neg'): return op('xor',left,c(1<<(8*p.width-1)))
     return _add(b,left,right)
 
@@ -284,34 +319,65 @@ def _add(b,left,right):
     return choose(a,rounded,cmp('eq',imm('and',a,32767),c(32640)))
 
 
-def machine_program(p):
+def machine_program(p, *, binaries=None):
     """Compile the SSA program through the standard target pipeline."""
     import os
     from pathlib import Path
-    from .binding import _scheduled_virtual_pipeline, _run
     from atlas_mlir.toolchain import data_root
-    tools=Path(os.environ.get("ATLAS_OOT_BIN_DIR",data_root()/"build/bin"))
-    return _run([str(tools/"atlas-opt"),*_scheduled_virtual_pipeline(),"-"],input_text=virtual_program(p))
+    tools=Path(binaries) if binaries is not None else Path(os.environ.get("ATLAS_OOT_BIN_DIR",data_root()/"build/bin"))
+    return _lower_virtual(virtual_program(p), tools)
 
 
-def compile_source(snapshot,region,*,target_source,destination,limits,io_memory_base=None,private_output=False,input_layout=None,cache_input=False):
+def _lower_virtual(virtual, binaries):
+    from .native_support import _scheduled_virtual_pipeline, _run
+
+    return _run([str(binaries / "atlas-opt"), *_scheduled_virtual_pipeline(), "-"], input_text=virtual)
+
+
+def _emit_machine(machine, binaries):
+    import json
+
+    from .native_support import RTL_REVISION, _run
+    from .options import current_codegen_options
+
+    program = json.loads(_run([str(binaries / "atlas-emit"), "--program-json", "-"], input_text=machine))
+    if program.get("selected_rtl_revision") != RTL_REVISION:
+        raise ValueError("exact float emitter RTL differs")
+    binary = b"".join(row["word_u32"].to_bytes(4, "little") for row in program["instructions"])
+    budget = current_codegen_options().program_size_limit_bytes
+    if budget is not None and len(binary) > budget:
+        raise ValueError("exact float exceeds selected program budget")
+    return program, binary
+
+
+def lower_authored_leaf(plan, binaries, work):
+    """Emit a leaf and retain its IR for the shared authored proof."""
+    virtual = virtual_program(plan)
+    machine = _lower_virtual(virtual, binaries)
+    _, binary = _emit_machine(machine, binaries)
+    work.mkdir()
+    (work / "virtual.mlir").write_text(virtual)
+    (work / "machine.mlir").write_text(machine)
+    return binary
+
+
+def compile_source(snapshot,region,*,target_source,destination,limits,io_memory_base=None,private_output=False,
+                   input_layout=None,cache_input=False,binaries=None):
     io_memory_base = selected_io_base() if io_memory_base is None else io_memory_base
     import hashlib,json,os
     from pathlib import Path
-    from atlas_mlir_native.options import current_codegen_options
     from merlin.compiler.semantic.target_binding import verify_native_publication
-    from .binding import NATIVE_CHECKS,RTL_REVISION,_run
+    from .native_support import NATIVE_CHECKS,_run
     p=prepare_plan(region,io_memory_base=io_memory_base,private_output=private_output,
                    input_layout=input_layout,cache_input=cache_input)
     maximum=max_leaf_elements(p)
     if p.count>maximum: raise ValueError(f"exact float leaf requires at most {maximum} elements")
     if p.workspace_bytes>p.descriptor()["io_memory_bytes"]: raise ValueError("exact float exceeds selected I/O window")
-    tools=Path(os.environ.get("ATLAS_OOT_BIN_DIR",Path(target_source)/"build/bin"))
+    tools=Path(binaries) if binaries is not None else Path(os.environ.get("ATLAS_OOT_BIN_DIR",Path(target_source)/"build/bin"))
     virtual=virtual_program(p)
-    machine=machine_program(p)
+    machine=_lower_virtual(virtual,tools)
     _run([str(tools/"atlas-opt"),*NATIVE_CHECKS,"--verify-atlas-timing","-"],input_text=machine)
-    program=json.loads(_run([str(tools/"atlas-emit"),"--program-json","-"],input_text=machine))
-    if program.get("selected_rtl_revision")!=RTL_REVISION: raise ValueError("exact float emitter RTL differs")
+    program,binary=_emit_machine(machine,tools)
     from .restoration_budget import instruction_bound
     from .limits import functional_instruction_limit
     from merlin.compiler.semantic.target_binding import NativeCompilationError
@@ -321,9 +387,6 @@ def compile_source(snapshot,region,*,target_source,destination,limits,io_memory_
         raise NativeCompilationError("resource_limit","exact float instruction bound is unproved: "+str(error)) from error
     if not bound["admitted"]:
         raise NativeCompilationError("resource_limit",f"exact float worst-case instruction bound exceeds {bound['max_instructions']}: "+str(bound["instruction_bound"]))
-    binary=b"".join(r["word_u32"].to_bytes(4,"little") for r in program["instructions"])
-    budget=current_codegen_options().program_size_limit_bytes
-    if budget is not None and len(binary)>budget: raise ValueError("exact float exceeds selected program budget")
     encoded=lambda r:(json.dumps(r,sort_keys=True,indent=2)+"\n").encode()
     files={"source-request.json":encoded(region.record()),"float-plan.json":encoded(p.record()),
            "execution_plan.json":encoded(p.record()),"atlas-virtual.mlir":virtual.encode(),
@@ -349,7 +412,7 @@ def prepare_c_package(region,compiled,name,*,target_source,runtime_linkage="sepa
     from merlin.compiler.lower.c.dispatch import c_source_pair
     from merlin.compiler.build.regions import CompiledCRegion
     from merlin.compiler.semantic.target_binding import verify_native_publication
-    from .binding import NATIVE_CHECKS,_run
+    from .native_support import NATIVE_CHECKS,_run
     from .c_runtime import RUNTIME_SHARED_FILES,program_array,runtime_headers,runtime_members
     if runtime_linkage!="separate":raise ValueError("exact float requires shared runtime linkage")
     p=prepare_plan(region,io_memory_base=io_memory_base,private_output=private_output,

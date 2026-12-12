@@ -29,7 +29,7 @@ _STORAGE = {"bf16": np.dtype("uint16"), "f32": np.dtype("uint32"),
             "u8": np.dtype("uint8"), "bool": np.dtype("bool")}
 _HOST_OPS = frozenset({
     "aten.embedding.default", "aten.unsqueeze.default", "aten.expand.default", "aten.expand_as.default",
-    "aten._assert_tensor_metadata.default", "aten.to.dtype", "aten.to.dtype_layout",
+    "aten._assert_tensor_metadata.default", "aten.to.dtype", "aten.to.dtype_layout", "aten._to_copy.default",
     "aten.transpose.int", "aten.permute.default", "aten.cat.default", "aten.stack.default",
     "aten.reshape.default", "aten.view.default", "aten.flatten.using_ints", "aten.contiguous.default",
     "aten.clone.default", "aten.detach.default", "aten.alias.default", "aten.dropout.default",
@@ -290,7 +290,31 @@ def _round_f32_to_bf16(raw):
     return (rounded >> np.uint32(16)).astype(np.uint16)
 
 
-def _convert(value, dtype):
+_CAST_TARGETS = frozenset({"aten.to.dtype", "aten.to.dtype_layout", "aten._to_copy.default"})
+
+
+def _conversion_dtype(target, args, kwargs):
+    kwargs = dict(kwargs)
+    if target == "aten.to.dtype":
+        _arity(args, kwargs, 2, 5, ("non_blocking", "copy", "memory_format"))
+        dtype = args[1]
+        for key, value in zip(("non_blocking", "copy", "memory_format"), args[2:]):
+            if key in kwargs:
+                raise ValueError("duplicate source conversion option")
+            kwargs[key] = value
+    else:
+        options = ("dtype", "device", "layout", "pin_memory", "non_blocking", "memory_format")
+        _arity(args, kwargs, 1, allowed=options + (("copy",) if target == "aten.to.dtype_layout" else ()))
+        dtype = kwargs.get("dtype")
+        if dtype is None:
+            dtype = _tensor(args[0]).dtype
+    _cpu_options(kwargs)
+    if kwargs.get("copy") is not None and type(kwargs["copy"]) is not bool:
+        raise ValueError("invalid conversion copy flag")
+    return _dtype(dtype)
+
+
+def _convert(value, dtype, *, cast_policy=None):
     value, dtype = _tensor(value), _dtype(dtype)
     if value.dtype == dtype:
         return Tensor(value.raw.copy(), dtype)
@@ -307,9 +331,12 @@ def _convert(value, dtype):
         return Tensor(value.raw.astype(np.float32), "f32")
     if value.dtype == "f32" and dtype == "bf16":
         raw = value.raw
-        if np.any((raw & np.uint32(0x7f800000)) == np.uint32(0x7f800000)):
+        from ..families import PYTORCH_RNE
+
+        if cast_policy != PYTORCH_RNE and np.any((raw & np.uint32(0x7f800000)) == np.uint32(0x7f800000)):
             raise ValueError("F32-to-BF16 conversion is qualified only for finite source values")
-        return Tensor(_round_f32_to_bf16(raw), "bf16")
+        nan = (raw & np.uint32(0x7fffffff)) > np.uint32(0x7f800000)
+        return Tensor(np.where(nan, np.uint16(0x7fc0), _round_f32_to_bf16(raw)), "bf16")
     raise ValueError(f"unsupported source dtype conversion {value.dtype} to {dtype}")
 
 
@@ -431,14 +458,14 @@ def _standalone_operand(argument, producers, values, row):
     return results[0]["id"] if len(results) == 1 else ref
 
 
-def _vpu_result_shape(node, *, staged):
+def _vpu_result_shape(node, *, staged, dtype="bf16"):
     kind = "staged" if staged else "standalone"
     results = node["results"]
     expected_results = 3 if staged and node["target"] == "aten.native_layer_norm.default" else 1
     if (len(results) != expected_results or node.get("result_container")
-            or _dtype(results[0]["dtype"]) != "bf16"
+            or _dtype(results[0]["dtype"]) != dtype
             or results[0].get("device") not in (None, "cpu")):
-        raise ValueError(f"{kind} VPU row requires one CPU BF16 source result")
+        raise ValueError(f"{kind} VPU row requires one CPU {dtype.upper()} source result")
     shape = tuple(results[0]["shape"])
     if any(type(size) is not int or size <= 0 for size in shape):
         raise ValueError(f"{kind} VPU row requires static positive tensor extents")
@@ -463,15 +490,20 @@ def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
 
     from ..families import bf16_literal_word, standalone_operand_maps
 
-    shape = _vpu_result_shape(node, staged=False)
+    input_dtype, result_dtype = row.cast[:2] if row.cast else ("bf16", "bf16")
+    shape = _vpu_result_shape(node, staged=False, dtype=result_dtype)
     count = len(row.inputs)
     source_args, kwargs = node.get("args", ()), node.get("kwargs", {})
-    _arity(args, kwargs, count + len(row.literals), allowed=tuple(name for name, _, _ in row.kwargs))
-    if any(kwargs.get(name, default) != expected for name, expected, default in row.kwargs):
-        raise ValueError("standalone VPU row requires the declared source keyword values")
-    if any(type(actual) not in (int, float) or actual != expected
-           for actual, (_, expected) in zip(args[count:], row.literals, strict=True)):
-        raise ValueError("standalone VPU row requires the declared source scalar literals")
+    if row.cast:
+        if _conversion_dtype(node["target"], args, kwargs) != result_dtype:
+            raise ValueError("standalone cast dtype differs from the selected row")
+    else:
+        _arity(args, kwargs, count + len(row.literals), allowed=tuple(name for name, _, _ in row.kwargs))
+        if any(kwargs.get(name, default) != expected for name, expected, default in row.kwargs):
+            raise ValueError("standalone VPU row requires the declared source keyword values")
+        if any(type(actual) not in (int, float) or actual != expected
+               for actual, (_, expected) in zip(args[count:], row.literals, strict=True)):
+            raise ValueError("standalone VPU row requires the declared source scalar literals")
     live = args[:count]
     live_source = list(source_args[:count])
     has_literal = "source_literal" in claims
@@ -489,8 +521,10 @@ def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
             raise ValueError("standalone VPU literal requires BF16 scalar computation")
         live = (live[1 - position],)
         live_source.pop(position)
-    if any(not isinstance(value, Tensor) or value.dtype != "bf16" for value in live):
-        raise ValueError("standalone VPU operands must have the BF16 result's dtype")
+    if any(not isinstance(value, Tensor) or value.dtype != input_dtype for value in live):
+        message = (f"standalone cast operand must have source dtype {input_dtype.upper()}" if row.cast
+                   else "standalone VPU operands must have the BF16 result's dtype")
+        raise ValueError(message)
     shapes = tuple(value.raw.shape for value in live)
     if has_literal:
         if shapes != (shape,):
@@ -598,21 +632,8 @@ def _call(target, args, kwargs, target_rules=None, *, capture_order=None, requir
         if kwargs.get("stride") is not None and tuple(kwargs["stride"]) != tuple(x // value.raw.itemsize for x in value.raw.strides):
             raise ValueError("source stride assertion failed")
         return None
-    if target in {"aten.to.dtype", "aten.to.dtype_layout"}:
-        if target == "aten.to.dtype":
-            _arity(args, kwargs, 2, 5, ("non_blocking", "copy", "memory_format"))
-            dtype = args[1]
-            for key, value in zip(("non_blocking", "copy", "memory_format"), args[2:]):
-                if key in kwargs:
-                    raise ValueError("duplicate source conversion option")
-                kwargs[key] = value
-        else:
-            _arity(args, kwargs, 1, allowed=("dtype", "device", "layout", "pin_memory", "non_blocking", "copy", "memory_format"))
-            dtype = kwargs.get("dtype", _tensor(args[0]).dtype)
-        _cpu_options(kwargs)
-        if kwargs.get("copy") not in {None, False, True}:
-            raise ValueError("invalid conversion copy flag")
-        return _convert(args[0], dtype)
+    if target in _CAST_TARGETS:
+        return _convert(args[0], _conversion_dtype(target, args, kwargs))
     if target == "<built-in function getitem>":
         _arity(args, kwargs, 2)
         if not isinstance(args[0], (tuple, list)) or type(args[1]) is not int:

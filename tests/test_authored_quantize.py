@@ -10,9 +10,13 @@ import torch
 
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir.torchao import activate
+from atlas_mlir_native import device_image
+from atlas_mlir_native.authored_images import ImageSelection
 from atlas_mlir_native.authored_quantize import QuantizerImage, compile_image
 from atlas_mlir_native.limits import functional_instruction_limit
+from atlas_mlir_native.mixed_authored import AuthoredSource
 from atlas_mlir_native.reference_eval import device
+from atlas_mlir_native.source_ops import QuantizeActOp
 from atlas_mlir_native.tile_abi import TileABI
 from atlas_mlir_native.vpu_image import handoff_masks
 
@@ -36,7 +40,7 @@ def replay(plan, image, ports, words, out):
     input_port, *masks = ports[0]
     codes, exponents = ports[1]
     groups = getattr(plan, "groups", 1)
-    data = np.zeros((groups, plan.padded), dtype="<u2")
+    data = np.zeros((groups, plan.padded), dtype="<u4" if plan.dtype == "f32" else "<u2")
     data[:, :words.shape[-1]] = words
     dram = [(input_port["address"], data.tobytes())]
     dram.extend((port["address"], np.array(mask, "<u2").tobytes())
@@ -61,6 +65,74 @@ def test_static_edges_match_atlas_torchao(target, quantize, tmp_path, exponent):
                                       "static", "tensor", "ref", exponent, "uint8")
     np.testing.assert_array_equal(codes, ref_codes.numpy())
     np.testing.assert_array_equal(exponents, [ref_exponent.item()])
+
+
+def test_large_static_quantizer_has_one_proved_launch(target, tmp_path):
+    plan = QuantizerImage(12 * 1024 * 1024, -8, target[1].input_base)
+    assert plan.batches() == (plan,)
+    out = tmp_path / "image"
+    _, (_, (_, exponent)) = compile_image(plan, *target, out)
+    proof = json.loads((out / "instruction_bound.json").read_text())
+    assert proof["admitted"] and proof["instruction_bound"] <= 512 + 64 * plan.tiles
+    assert exponent["bytes"] == 32 and plan.groups == 1
+
+
+@pytest.mark.parametrize("kind,elements,reject_at", [("bf16", 12 * 1024 * 1024, 1), ("f32", 32768, 2)])
+def test_authored_quantizer_keeps_host_route_when_image_bound_fails(target, monkeypatch, kind, elements, reject_at):
+    from xdsl.dialects.builtin import StringAttr, TensorType, bf16, f32, i8, i32
+    from xdsl.ir import Block
+
+    from atlas_mlir_native.authored_application import _quantize_phase
+
+    shape = (elements,)
+    source, = Block(arg_types=[TensorType(bf16 if kind == "bf16" else f32, shape)]).args
+    attrs = {f"m2m.literal.{key}": StringAttr(json.dumps(value)) for key, value in
+             dict(mode="static", reduce="tensor", rule="ref", static_exp=-8, code_dtype="uint8").items()}
+    op = QuantizeActOp.build(operands=[source], result_types=[TensorType(i8, shape), TensorType(i32, ())],
+                             attributes=attrs)
+    design, _, binaries = target
+    adapter = AuthoredSource.__new__(AuthoredSource)
+    adapter.image_selection = ImageSelection(design, binaries)
+    assert adapter.target(op, op.name) == "device"
+    failed = []
+    prove = device_image.prove_instruction_budget
+
+    def reject(*args, **kwargs):
+        failed.append(args)
+        if len(failed) == reject_at:
+            raise ValueError("injected instruction budget rejection")
+        return prove(*args, **kwargs)
+
+    monkeypatch.setattr(device_image, "prove_instruction_budget", reject)
+    adapter.image_selection = ImageSelection(design, binaries)
+    assert adapter.target(op, op.name) == "host"
+    assert len(failed) == reject_at
+    phase = _quantize_phase("test_pack", op, list(op.results))
+    assert "outputs[0]" in phase and "outputs[1]" in phase
+
+
+def test_fp32_static_pack_rounds_before_packing(target, quantize, tmp_path):
+    # Include signed zeros, denormals, ties, both infinities, NaNs that
+    # would round to infinity, and NaNs that would wrap under integer RNE.
+    edges = [0, 0x80000000, 1, 0x807fffff, 0x3f888000, 0x3f888001,
+             0x3f978000, 0x3f988000, 0x7f7f7fff, 0x7f7f8000,
+             0x7f800000, 0xff800000, 0x7f800001, 0xffffffff]
+    words = np.resize(np.asarray(edges, dtype="<u4"), (1, 521))
+    plan = QuantizerImage(words.size, -8, target[1].input_base, dtype="f32")
+    image, ports = compile_image(plan, *target, tmp_path / "image")
+    baseline = None
+    for flip in (False, True):
+        if flip:
+            words.view(np.uint8)[0, 5 * 4 + 3] ^= 0x80
+        codes, exponents, run = replay(plan, image, ports, words, tmp_path)
+        ref_codes, ref_exponent = quantize(torch.from_numpy(words).view(torch.float32),
+                                          "static", "tensor", "ref", -8, "uint8")
+        np.testing.assert_array_equal(codes, ref_codes.numpy())
+        np.testing.assert_array_equal(exponents, [ref_exponent.item()])
+        assert sum(event["bytes"] for event in run.dma if event["op"] == "load") == plan.traffic()["load_bytes"]
+        if flip:
+            assert np.flatnonzero(codes != baseline).tolist() == [5]
+        baseline = codes.copy()
 
 
 @pytest.mark.parametrize("width", [31, 1057])
@@ -140,3 +212,43 @@ def test_dynamic_capacity_estimate_bounds_emitted_program(target, tmp_path, widt
     compile_image(plan, *target, out)
     proof = json.loads((out / "instruction_bound.json").read_text())
     assert proof["admitted"] and proof["instruction_bound"] <= 512 + capacity * per_group
+
+
+def test_split_head_proof_requires_both_images(target, monkeypatch):
+    from xdsl.dialects.builtin import StringAttr, TensorType, bf16, i8, i32
+    from xdsl.ir import Block
+
+    from atlas_mlir_native.authored_application import _quantize_phase
+
+    design, geometry, binaries = target
+    plan = QuantizerImage(12 * 65536, None, geometry.input_base, 12, "last2")
+    assert not plan.batches()
+    partial, pack = plan.split()
+    assert partial.elements == 32768 and pack.elements == plan.elements
+
+    shape = (12, 1024, 64)
+    source, = Block(arg_types=[TensorType(bf16, shape)]).args
+    attrs = {f"m2m.literal.{key}": StringAttr(json.dumps(value)) for key, value in
+             dict(mode="dynamic", reduce="head", rule="ref", static_exp=None, code_dtype="uint8").items()}
+    op = QuantizeActOp.build(operands=[source],
+                             result_types=[TensorType(i8, shape), TensorType(i32, (12, 1, 1))],
+                             attributes=attrs)
+    adapter = AuthoredSource.__new__(AuthoredSource)
+    adapter.image_selection = ImageSelection(design, binaries)
+    assert adapter.target(op, op.name) == "device"
+
+    proof_ports = []
+    prove = device_image.prove_instruction_budget
+
+    def reject_pack(directory, binaries):
+        proof_ports.append(json.loads((directory / "quantizer.json").read_text())["outputs"])
+        if len(proof_ports[-1]) == 2:
+            raise ValueError("injected instruction budget rejection")
+        return prove(directory, binaries)
+
+    monkeypatch.setattr(device_image, "prove_instruction_budget", reject_pack)
+    adapter.image_selection = ImageSelection(design, binaries)
+    assert adapter.target(op, op.name) == "host"
+    assert proof_ports == [list(partial.ports()[1]), list(pack.ports()[1])]
+    phase = _quantize_phase("test_pack", op, list(op.results))
+    assert "outputs[0]" in phase and "outputs[1]" in phase

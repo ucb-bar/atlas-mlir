@@ -540,15 +540,19 @@ def _masked_scores(args, kwargs, rules):
 def _quantizer(row, args, kwargs, rules):
     x, mode, reduction, rule, static, code_dtype, tag, rows = device._arguments(
         args, kwargs, ("x", "mode", "reduce", "rule", "static_exp", "code_dtype", "tag", "rows"), ("", 32))
-    words = device._typed(x, "bf16")
+    if not isinstance(x, Tensor) or x.dtype not in {"bf16", "f32"}:
+        raise ValueError("selected activation quantizer requires BF16 or FP32 source bytes")
+    words = x.raw
     if (not words.size or (rule, code_dtype) != ("ref", "uint8") or not isinstance(tag, str)
             or type(rows) is not int or rows < 1):
-        raise ValueError("selected activation quantizer differs from its BF16 source contract")
+        raise ValueError("selected activation quantizer differs from its source contract")
     device._rules(rules, contraction=False)
     if mode == "static" and reduction == "tensor" and type(static) is int and -127 <= static <= 127:
+        if x.dtype == "f32":
+            words = device.bf16_bits(words.view(np.float32))
         codes = device.pack_bf16(words, static + 127)
         exponents = np.asarray(static, np.int32)
-    elif mode == "dynamic" and static is None and reduction == "head":
+    elif x.dtype == "bf16" and mode == "dynamic" and static is None and reduction == "head":
         outer, width = row.group_shape(words.shape)
         shape = outer + (1,) * (words.ndim - len(outer))
         codes, exponents = evaluate_sequence(_rtl(rules), row, (words.reshape(-1, width),), guarded=False)
@@ -565,6 +569,10 @@ def call(target, args, kwargs, rules):
     routes = rules.get("selected_routes", [])
     selected_family = rules.get("source_family")
     row = source_family(target, selected_family)
+    if row is not None and row.cast and selected_family is not None:
+        from .evaluator import _convert
+        device._rules(rules, contraction=False)
+        return _convert(args[0], row.cast[1], cast_policy=row.cast[2])
     if row is not None and row.name == "softmax" and selected_family is not None:
         modifier = "half_to_float" if target == "aten._softmax.default" else "dtype"
         _signature(args, kwargs, 2, 3, (modifier,))

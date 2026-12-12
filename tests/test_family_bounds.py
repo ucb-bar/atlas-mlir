@@ -1,4 +1,4 @@
-"""Placed VPU rows against the host route or the pinned chip profile.
+"""Placed VPU sequence rows against the host route or the pinned chip profile.
 
 Unary rows run every admitted BF16 word. Binary rows run the admitted pairs of 1,048,576 seeded word pairs, of every word
 with +0.0 and -0.0 on either side, and of every word with its negation. Every word whose device and host bits differ is
@@ -20,7 +20,8 @@ from atlas_mlir_native.reference_eval import host
 from atlas_mlir_native.reference_eval import placed_device as placed
 from atlas_mlir_native.reference_eval.evaluator import Tensor
 
-PLACED = [row for row in FAMILIES if row.lowered]
+# Typed casts execute and check their emitted images in test_authored_casts.
+PLACED = [row for row in FAMILIES if row.lowered and not row.cast]
 BOUNDED = [row for row in PLACED if row.bound]
 CHIP_ADMITTED = {
     "tanh": 65280,

@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 from . import exact_float_device as device
 from merlin.compiler.semantic.model import pointwise_identity_maps
-from merlin.compiler.transforms.slice_sizes import uniform_slice_elements
 
 def _json(r):return (json.dumps(r,sort_keys=True,indent=2)+"\n").encode()
 
@@ -27,16 +26,17 @@ class FloatSchedule:
                     launches=list(self.launches),launches_per_invocation=len(self.launches),runtime_arithmetic="none",
                     publication="copy logical output only after every device status succeeds",weight_conversion="none")
 
-def prepare_plan(source, *, private_output=False, _chunk_elements=None, input_layout=None):
+def prepare_plan(source, *, private_output=False, _chunk_elements=None, input_layout=None, io_memory_base=None):
     if type(private_output) is not bool:
         raise ValueError('private result selection must be Boolean')
-    p=device.prepare_source_plan(source);bodies=[];sizes={};launches=[]
+    p=device.prepare_source_plan(source,io_memory_base=io_memory_base);bodies=[];sizes={};launches=[]
     if private_output:
         if p.op not in ('bf16_add', 'bf16_sub'):
             raise ValueError('private float publication currently requires an exact binary operation')
         p=replace(p,private_output=True)
-    from .float_operand_cache import with_repeated_input
-    p=with_repeated_input(p,input_layout)
+    if input_layout is not None:
+        from .float_operand_cache import with_repeated_input
+        p=with_repeated_input(p,input_layout)
     chunk=device.chunk_elements(p)
     if _chunk_elements is not None:
         # Replaying an older, smaller slice schedule must not silently repack
@@ -46,6 +46,7 @@ def prepare_plan(source, *, private_output=False, _chunk_elements=None, input_la
             raise ValueError('exact float saved chunk exceeds the selected resource envelope')
         chunk = _chunk_elements
     elif private_output:
+        from merlin.compiler.transforms.slice_sizes import uniform_slice_elements
         chunk = uniform_slice_elements(p.count, chunk, p.tile_lanes)
     for start in range(0,p.count,chunk):
         size=min(chunk,p.count-start)
@@ -54,7 +55,7 @@ def prepare_plan(source, *, private_output=False, _chunk_elements=None, input_la
             body=replace(source,nodes=tuple(replace(n,type=replace(n.type,shape=(size,)),
                 index_maps=() if n.effect=="input" else pointwise_identity_maps(1,len(n.inputs))) for n in source.nodes),
                 source_identity=sha256(_json(dict(source_request_digest=source.digest(),count=size))).hexdigest())
-            device.prepare_plan(body,private_output=private_output,input_layout=input_layout,
+            device.prepare_plan(body,io_memory_base=io_memory_base,private_output=private_output,input_layout=input_layout,
                                 cache_input=p.repeated_input is not None);bodies.append(body)
         launches.append(dict(body_index=sizes[size],input_offset_bytes=start*p.width,input_bytes=size*p.width,
                              output_offset_bytes=start*p.output_width,output_bytes=size*p.output_width))

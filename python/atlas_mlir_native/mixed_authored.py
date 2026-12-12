@@ -10,6 +10,7 @@ from xdsl.ir import Block, BlockArgument
 from xdsl.ir.affine import AffineExpr, AffineMap
 
 from .authored_quantize import plan_for
+from .exact_float_device import MAX_SOURCE_ELEMENTS
 from .families import (
     DEVICE_OPS, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
     vpu_implementation,
@@ -94,23 +95,32 @@ def _match(op, row, site, literal):
             return None
         chain.insert(0, producer)
     result = op.results[0].type
-    if not isinstance(result, TensorType) or str(result.element_type) != "bf16":
+    input_dtype, result_dtype = row.cast[:2] if row.cast else ("bf16", "bf16")
+    if not isinstance(result, TensorType) or str(result.element_type) != result_dtype:
         return None
     inputs = chain[0].inputs
     if (len(set(inputs)) != len(inputs) or any(not isinstance(v.type, TensorType)
-            or v.type.element_type != result.element_type or v.type.encoding != result.encoding for v in inputs)):
+            or str(v.type.element_type) != input_dtype or v.type.encoding != result.encoding for v in inputs)):
         return None
     maps = vpu_operand_maps(row, chain[0])
     shape = result.get_shape()
     identity = (tuple(range(len(shape))),)
     if maps is None or any(
-        _at(generic, "prov.aten") != row.source
+        _at(generic, "prov.aten") != _at(op, "prov.aten")
         or not _stage(generic, body, site, shape, maps if index == 0 else identity)
         for index, (generic, body) in enumerate(zip(chain, row.lowered, strict=True))
     ):
         return None
-    if row.arithmetic_sha256 and any(not _unary_body(generic) for generic in chain):
+    if row.cast and prod(shape) >= MAX_SOURCE_ELEMENTS:
         return None
+    if (row.arithmetic_sha256 or row.cast) and any(not _unary_body(generic) for generic in chain):
+        return None
+    if row.cast:
+        block = op.body.block
+        cast, yielded = block.ops
+        if (len(block.args) != 2 or str(block.args[0].type) != input_dtype or str(block.args[1].type) != result_dtype
+                or str(cast.results[0].type) != result_dtype or tuple(yielded.operands) != tuple(cast.results)):
+            return None
     if literal is not None:
         position = literal["operand"]
         if (not row.standalone_broadcast or type(position) is not int or position not in (0, 1)
@@ -136,9 +146,9 @@ def _match(op, row, site, literal):
 
 
 def vpu_match(op, literal=None):
-    """(row, chain) for a standalone BF16 element-wise source op ending at OP, or None."""
+    """(row, chain) for a standalone elementwise source op ending at OP, or None."""
     site = op.attributes.get("prov.original_sites")
-    if op.name != "linalg.generic" or site is None or len(site) != 1:
+    if op.name != "linalg.generic" or site is None or len(site) != 1 or len(op.results) != 1:
         return None
     for row in source_families(_at(op, "prov.aten")):
         if (match := _match(op, row, site, literal)) is not None:
@@ -271,7 +281,7 @@ class TypedSource(LinalgSource):
                 return "host"
             if row.name == "quantize_act":
                 plan = plan_for(op, literals)
-                if plan is None or not plan.batches():
+                if plan is None or not (plan.batches() or plan.split()):
                     return "host"
         target = super().target(op, implementation)
         if self.image_selection is not None and target == "device" and row is not None and row.name in _DEVICE_BUILDERS:
@@ -294,17 +304,22 @@ class TypedSource(LinalgSource):
         return covered
 
     def _vpu_match(self, op, literal):
-        from .authored_application import _vpu_phase
+        from .authored_application import _cast_phase, _vpu_phase
 
         selection = self.image_selection
         if selection is not None and op in selection.excluded:
             return None
         if op not in self.vpu_matches:
             match = vpu_match(op, literal)
-            if match is not None and selection is not None:
+            if match is not None:
                 row, chain = match
-                if not selection.allows(_vpu_phase, row, op, "proof", operation=op,
-                                        operand_maps=vpu_operand_maps(row, chain[0]), literal=literal):
+                if row.cast:
+                    shape = op.results[0].type.get_shape()
+                    if selection is None or not selection.allows(_cast_phase, row, shape, "proof", operation=op):
+                        match = None
+                elif selection is not None and not selection.allows(
+                        _vpu_phase, row, op, "proof", operation=op,
+                        operand_maps=vpu_operand_maps(row, chain[0]), literal=literal):
                     match = None
             self.vpu_matches[op] = match
         return self.vpu_matches[op]

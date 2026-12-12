@@ -1,6 +1,5 @@
 """Exact float routes using counted tile and lane loops in common virtual IR."""
 from .scalar_ssa import ScalarBuilder
-from .binding import DRAM_BASE
 
 S='!atlas.virtual_state'
 T='!atlas.virtual_bf16'
@@ -302,7 +301,7 @@ def virtual_program(p):
         from .float_operand_cache import initialize_cache, restore_cached_input
         initialize_cache(b,p)
     flag=c(0)
-    phases = ('private',) if private else ('check','compute') if not p.op.endswith('_neg') else ('compute',)
+    phases = ('private',) if private else ('check','compute') if p.requires_preflight else ('compute',)
     for phase in phases:
         right_index=[n.id for n in p.operands].index(p.node.inputs[-1])
         pointers=[c(p.input_addresses[0]),c(p.input_addresses[right_index]),c(p.output_address)]

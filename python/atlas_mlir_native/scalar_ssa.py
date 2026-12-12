@@ -26,3 +26,10 @@ class ScalarBuilder:
     def select(self, yes, no, predicate):
         mask = self.binary('sub', self.constant(0), predicate)
         return self.binary('xor', no, self.binary('and', self.binary('xor', yes, no), mask))
+
+
+def round_f32_to_bf16(b, word):
+    """Round a non-NaN FP32 encoding to BF16, including signed zero and infinity."""
+    c, op = b.constant, b.binary
+    odd = op('and', op('shr', word, c(16)), c(1))
+    return op('shr', op('add', word, op('add', odd, c(32767))), c(16))
