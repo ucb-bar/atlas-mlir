@@ -2,8 +2,9 @@
 
 Merlin passes a single straight-line entry function containing
 `merlin_iface.tile` operations. The Atlas compiler consumes its input, output
-and intermediate SSA values. Each operation selects the model47 MXU1 contract
-for one 32×32×32 tile. The optional third operand is the prior BF16 partial
+and intermediate SSA values. Each image selects one pinned K32 contract.
+MXU0 consumes raw finite FP8 tiles and rounds the partial to BF16 after each
+reduction step. The model47 MXU1 contract accepts an optional BF16 partial
 for an ordered K32 continuation. The host owns input encoding, signed exponent
 restoration, bias and other surrounding work.
 
@@ -59,18 +60,23 @@ change its design digest while leaving the hardware contract unchanged.
 | --- | --- |
 | `merlin-oot.json` | Merlin discovers the target, accepted forms and mappings, compiler entry point, and lowering stages. |
 | `global-opt/` | Merlin reads the placement plan and numerical admission schemes. Atlas reads the native pass list and applies it to the selected graph. |
-| `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered pure `atlas_tile.mxu1_matmul` verifier and op. |
+| `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered pure `atlas_tile.mxu0_matmul` and `atlas_tile.mxu1_matmul` operations and verifiers. |
 | `conversion/input_to_tile/` | The input pass rewrites actual dispatches to the registered operation with the same SSA operands and results. |
 | `conversion/tile_to_isa/` | The first pass binds function arguments and returns to DRAM slots. It creates virtual MXU, load, seed, readout and store operations. The established Atlas pipeline allocates resources, emits instructions, inserts waits and verifies timing. |
 | `dialect/isa/`, `conversion/isa_to_llvm/` | The Atlas dialect and LLVM lowering point to their canonical sources in `include/Atlas/` and `lib/`. |
 | `tests/test_merlin_oot_compiler.py` | Exercises the native dialect verifier, checked manifest entry, memory map and allocation-sensitive fusions. |
+| `runtime/device-image.json` | Declares the Atlas Arc adapter for Merlin's typed calls into `program.bin`. |
+
+The adapter checks the call signature against `abi.json` and derives the register geometry and buffer widths from the selected spec and native encoder. It accepts live tensor bytes and returns logical BF16 output bytes after the device completes. The numerical checker uses the same launch and readback path and compares those bytes with an independent golden.
 
 A single-use BF16 readout fed into a same-unit accumulator reload can retain its
-accumulator. Before committing this rewrite the native pass verifies the trial
-graph and checks its allocation. A separately returned intermediate keeps its
+accumulator. Current Merlin-bound MXU1 programs request this edge explicitly in
+`merlin_iface.tile_reuse`. Both arms pass through the same allocation and machine
+verification. The compile receipt checks the expected counts of physical
+accumulator readouts and reloads. A separately returned intermediate keeps its
 readout. An immutable FP8 weight requested twice can share a load after native
 alias and resource checks. The supplied [two-step example](../examples/handoff/merlin_tile/continuation.mlir)
-exercises both opportunities.
+exercises both opportunities in the native dialect.
 
 ```sh
 build/bin/atlas-opt examples/handoff/merlin_tile/continuation.mlir \
@@ -101,6 +107,36 @@ histogram. The optional `tests/test_merlin_oot_model47.py` executes both the
 retained-accumulator and published-intermediate variants in the pinned
 instruction-model environment selected by `ATLAS_NPU_MODEL_ROOT` and compares
 every output BF16 word and surrounding byte.
+
+## Run the MXU0 image on the Atlas Arc core
+
+An admitted `retain_weight` edge shares one physical weight handle across
+consecutive MXU0 products with the same SSA weight. With no selected edge, the
+driver loads the weight for each product. Both variants run the native allocator,
+timing verifier, instruction encoder, and DMA ring check.
+The compile receipt records the acknowledged candidate ID, its physical weight
+slot, and the push and consumer word indices after re-decoding the emitted image.
+
+```sh
+merlin oot compile . INTERFACE --context CONTEXT --out COMPILED
+python tools/check_compiled_tile.py COMPILED \
+  --argument FIRST --argument SECOND --argument WEIGHT \
+  --golden FIRST_BF16 --golden SECOND_BF16 --out VERIFIED
+```
+
+The checker uses `ATLAS_MODELIR_ROOT`, `ATLAS_ARC_MODEL`, and `ATLAS_ARC_STATE`
+to run the emitted device image on the standalone CIRCT Arc core. It reads raw
+buffers in function ABI order, packs the physical layout, and compares each
+row-major BF16 word with the host golden. It saves both output layouts and a
+receipt with model and image hashes, halt state, input and guard checks, and
+the core's cycle and DMA beat counts.
+
+Use `tools/measure_dispatch.py` as Merlin's `--dispatch-runner` with those same
+Arc settings and `MERLIN_ATLAS_MEASURE_SPEC` set to the selected design. The
+runner takes the normalized trial interface and stored PyTorch capture from
+Merlin, checks that the encoded residency matches the requested edge, and
+returns a pinned cycle receipt after the BF16 comparison. The timing window is
+the standalone Atlas interface, including device DMA activity.
 
 The hardware-bound conversion uses the virtual-to-machine compiler,
 numerical model47 contract and raw operand ordering from Nicolás’s

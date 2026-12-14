@@ -15,7 +15,8 @@ import tempfile
 
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import op_name, parse
-from merlin.compiler.interface.tiles import verify_tile
+from merlin.compiler.interface import verify
+from merlin.compiler.interface.tiles import REUSE, contract_digest
 from merlin.contracts import isa, load_design
 from merlin.contracts.forbidden import forbidden
 from merlin.contracts.machine import isa_digest
@@ -39,17 +40,22 @@ def checked_input(source: Path, context: dict):
     text = source.read_bytes().decode("utf-8")
     module = parse(text)
     module.verify()
+    verify(module, [design])
     tiles = [op for op in module.walk() if op_name(op) == "merlin_iface.tile"]
     if not tiles:
         raise ValueError("input has no placed tile contractions")
-    for tile in tiles:
-        verify_tile(tile, design)
     policy = hooks.load(ROOT, manifest.load(ROOT))
     if policy.problems:
         raise ValueError(str(policy.problems))
     if context.get("knobs", {}) != policy.knob_values():
         raise ValueError("unsupported OOT knob selection")
+    mappings = {tile.attributes["mapping"].data for tile in tiles}
+    if len(mappings) != 1 or not mappings.issubset(policy.manifest.tile_mappings):
+        raise ValueError("a native image requires a single admitted Atlas tile mapping")
+    mapping_id, = mappings
     recipe = context.get("quantization")
+    if mapping_id == "mxu0_matmul" and not recipe:
+        raise ValueError("MXU0 requires the admitted raw finite FP8 recipe")
     if recipe:
         body = recipe.get("recipe", recipe)
         pins = ("design_sha256", "contract_sha256", "mapping")
@@ -58,40 +64,73 @@ def checked_input(source: Path, context: dict):
     errors = hooks.admit_recipe(policy.schemes, recipe)
     if errors:
         raise ValueError("; ".join(errors))
-    products = Counter()
-    for tile in tiles:
-        mapping = design.software["mappings"][tile.attributes["mapping"].data]
-        roles = {stage["role"]: stage["instruction"] for stage in mapping["stages"]}
-        for role in ("first_product", "next_product"):
-            products.setdefault(roles[role], 0)
-        products[roles["next_product" if len(tile.operands) == 3 else "first_product"]] += 1
-    return text, design, policy, products
+    mapping = design.software["mappings"][mapping_id]
+    roles = {stage["role"]: stage["instruction"] for stage in mapping["stages"]}
+    expected = Counter({roles["first_product"]: 0, roles["next_product"]: 0})
+    expected.update(roles["next_product" if len(tile.operands) == 3 else "first_product"] for tile in tiles)
+    requests = module.attributes.get(REUSE)
+    residency = [{"id": row.data["id"].data, "kind": row.data["kind"].data, "producer": row.data["producer"].value.data,
+                  "consumer": row.data["consumer"].value.data} for row in requests] if requests is not None else []
+    if mapping_id == "mxu0_matmul":
+        expected[roles["load_weights"]] = len(tiles) - len(residency)
+    elif tiles[0].attributes["contract_sha256"].data == contract_digest(design, mapping_id):
+        selected = {row["producer"] for row in residency if row["kind"] == "retain_rounded_partial"}
+        expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile in tiles) - len(selected)
+        expected[roles["readout"]] = len(tiles) - len(selected)
+    return text, design, policy, mapping_id, expected, residency
 
 
-def checked_image(design, words, products):
+def checked_image(design, words, products, *, mapping, residency):
     modes = design.isa["instructions"]
     disallowed = forbidden(design)
     counts = Counter()
     image = bytearray()
-    for encoded in words:
+    mxu0_weights, mxu0_resets = {}, []
+    for pc, encoded in enumerate(words):
         word = int(encoded, 16)
         name, operands = isa.decode(modes, word)
         if name in disallowed:
             raise ValueError(disallowed[name].why())
         if isa.encode(modes, name, operands) != word:
             raise ValueError(f"native word {word:08x} differs from the declared encoding of {name}")
+        if mapping == "mxu0_matmul":
+            if name == "VMATPUSH_W_MXU0":
+                mxu0_weights[operands["weight_slot"]] = pc
+            elif name == "VMATMUL_MXU0":
+                slot = operands["weight_slot"]
+                if slot not in mxu0_weights:
+                    raise ValueError(f"word {pc}: MXU0 product has no established physical weight slot")
+                mxu0_resets.append((pc, slot, mxu0_weights[slot]))
         counts[name] += 1
         image.extend(struct.pack("<I", word))
     for name, required in products.items():
         if counts[name] != required:
             raise ValueError(f"placed graph requires {required} occurrences of {name}, emitted {counts[name]}")
-    return image, dict(sorted(counts.items()))
+    acknowledged = []
+    if mapping == "mxu0_matmul":
+        selected = {row["consumer"]: row for row in residency}
+        previous_pushes = set()
+        for index, (pc, slot, push) in enumerate(mxu0_resets):
+            request = selected.get(index)
+            if request is None:
+                if push in previous_pushes:
+                    raise ValueError(f"word {pc}: physical image retains an unselected MXU0 weight")
+            else:
+                producer_pc, producer_slot, producer_push = mxu0_resets[request["producer"]]
+                if (slot, push) != (producer_slot, producer_push):
+                    raise ValueError(f"word {pc}: selected residency {request['id']} lost its original physical weight")
+                acknowledged.append({**request, "unit": 0, "weight_slot": slot, "push_word": push,
+                                     "producer_word": producer_pc, "consumer_word": pc})
+            previous_pushes.add(push)
+    else:
+        acknowledged = [row for row in residency if row["kind"] == "retain_rounded_partial"]
+    return image, dict(sorted(counts.items())), acknowledged
 
 
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
-    text, design, policy, products = checked_input(source, context)
-    geometry = TileABI.selected(design, binaries)
+    text, design, policy, mapping, products, residency = checked_input(source, context)
+    geometry = TileABI.selected(design, binaries, mapping=mapping)
     if context.get("atlas_placement") == "onchip":
         geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
@@ -122,11 +161,13 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         abi["geometry"] = asdict(geometry)
         abi_path.write_text(json.dumps(abi, indent=2) + "\n")
-        lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes])
-        lower("optimized.mlir", "machine.mlir", ["atlas-compile-unscheduled"])
+        lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes if p.after == "tile"])
+        machine_passes = [p.name for p in policy.passes if p.after == "isa"]
+        conversion = next(step.pass_name for step in policy.manifest.conversions if step.source == "tile")
+        lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes])
         lower("machine.mlir", "llvm.mlir", ["convert-atlas-to-llvm"])
         words = subprocess.check_output([emit, "machine.mlir"], cwd=work, text=True).splitlines()
-        image, counts = checked_image(design, words, products)
+        image, counts, acknowledged = checked_image(design, words, products, mapping=mapping, residency=residency)
         if not image:
             raise ValueError("native emitter returned no instructions")
         if len(image) > geometry.imem_bytes:
@@ -137,11 +178,15 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         (work / "program.bin").write_bytes(image)
         record = {
             "schema": "merlin.oot.compile", "input_sha256": hashlib.sha256(text.encode()).hexdigest(),
-            "design_sha256": design.sha256, "passes": passes, "knobs": policy.knob_values(),
+            "design_sha256": design.sha256, "mapping": mapping, "passes": passes, "knobs": policy.knob_values(),
+            "selected_weight_residency": [row["id"] for row in residency if row["kind"] == "retain_weight"],
+            "physical_weight_residency": [row for row in acknowledged if row["kind"] == "retain_weight"],
+            "physical_partial_residency": [row for row in acknowledged if row["kind"] == "retain_rounded_partial"],
             "stages": [{"level": "tile", "ir": "tile.mlir"}, {"level": "isa", "ir": "machine.mlir"},
                        {"level": "llvm", "ir": "llvm.mlir"}],
             "device_image": {"path": "program.bin", "abi": "abi.json", "word_count": len(words),
                              "sha256": hashlib.sha256(image).hexdigest(),
+                             "abi_sha256": hashlib.sha256(abi_path.read_bytes()).hexdigest(),
                              "isa_sha256": isa_digest(design), "instruction_counts": counts},
         }
         (work / "compile.json").write_text(json.dumps(record, indent=2) + "\n")

@@ -5,6 +5,7 @@
 #include "AtlasTile/AtlasTile.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/Pass/Pass.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
@@ -14,8 +15,6 @@ using namespace mlir::atlas;
 using namespace mlir::atlas_tile;
 
 namespace {
-constexpr unsigned unit = 1;
-
 bool isTile(Type type, bool bf16) {
   auto t = dyn_cast<RankedTensorType>(type);
   return t && t.getShape() == ArrayRef<int64_t>({kAtlasTileSide, kAtlasTileSide}) && !t.getEncoding() &&
@@ -27,6 +26,49 @@ llvm::json::Object abiSlot(unsigned index, uint64_t address, bool bf16) {
           {"bytes", bf16 ? kAtlasBF16TileBytes : kAtlasRegisterBytes},
           {"dtype", bf16 ? "bf16" : "fp8_e4m3fn"},
           {"layout", bf16 ? "bf16_column_halves" : "row_major"}};
+}
+
+LogicalResult selectedReuse(ModuleOp module, ArrayRef<Operation *> tiles,
+                            llvm::DenseMap<unsigned, unsigned> &weightProducer,
+                            llvm::DenseMap<unsigned, unsigned> &partialProducer) {
+  auto attr = module->getAttr("merlin_iface.tile_reuse");
+  if (!attr)
+    return success();
+  auto requests = dyn_cast<ArrayAttr>(attr);
+  if (!requests)
+    return module.emitError("tile reuse must be an array");
+  for (Attribute request : requests) {
+    auto row = dyn_cast<DictionaryAttr>(request);
+    if (!row)
+      return module.emitError("malformed tile reuse request");
+    auto kind = row.getAs<StringAttr>("kind");
+    auto producer = row.getAs<IntegerAttr>("producer");
+    auto consumer = row.getAs<IntegerAttr>("consumer");
+    auto mapping = row.getAs<StringAttr>("mapping");
+    auto target = row.getAs<StringAttr>("unit");
+    if (!kind || !mapping || !target || target.getValue() != "atlas" || !producer || !consumer ||
+        !producer.getValue().isIntN(63) || !consumer.getValue().isIntN(63))
+      return module.emitError("invalid Atlas residency request");
+    auto from = producer.getValue().getZExtValue();
+    auto to = consumer.getValue().getZExtValue();
+    if (from >= to || to >= tiles.size() || from + 1 != to)
+      return module.emitError("Atlas residency requires adjacent tiles");
+    auto *first = tiles[from];
+    auto *next = tiles[to];
+    if (kind.getValue() == "retain_weight" && mapping.getValue() == "mxu0_matmul") {
+      if (!isa<MXU0MatmulOp>(first) || !isa<MXU0MatmulOp>(next) ||
+          first->getOperand(1) != next->getOperand(1) || !weightProducer.try_emplace(to, from).second)
+        return module.emitError("MXU0 residency requires adjacent products with the same weight");
+    } else if (kind.getValue() == "retain_rounded_partial" && mapping.getValue() == "mxu1_matmul") {
+      if (!isa<MXU1MatmulOp>(first) || !isa<MXU1MatmulOp>(next) || next->getNumOperands() != 3 ||
+          next->getOperand(2) != first->getResult(0) || !first->getResult(0).hasOneUse() ||
+          !partialProducer.try_emplace(to, from).second)
+        return module.emitError("MXU1 residency requires a single-use BF16 partial");
+    } else {
+      return module.emitError("unsupported Atlas residency kind or mapping");
+    }
+  }
+  return success();
 }
 
 struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
@@ -54,6 +96,20 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       source.emitError("expected a single tile block with returned BF16 results");
       return signalPassFailure();
     }
+    SmallVector<Operation *> tiles;
+    for (Operation &operation : source.front().without_terminator()) {
+      if (!isa<MXU0MatmulOp, MXU1MatmulOp>(operation)) {
+        operation.emitError("unexpected operation in physical tile graph");
+        return signalPassFailure();
+      }
+      tiles.push_back(&operation);
+    }
+    llvm::DenseMap<unsigned, unsigned> weightProducer, partialProducer;
+    if (failed(selectedReuse(module, tiles, weightProducer, partialProducer)))
+      return signalPassFailure();
+    llvm::DenseSet<unsigned> retainedPartials;
+    for (const auto &entry : partialProducer)
+      retainedPartials.insert(entry.second);
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
     AtlasBoundaryABI abi;
     abi.inputBase = windowBase;
@@ -86,15 +142,17 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     auto token = VirtualStateType::get(b.getContext());
     auto fp8 = VirtualFP8Type::get(b.getContext());
     auto bf16 = VirtualBF16Type::get(b.getContext());
-    auto wType = VirtualMXUWeightType::get(b.getContext(), unit);
-    auto aType = VirtualMXUAccType::get(b.getContext(), unit);
     auto lowered = func::FuncOp::create(b, loc, name, b.getFunctionType({}, {token}));
     lowered->setAttr("atlas.input_dram_base", b.getI64IntegerAttr(abi.inputBase));
     lowered->setAttr("atlas.output_dram_base", b.getI64IntegerAttr(abi.outputBase));
-    lowered->setAttr("atlas.retain_bf16_accumulators", b.getUnitAttr());
+    if (!module->hasAttr("atlas.explicit_partial_residency"))
+      lowered->setAttr("atlas.retain_bf16_accumulators", b.getUnitAttr());
+    if (llvm::any_of(tiles, [](Operation *op) { return isa<MXU0MatmulOp>(op); }))
+      lowered->setAttr("atlas.explicit_weight_residency", b.getUnitAttr());
     b.setInsertionPointToStart(lowered.addEntryBlock());
     Value state = VirtualStartOp::create(b, loc, token).getNext();
     llvm::DenseMap<Value, Value> results;
+    SmallVector<Value> weights, partials;
     // Load arguments at their actual uses. Repeated read-only weight requests
     // carry the same ABI index for the native immutable-weight reuse pass.
     auto valueOf = [&](Value v) -> Value {
@@ -111,34 +169,47 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       }
       return results.lookup(v);
     };
-    for (auto &operation : source.front().without_terminator()) {
-      auto tile = dyn_cast<MXU1MatmulOp>(operation);
-      if (!tile) {
-        operation.emitError("unexpected operation in physical tile graph");
-        return signalPassFailure();
+    for (auto [index, tile] : llvm::enumerate(tiles)) {
+      unsigned unit = isa<MXU0MatmulOp>(tile) ? 0 : 1;
+      auto wType = VirtualMXUWeightType::get(b.getContext(), unit);
+      auto aType = VirtualMXUAccType::get(b.getContext(), unit);
+      loc = tile->getLoc();
+      Value activation = valueOf(tile->getOperand(0));
+      Value weight;
+      if (auto previous = weightProducer.find(index); previous != weightProducer.end()) {
+        weight = weights[previous->second];
+      } else {
+        Value sourceWeight = valueOf(tile->getOperand(1));
+        auto load = VirtualMXULoadWeightOp::create(b, loc, token, wType, state, sourceWeight, unit);
+        state = load.getNext();
+        weight = load.getWeight();
       }
-      loc = tile.getLoc();
-      Value activation = valueOf(tile.getActivation());
-      Value weight = valueOf(tile.getWeight());
-      auto load = VirtualMXULoadWeightOp::create(b, loc, token, wType, state, weight, unit);
-      state = load.getNext();
+      weights.push_back(weight);
       Value acc;
-      if (auto partial = tile.getPartial()) {
-        auto previous = valueOf(partial);
-        auto seed = VirtualMXULoadAccBF16Op::create(b, loc, token, aType, state, previous, unit);
-        auto step = VirtualMXUAccumulateOp::create(b, loc, token, aType, seed.getNext(),
-                                                   activation, load.getWeight(), seed.getAcc());
+      if (tile->getNumOperands() == 3) {
+        if (auto retained = partialProducer.find(index); retained != partialProducer.end()) {
+          acc = partials[retained->second];
+        } else {
+          auto previous = valueOf(tile->getOperand(2));
+          auto seed = VirtualMXULoadAccBF16Op::create(b, loc, token, aType, state, previous, unit);
+          state = seed.getNext();
+          acc = seed.getAcc();
+        }
+        auto step = VirtualMXUAccumulateOp::create(b, loc, token, aType, state,
+                                                   activation, weight, acc);
         state = step.getNext();
         acc = step.getNextAcc();
       } else {
-        auto reset = VirtualMXUResetOp::create(b, loc, token, aType, state,
-                                               activation, load.getWeight());
+        auto reset = VirtualMXUResetOp::create(b, loc, token, aType, state, activation, weight);
         state = reset.getNext();
         acc = reset.getAcc();
       }
-      auto read = VirtualMXUReadoutBF16Op::create(b, loc, token, bf16, state, acc);
-      state = read.getNext();
-      results[tile.getResult()] = read.getValue();
+      partials.push_back(acc);
+      if (!retainedPartials.contains(index)) {
+        auto read = VirtualMXUReadoutBF16Op::create(b, loc, token, bf16, state, acc);
+        state = read.getNext();
+        results[tile->getResult(0)] = read.getValue();
+      }
     }
     for (auto [i, operand] : llvm::enumerate(ret.getOperands())) {
       auto value = valueOf(operand);

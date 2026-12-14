@@ -1,0 +1,143 @@
+"""Check an Atlas OOT image using the pinned Penguin binary and a captured oracle."""
+
+import argparse
+import json
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from check_compiled_tile import _frame, check_signature
+from merlin.common.digest import sha256_bytes, sha256_file, write_pretty_json
+from merlin.oot.grading.image_panel import load_panel, result_record
+from merlin.runtime.device_image import DeviceImage
+from merlin.verification.numerical import load_program
+
+
+def check(image, arguments, goldens, destination, *, runner, runner_sha256, interlocked=False, timeout=120, design=None,
+          signature=None):
+    runner = Path(runner).resolve(strict=True)
+    if sha256_file(runner) != runner_sha256:
+        raise ValueError("Penguin runner differs from the selected build pin")
+    metadata = image.abi.get("geometry", {})
+    capacity = design.software["configuration"]["imem_bytes"] if design is not None else metadata.get("imem_bytes", 0)
+    if (len(image.code) % 4 or len(image.code) > capacity
+            or metadata.get("imem_bytes") != capacity
+            or image.record["device_image"].get("word_count") != len(image.code) // 4):
+        raise ValueError("Atlas image exceeds its instruction memory contract")
+    if signature is not None:
+        from atlas_mlir_native.tile_abi import TileABI
+
+        geometry = TileABI(**metadata)
+        if (geometry.tile_m, geometry.tile_n, geometry.tile_k) != tuple(
+            design.software["mappings"][image.record["mapping"]]["tile"]
+        ):
+            raise ValueError("Atlas image geometry differs from the selected mapping")
+        check_signature(image.abi, signature, geometry, image.record["mapping"])
+    preloads, poisoned, guards = _frame(image.abi, arguments, [bytes(b ^ 255 for b in data) for data in goldens])
+    _, outputs, _ = _frame(image.abi, arguments, goldens)
+    base = min(address for address, _ in [*preloads, *poisoned, *guards])
+    end = max(address + len(data) for address, data in [*preloads, *poisoned, *guards])
+    initial = bytearray([0x5A]) * (end - base)
+    for address, data in [*preloads, *poisoned, *guards]:
+        initial[address - base:address - base + len(data)] = data
+    expected = initial.copy()
+    for address, data in outputs:
+        expected[address - base:address - base + len(data)] = data
+
+    destination = Path(destination).resolve()
+    destination.mkdir(parents=True, exist_ok=False)
+    code, memory, dump = (destination / name for name in ("program.bin", "initial.bin", "final.bin"))
+    report = destination / "penguin.json"
+    code.write_bytes(image.code)
+    memory.write_bytes(initial)
+    argv = [str(runner), str(code), "--dram", f"{memory}@{base}", "--dump-dram", f"{dump}@{base}:{len(initial)}",
+            "--json", str(report), "--max-cycles", "50000000"]
+    if interlocked:
+        argv.append("--interlocked")
+    with (destination / "penguin.log").open("w") as log:
+        result = subprocess.run(argv, cwd=destination, stdin=subprocess.DEVNULL, stdout=log,
+                                stderr=subprocess.STDOUT, timeout=timeout)
+    stats = json.loads(report.read_text()) if report.is_file() else {}
+    actual = dump.read_bytes() if dump.is_file() else b""
+    correct = actual == expected
+    finished = result.returncode == 0 and stats.get("stop") == "halt" and stats.get("halt") == "ecall"
+    compatible = stats.get("hardware") == "atlas" and stats.get("numerics") == "rtl"
+    timed = type(stats.get("cycles")) is int and stats["cycles"] > 0
+    passed = correct and finished and compatible and timed
+    summary = "exact, completed Atlas image" if passed else (stats.get("error") or
+              "Atlas image did not finish with exact outputs and preserved memory")
+    receipt = {"passed": passed, "summary": summary, "cycles": stats["cycles"] if passed else None,
+               "engine": "penguin-perfmodel", "timing_scope": "device", "interlocked": interlocked,
+               "runner_sha256": runner_sha256, "compile_sha256": image.compile_sha256,
+               "image_sha256": sha256_bytes(image.code), "expected_memory_sha256": sha256_bytes(expected),
+               "actual_memory_sha256": sha256_bytes(actual), "memory_exact": correct, "completed": finished,
+               "exit": result.returncode, "model": stats}
+    write_pretty_json(destination / "verification.json", receipt)
+    return receipt
+
+
+def handwritten(panel, lowered, binaries, runner, out, *, interlocked, timeout, full_pipeline=False):
+    """Evaluate the pinned handwritten scheduling pipeline on identical virtual programs.
+
+    The virtual IR and ABI come from a trusted frontend replay. The handwritten
+    checkout owns allocation, timing and encoding. This measures the physical
+    compilation boundary alone.
+    """
+    record, cases = load_panel(panel)
+    opt, emit = (binaries.resolve() / name for name in ("atlas-opt", "atlas-emit"))
+    if not opt.is_file() or not emit.is_file():
+        raise FileNotFoundError("the handwritten atlas-opt and atlas-emit are required")
+    out.mkdir(parents=True, exist_ok=False)
+    pipeline = (["--atlas-compile"] if full_pipeline else
+                ["--atlas-compile-verify", "--atlas-compile-spill", "--atlas-compile-lower", "--atlas-compile-time"])
+    results = {}
+    for name, (interface, bundle, program) in cases.items():
+        compiled = lowered / name / "compiled"
+        receipt = compiled / "compile.json"
+        declaration = json.loads(receipt.read_text())
+        if declaration["input_sha256"] != sha256_file(interface):
+            raise ValueError(f"{name}: virtual program was compiled from another interface")
+        abi = compiled / declaration["device_image"]["abi"]
+        if sha256_file(abi) != declaration["device_image"]["abi_sha256"]:
+            raise ValueError(f"{name}: virtual program ABI changed")
+        data = load_program(bundle, program, io_only=True)
+        destination = out / name
+        destination.mkdir()
+        machine = destination / "machine.mlir"
+        argv = [str(opt), str(compiled / "virtual.mlir"), *pipeline, "-o", str(machine)]
+        subprocess.run(argv, cwd=destination, check=True, timeout=timeout)
+        words = subprocess.check_output([str(emit), str(machine)], cwd=destination, text=True, timeout=timeout)
+        program_words = [int(word, 16) for word in words.split()]
+        code = b"".join(struct.pack("<I", word) for word in program_words)
+        baseline = DeviceImage({"device_image": {"word_count": len(program_words)}},
+                               json.loads(abi.read_text()), code, sha256_file(machine))
+        results[name] = check(baseline, [array.tobytes() for array in data.arguments],
+                              [array.tobytes() for array in data.goldens], destination / "execution",
+                              runner=runner, runner_sha256=record["runner_sha256"], interlocked=interlocked,
+                              timeout=timeout)
+    answer = result_record(panel, Path(__file__), record["runner_sha256"], results, interlocked=interlocked)
+    answer["baseline"] = {"boundary": "atlas-virtual-to-binary", "pipeline": pipeline,
+                          "tools_sha256": {tool.name: sha256_file(tool) for tool in (opt, emit)}}
+    write_pretty_json(out / "verification.json", answer)
+    return answer
+
+
+def main():
+    parser = argparse.ArgumentParser(description=handwritten.__doc__)
+    for name in ("panel", "lowered", "binaries", "runner", "out"):
+        parser.add_argument(f"--{name}", required=True, type=Path)
+    parser.add_argument("--interlocked", action="store_true")
+    parser.add_argument("--full-pipeline", action="store_true", help="include the handwritten virtual scheduler")
+    parser.add_argument("--timeout", type=float, default=120)
+    args = parser.parse_args()
+    result = handwritten(args.panel, args.lowered.resolve(), args.binaries, args.runner, args.out.resolve(),
+                         interlocked=args.interlocked, timeout=args.timeout, full_pipeline=args.full_pipeline)
+    print(args.out / "verification.json")
+    return 0 if result["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

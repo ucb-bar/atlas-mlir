@@ -10,9 +10,13 @@ using namespace mlir;
 using namespace mlir::atlas_tile;
 
 namespace {
-// Identity of the arithmetic, bound ISA and memories implemented by this
-// compiler. Merlin separately verifies each input's design and contract pins.
-constexpr llvm::StringLiteral implementedContract =
+// Contract identities cover arithmetic, the bound ISA and the memory layout.
+// Merlin separately checks that every incoming tile matches its selected design.
+constexpr llvm::StringLiteral mxu0Contract =
+    "0131af0757f817ce60b3a402d142d23e5a0ce4db5f2ac44599e221c433f6a999";
+constexpr llvm::StringLiteral mxu1Contract =
+    "410585c4ace4b8b7c457d7e03355a46a38d9a2b69390e4c7932a318c79fe6cd2";
+constexpr llvm::StringLiteral mxu1PreviousContract =
     "66ff436c64dfdf7f218ecee308a595c3c6ef2c62c3a82ed1202dc0e00b93f155";
 
 struct MerlinInputToTile : PassWrapper<MerlinInputToTile, OperationPass<ModuleOp>> {
@@ -36,19 +40,26 @@ struct MerlinInputToTile : PassWrapper<MerlinInputToTile, OperationPass<ModuleOp
       auto unit = op.getAttrOfType<StringAttr>("unit");
       auto mapping = op.getAttrOfType<StringAttr>("mapping");
       auto contract = op.getAttrOfType<StringAttr>("contract_sha256");
-      if (!contract || contract.getValue() != implementedContract) {
+      bool mxu0 = mapping && mapping.getValue() == "mxu0_matmul";
+      bool mxu1 = mapping && mapping.getValue() == "mxu1_matmul";
+      bool admitted = contract &&
+                      (mxu0 ? contract.getValue() == mxu0Contract
+                            : mxu1 && (contract.getValue() == mxu1Contract ||
+                                       contract.getValue() == mxu1PreviousContract));
+      if (!admitted) {
         op.emitError("unimplemented Atlas arithmetic or hardware binding contract");
         return signalPassFailure();
       }
+      if (mxu1 && contract.getValue() == mxu1Contract)
+        module->setAttr("atlas.explicit_partial_residency", UnitAttr::get(module.getContext()));
       if (op.getName().getStringRef() != "merlin_iface.tile" || !unit ||
-          unit.getValue() != "atlas" || !mapping || mapping.getValue() != "mxu1_matmul" ||
-          (op.getNumOperands() != 2 && op.getNumOperands() != 3) ||
+          unit.getValue() != "atlas" || (op.getNumOperands() != 2 && (!mxu1 || op.getNumOperands() != 3)) ||
           op.getNumResults() != 1 || op.getNumRegions() || op.getNumSuccessors()) {
-        op.emitError("expected a placed Atlas mxu1_matmul dispatch with two FP8 operands and optional BF16 partial");
+        op.emitError("expected two FP8 operands and a BF16 result (MXU1 also accepts a BF16 partial)");
         return signalPassFailure();
       }
       OpBuilder builder(&op);
-      OperationState state(op.getLoc(), MXU1MatmulOp::getOperationName());
+      OperationState state(op.getLoc(), mxu0 ? MXU0MatmulOp::getOperationName() : MXU1MatmulOp::getOperationName());
       state.addOperands(op.getOperands());
       state.addTypes(op.getResultTypes());
       auto *tile = builder.create(state);

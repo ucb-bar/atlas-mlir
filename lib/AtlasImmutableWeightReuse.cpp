@@ -159,6 +159,10 @@ struct ReuseAtlasImmutableWeightsPass
 } // namespace
 
 LogicalResult mlir::atlas::reuseAtlasImmutableWeights(func::FuncOp function) {
+  // Explicitly selected MXU residency is already represented by weight
+  // handles. Preserve its baseline and selected variants for comparison.
+  if (function->hasAttr("atlas.explicit_weight_residency"))
+    return success();
   if (!llvm::hasSingleElement(function.getBody()) || !hasRepeat(candidates(function)))
     return success();
   OwningOpRef<func::FuncOp> trial(cast<func::FuncOp>(function->clone()));

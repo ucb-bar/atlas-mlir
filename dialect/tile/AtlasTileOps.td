@@ -16,6 +16,17 @@ class AtlasTileTensor<Type element> : RankedTensorOf<[element], [
             ::llvm::ArrayRef<int64_t>({::mlir::atlas::kAtlasTileSide, ::mlir::atlas::kAtlasTileSide}) &&
             !::llvm::cast<::mlir::RankedTensorType>($_self).getEncoding()}]>]>;
 
+def AtlasTile_MXU0MatmulOp : AtlasTile_Op<"mxu0_matmul", [Pure]> {
+  let summary = "One K32 MXU0 contraction of A[M,K] with W[N,K]";
+  let description = [{
+    Raw finite FP8 operands and a BF16 result rounded after each sequential
+    reduction step. This binding resets the accumulator for each contraction.
+  }];
+  let arguments = (ins AtlasTileTensor<F8E4M3FN>:$activation,
+                       AtlasTileTensor<F8E4M3FN>:$weight);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
+
 def AtlasTile_MXU1MatmulOp : AtlasTile_Op<"mxu1_matmul", [Pure]> {
   let summary = "One model47 MXU1 K32 contraction of A[M,K] with W[N,K]";
   let description = [{

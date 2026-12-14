@@ -1,0 +1,264 @@
+"""Execute a compiled Atlas device image on the CIRCT Arc core and check raw host goldens."""
+
+from __future__ import annotations
+
+import argparse
+from hashlib import sha256
+import inspect
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+from threading import Lock
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from merlin.contracts import Design
+    from merlin.runtime.device_image import DeviceImage
+    from xdsl.dialects.builtin import FunctionType
+
+
+ROOT = Path(__file__).resolve().parents[1]
+# Match the selected host launch protocol in runtime/atlas_host.c.
+ATLAS_ECALL = 2
+CHECK_DIRECTORY = "arc"
+_ARC_LOCK = Lock()
+sys.path.insert(0, str(ROOT / "python"))
+
+from atlas_mlir_native.layout import pack_bf16_pair_halves, unpack_bf16_pair_halves
+
+
+def arc_environment(arc):
+    """Resolve a Merlin Atlas Arc installation's model and state paths."""
+    modelir = Path(arc).resolve() / "mlc-overlay"
+    selected = modelir / "runs/circt-arc/atlas"
+    return {"ATLAS_MODELIR_ROOT": str(modelir),
+            "ATLAS_ARC_MODEL": str(selected / "native_run/libatlas_model.so"),
+            "ATLAS_ARC_STATE": str(selected / "outputs/atlas_state.json"),
+            "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"]))}
+
+
+def _platform(*, modelir=None, model=None, state=None, arc=None):
+    defaults = arc_environment(arc) if arc is not None else os.environ
+    required = (modelir or defaults.get("ATLAS_MODELIR_ROOT"),
+                model or defaults.get("ATLAS_ARC_MODEL"), state or defaults.get("ATLAS_ARC_STATE"))
+    if not all(required):
+        raise ValueError("select an Arc installation or set ATLAS_MODELIR_ROOT, ATLAS_ARC_MODEL and ATLAS_ARC_STATE")
+    return tuple(Path(path).resolve(strict=True) for path in required)
+
+
+def _sha(data):
+    return sha256(data).hexdigest()
+
+
+def _frame(abi, inputs, output_buffers):
+    if abi.get("schema") != "atlas.oot.tile-abi.v1" or not inputs or not output_buffers:
+        raise ValueError("expected a compiled Atlas tile ABI and explicit input and output buffers")
+    if (len(abi["inputs"]) != len(inputs) or len(abi["outputs"]) != len(output_buffers)
+            or len(inputs) > abi["geometry"]["input_slots"]
+            or len(output_buffers) > abi["geometry"]["output_slots"]):
+        raise ValueError("buffer counts differ from the compiled Atlas tile ABI")
+    preloads, outputs, slots = [], [], []
+    for group, buffers in (("inputs", inputs), ("outputs", output_buffers)):
+        for index, (slot, data) in enumerate(zip(abi[group], buffers, strict=True)):
+            address = slot["address"]
+            if (type(address) is not int or address % 2048 or not 0 <= address <= 2**32 - 2048
+                    or slot["index"] != index or slot["bytes"] != len(data)):
+                raise ValueError(f"{group}[{index}] differs from its compiled byte extent or device slot")
+            slots.append(address)
+            layout = slot["dtype"], slot["layout"], len(data)
+            if group == "inputs" and layout == ("fp8_e4m3fn", "row_major", 1024):
+                preloads.append((address, data))
+            elif layout == ("bf16", "bf16_column_halves", 2048):
+                physical = pack_bf16_pair_halves(data)
+                if group == "outputs":
+                    outputs.append((address, physical))
+                else:
+                    preloads.append((address, physical))
+            else:
+                raise ValueError(f"unsupported {group}[{index}] Atlas tile layout {layout}")
+    base, end = min(slots), max(slots) + 2048
+    # Arc models a 1 MiB wrapping DRAM aperture. Keep a single, unaliased frame.
+    if len(set(slots)) != len(slots) or base // (1 << 20) != (end + 31) // (1 << 20):
+        raise ValueError("compiled slots overlap or cross the Arc DRAM aperture")
+    guards = [(address + len(data), bytes([0x5a]) * (2048 - len(data)))
+              for address, data in preloads if len(data) < 2048]
+    guards.append((end, bytes([0x5a]) * 32))
+    return preloads, outputs, guards
+
+
+def _run_arc(modelir, model, state, words, memory, max_cycles):
+    # The installed cosim harness loads its interface inventory relative to its source root.
+    previous = Path.cwd()
+    sys.path.insert(0, str(modelir))
+    try:
+        os.chdir(modelir)
+        from mlc.backends import cosim_atlas
+
+        original = cosim_atlas.CosimCore
+
+        class AtlasCore(original):
+            def peek(self, signal):
+                if signal == "io_halted" and not self.has(signal):
+                    signal = "scalar/halt_now"
+                return super().peek(signal)
+
+            def poke(self, signal, value):
+                # Older selected elaborations omit these unused TileLink fields.
+                if signal in ("io_dmaTL_d_bits_opcode", "io_dmaTL_d_bits_size") and not self.has(signal):
+                    return
+                return super().poke(signal, value)
+
+        options = {}
+        if "halt_signal" in inspect.signature(cosim_atlas.run_program).parameters:
+            options["halt_signal"] = "scalar/halt_now"
+        cosim_atlas.CosimCore = AtlasCore
+        try:
+            return cosim_atlas.run_program(model, state, words, preload=memory, max_cycles=max_cycles, **options)
+        finally:
+            cosim_atlas.CosimCore = original
+    finally:
+        os.chdir(previous)
+        sys.path.remove(str(modelir))
+
+
+def _execute(mapping, raw, abi, inputs, output_buffers, *, modelir, model, state, max_cycles):
+    if not raw or len(raw) % 4 or len(raw) > abi["geometry"]["imem_bytes"]:
+        raise ValueError("invalid instruction stream length for the compiled instruction memory")
+    if mapping == "mxu0_matmul" and any((code & 0x78) == 0x78 for operand in inputs for code in operand):
+        raise ValueError("FP8 exponent 15 is outside the pinned MXU0 operand domain")
+    init, outputs, guards = _frame(abi, inputs, output_buffers)
+    words = struct.unpack(f"<{len(raw) // 4}I", raw)
+    # The Arc harness temporarily changes the process working directory and CosimCore class.
+    with _ARC_LOCK:
+        result = _run_arc(modelir, model, state, words, [*init, *outputs, *guards], max_cycles)
+    physical = [result.slave.captured(address, len(initial)) for address, initial in outputs]
+    preserved = all(result.slave.captured(addr, len(data)) == data for addr, data in [*init, *guards])
+    completed = result.halted and result.halt_reason == ATLAS_ECALL
+    return result, physical, preserved, completed
+
+
+def bind_image(
+    image: DeviceImage, signature: FunctionType, *, design: Design,
+    modelir: Path | None = None, model: Path | None = None, state: Path | None = None,
+    arc: Path | None = None, native_bin: Path | None = None, max_cycles: int = 20000,
+):
+    """Bind one compiled image to Atlas Arc using the selected spec, without golden tensors."""
+    from atlas_mlir_native.tile_abi import TileABI
+
+    modelir, model, state = _platform(modelir=modelir, model=model, state=state, arc=arc)
+    native_bin = Path(native_bin or os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
+    mapping = image.record["mapping"]
+    geometry = TileABI.selected(design, native_bin, mapping=mapping)
+    word_count = image.record["device_image"]["word_count"]
+    if (image.abi.get("schema") != "atlas.oot.tile-abi.v1" or max_cycles < 1
+            or len(image.code) != 4 * word_count or len(image.code) > geometry.imem_bytes):
+        raise ValueError("invalid Atlas device image or ABI")
+    fields = ("tile_m", "tile_n", "tile_k", "register_bytes", "result_registers",
+              "input_slots", "output_slots", "imem_bytes")
+    for name in fields:
+        if image.abi["geometry"][name] != getattr(geometry, name):
+            raise ValueError(f"Atlas ABI geometry differs from the spec: {name}")
+    check_signature(image.abi, signature, geometry, mapping)
+    outputs = [bytes([0xa5]) * slot["bytes"] for slot in image.abi["outputs"]]
+
+    def invoke(arguments, context):
+        _, values, preserved, completed = _execute(
+            mapping, image.code, image.abi, arguments, outputs,
+            modelir=modelir, model=model, state=state, max_cycles=max_cycles,
+        )
+        if not preserved or not completed:
+            raise ValueError("Atlas image failed to complete or changed an input or guard")
+        return [unpack_bf16_pair_halves(value) for value in values]
+
+    return invoke
+
+
+def check_signature(abi, signature, geometry, mapping):
+    """Compare the declared MLIR tensor boundaries with the physical Atlas ABI."""
+    from xdsl.dialects.builtin import NoneAttr, TensorType
+
+    for group, types in (("inputs", signature.inputs), ("outputs", signature.outputs)):
+        for slot, tensor in zip(abi[group], types, strict=True):
+            if not isinstance(tensor, TensorType) or not isinstance(tensor.encoding, NoneAttr):
+                raise ValueError("Atlas device ABI expects ordinary ranked tensors")
+            if group == "inputs" and slot["dtype"] == "fp8_e4m3fn":
+                expected = ("f8E4M3FN", (geometry.tile_m, geometry.tile_k), geometry.register_bytes, "row_major")
+            else:
+                expected = ("bf16", (geometry.tile_m, geometry.tile_n), geometry.result_bytes, "bf16_column_halves")
+                if slot["dtype"] != "bf16" or (group == "inputs" and mapping != "mxu1_matmul"):
+                    raise ValueError(f"unsupported Atlas buffer type for {mapping}: {slot['dtype']}")
+            actual = (str(tensor.element_type), tensor.get_shape(), slot["bytes"], slot["layout"])
+            if actual != expected:
+                raise ValueError(f"Atlas {group} tensor and image layout disagree: {actual}")
+
+
+def check(compiled, inputs, goldens, out, *, modelir=None, model=None, state=None, arc=None, max_cycles=20000):
+    modelir, model, state = _platform(modelir=modelir, model=model, state=state, arc=arc)
+    record_path = compiled / "compile.json"
+    record_bytes = record_path.read_bytes()
+    record = json.loads(record_bytes)
+    if record.get("schema") != "merlin.oot.compile" or not isinstance(record.get("device_image"), dict):
+        raise ValueError("expected a native Atlas OOT compile receipt")
+    image = record["device_image"]
+    if (image.get("path"), image.get("abi")) != ("program.bin", "abi.json"):
+        raise ValueError("expected the Atlas program.bin and abi.json device image")
+    raw, abi_bytes = ((compiled / name).read_bytes() for name in (image["path"], image["abi"]))
+    if (_sha(raw) != image.get("sha256") or _sha(abi_bytes) != image.get("abi_sha256")
+            or not raw or len(raw) % 4 or len(raw) // 4 != image.get("word_count")):
+        raise ValueError("image or ABI disagrees with its native compile receipt")
+    abi = json.loads(abi_bytes)
+    # The checker poisons destinations with bytes that differ from the expected output.
+    poison = [bytes(value ^ 255 for value in expected) for expected in goldens]
+    result, outputs, preserved, completed = _execute(
+        record.get("mapping"), raw, abi, inputs, poison,
+        modelir=modelir, model=model, state=state, max_cycles=max_cycles,
+    )
+    out.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for index, (physical, expected) in enumerate(zip(outputs, goldens, strict=True)):
+        logical = unpack_bf16_pair_halves(physical)
+        (out / f"result-{index}.physical.bin").write_bytes(physical)
+        path = out / f"result-{index}.bin"
+        path.write_bytes(logical)
+        mismatches = [i // 2 for i in range(0, len(expected), 2) if logical[i:i + 2] != expected[i:i + 2]]
+        rows.append({"result": path.name, "bf16_words": len(expected) // 2, "mismatches": len(mismatches),
+                     "first_mismatches": mismatches[:8], "sha256": _sha(logical), "golden_sha256": _sha(expected)})
+    receipt = {"schema": "atlas.oot.arc_verification.v1", "passed": completed and preserved and not any(
+        row["mismatches"] for row in rows), "compile_sha256": _sha(record_bytes), "image_sha256": _sha(raw),
+        "input_sha256": [_sha(data) for data in inputs], "arc_model_sha256": _sha(model.read_bytes()),
+        "arc_state_sha256": _sha(state.read_bytes()), "halted": result.halted, "core_cycles": result.cycles,
+        "halt_reason": result.halt_reason,
+        "dma_read_beats": result.reads, "dma_write_beats": result.writes, "inputs_and_guards_preserved": preserved,
+        "outputs": rows}
+    (out / "verification.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    return receipt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiled", type=Path)
+    parser.add_argument("--argument", action="append", type=Path, required=True, help="raw ABI-ordered input buffer")
+    parser.add_argument("--golden", action="append", type=Path, required=True, help="row-major BF16 host golden")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--modelir", type=Path, default=os.environ.get("ATLAS_MODELIR_ROOT"))
+    parser.add_argument("--arc-model", type=Path, default=os.environ.get("ATLAS_ARC_MODEL"))
+    parser.add_argument("--arc-state", type=Path, default=os.environ.get("ATLAS_ARC_STATE"))
+    parser.add_argument("--max-cycles", type=int, default=20000)
+    args = parser.parse_args()
+    if not all((args.modelir, args.arc_model, args.arc_state)) or args.max_cycles < 1:
+        parser.error("supply the ModelIR root, Arc model, Arc state, and a positive cycle bound")
+    try:
+        receipt = check(args.compiled, [path.read_bytes() for path in args.argument],
+                        [path.read_bytes() for path in args.golden], args.out, modelir=args.modelir.resolve(strict=True),
+                        model=args.arc_model.resolve(strict=True), state=args.arc_state.resolve(strict=True),
+                        max_cycles=args.max_cycles)
+    except (OSError, ValueError, KeyError, ImportError) as exc:
+        parser.exit(1, f"Atlas Arc tile check: {exc}\n")
+    print(json.dumps(receipt, indent=2))
+    return 0 if receipt["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

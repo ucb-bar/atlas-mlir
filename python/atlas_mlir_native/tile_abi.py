@@ -39,47 +39,52 @@ class TileABI:
             seeded = True
 
     @classmethod
-    def selected(cls, design, binaries):
+    def selected(cls, design, binaries, *, mapping=MAPPING):
         emitter = Path(binaries) / "atlas-emit"
         if not emitter.is_file():
             raise ValueError(f"build the Atlas native compiler to query its selected boundary ABI: {emitter}")
         native = json.loads(subprocess.check_output([emitter, "--tile-abi"], text=True))
-        return cls.derive(design, native)
+        return cls.derive(design, native, mapping=mapping)
 
     @classmethod
-    def derive(cls, design, native):
-        mapping = design.software["mappings"][MAPPING]
-        policy = design.reduction_policy(MAPPING)
-        m, n, k = mapping["tile"]
+    def derive(cls, design, native, *, mapping=MAPPING):
+        if mapping not in ("mxu0_matmul", MAPPING):
+            raise ValueError(f"no native tile ABI for {mapping}")
+        binding = design.software["mappings"][mapping]
+        policy = design.reduction_policy(mapping)
+        m, n, k = binding["tile"]
         cfg = design.software["configuration"]
-        mem = design.memory(mapping["operand_storage"])
-        reduction = design.numerics["reductions"][mapping["reduction"]]
+        mem = design.memory(binding["operand_storage"])
+        reduction = design.numerics["reductions"][binding["reduction"]]
         formats = design.numerics["formats"]
         operand, acc = (formats[reduction[key]] for key in ("operand", "accumulator"))
         if (
             (m, n, k) != (native["tile_side"],) * 3
             or cfg["tile"] != k
-            or policy["accumulation"]["instruction_k"] != k
-            or not mapping["transpose_weights"]
+            or (mapping == MAPPING and policy["accumulation"]["instruction_k"] != k)
+            or not binding["transpose_weights"]
             or operand["name"] != "fp8.e4m3.raw"
             or acc["name"] != "bf16.raw"
         ):
             raise ValueError(
-                "selected tile geometry or numerical format differs from the native MXU1 encoding"
+                f"selected tile geometry or numerical format differs from the native {mapping} encoding"
             )
 
-        stages = {item["role"]: item["instruction"] for item in mapping["stages"]}
+        stages = {item["role"]: item["instruction"] for item in binding["stages"]}
         catalog = {item["id"]: item for item in design.isa["instructions"]}
 
         def register(role, file):
             fields = [x for x in catalog[stages[role]]["register_operands"] if x["register_file"] == file]
             if len(fields) != 1:
-                raise ValueError(f"MXU1 {role} needs one {file} binding")
+                raise ValueError(f"{mapping} {role} needs one {file} binding")
             return fields[0]
 
         reg_bytes = m * k * operand["bits"] // 8
         result_bytes = m * n * acc["bits"] // 8
-        for role in ("load_weights", "first_product", "next_product", "load_seed", "readout"):
+        roles = ["load_weights", "first_product", "next_product", "readout"]
+        if mapping == MAPPING:
+            roles.append("load_seed")
+        for role in roles:
             field = register(role, "mreg")
             needed = result_bytes if role in ("load_seed", "readout") else reg_bytes
             if (
@@ -87,8 +92,8 @@ class TileABI:
                 or field["span"] * reg_bytes != needed
                 or field["access"] != ("write" if role == "readout" else "read")
             ):
-                raise ValueError(f"MXU1 {role} register encoding or span disagrees with its physical tile")
-        if not 1 <= mapping["weight_slots"] <= 1 << register("load_weights", "mxu_weight_slot")["width"]:
+                raise ValueError(f"{mapping} {role} register encoding or span disagrees with its physical tile")
+        if not 1 <= binding["weight_slots"] <= 1 << register("load_weights", "mxu_weight_slot")["width"]:
             raise ValueError("weight-slot count exceeds its ISA register encoding")
         if (
             reg_bytes != native["register_bytes"]
@@ -98,7 +103,7 @@ class TileABI:
         ):
             raise ValueError("physical FP8 or BF16 register layout differs from selected numerical widths")
         if (
-            mapping["operand_storage"] != mapping["result_storage"]
+            binding["operand_storage"] != binding["result_storage"]
             or mem["banks"] != cfg["vmem_banks"]
             or mem["bytes"] != cfg["vmem_bank_bytes"] * mem["banks"]
             or mem["bytes"] != native["vmem_bytes"]
