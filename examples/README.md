@@ -18,7 +18,7 @@ python examples/export_llama_attention.py OUT3 && atlascc deploy OUT3 -o DEPLOY3
 
 `DEPLOY/compiled/mixed/program.json` lists every op with its target and the device and host regions in order. `DEPLOY/check.json` records the EXACT and MISMATCH runs, launches, and image loads.
 
-The numbers below were measured with this atlas-mlir, Merlin a2c4a4bcb, model2MLIR 3707392, penguin-perfmodel 6184baa, and atlas-torchao eea3fae. EXACT compares the device run with the reference for the bundle the script exports. Both scripts draw their weights and inputs in float64 and cast them to BF16 once. On the host where these numbers were measured, exports under Torch 2.10.0 and 2.11.0, each with `ATEN_CPU_CAPABILITY` set to `default`, `avx2`, and `avx512`, gave byte-identical `export/model.safetensors`, `export/policy.json`, `fx/fixtures.safetensors`, `fx/graph.txt`, and `fx/parity.json`. Manifests, other metadata, and `fx/model.pt2` can differ between exports.
+The numbers below were measured with this atlas-mlir, Merlin 32fa8001f, model2MLIR 3707392, penguin-perfmodel 6184baa, and atlas-torchao eea3fae. EXACT compares the device run with the reference for the bundle the script exports. The two MLP scripts draw their weights and inputs in float64 and cast them to BF16 once. On the host where these numbers were measured, exports under Torch 2.10.0 and 2.11.0, each with `ATEN_CPU_CAPABILITY` set to `default`, `avx2`, and `avx512`, gave byte-identical `export/model.safetensors`, `export/policy.json`, `fx/fixtures.safetensors`, `fx/graph.txt`, and `fx/parity.json`. Manifests, other metadata, and `fx/model.pt2` can differ between exports.
 
 Merlin's tutorials `examples/tutorials/04-fusion-and-dispatches.ipynb`, `08-host-device-ensamble.ipynb`, and `10-runtime-and-execution.ipynb` cover fusion and dispatches, assembling host and device regions, and running a session.
 
@@ -34,4 +34,23 @@ This example still goes through atlas-mlir's authored region path, not `merlin_i
 
 `export_llama_attention.py` exports one `LlamaAttention` layer of TinyLlama's architecture at reduced width (hidden 128, 2 heads of 64, sequence 64, no grouped KV heads), with RoPE tables and a causal mask as inputs.
 
-Atlas runs 34 ops in 51 launches. They are 8 activation quantizers, the 4 projections, QK with its scale, the mask add, PV, 5 permutes, 12 RoPE ops (4 multiplies, 2 slices, 2 negations, 2 concatenations, and 2 adds), and 2 casts. The host runs 45 ops in 9 regions. Of these, 30 are reshapes and slices with no declared device view, and 15 are the FP32 softmax. The run is EXACT, and the mutation gives MISMATCH.
+Atlas runs 34 ops in 51 launches. They are 8 activation quantizers, the 4 projections, QK with its scale, the mask add, PV, 5 permutes, 12 RoPE ops (4 multiplies, 2 slices, 2 negations, 2 concatenations, and 2 adds), and 2 casts. The host runs the 15 FP32 softmax ops in one region. The run is EXACT, and the mutation gives MISMATCH.
+
+## Frozen Linear through Merlin and TorchAO
+
+The optional Linear example starts with fresh BF16 weights. atlascc's setup installs TorchAO 0.17.0. Use the same Merlin spec for export and deployment.
+
+```sh
+python examples/export_torchao_linear.py "$MERLIN_OOT_DESIGN" out/linear
+atlascc deploy out/linear -o out/linear-deploy
+```
+
+Merlin's `build_quantizer` takes an evaluation model with named CPU BF16 Linear layers and calibration samples. For the anchored mapping it returns a TorchAO module configuration. With a logical operand pair and no model, the existing matmul rule still applies.
+
+The frontend uses the mapping's output tile width for weight panels and the numerical policy's finite E4M3 range and exponent limits. The frontend chooses the reference absolute-maximum rule, one exponent per panel over all K, repeated for each output row, and one static activation exponent per layer. It checks the TorchAO encoding against the exporter before capture. The graph carries weight codes and exponents as buffers and keeps both outputs of the live activation quantizer.
+
+This frontend limits each activation and weight exponent sum to `[-100, 95]` so that [MXU1 readouts](../docs/already-quantized-k32-domain.md) stay finite and normal or zero after scaling.
+
+If a bundle contains any multi-panel layers, the pinned atlas-torchao verifier requires at least one of them to use distinct exponents across its panels. It rejects a bundle where every such layer has a uniform exponent, even when calibration gives that result. The example multiplies the second panel's weights by four to exercise two distinct exponents.
+
+The original export examples keep their calibrated recipes. This example uses their native FP8 intake, Merlin preparation and tile lowering, and Atlas images. Exactness is measured against MXU1 model 47 and the truncating BF16 bias add. The framework FX output can differ.

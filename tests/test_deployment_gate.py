@@ -111,3 +111,47 @@ def test_exact_retries_only_a_noninfluential_flip(tmp_path, monkeypatch, outcome
         assert (out / f"exact-{suffix}").is_dir()
         assert (out / f"exact-{suffix}.log").read_text() == outcome
     assert (out / "exact.log").read_text() == (outcomes[-1] or "PASS")
+
+
+def test_frozen_linear(tmp_path):
+    import os
+    import runpy
+
+    import torch
+
+    from atlas_mlir.deploy import deploy
+    from atlas_mlir_native.torchao_linear import export_linear
+
+    root = Path(__file__).resolve().parents[1]
+    spec = Path(os.environ.get("MERLIN_OOT_DESIGN", root.parent / "merlin/examples/designs/atlas/spec"))
+    example = runpy.run_path(str(root / "examples/export_torchao_linear.py"))["example"]
+    model, samples = example()
+    weight = model[0].weight.detach().clone()
+    out = tmp_path / "input"
+    export_linear(model, samples, spec, out)
+    from algos.granularity import panel_scale_exp
+    from reference.ref_numerics import e4m3_vpack
+
+    saved = torch.export.load(out / "fx/model.pt2")
+    assert list(dict(saved.named_parameters())) == ["0.bias"]
+    buffers = dict(saved.named_buffers())
+    ws = panel_scale_exp(weight, 32, "ref")
+    assert ws.unique().numel() == 2
+    assert torch.equal(buffers["0.weight_scale_exp"], ws)
+    assert torch.equal(buffers["0.weight_codes"], e4m3_vpack(weight, ws))
+    deployed = deploy(out, out=tmp_path / "deploy")
+    check = json.loads((deployed / "check.json").read_text())
+    positive, negative = check["positive"], check["negative"]
+    for run in (positive, negative):
+        assert run["bind_status"] == run["run_status"] == 0
+        assert run["launch_count"] > 0
+    assert positive["result"] == "EXACT" and positive["outputs"][0]["bytes"] == 32 * 64 * 2
+    assert any((deployed / "exact/positive" / positive["outputs"][0]["path"]).read_bytes())
+    assert check["byte_flip"]["changed_byte_count"] == 1
+    assert check["same_instruction_images"] and check["independent_expected_unchanged"]
+    assert negative["result"] == "MISMATCH" and negative["first_mismatch"]
+    program = json.loads((deployed / "compiled/mixed/program.json").read_text())
+    quantize, linear = program["instructions"]
+    assert [quantize["op"], linear["op"]] == ["atlas.quantize_act", "atlas.qlinear"]
+    assert quantize["target"] == linear["target"] == "device"
+    assert len(quantize["writes"]) == 2 and quantize["writes"] == linear["reads"][:2]

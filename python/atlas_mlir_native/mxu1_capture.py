@@ -169,6 +169,12 @@ class CalibratedMatmul(torch.nn.Module):
                 return f"expected a calibrated CPU FP32 operand of shape {shape}"
         return None
 
+    @staticmethod
+    def linear_config(design, mapping, model, samples):
+        from .torchao_linear import linear_config
+
+        return linear_config(design, mapping, model, samples)
+
     def quantizer(self):
         from m2m.quantize.authored import AuthoredQuantizer, AuthoredRule
 
