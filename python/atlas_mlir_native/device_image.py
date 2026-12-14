@@ -37,7 +37,12 @@ def checked_image(design, words, products, *, mapping=None, residency=()):
     disallowed = forbidden(design)
     counts = Counter()
     image = bytearray()
-    mxu0_weights, mxu0_resets = {}, []
+    mxu0_weights, mxu0_products = {}, []
+    stages = design.software["mappings"][mapping]["stages"] if mapping else ()
+    roles = {stage["instruction"]: stage["role"] for stage in stages}
+    retained = {row["consumer"]: row["producer"] for row in residency if row["kind"] == "retain_rounded_partial"}
+    accumulators = {}
+    product = 0
     for pc, encoded in enumerate(words):
         word = int(encoded, 16)
         name, operands = isa.decode(modes, word)
@@ -45,16 +50,35 @@ def checked_image(design, words, products, *, mapping=None, residency=()):
             raise ValueError(disallowed[name].why())
         if isa.encode(modes, name, operands) != word:
             raise ValueError(f"native word {word:08x} differs from the declared encoding of {name}")
+        if mapping and name.endswith(("_MXU0", "_MXU1")):
+            if name not in roles:
+                raise ValueError(f"word {pc}: {name} is outside the selected {mapping} stages")
+            role = roles[name]
+            slot = operands.get("accumulator")
+            if role == "load_seed":
+                if slot in accumulators:
+                    raise ValueError(f"word {pc}: seed overwrites a live accumulator")
+                accumulators[slot] = "seed"
+            elif role in ("first_product", "next_product"):
+                expected = retained.get(product, "seed") if role == "next_product" else None
+                if accumulators.get(slot) != expected:
+                    raise ValueError(f"word {pc}: product {product} has the wrong accumulator source")
+                accumulators[slot] = product
+                product += 1
+            elif role == "readout" and accumulators.pop(slot, None) in (None, "seed"):
+                raise ValueError(f"word {pc}: readout has no product in its accumulator")
         if mapping == "mxu0_matmul":
             if name == "VMATPUSH_W_MXU0":
                 mxu0_weights[operands["weight_slot"]] = pc
-            elif name == "VMATMUL_MXU0":
+            elif name in ("VMATMUL_MXU0", "VMATMUL_ACC_MXU0"):
                 slot = operands["weight_slot"]
                 if slot not in mxu0_weights:
                     raise ValueError(f"word {pc}: MXU0 product has no established physical weight slot")
-                mxu0_resets.append((pc, slot, mxu0_weights[slot]))
+                mxu0_products.append((pc, slot, mxu0_weights[slot]))
         counts[name] += 1
         image.extend(struct.pack("<I", word))
+    if accumulators:
+        raise ValueError("image leaves a seed or product in a live accumulator")
     for name, required in products.items():
         if counts[name] != required:
             raise ValueError(f"placed graph requires {required} occurrences of {name}, emitted {counts[name]}")
@@ -62,13 +86,13 @@ def checked_image(design, words, products, *, mapping=None, residency=()):
     if mapping == "mxu0_matmul":
         selected = {row["consumer"]: row for row in residency}
         previous_pushes = set()
-        for index, (pc, slot, push) in enumerate(mxu0_resets):
+        for index, (pc, slot, push) in enumerate(mxu0_products):
             request = selected.get(index)
             if request is None:
                 if push in previous_pushes:
                     raise ValueError(f"word {pc}: physical image retains an unselected MXU0 weight")
             else:
-                producer_pc, producer_slot, producer_push = mxu0_resets[request["producer"]]
+                producer_pc, producer_slot, producer_push = mxu0_products[request["producer"]]
                 if (slot, push) != (producer_slot, producer_push):
                     raise ValueError(f"word {pc}: selected residency {request['id']} lost its original physical weight")
                 acknowledged.append({**request, "unit": 0, "weight_slot": slot, "push_word": push,

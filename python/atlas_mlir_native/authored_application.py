@@ -177,7 +177,8 @@ def _row_tiles(tiles, panels, readout, masks, count):
         def run(job):
             try:
                 _compile(selection.design, geometry, panels, False, job, root=data_root(),
-                         onchip=selection.onchip, readout=readout, load_sides=mask, rows=count)
+                         onchip=selection.onchip, readout=readout, load_sides=mask, rows=count,
+                         mapping=selection.mapping)
             except RuntimeError as error:
                 # The OOT compiler reports register and VMEM exhaustion this way.
                 # It refuses only this batch size; smaller batches remain eligible.
@@ -256,7 +257,7 @@ def _tile_image(tiles, panels, seeded, readout, mask, count=1):
 
     def build(job):
         _compile(selection.design, geometry, panels, seeded, job, root=data_root(), onchip=selection.onchip,
-                 readout=readout, load_sides=mask, tile_count=count)
+                 readout=readout, load_sides=mask, tile_count=count, mapping=selection.mapping)
         root = job / "compiled"
         abi = json.loads((root / "abi.json").read_text())
         raw = (root / "program.bin").read_bytes()
@@ -1735,7 +1736,7 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             sources.append(source)
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]],
-                                fused_producer_site=producer.attributes["prov.original_sites"].data[0].data)
+                                unit=selection.unit, fused_producer_site=producer.attributes["prov.original_sites"].data[0].data)
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.fp32_binary:
             op = ops[0]
@@ -1821,7 +1822,7 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             else:
                 source, launches = _DEVICE_BUILDERS[row.name](tiles, adapter, ops[0], entry)
             sources.append(source)
-            calls[index]["launches_per_invocation"] = len(launches)
+            calls[index].update(launches_per_invocation=len(launches), unit=selection.unit)
             entries.append((entry, None))
         else:
             phase, params, temporary_bytes = _host_phase(host_root / f"host-{index}", entry, reads, writes,

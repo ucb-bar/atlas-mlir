@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 import subprocess
 
-MAPPING = "mxu1_matmul"
+MAPPINGS = {"sa": "mxu0_matmul", "ipt": "mxu1_matmul"}
+MAPPING = MAPPINGS["ipt"]
+UNITS = {"mxu0_matmul": "mxu0", "mxu1_matmul": "mxu1"}
 
 
 @dataclass(frozen=True)
@@ -48,7 +50,7 @@ class TileABI:
 
     @classmethod
     def derive(cls, design, native, *, mapping=MAPPING):
-        if mapping not in ("mxu0_matmul", MAPPING):
+        if mapping not in UNITS:
             raise ValueError(f"no native tile ABI for {mapping}")
         binding = design.software["mappings"][mapping]
         policy = design.reduction_policy(mapping)
@@ -81,10 +83,9 @@ class TileABI:
 
         reg_bytes = m * k * operand["bits"] // 8
         result_bytes = m * n * acc["bits"] // 8
-        roles = ["load_weights", "first_product", "next_product", "readout"]
-        if mapping == MAPPING:
-            roles.append("load_seed")
-        for role in roles:
+        for role in ("load_weights", "load_seed", "first_product", "next_product", "readout"):
+            if role not in stages:
+                raise ValueError(f"{mapping} requires a {role} instruction")
             field = register(role, "mreg")
             needed = result_bytes if role in ("load_seed", "readout") else reg_bytes
             if (

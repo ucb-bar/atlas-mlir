@@ -198,11 +198,6 @@ def vpu_match(op, literal=None):
     return None
 
 
-def vpu_row(op):
-    match = vpu_match(op)
-    return match and match[0]
-
-
 def _site(op):
     sites = op.attributes.get("prov.original_sites", ())
     return sites.data[0].data if len(sites) == 1 else None
@@ -452,8 +447,7 @@ class TypedSource(LinalgSource):
                     return "host"
         target = super().target(op, implementation)
         if self.image_selection is not None and target == "device" and row is not None and row.name in _DEVICE_BUILDERS:
-            # Typed contractions already use MXU1. A refusal leaves the mixed route
-            # intact, and application publication still requires proved image bytes.
+            # Application publication still requires proved image bytes.
             if not self.image_selection.allows(_DEVICE_BUILDERS[row.name], self, op, "proof"):
                 self.unproved_contraction = True
         return target

@@ -7,8 +7,13 @@ import pytest
 from m2m.ir.text import parse_module
 
 from atlas_mlir_native.families import DEVICE_OPS, FAMILIES, VPU_SOURCES, family
-from atlas_mlir_native.mixed_authored import TypedSource, vpu_row
+from atlas_mlir_native.mixed_authored import TypedSource, vpu_match
 from atlas_mlir_native.source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
+
+
+def vpu_row(op):
+    match = vpu_match(op)
+    return match and match[0]
 
 
 def test_rows_hold_plain_data():

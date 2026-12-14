@@ -20,10 +20,11 @@ def AtlasTile_MXU0MatmulOp : AtlasTile_Op<"mxu0_matmul", [Pure]> {
   let summary = "One K32 MXU0 contraction of A[M,K] with W[N,K]";
   let description = [{
     Raw finite FP8 operands and a BF16 result rounded after each sequential
-    reduction step. This binding resets the accumulator for each contraction.
+    reduction step. An optional BF16 partial seeds a continuation tile.
   }];
   let arguments = (ins AtlasTileTensor<F8E4M3FN>:$activation,
-                       AtlasTileTensor<F8E4M3FN>:$weight);
+                       AtlasTileTensor<F8E4M3FN>:$weight,
+                       Optional<AtlasTileTensor<BF16>>:$partial);
   let results = (outs AtlasTileTensor<BF16>:$result);
 }
 

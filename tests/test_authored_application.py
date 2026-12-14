@@ -198,8 +198,7 @@ def test_emitted_readout_edges_and_seed(tmp_path):
     from tools.check_delay_floors import check_image
 
     design_path = os.environ.get("MERLIN_OOT_DESIGN")
-    if not design_path:
-        pytest.skip("set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    assert design_path, "set MERLIN_OOT_DESIGN to the selected Atlas spec"
     design = load_design(design_path)
     root = data_root()
     bind(root / "python/atlas_mlir/exactness", root)
@@ -359,8 +358,7 @@ def test_packed_sides_load_once_per_channel_slice_across_split_k(tmp_path, tail)
     from tools.run_model_images import EXACT, bind
 
     design_path = os.environ.get("MERLIN_OOT_DESIGN")
-    if not design_path:
-        pytest.skip("set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    assert design_path, "set MERLIN_OOT_DESIGN to the selected Atlas spec"
     design = load_design(design_path)
     root = data_root()
     bind(EXACT, root)
@@ -498,8 +496,7 @@ def test_row_batches_share_weights_and_match_single_tiles(tmp_path):
     from tools.run_model_images import EXACT, bind
 
     design_path = os.environ.get("MERLIN_OOT_DESIGN")
-    if not design_path:
-        pytest.skip("set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    assert design_path, "set MERLIN_OOT_DESIGN to the selected Atlas spec"
     design = load_design(design_path)
     root = data_root()
     bind(EXACT, root)
@@ -657,7 +654,7 @@ def test_row_batch_compiler_exhaustion_is_a_recorded_refusal(monkeypatch):
     monkeypatch.setattr(model_executor, "_compile", exhausted)
     selection = ImageSelection.__new__(ImageSelection)
     selection.__dict__.update(design=SimpleNamespace(), binaries=Path("."), onchip=False, geometry=geometry,
-                              memory=None, _images={}, _refusals={})
+                              memory=None, _images={}, _refusals={}, mapping="mxu1_matmul")
     assert _row_batches(ImageTiles(selection, building=True), 64, bias=False, masks=(1, 0), row_tiles=8) is None
     # Binary search from the window bound: each refused size is tried once.
     assert attempts == [5, 3, 2]

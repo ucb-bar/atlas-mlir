@@ -5,13 +5,24 @@ import torch
 
 def ordered_fp8_tile(lhs, rhs, seed=None):
     """Use exact FP32 FP8 products and round each ordered sum to BF16."""
-    if seed is not None:
-        raise ValueError("the selected tile does not take a seed")
+    if any(x.dtype != torch.float8_e4m3fn or x.shape != (32, 32) for x in (lhs, rhs)):
+        raise ValueError("MXU0 expects two physical 32x32 E4M3FN panels")
     left, right = lhs.float(), rhs.float()
-    acc = lhs.new_zeros((lhs.shape[0], rhs.shape[0]), dtype=torch.bfloat16)
+    for panel in (left, right):
+        if not panel.isfinite().all():
+            raise ValueError("MXU0 requires finite E4M3FN operands")
+        panel.masked_fill_(panel.abs() < torch.finfo(lhs.dtype).smallest_normal, 0)
+    if seed is None:
+        acc = lhs.new_zeros((32, 32), dtype=torch.bfloat16)
+    else:
+        if seed.dtype != torch.bfloat16 or seed.shape != (32, 32):
+            raise ValueError("MXU0 continuation expects a 32x32 BF16 seed")
+        if not (seed.isfinite() & ((seed == 0) | (seed.abs() >= torch.finfo(seed.dtype).smallest_normal))).all():
+            raise ValueError("MXU0 requires finite normal BF16 seeds or signed zero")
+        acc = seed
     for k in range(lhs.shape[1]):
         term = left[:, k:k + 1] * right[:, k:k + 1].T
-        acc = (acc.float() + term).bfloat16()
+        acc = torch.where(term == 0, acc, (acc.float() + term).bfloat16())
     return acc
 
 

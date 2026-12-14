@@ -40,7 +40,8 @@ Use MLIR and LLVM from one installation (tested with LLVM/MLIR 24.0.0git,
 (or `-G "Unix Makefiles"` in place of `-G Ninja`), and a C/C++ compiler.
 
 ```sh
-python -m pip install -e '.[test]' -r tools/requirements-virtual-evaluator.txt
+python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.10.0+cpu'
+python -m pip install -e '.[oot,test]'
 cmake -S . -B build -G Ninja \
   -DMLIR_DIR=/path/to/llvm-install/lib/cmake/mlir -DCMAKE_BUILD_TYPE=Release \
   -DPython3_EXECUTABLE="$(command -v python)" \

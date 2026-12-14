@@ -9,16 +9,18 @@ from . import device_image
 from .deployment_platform import DDR_ALIGNMENT
 from .memory_windows import dma_span_in_window
 from .soc import SOC, deployment_ddr
-from .tile_abi import TileABI
+from .tile_abi import MAPPING, UNITS, TileABI
 
 
 class ImageSelection:
-    def __init__(self, design, binaries, *, onchip=False, target_memory=None):
+    def __init__(self, design, binaries, *, onchip=False, target_memory=None, mapping=MAPPING):
         self.design = design
+        self.mapping = mapping
+        self.unit = UNITS[mapping]
         self.binaries = Path(binaries).resolve()
         self.onchip = onchip
         self.target_memory = target_memory
-        self.geometry = TileABI.selected(design, self.binaries)
+        self.geometry = TileABI.selected(design, self.binaries, mapping=mapping)
         if onchip:
             if target_memory is not None:
                 raise ValueError("external DDR profiles require a board deployment")

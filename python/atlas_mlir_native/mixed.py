@@ -10,6 +10,8 @@ from merlin.runtime import assemble_regions, link_regions
 
 from atlas_mlir.toolchain import data_root
 
+from .tile_abi import MAPPING
+
 
 SCHEMA = "atlas.mixed.program.v1"
 
@@ -86,7 +88,7 @@ def _source(source, output, *, build, manifest, design=None, views=False):
             if design.sha256 != manifest["design_sha256"]:
                 raise ValueError("selected design differs from linked authored placement")
             selection = ImageSelection(design, bin_dir(), onchip=manifest.get("onchip", False),
-                                       target_memory=manifest.get("target_memory"))
+                                       target_memory=manifest.get("target_memory"), mapping=manifest["recipe"]["mapping"])
             return AuthoredSource(path, arguments=arguments, values=values, receipt=binding["adapter"],
                                   image_selection=selection, views=build or views)
         return LinalgSource(path, arguments=arguments, values=values)
@@ -107,9 +109,8 @@ def _describe(adapter, *, views=False):
 
 
 def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, policy_sha=None, program=None,
-                  authored=False, onchip=False, target_memory=None):
+                  authored=False, onchip=False, target_memory=None, mapping=MAPPING):
     """Write a reusable mixed program. Floating source matmuls require explicit precision authorization."""
-    from .tile_abi import MAPPING
     from merlin.oot.repository.quantization import QuantizationProvider
 
     source, output = Path(source), Path(output)
@@ -126,8 +127,10 @@ def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, polic
         raise ValueError("a program selector requires an m2m.bundle source")
     if authored and (not bundle or not policy_sha):
         raise ValueError("authored Atlas compilation requires an authenticated bundle and policy")
+    if not authored and mapping != MAPPING:
+        raise ValueError("only authored deployment selects a contraction mapping")
     if recipe is not None or native or authored:
-        expected = QuantizationProvider(OOT_ROOT, design).recipe(MAPPING)
+        expected = QuantizationProvider(OOT_ROOT, design).recipe(mapping)
         if recipe is not None and recipe != expected:
             raise ValueError("precision authorization does not match the target's live contract")
         recipe = expected
@@ -177,7 +180,8 @@ class MixedProgram:
         adapter = self.adapter
         if self.graph.region_counts.get("device"):
             from .mxu1_capture import recipe
-            if self.manifest["recipe"] != recipe(executor.design):
+            selected = getattr(adapter, "image_selection", None)
+            if self.manifest["recipe"] != recipe(executor.design, selected.mapping if selected else MAPPING):
                 raise ValueError("compiled device calls lack the selected precision authorization")
         frame = adapter.frame(inputs)
         runtime = adapter.runtime(executor)

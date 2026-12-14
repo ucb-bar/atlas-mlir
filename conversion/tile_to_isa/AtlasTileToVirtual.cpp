@@ -125,7 +125,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         (!packed && tileCount != 1) ||
         (packed &&
         ((scoreScale && source.getNumResults() != 1) ||
-         !llvm::all_of(ret.getOperands(), [](Value v) { return v.getDefiningOp<MXU1MatmulOp>(); }) ||
+         !llvm::all_of(ret.getOperands(), [](Value v) { return isa_and_nonnull<MXU0MatmulOp, MXU1MatmulOp>(v.getDefiningOp()); }) ||
          (readout != "partial" && readout != "scale" && readout != "bias" && !scoreScale)))) {
       source.emitError("invalid authored contraction readout");
       return signalPassFailure();

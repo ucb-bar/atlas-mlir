@@ -71,7 +71,7 @@ def checked_input(source: Path, context: dict):
                   "consumer": row.data["consumer"].value.data} for row in requests] if requests is not None else []
     if mapping_id == "mxu0_matmul":
         expected[roles["load_weights"]] = len(tiles) - len(residency)
-    elif tiles[0].attributes["contract_sha256"].data == contract_digest(design, mapping_id):
+    if tiles[0].attributes["contract_sha256"].data == contract_digest(design, mapping_id):
         selected = {row["producer"] for row in residency if row["kind"] == "retain_rounded_partial"}
         expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile in tiles) - len(selected)
         expected[roles["readout"]] = len(tiles) - len(selected)

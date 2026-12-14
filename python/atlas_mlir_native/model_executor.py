@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -68,7 +69,7 @@ def _compiler_inputs():
 
 
 def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, readout=None, load_sides=0,
-             tile_count=1, rows=1):
+             tile_count=1, rows=1, mapping=MAPPING):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -77,7 +78,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     from merlin.oot.repository.hooks import lower
     from atlas_mlir_native.mxu1_capture import recipe, register_tile
 
-    identity = register_tile(design)
+    identity = register_tile(design, mapping)
 
     if type(rows) is not int or rows < 1 or rows > 1 and seeded:
         raise ValueError("independent output tiles require a positive count and unseeded accumulation")
@@ -123,7 +124,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
         outputs=[zero.clone() for _ in range(rows)],
     )
     (bundle / "workload.toml").write_text('name = "contract"\n')
-    policy = recipe(design)
+    policy = recipe(design, mapping)
     policy_path = bundle / "recipe.json"
     policy_path.write_text(json.dumps(policy, sort_keys=True))
     write_manifest(
@@ -255,7 +256,7 @@ class ModelExecutor:
             raise ValueError("operand bytes are outside the selected FP8 contract")
         images = [str(self._image(count, seeded)) for count, seeded in self.geometry.segments(k)]
         if self._process is None:
-            python = os.environ["ATLAS_MODEL_CHECKER_PYTHON"]
+            python = os.environ.get("ATLAS_MODEL_CHECKER_PYTHON", sys.executable)
             self._process = subprocess.Popen(
                 [python, str(ROOT / "tools/run_model_images.py")],
                 stdin=subprocess.PIPE,

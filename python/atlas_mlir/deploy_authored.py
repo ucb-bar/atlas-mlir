@@ -27,6 +27,64 @@ def deployment_design(profile):
     return design
 
 
+def tile_mapping(source):
+    from atlas_mlir_native.tile_abi import MAPPINGS
+
+    def arithmetic(key):
+        policy = source.metadata.get(key)
+        accumulate = policy.get('accumulate') if isinstance(policy, dict) else None
+        mxu = accumulate.get('mxu') if isinstance(accumulate, dict) else None
+        if not isinstance(mxu, str) or mxu not in MAPPINGS:
+            raise Refusal(f'no Atlas MXU implements {key} accumulate.mxu {mxu!r}')
+        return mxu
+
+    selected = arithmetic('policy')
+    if arithmetic('fx_policy') != selected:
+        raise Refusal('export and FX policies disagree on accumulate.mxu')
+    return MAPPINGS[selected]
+
+
+def _check_contraction_units(calls, unit, mixed, qk_scales):
+    from atlas_mlir_native import dense_alias
+    from atlas_mlir_native.authored_application import _DEVICE_BUILDERS
+    from atlas_mlir_native.families import FAMILIES, QK_SCALE, family, vpu_family
+
+    instructions = {row['key']: row['op'] for row in mixed['instructions']}
+    families = {row.name for row in FAMILIES if row.placement == 'device'}
+    if len(calls) != len(mixed['regions']):
+        raise Refusal('published call count differs from placed regions')
+    for index, (call, region) in enumerate(zip(calls, mixed['regions'], strict=True)):
+        device = region['target'] == 'device'
+        if call.get('context_index') != index or call.get('placement') != ('accelerator' if device else 'host'):
+            raise Refusal('published call differs from its placed region')
+        if not device:
+            continue
+        key, = region['operations']
+        op = instructions[key]
+        row = family(op) or vpu_family(op)
+        name = call.get('family')
+        if name is not None and name not in families:
+            raise Refusal(f'unknown published accelerator family {name!r}')
+        if op == dense_alias.IMPLEMENTATION:
+            if not (call.get('elided_sites') and call.get('source_buffer') in region['inputs']
+                    and call.get('launches_per_invocation') == 0 and name is None and 'unit' not in call):
+                raise Refusal('published view differs from its placed alias')
+        elif row is QK_SCALE:
+            if name != row.name or call.get('unit') != unit or key not in qk_scales:
+                raise Refusal('published contraction differs from its placed fused operation')
+            site, producer = qk_scales[key]
+            if (not site or not producer or call.get('source_sites') != [site]
+                    or call.get('fused_producer_site') != producer):
+                raise Refusal('published contraction differs from its placed fused sites')
+        elif row is not None and row.name in _DEVICE_BUILDERS:
+            if name not in (None, row.name) or call.get('unit') != unit:
+                raise Refusal('published contraction differs from its placed MXU or family')
+        elif name is None or name in _DEVICE_BUILDERS or name == QK_SCALE.name or 'unit' in call:
+            raise Refusal('published contraction has no matching placed operation')
+        if 'fused_producer_site' in call and row is not QK_SCALE:
+            raise Refusal('published contraction has an unexpected fused producer')
+
+
 class AuthoredStages:
     bind = staticmethod(deployment_gate.bind)
     exact = staticmethod(deployment_gate.exact)
@@ -43,6 +101,7 @@ class AuthoredStages:
         from atlas_mlir_native.export_loader import load_export
 
         source = load_export(export)
+        tile_mapping(source)
         from atlas_mlir_native.authored_capture import capture_authored
         bundle = capture_authored(source, out / 'capture')
         return source, bundle, out
@@ -50,6 +109,7 @@ class AuthoredStages:
     def build(self, arguments):
         from atlas_mlir_native.authored_application import publish_application
         from atlas_mlir_native.mixed import compile_mixed
+        from atlas_mlir_native.mixed_authored import _site
         from .deploy import board_settings
         from .deployment_pmu import deploy_memory
 
@@ -57,7 +117,10 @@ class AuthoredStages:
         memory = deploy_memory(self.profile) if self.f2_pmu else None
         mixed = compile_mixed(bundle, out / 'compiled' / 'mixed', design=self.design, program='forward',
                               authored=True, policy_sha=source.metadata['policy_sha256'],
-                              onchip=self.jtag, target_memory=memory)
+                              onchip=self.jtag, target_memory=memory, mapping=tile_mapping(source))
+        adapter = mixed.adapter
+        self.qk_scales = {key: (_site(op), _site(adapter.qk_scales[op]))
+                          for key, op in adapter.nodes.items() if op in adapter.qk_scales}
         settings = board_settings('onchip' if self.jtag else 'ddr', f2_pmu=self.f2_pmu)
         publish_application(mixed, self.design, out / 'compiled' / 'application',
                             clock=settings['clock_hz'], binaries=bin_dir(),
@@ -100,13 +163,15 @@ class AuthoredStages:
     def reference(self, context):
         from atlas_mlir_native.reference_eval.device import MODEL_REVISION
         from atlas_mlir_native.reference_eval.export_io import quantizer_sites
+        from atlas_mlir_native.tile_abi import UNITS
 
         out = context['out']
         root = out / 'reference'
         rules = out / 'target-rules.json'
+        unit = UNITS[tile_mapping(context['authored_export'])]
         selected = dict(reference_model='penguin-perfmodel', reference_model_revision=MODEL_REVISION, numerics='rtl',
                         k_order='ascending-k32',
-                        selected_unit='mxu1', execution='host', silu='merlin-host-math-v1',
+                        selected_unit=unit, execution='host', silu='merlin-host-math-v1',
                         contraction_readout='pow2-rne-bias-trunc',
                         host_order={
                             'default': 'lexicographic-f32',
@@ -116,6 +181,8 @@ class AuthoredStages:
                             'aten.native_layer_norm.default': 'lexicographic-f32',
                         })
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
+        mixed = json.loads((out / 'compiled/mixed/program.json').read_text())
+        _check_contraction_units(deployment['calls'], unit, mixed, self.qk_scales)
         source = context['authored_export']
         binding = context['authored_capture_binding']
         sites = {site: call['family'] for call in deployment['calls'] if call.get('family') not in (None, 'quantize_act')
