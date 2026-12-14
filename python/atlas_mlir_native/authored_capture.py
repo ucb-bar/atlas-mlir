@@ -33,7 +33,10 @@ from .reference_eval.source_io import (
 from .source_ops import Atlas
 
 
-_CPU_REDUCTION_SHA256 = "2b09038b913449dcafd0ef68c710f74f5288ece1b3c4588cdbaad4ab4f6be222"
+_CPU_REDUCTION_SHA256 = frozenset({
+    "2b09038b913449dcafd0ef68c710f74f5288ece1b3c4588cdbaad4ab4f6be222",
+    "dc24c93230a3417ebe1adcbe08234e23397fe07cd16508d5ccd9bb52ddddab31",
+})
 
 
 @dataclass(frozen=True)
@@ -195,7 +198,7 @@ def _host_orders(module):
         order = None
         if len(special) == 1 and len(special[0].results) == 1 and isinstance(special[0].results[0].type, TensorType):
             order = _qualified_body(special[0], special[0].results[0].type, is_mean)
-        if special and (order is None or digest(Path(cpu_reduction.__file__)) != _CPU_REDUCTION_SHA256):
+        if special and (order is None or digest(Path(cpu_reduction.__file__)) not in _CPU_REDUCTION_SHA256):
             raise ValueError(f"unrecognized captured order for {target}")
         if is_mean:
             if result_type.element_type != f32:
