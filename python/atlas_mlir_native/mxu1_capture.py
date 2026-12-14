@@ -118,6 +118,65 @@ def _inputs(lhs, rhs):
     return args
 
 
+def _observe(source, operands, scale):
+    exponents = tuple(int(source.po2_scale_exp(value).item()) for value in operands)
+    if (not all(scale["exponent"][0] <= exponent <= scale["exponent"][1] for exponent in exponents)
+            or not scale["sum"][0] <= sum(exponents) <= scale["sum"][1]):
+        raise ValueError("operand or paired exponent outside model47 contract")
+    return exponents
+
+
+class CalibratedMatmul(torch.nn.Module):
+    """An Atlas output tile with a scale observed across each complete K dimension."""
+
+    def __init__(self, design, lhs, rhs):
+        super().__init__()
+        operands = _inputs(lhs, rhs)
+        self.identity = register_tile(design)
+        self.depth = operands[0].shape[1]
+        source = _exporter_module(EXPORTER_FILE, EXPORTER_SHA256)
+        self.exponents = _observe(source, operands, design.reduction_policy(MAPPING)["scale"])
+        self.pack = QuantizePair(*self.exponents, -self.depth % 32)
+        self.restore_scale = math.ldexp(1., sum(self.exponents))
+
+    def forward(self, lhs, rhs):
+        from m2m.contract_tile import tile
+
+        finite = torch.isfinite(lhs.bfloat16()).all() & torch.isfinite(rhs.bfloat16()).all()
+        torch._assert_async(finite, "Atlas MXU1 requires finite BF16 source operands")
+        a, w = self.pack(lhs, rhs)
+        operands = [(a[:, k:k + 32].contiguous(), w[:, k:k + 32].contiguous())
+                    for k in range(0, self.depth, 32)]
+        result = None
+        for activation, weight in operands:
+            result = tile(activation, weight, *self.identity, result)
+        raw_normal = torch.isfinite(result) & (result.abs() >= torch.finfo(torch.bfloat16).smallest_normal)
+        torch._assert_async(torch.where(result == 0, True, raw_normal).all(),
+                            "Atlas MXU1 readout requires finite normal BF16 or zero")
+        restored = (result.float() * self.restore_scale).bfloat16()
+        normal = torch.isfinite(restored) & (restored.abs() >= torch.finfo(torch.bfloat16).smallest_normal)
+        torch._assert_async(torch.where(result == 0, restored == 0, normal).all(),
+                            "Atlas MXU1 restoration requires finite normal BF16 or zero")
+        return restored
+
+    def _check(self, node):
+        if len(node.args) != 2 or node.kwargs:
+            return "expected two positional matmul operands"
+        for arg, shape in zip(node.args, ((32, self.depth), (self.depth, 32)), strict=True):
+            value = arg.meta.get("val") if isinstance(arg, torch.fx.Node) else None
+            if (not isinstance(value, torch.Tensor) or value.shape != shape
+                    or value.dtype != torch.float32 or value.device.type != "cpu"):
+                return f"expected a calibrated CPU FP32 operand of shape {shape}"
+        return None
+
+    def quantizer(self):
+        from m2m.quantize.authored import AuthoredQuantizer, AuthoredRule
+
+        return AuthoredQuantizer([
+            AuthoredRule(torch.ops.aten.matmul.default, self, self._check, "atlas.mxu1_matmul", torch.bfloat16),
+        ])
+
+
 def quantize_section(lhs, rhs, directory, *, full_reduction=False, scale_policy=None):
     """Observe both complete operands, then compare three paths on the chosen output window."""
     from m2m import convert
@@ -128,15 +187,7 @@ def quantize_section(lhs, rhs, directory, *, full_reduction=False, scale_policy=
         raise ValueError("single-instruction capture requires two 32x32 panels")
     ref = _exporter_module(EXPORTER_FILE, EXPORTER_SHA256)
     # Transposition does not change scalar amax. Observe before slicing rows or K.
-    exponents = [int(ref.po2_scale_exp(x).item()) for x in parents]
-    if scale_policy is None:
-        lo, hi = -127, 127
-        sum_lo, sum_hi = -133, 127
-    else:
-        lo, hi = scale_policy["exponent"]
-        sum_lo, sum_hi = scale_policy["sum"]
-    if not all(lo <= exp <= hi for exp in exponents) or not sum_lo <= sum(exponents) <= sum_hi:
-        raise ValueError("operand or paired exponent outside model47 contract")
+    exponents = list(_observe(ref, parents, scale_policy or {"exponent": [-127, 127], "sum": [-133, 127]}))
     args = parents[0][:32].contiguous(), parents[1][:, :32].contiguous()
     padding = -args[0].shape[1] % 32
     physical = [torch.nn.functional.pad(x, (0, padding)) for x in (args[0], args[1].T)]

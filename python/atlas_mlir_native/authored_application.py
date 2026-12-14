@@ -50,7 +50,9 @@ def _write(root, name, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     if not isinstance(value, bytes):
         value = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
-    path.write_bytes(value)
+    from merlin.common.cache import write_artifact
+
+    write_artifact(path, value)
     return digest(path)
 
 
