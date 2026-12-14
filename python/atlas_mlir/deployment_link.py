@@ -12,6 +12,7 @@ import struct
 import subprocess
 
 from .deploy import HOST_VECTOR_UNCHECKED, Refusal, check_hashes, digest, safe_path
+from merlin.common.cache import write_artifact
 
 
 RECORD_TAG = 'ATLAS'  # UART record prefix; kits declare it as runner.record_tag
@@ -531,7 +532,7 @@ def objects(context, *, directory='objects'):
         if len(path.parts) != 2 or path.parts[0] != 'handoff' or path.name in (
                 interface['source'], interface['header'], 'deployment_adapter.h'):
             raise Refusal('unexpected platform generated member')
-        (generated / path.name).write_bytes(data)
+        write_artifact(generated / path.name, data)
     for required in ('chip.ld', 'window.S', 'window.bin', 'harness_sha256.h'):
         if not (generated / required).is_file():
             raise Refusal('platform binding omitted ' + required)
@@ -1410,7 +1411,7 @@ def step_objects(context):
         bound = work / 'binding'
         for name, data in step['binding']['generated'].items():
             (bound / name).parent.mkdir(parents=True, exist_ok=True)
-            (bound / name).write_bytes(data)
+            write_artifact(bound / name, data)
         (bound / 'application').mkdir()
         (bound / 'application' / 'deployment.json').write_bytes(safe_path(step['application'] / 'deployment.json').read_bytes())
         return dict(objects=measured, bundle=bound, fit=fit)

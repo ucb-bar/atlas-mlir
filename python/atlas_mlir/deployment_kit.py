@@ -8,6 +8,8 @@ from pathlib import Path
 import shutil
 import struct
 
+from merlin.common.cache import LINK_MIN, place, write_artifact
+
 from .deploy import F2_PMU_TARGET, HOST_VECTOR_UNCHECKED, Gate, Refusal, digest, safe_path
 from .deployment_link import RECORD_TAG
 
@@ -102,6 +104,13 @@ Older DDR kits without packaged qualification use the legacy simulator arithmeti
 '''
 
 
+def _copy_artifact(source, destination):
+    if source.stat().st_size < LINK_MIN:
+        shutil.copyfile(source, destination)
+    else:
+        place(source, destination)
+
+
 def _negative_elf(elf, deployment, window, offset, input_end, expected_sha256):
     from .deployment_link import read_only_parameters
 
@@ -172,7 +181,7 @@ def _negative(kit, manifest, gate, settings, record, sim_record=None):
     patched = _negative_elf(kit / 'chip.elf', deployment, window, offset, input_end, record['sha256'])
     negative = kit / 'negative'
     (negative / 'negative-evidence').mkdir(parents=True)
-    (negative / 'chip.elf').write_bytes(patched)
+    write_artifact(negative / 'chip.elf', patched)
     metadata = _elf_record(negative / 'chip.elf', deployment, settings)
     if metadata['entry'] != record['entry'] or metadata['loads'] != record['loads']:
         raise Refusal('negative ELF placement differs from positive')
@@ -182,8 +191,8 @@ def _negative(kit, manifest, gate, settings, record, sim_record=None):
     if sim_record:
         destination = kit / 'simulation/negative/chip.elf'
         destination.parent.mkdir()
-        destination.write_bytes(_negative_elf(kit / 'simulation/chip.elf', deployment, window, offset, input_end,
-                                              sim_record['sha256']))
+        write_artifact(destination, _negative_elf(kit / 'simulation/chip.elf', deployment, window, offset, input_end,
+                                                  sim_record['sha256']))
         if _elf_record(destination, deployment, settings)['loads'] != sim_record['loads']:
             raise Refusal('negative simulator ELF placement differs from positive')
         members.add('simulation/negative/chip.elf')
@@ -204,7 +213,7 @@ def _negative(kit, manifest, gate, settings, record, sim_record=None):
             raise Refusal('negative prediction differs from executed output')
         changed_output |= data != (kit / ('reference/output_%03d.bin' % expected['index'])).read_bytes()
         name = 'negative/negative-evidence/output_%03d.bin' % expected['index']
-        (kit / name).write_bytes(data)
+        write_artifact(kit / name, data)
         members.add(name)
     if not changed_output:
         raise Refusal('negative predictions do not change any output')
@@ -277,7 +286,10 @@ def package(context, *, runner_tools: Mapping[str, Path] | None = None):
                 raise Refusal('bound kit source drift')
             destination = kit / name
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination)
+            if name.as_posix() == 'manifest.json':
+                shutil.copyfile(source, destination)
+            else:
+                _copy_artifact(source, destination)
             if digest(destination) != expected:
                 raise Refusal('bound kit copy drift')
             copied.add(name.as_posix())
@@ -304,17 +316,17 @@ def package(context, *, runner_tools: Mapping[str, Path] | None = None):
                     or hashlib.sha256(data).hexdigest() != frozen['sha256']):
                 raise Refusal('independent output bytes differ from bound hashes')
             nonzero |= any(data)
-            (kit / 'reference' / ('output_%03d.bin' % row['index'])).write_bytes(data)
+            write_artifact(kit / 'reference' / ('output_%03d.bin' % row['index']), data)
     if not nonzero:
         raise Refusal('all-zero output reference cannot qualify packaging')
-    shutil.copyfile(elf, kit / 'chip.elf')
+    _copy_artifact(elf, kit / 'chip.elf')
     if digest(kit / 'chip.elf') != record['sha256']:
         raise Refusal('linked ELF copy drift')
     sim_record = None
     if simulation := context.get('simulation_elf'):
         sim_elf, sim_record = simulation
         (kit / 'simulation').mkdir()
-        shutil.copyfile(sim_elf, kit / 'simulation/chip.elf')
+        _copy_artifact(sim_elf, kit / 'simulation/chip.elf')
     negative_record, negative_members = _negative(kit, manifest, gate, settings, record, sim_record)
     manifest['bench'] = dict(entry_address=record['entry'])
     manifest['runner'] = dict(schema='atlas.kit.v1', record_tag=RECORD_TAG)
@@ -447,7 +459,7 @@ def package_staged(context, *, runner_tools: Mapping[str, Path] | None = None):
     for name, source in sources.items():
         target = safe_path(kit / name)
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(safe_path(source), target)
+        _copy_artifact(safe_path(source), target)
     blocked = context.get('blocked', {})
     manifest['composed']['receiver_baud'] = settings['receiver_baud']
     manifest['staged'].update(blocked=blocked, gate=dict(receipt='qualification/composed-check.json',

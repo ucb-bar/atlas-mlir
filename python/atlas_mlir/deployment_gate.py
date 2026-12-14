@@ -205,6 +205,8 @@ def bind(context):
         raise Refusal('measured host objects required before binding')
     check_hashes(objects['hashes'])
     from .deployment_link import host_fit
+    from merlin.common.cache import place, write_artifact
+
     host_fit(objects, deployment, prepared['generated']['handoff/window.bin'])
     bundle = context['out'] / 'bundle'
     bundle.mkdir(exist_ok=False)
@@ -216,7 +218,7 @@ def bind(context):
         source = _member(application, name)
         destination = _member(bundle / 'application', name)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(source.read_bytes())
+        place(source, destination)
         if digest(destination) != expected:
             raise Refusal('application changed while binding')
         hashes[str(source)] = expected
@@ -226,13 +228,13 @@ def bind(context):
         selected_members.append(name)
         destination = _member(bundle, name)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(data)
+        write_artifact(destination, data)
         measured = objects.get('generated')
         if measured and (safe_path(measured) / Path(name).name).is_file():
             if (safe_path(measured) / Path(name).name).read_bytes() != data:
                 raise Refusal('platform artifact differs from measured object inputs')
     selected_members.append('window.bin')
-    (bundle / 'window.bin').write_bytes(prepared['generated']['handoff/window.bin'])
+    place(bundle / 'handoff/window.bin', bundle / 'window.bin')
     for row in deployment['inputs'] + deployment.get('state_inputs', []):
         selected_members.append(row['path'])
         destination = _member(bundle, row['path'])
