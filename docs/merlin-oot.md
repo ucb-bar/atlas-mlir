@@ -11,9 +11,9 @@ restoration, bias and other surrounding work.
 ## Python environments
 
 The mixed graph runtime uses the `refactor/incremental-migration` checkouts of Merlin
-and model2MLIR. The frontend environment used in the runtime replay had Python 3.12,
-PyTorch 2.10.0, TorchAO 0.16.0, and xDSL 0.72.0. From a clean Python 3.12
-environment, point `MERLIN`, `MODEL2MLIR`, and `ATLAS_OOT` to those source trees:
+and the model2MLIR revision pinned by Merlin. The current OOT integration uses
+Python 3.12, PyTorch 2.10.0, TorchAO 0.16.0, and xDSL 0.75.0. Point
+`MERLIN`, `MODEL2MLIR`, and `ATLAS_OOT` to the source trees.
 
 ```sh
 python -m pip install -e "$MERLIN[float-reference]" -e "$MODEL2MLIR[quant]"
@@ -26,8 +26,8 @@ native tools, and compile driver named by the manifest. The [complete workload
 examples](../examples/merlin_models/README.md) list their model, exporter, and
 numerical checker dependencies. The NPU model runs in its own subprocess environment.
 
-Install `atlas-mlir[oot]` for the authored deployment stack in a clean
-Python 3.12 environment. model2MLIR requires PyTorch 2.10:
+The pinned authored deployment stack also has its own Python 3.12 environment.
+Install `atlas-mlir[oot]` there with PyTorch 2.10.
 
 ```sh
 python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu \
@@ -35,7 +35,7 @@ python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu \
 python -m pip check
 ```
 
-The extra pins Merlin, model2MLIR, and xDSL 0.72.0. Keep the Torch 2.11 exporter
+That extra pins the deployment revisions of Merlin and model2MLIR with xDSL 0.72.0. Keep the Torch 2.11 exporter
 and the Python 3.14 numerical checker in their own environments. The standalone capture API uses
 `atlas-mlir[capture]` in a separate environment with xDSL 0.68.0. The manifest's build command uses CMake and
 the native OOT tools.
@@ -43,8 +43,8 @@ the native OOT tools.
 ## Build the native tools
 
 ```sh
-export MLIR_DIR=/path/to/llvm-install/lib/cmake/mlir
-export MERLIN_OOT_DESIGN=/path/to/merlin/examples/designs/atlas/spec
+export MLIR_DIR="$LLVM_INSTALL/lib/cmake/mlir"
+export MERLIN_OOT_DESIGN="$MERLIN/examples/designs/atlas/spec"
 python tools/build_oot.py
 python tests/test_merlin_oot_compiler.py
 ```
