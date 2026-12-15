@@ -179,7 +179,7 @@ def merlin_reference(design, mapping, x):
     raw = x.dtype == torch.float32
     typ = TensorType(f32 if raw else bf16, tuple(x.shape))
     operand, = Block(arg_types=[typ]).args
-    op = reduction_op(design, mapping, operand, source=False)
+    op = reduction_op(design, mapping, operand)
     data = x.numpy() if raw else x.view(torch.int16).numpy().view(storage_dtype("bf16"))
     result, = evaluator([design], tables=tables)(op, {id(operand): data})
     return result.view(np.uint16)

@@ -413,3 +413,35 @@ def test_onchip_layout_overflow_retries_on_host(tmp_path, monkeypatch, family):
     command, = (cmd for cmd in adapter.commands if adapter.nodes[cmd["key"]] is op)
     assert command["target"] == "host"
     assert tuple(adapter.slots[key] for key in command["reads"]) == tuple(op.operands)
+
+
+def test_chain_reloads_shared_parameters_without_duplicating_ports():
+    from types import SimpleNamespace
+    from merlin.compiler.interface.tiles import tile_op
+    from xdsl.ir import Block, Region
+    from atlas_mlir_native import connected
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    block = Block(arg_types=[TensorType(bf16, (32, 32)), TensorType(i8, (32, 32)),
+                             TensorType(i32, (32, 1)), TensorType(bf16, (32,))])
+    value, *parameters = block.args
+    nodes = {}
+    for _ in range(2):
+        pack = tile_op(design, connected.PACK, [value], exponent=-1)
+        product = tile_op(design, connected.LINEAR, [*pack.results, *parameters])
+        relu = tile_op(design, connected.RELU, product.results)
+        for op in (pack, product, relu):
+            key = str(len(nodes))
+            op.attributes["prov.original_sites"] = ArrayAttr([StringAttr(key)])
+            nodes[key] = op
+            block.add_op(op)
+        value, = relu.results
+    block.add_op(ReturnOp(value))
+    dispatch = SimpleNamespace(regions=[Region(block)], attributes={"sites": ArrayAttr(map(StringAttr, nodes))})
+    adapter = SimpleNamespace(nodes=nodes, quantizer_reference_sites={k: k for k in nodes})
+    tiles = ImageSelection(design, bin_dir()).candidates
+    host, _, call = connected.phase(tiles, adapter, dispatch, "shared")
+    (_, source), = tiles
+    assert host.count("ctx->io.write(") == 4
+    assert source.count("virtual_dma_load_fp8") == 6
+    assert call["dma_bytes_per_invocation"] == 2048 + 2 * (1024 + 128 + 64) + 2048

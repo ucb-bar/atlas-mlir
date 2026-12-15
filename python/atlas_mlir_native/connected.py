@@ -319,5 +319,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   return 0;
 }}
 """
+    args = dispatch.regions[0].block.args
+    loads = sum(port["bytes"] for arg, port in zip(args, inputs, strict=True) for _ in arg.uses)
     return host, [index], dict(members=records, unit=selection.unit,
-                               dma_bytes_per_invocation=sum(p["bytes"] for p in inputs + outputs))
+                               dma_bytes_per_invocation=loads + sum(p["bytes"] for p in outputs))

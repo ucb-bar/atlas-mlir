@@ -10,9 +10,11 @@ work. On authored deployment, the terminal image applies BF16 scale with VMUL
 and optional intrinsic bias with VADD. The raw tile interface supplies the
 partial to its caller for surrounding arithmetic.
 
+For a raw tile chain that spans the whole program, the compiler accepts one `merlin_iface.dispatch` with `schedule = "chain"` per image.
+
 ## Standalone rows
 
-The other entry form is one `merlin_iface.reduction` with a typed operand and a BF16 result. The compiler checks the capture recipe in the context and converts the operation to `atlas_tile.reduction`. The registered verifier checks the mapping, numerical digest, entry dtype and width. The same staged emitter supplies the device image for standalone compilation and authored deployment. The standalone ABI describes one physical frame, its repetition count and the generated host packing phase in `row/phase.c`. Use the authored deployment for a complete application.
+A third entry form is one `merlin_iface.reduction` with a typed operand and a BF16 result. The compiler checks the capture recipe in the context and converts the operation to `atlas_tile.reduction`. The registered verifier checks the mapping, numerical digest, entry dtype and width. The same staged emitter supplies the device image for standalone compilation and authored deployment. The standalone ABI describes one physical frame, its repetition count and the generated host packing phase in `row/phase.c`. Use the authored deployment for a complete application.
 
 | Mapping | Entry | Last dimension | Arithmetic |
 | --- | --- | --- | --- |
