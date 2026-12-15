@@ -108,6 +108,14 @@ class AtlasTileTests(unittest.TestCase):
             self.assertEqual(record["input_sha256"], hashlib.sha256(source.read_bytes()).hexdigest())
             self.assertEqual(record["device_image"]["sha256"], hashlib.sha256((out / "program.bin").read_bytes()).hexdigest())
 
+            from atlas_mlir_native.mxu1_capture import recipe
+
+            cfg["quantization"] = recipe(design, "mxu1_matmul")
+            context.write_text(json.dumps(cfg))
+            replay = temporary / "replay"
+            subprocess.run([*command, replay], check=True)
+            self.assertEqual((out / "program.bin").read_bytes(), (replay / "program.bin").read_bytes())
+
             fake_bin = temporary / "bin"
             fake_bin.mkdir()
             (fake_bin / "atlas-opt").symlink_to(BIN / "atlas-opt")

@@ -12,7 +12,7 @@ import torch
 from atlas_m2m_adapter.adapter import _authored_operand_source
 from atlas_mlir_native.authored_capture import (
     _affine_view_sites, _concat_sites, _host_orders, _live_export_nodes, _norm_literals, _permutation_sites,
-    _staged_source_sites, capture_authored,
+    _finite_softmax_sites, _staged_source_sites, capture_authored,
 )
 from atlas_mlir_native.mixed import compile_mixed, load_mixed
 from atlas_mlir_native.mixed_authored import AuthoredSource, staged_match
@@ -245,7 +245,7 @@ def test_staged_softmax_requires_bf16_boundaries(tmp_path, precision, source_dty
     path = tmp_path / "softmax.pt2"
     torch.export.save(torch.export.export(Softmax(), inputs), path)
     saved = torch.export.load(path)
-    sites = _staged_source_sites(saved)
+    sites = _staged_source_sites(saved, finite_softmax=_finite_softmax_sites(saved, inputs))
     module = convert(saved, inputs, decompositions=decompositions(precision)).module
     module.verify()
     admitted = [match[0].name for op in module.walk() if (match := staged_match(op, precision, {}, sites))]
@@ -263,7 +263,7 @@ def test_staged_rmsnorm_admits_bf16_boundaries_with_f32_intermediates():
     module = convert(saved, inputs, decompositions=decompositions(precision)).module
     module.verify()
     literals = _norm_literals(saved)
-    sites = _staged_source_sites(saved)
+    sites = _staged_source_sites(saved, finite_softmax=_finite_softmax_sites(saved, inputs))
     row, members, _, _, _ = next(match for op in module.walk() if (match := staged_match(op, precision, literals, sites)))
     assert row.name == "rms_norm"
     assert any(getattr(typ, "element_type", None) == f32 for op in members for typ in op.result_types)
@@ -440,3 +440,23 @@ def test_mixed_compiler_binds_both_split_results(tmp_path):
         with pytest.raises(ValueError, match="authenticated producer result"):
             compile_mixed(root, tmp_path / f"rebound_{i}", **options)
         use["result_index"] = original
+
+
+@pytest.mark.parametrize("family,limit", [("softmax", 1024), ("rms_norm", 2048)])
+@pytest.mark.parametrize("extra,dtype", [(0, torch.bfloat16), (1, torch.bfloat16), (0, torch.float32)])
+def test_staged_reduction_boundaries(family, limit, extra, dtype):
+    class Reduction(torch.nn.Module):
+        def forward(self, x):
+            if family == "softmax":
+                return x.softmax(-1)
+            return torch.nn.functional.rms_norm(x, (x.shape[-1],), eps=1e-5)
+
+    inputs = (torch.ones((2, limit + extra), dtype=dtype),)
+    saved = torch.export.export(Reduction(), inputs)
+    precision = "chip_bf16"
+    module = convert(saved, inputs, decompositions=decompositions(precision)).module
+    module.verify()
+    literals = _norm_literals(saved)
+    sites = _staged_source_sites(saved, finite_softmax=_finite_softmax_sites(saved, inputs))
+    matches = [m[0].name for op in module.walk() if (m := staged_match(op, precision, literals, sites))]
+    assert matches == ([family] if extra == 0 and dtype == torch.bfloat16 else [])

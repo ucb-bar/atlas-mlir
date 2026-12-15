@@ -16,7 +16,7 @@ from check_delay_floors import check_image
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import op_name, parse
 from merlin.compiler.interface import verify
-from merlin.compiler.interface.tiles import REUSE, contract_digest
+from merlin.compiler.interface.tiles import REUSE, ROW, TILE, contract_digest, reference_recipe
 from merlin.contracts import load_design
 from merlin.contracts.machine import isa_digest
 from merlin.oot.repository import hooks
@@ -41,9 +41,9 @@ def checked_input(source: Path, context: dict):
     module = parse(text)
     module.verify()
     verify(module, [design])
-    tiles = [op for op in module.walk() if op_name(op) == "merlin_iface.tile"]
+    tiles = [op for op in module.walk() if op_name(op) in (TILE, ROW)]
     if not tiles:
-        raise ValueError("input has no placed tile contractions")
+        raise ValueError("input has no placed tiles")
     policy = load_policy(ROOT)
     if hooks.refused_dispatches(policy.manifest, text):
         raise ValueError("unsupported Atlas dispatch or tile mapping")
@@ -65,6 +65,11 @@ def checked_input(source: Path, context: dict):
     if errors:
         raise ValueError("; ".join(errors))
     mapping = design.software["mappings"][mapping_id]
+    if mapping["operation"] == "row_reduction":
+        if (len(tiles) != 1 or not recipe or body != reference_recipe(design, mapping_id)
+                or REUSE in module.attributes):
+            raise ValueError("a standalone row requires its exact numerical recipe and no reuse")
+        return text, design, policy, mapping_id, None, [], module
     roles = {stage["role"]: stage["instruction"] for stage in mapping["stages"]}
     expected = Counter({roles["first_product"]: 0, roles["next_product"]: 0})
     expected.update(roles["next_product" if len(tile.operands) == 3 else "first_product"] for tile in tiles)
@@ -83,7 +88,9 @@ def checked_input(source: Path, context: dict):
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
     text, design, policy, mapping, products, residency, module = checked_input(source, context)
-    geometry = TileABI.selected(design, binaries, mapping=mapping)
+    row = products is None
+    if not row:
+        geometry = TileABI.selected(design, binaries, mapping=mapping)
     readout = context.get("atlas_authored_readout")
     load_sides = context.get("atlas_load_sides", 0)
     tile_count = context.get("atlas_tile_count", 1)
@@ -93,7 +100,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         raise ValueError("unsupported authored side load mask")
     if type(tile_count) is not int or tile_count < 1 or (tile_count > 1 and readout is None):
         raise ValueError("unsupported authored tile count")
-    if context.get("atlas_placement") == "onchip":
+    if row and (readout is not None or load_sides or tile_count != 1):
+        raise ValueError("a row has no contraction readout or side loads")
+    if not row and context.get("atlas_placement") == "onchip":
         geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise ValueError(f"output directory must be empty: {out}")
@@ -129,31 +138,45 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             (work / tile_input).write_text(print_generic(module))
         lower(tile_input, "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
               ["--allow-unregistered-dialect"])
-        options = f"abi-report=abi.json window-base={geometry.input_base}"
-        if readout is not None:
-            options += f" authored-readout={readout} load-sides={load_sides} tile-count={tile_count}"
-        lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
         abi_path = work / "abi.json"
-        abi = json.loads(abi_path.read_text())
-        input_bytes = (sum(port["bytes"] for port in abi["inputs"]) if readout is not None
-                       else len(abi["inputs"]) * geometry.result_bytes)
-        # A packed DDR image addresses each operand and result frame by DMA through
-        # private staging, so only the image gate's deployment memory bounds it.
-        windowed = readout is None or context.get("atlas_placement") == "onchip"
-        if windowed and (input_bytes > geometry.input_slots * geometry.result_bytes
-                         or len(abi["outputs"]) > geometry.output_slots):
-            raise ValueError("tile boundary exceeds the selected design and native allocator window")
-        if readout in ("scale", "bias", "qk_scale"):
-            # Each independent output tile applies its own terminal readout; a
-            # streamed image emits its per-tile body once inside the counted loop.
-            results = len(abi["outputs"]) // tile_count
-            products["VMUL_BF16"] = results
-            products["VADD_BF16"] = results * int(readout == "bias")
-        abi["geometry"] = asdict(geometry)
-        abi_path.write_text(json.dumps(abi, indent=2) + "\n")
-        image, words, counts, acknowledged = virtual_to_image(work, lower, emit, design, policy, products, geometry,
-                                                              check_binary, check_image, mapping=mapping,
-                                                              residency=residency)
+        if row:
+            from atlas_mlir_native.reduction_mapping import compile_tile
+
+            report, abi = compile_tile(work / "tile.mlir", design, binaries, work / "row",
+                                       onchip=context.get("atlas_placement") == "onchip")
+            if abi["mapping"] != mapping:
+                raise ValueError("native tile differs from the selected row")
+            abi_path.write_text(json.dumps(abi, indent=2) + "\n")
+            for name in ("program.bin", "machine.mlir", "llvm.mlir"):
+                (work / "row" / name).replace(work / name)
+            image = (work / "program.bin").read_bytes()
+            counts, acknowledged = report["instruction_counts"], []
+            passes.extend(report["passes"])
+        else:
+            options = f"abi-report=abi.json window-base={geometry.input_base}"
+            if readout is not None:
+                options += f" authored-readout={readout} load-sides={load_sides} tile-count={tile_count}"
+            lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
+            abi = json.loads(abi_path.read_text())
+            input_bytes = (sum(port["bytes"] for port in abi["inputs"]) if readout is not None
+                           else len(abi["inputs"]) * geometry.result_bytes)
+            # A packed DDR image addresses each operand and result frame by DMA through
+            # private staging, so only the image gate's deployment memory bounds it.
+            windowed = readout is None or context.get("atlas_placement") == "onchip"
+            if windowed and (input_bytes > geometry.input_slots * geometry.result_bytes
+                             or len(abi["outputs"]) > geometry.output_slots):
+                raise ValueError("tile boundary exceeds the selected design and native allocator window")
+            if readout in ("scale", "bias", "qk_scale"):
+                # Each independent output tile applies its own terminal readout; a
+                # streamed image emits its per-tile body once inside the counted loop.
+                results = len(abi["outputs"]) // tile_count
+                products["VMUL_BF16"] = results
+                products["VADD_BF16"] = results * int(readout == "bias")
+            abi["geometry"] = asdict(geometry)
+            abi_path.write_text(json.dumps(abi, indent=2) + "\n")
+            image, words, counts, acknowledged = virtual_to_image(work, lower, emit, design, policy, products, geometry,
+                                                                  check_binary, check_image, mapping=mapping,
+                                                                  residency=residency)
         record = {
             "schema": "merlin.oot.compile", "input_sha256": hashlib.sha256(text.encode()).hexdigest(),
             "design_sha256": design.sha256, "mapping": mapping, "passes": passes, "knobs": policy.knob_values(),
@@ -162,7 +185,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             "physical_partial_residency": [row for row in acknowledged if row["kind"] == "retain_rounded_partial"],
             "stages": [{"level": "tile", "ir": "tile.mlir"}, {"level": "isa", "ir": "machine.mlir"},
                        {"level": "llvm", "ir": "llvm.mlir"}],
-            "device_image": {"path": "program.bin", "abi": "abi.json", "word_count": len(words),
+            "device_image": {"path": "program.bin", "abi": "abi.json", "word_count": len(image) // 4,
                              "sha256": hashlib.sha256(image).hexdigest(),
                              "abi_sha256": hashlib.sha256(abi_path.read_bytes()).hexdigest(),
                              "isa_sha256": isa_digest(design), "instruction_counts": counts},

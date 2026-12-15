@@ -712,6 +712,10 @@ def check_qk_scale_source(node, operand, literal, producer_target):
 def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
     if row.plan == "staged_row":
         data_shape = args[0].raw.shape if args and isinstance(args[0], Tensor) else None
+        if row.name == "softmax" and node.get("chip_score_entry"):
+            args[0] = _convert(args[0], "bf16")
+            if np.any((args[0].raw & 0x7f80) == 0x7f80):
+                raise ValueError("nonfinite rounded softmax score")
         check_staged_source(node, data_shape, (value.dtype for value in _tensors((args, kwargs))))
         return {}
 

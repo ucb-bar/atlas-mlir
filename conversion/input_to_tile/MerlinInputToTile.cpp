@@ -4,6 +4,7 @@
 #include "AtlasTile/AtlasTile.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
 
 using namespace mlir;
@@ -22,6 +23,9 @@ constexpr llvm::StringLiteral mxu1PreviousContract =
 struct MerlinInputToTile : PassWrapper<MerlinInputToTile, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MerlinInputToTile)
   StringRef getArgument() const final { return "convert-merlin-input-to-atlas-tile"; }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<AtlasTileDialect>();
+  }
   void runOnOperation() override {
     auto module = getOperation();
     if (!llvm::hasSingleElement(module.getBody()->getOperations()) ||
@@ -40,6 +44,31 @@ struct MerlinInputToTile : PassWrapper<MerlinInputToTile, OperationPass<ModuleOp
       auto unit = op.getAttrOfType<StringAttr>("unit");
       auto mapping = op.getAttrOfType<StringAttr>("mapping");
       auto contract = op.getAttrOfType<StringAttr>("contract_sha256");
+      if (op.getName().getStringRef() == "merlin_iface.reduction") {
+        auto axis = op.getAttrOfType<StringAttr>("axis");
+        auto *ret = func.front().getTerminator();
+        if (!unit || unit.getValue() != "atlas" || !mapping || !contract || !axis ||
+            axis.getValue() != "-1" || func.getNumArguments() != 1 || func.getNumResults() != 1 ||
+            !llvm::hasSingleElement(func.front().without_terminator()) ||
+            op.getNumOperands() != 1 || op.getOperand(0) != func.getArgument(0) ||
+            op.getNumResults() != 1 || ret->getOperand(0) != op.getResult(0) ||
+            op.getNumRegions() || op.getNumSuccessors()) {
+          op.emitError("expected one standalone last-axis Atlas reduction");
+          return signalPassFailure();
+        }
+        OpBuilder builder(&op);
+        OperationState state(op.getLoc(), ReductionOp::getOperationName());
+        state.addOperands(op.getOperands());
+        state.addTypes(op.getResultTypes());
+        state.addAttribute("mapping", mapping);
+        state.addAttribute("contract", contract);
+        auto *tile = builder.create(state);
+        if (failed(mlir::verify(tile)))
+          return signalPassFailure();
+        op.replaceAllUsesWith(tile);
+        op.erase();
+        return;
+      }
       bool mxu0 = mapping && mapping.getValue() == "mxu0_matmul";
       bool mxu1 = mapping && mapping.getValue() == "mxu1_matmul";
       bool admitted = contract &&

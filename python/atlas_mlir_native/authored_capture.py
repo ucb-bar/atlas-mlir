@@ -302,7 +302,43 @@ def _matches_default_layer_norm(ops, literals):
     return True
 
 
-def _staged_source_sites(saved):
+def _finite_softmax_sites(saved, inputs):
+    """Admit known finite score inputs and the checked QK scale with a finite additive mask."""
+    import torch
+    from torch.fx import Node
+
+    values = dict(zip(saved.graph_signature.user_inputs, inputs, strict=True))
+    scales = _fp32_literal_sites(saved, QK_SCALE, check_qk_scale_source, single_use=True)
+    casts = _cast_sites(saved)
+
+    def finite(value):
+        return (isinstance(value, torch.Tensor) and value.dtype in (torch.float32, torch.bfloat16)
+                and not value.is_meta and bool(torch.isfinite(value.bfloat16()).all()))
+
+    def allowed(node):
+        if not isinstance(node, Node):
+            return False
+        if casts.get(node.name, {}).get("family") == "bf16_to_f32":
+            node = node.args[0]
+        if node.name in scales or finite(values.get(node.name)):
+            return True
+        if (str(node.target) != "aten.add.Tensor" or node.kwargs or len(node.args) != 2
+                or not all(isinstance(arg, Node) for arg in node.args)):
+            return False
+        scores, mask = node.args
+        bias = values.get(mask.name)
+        if not finite(bias):
+            return False
+        if scores.name in scales:
+            return True
+        value = values.get(scores.name)
+        return finite(value) and finite(value + bias)
+
+    return {node.name for node in saved.graph.nodes if node.op == "call_function"
+            and str(node.target) in SOFTMAX_TARGETS and node.args and allowed(node.args[0])}
+
+
+def _staged_source_sites(saved, *, finite_softmax):
     """Qualify saved FX boundaries before model2MLIR can introduce casts."""
     from torch import Tensor
     from torch.fx import Node
@@ -314,6 +350,8 @@ def _staged_source_sites(saved):
         target = str(node.target)
         row = source_family(target) if node.op == "call_function" else None
         if row is None or row.plan != "staged_row":
+            continue
+        if row.name == "softmax" and node.name not in finite_softmax:
             continue
         output = node.meta.get("val")
         results = output if isinstance(output, (tuple, list)) else (output,)
@@ -542,6 +580,117 @@ def _norm_literals(saved):
     return result
 
 
+def _reduction_candidates(saved, design=None, *, finite_softmax):
+    """Closed chip-policy rows keyed by their observable BF16 terminal."""
+    from torch import Tensor, bfloat16, float32, strided
+    from torch.fx import Node
+
+    from xdsl.dialects import builtin
+    from atlas_mlir.deploy_authored import deployment_design
+    from .reduction_mapping import mapping_for
+
+    if design is None:
+        design = deployment_design(None)
+    casts = _cast_sites(saved)
+
+    def dense(node):
+        value = node.meta.get("val")
+        return (isinstance(value, Tensor) and value.device.type == "cpu" and value.layout is strided
+                and value.is_contiguous() and all(type(n) is int and n > 0 for n in value.shape))
+
+    def readers(node):
+        value, users = node.meta["val"], []
+        actual = dict(size=tuple(value.shape), stride=value.stride(), dtype=value.dtype, device=value.device,
+                      layout=value.layout)
+        for user in node.users:
+            if str(user.target) != "aten._assert_tensor_metadata.default":
+                users.append(user)
+                continue
+            fields = dict(zip(("size", "stride", "dtype"), user.args[1:])) | dict(user.kwargs)
+            if user.users or not 1 <= len(user.args) <= 4 or user.args[0] is not node or any(
+                    expected is not None and (name not in actual or actual[name] != (
+                        tuple(expected) if name in ("size", "stride") else expected))
+                    for name, expected in fields.items()):
+                return []
+        return users
+
+    candidates = {}
+    norms = _norm_literals(saved)
+    for node in saved.graph.nodes:
+        literal = norms.get(node.name)
+        if (literal and literal["target"] == "aten.rms_norm.default" and not literal["affine"]
+                and len(literal["shape"]) == 1
+                and node.args and dense(node.args[0]) and dense(node)
+                and node.args[0].meta["val"].dtype == node.meta["val"].dtype == bfloat16):
+            candidates[node.name] = dict(literal, operand=node.args[0].name, cover=[node.name])
+    for soft in saved.graph.nodes:
+        target = str(soft.target)
+        if (soft.name not in finite_softmax or soft.kwargs
+                or len(soft.args) not in (2, 3) or not isinstance(soft.args[0], Node)
+                or len(soft.args) == 3 and soft.args[2] is not (None if target == "aten.softmax.int" else False)):
+            continue
+        x, axis = soft.args[:2]
+        if not dense(x) or not dense(soft) or x.meta["val"].dtype != soft.meta["val"].dtype:
+            continue
+        shape = tuple(x.meta["val"].shape)
+        if not shape or type(axis) is not int or axis not in (-1, len(shape) - 1):
+            continue
+        if x.meta["val"].dtype == bfloat16:
+            candidates[soft.name] = dict(target=target, operand=x.name, cover=[soft.name])
+            continue
+        users = readers(soft)
+        if x.meta["val"].dtype != float32 or len(users) != 1:
+            continue
+        terminal, = users
+        if casts.get(terminal.name, {}).get("family") != "f32_to_bf16" or not dense(terminal):
+            continue
+        chain = [soft, terminal]
+        if casts.get(x.name, {}).get("family") == "bf16_to_f32":
+            if readers(x) != [soft] or not dense(x.args[0]):
+                continue
+            chain.insert(0, x)
+            x = x.args[0]
+        candidates[terminal.name] = dict(target=target, operand=x.name, cover=[node.name for node in chain])
+    for wide in saved.graph.nodes:
+        if casts.get(wide.name, {}).get("family") != "bf16_to_f32" or not dense(wide) or not dense(wide.args[0]):
+            continue
+        shape, chain = tuple(wide.meta["val"].shape), [wide]
+        for target in ("aten.pow.Tensor_Scalar", "aten.mean.dim", "aten.add.Tensor", "aten.rsqrt.default",
+                       "aten.mul.Tensor", None):
+            users = readers(chain[-1])
+            if len(users) != (2 if chain[-1] is wide else 1):
+                break
+            following = [user for user in users if target is None or str(user.target) == target and not user.kwargs]
+            if len(following) != 1 or following[0].args[0] is not (wide if target == "aten.mul.Tensor" else chain[-1]):
+                break
+            chain.append(following[0])
+        else:
+            _, square, mean, shifted, inverse, normalized, terminal = chain
+            axes = mean.args[1] if len(mean.args) == 3 else None
+            if (shape and square.args[1:] == (2,) and type(square.args[1]) is int and axes is not None
+                    and mean.args[2] is True and isinstance(axes, (list, tuple)) and len(axes) == 1
+                    and type(axes[0]) is int and axes[0] in (-1, len(shape) - 1)
+                    and len(shifted.args) == 2 and type(shifted.args[1]) in (int, float)
+                    and inverse.args == (shifted,) and normalized.args == (wide, inverse)
+                    and casts.get(terminal.name, {}).get("family") == "f32_to_bf16"
+                    and casts[terminal.name]["operand"] == normalized.name and dense(terminal)):
+                candidates[terminal.name] = dict(
+                    target="aten.rms_norm.default", shape=[shape[-1]], operand=wide.args[0].name,
+                    epsilon=float(shifted.args[1]), affine=[], primary_only=True,
+                    cover=[node.name for node in chain])
+    nodes = {node.name: node for node in saved.graph.nodes}
+    supported = {}
+    for name, item in candidates.items():
+        x = nodes[item["operand"]].meta["val"]
+        if not x.ndim or item.get("shape", [x.shape[-1]]) != [x.shape[-1]]:
+            continue
+        dtype = builtin.f32 if x.dtype == float32 else builtin.bf16
+        mapping = mapping_for(design, item["target"], dtype, x.shape[-1], item.get("epsilon"))
+        if mapping is not None:
+            supported[name] = dict(item, mapping=mapping)
+    return supported
+
+
 def _live_export_nodes(saved):
     # Capture temporarily adds source bindings to the outputs. Discover dead
     # code before that can make an otherwise unused result live.
@@ -727,8 +876,26 @@ def capture_authored(source, output):
         saved, inputs, contract_bytes=(source.export_dir / "manifest.json").read_bytes(),
         policy_bytes=(source.export_dir / "policy.json").read_bytes(), authored=True,
     )
+    live_nodes = _live_export_nodes(saved)
+    candidates = {}
     if receipt["atlas"].get("reduction_precision") == "chip_bf16":
-        receipt["atlas"]["staged_source_sites"] = _staged_source_sites(saved)
+        from atlas_mlir.deploy_authored import deployment_design
+        from .reduction_mapping import bind
+        from xdsl.dialects import builtin
+
+        live = {node.name: node for node in live_nodes}
+        design = deployment_design(None)
+        finite_softmax = _finite_softmax_sites(saved, inputs)
+        rows = _reduction_candidates(saved, design, finite_softmax=finite_softmax)
+        candidates = {name: item for name, item in rows.items() if name in live}
+        sites = _staged_source_sites(saved, finite_softmax=finite_softmax)
+        for name, item in candidates.items():
+            sites[name] = source_family(item["target"]).name
+            x = live[item["operand"]].meta["val"]
+            score = str(x.dtype) == "torch.float32"
+            typ = builtin.TensorType(builtin.f32 if score else builtin.bf16, tuple(x.shape))
+            item["binding"] = bind(design, item.pop("mapping"), typ, item["cover"])
+        receipt["atlas"]["staged_source_sites"] = sites
     receipt["atlas"]["vpu_literals"] = _vpu_literals(saved)
     if scales := _fp32_literal_sites(saved, QK_SCALE, check_qk_scale_source, single_use=True):
         receipt["atlas"]["qk_scale_sites"] = scales
@@ -737,7 +904,8 @@ def capture_authored(source, output):
     native_sites = {call["node_id"] for call in calls}
     source_results = {(value["node_id"], value["result_index"]) for call in calls for value in call["operands"]
                       if value["input_index"] is None and value["node_id"] not in native_sites}
-    live_nodes = _live_export_nodes(saved)
+    source_results.update((site, 0) for name, item in candidates.items()
+                          for site in (name, item["operand"]) if site not in native_sites)
     from .dense_alias import saved_sites
 
     if views := saved_sites(saved, live_nodes):
@@ -808,7 +976,7 @@ def capture_authored(source, output):
                          decompositions=decompositions(receipt["atlas"].get("reduction_precision")),
                          dialects=(Atlas,))
         model = bundle / "programs" / "forward" / "model.mlir"
-        norms = _norm_literals(saved)
+        norms = _norm_literals(saved) | candidates
         receipt["atlas"]["norm_literals"] = norms
         orders = _host_orders(parse_module(model.read_text(), dialects=(Atlas,)), norms)
         source.verify_unchanged()

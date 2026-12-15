@@ -107,8 +107,9 @@ def main():
                 if args.export_capture_binding is None or not args.receipt_sha256:
                     raise ValueError("--evaluate-export requires --export-capture-binding and --receipt-sha256")
                 nodes, constants, inputs = export_sources(bundle)
-                capability, host_orders = export_capture_rules(args.export_capture_binding, args.receipt_sha256,
-                                                               bundle.inventory, nodes)
+                capability, host_orders = export_capture_rules(
+                    args.export_capture_binding, args.receipt_sha256, bundle.inventory, nodes,
+                    rules.get("device_source_sites"))
                 record["export_capture_binding_sha256"] = args.receipt_sha256
                 record["host_orders"] = host_orders
                 declared = rules.get("source_cpu_capability")

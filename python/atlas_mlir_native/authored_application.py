@@ -1109,7 +1109,8 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     return source, [index] * launches, launches * sum(port["bytes"] for port in (*inputs, *outputs))
 
 
-def _staged_source(index, entry, ports, rows, width, stride, operands, output_dtype):
+def _staged_source(index, entry, ports, rows, width, stride, operands, output_dtype, *, finite=False):
+    check = "if ((bits & 0x7f80u) == 0x7f80u) return -2;" if finite else ""
     inputs, outputs = ports
     parts = -(-width // vpu_image.TILE)
     tile_rows = vpu_image.LANES if width <= vpu_image.LANES else 1
@@ -1141,6 +1142,7 @@ def _staged_source(index, entry, ports, rows, width, stride, operands, output_dt
 {row_coordinate}        uint16_t bits = 0;
         if ({live}) {{
 {offset}          {word}
+          {check}
         }}
         tile[(i % 32u) / 16u * 512u + (i / 32u) * 16u + i % 16u] = bits;
       }}
@@ -1174,6 +1176,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
         if (r < {rows}u && c < {width}u) {{
           size_t offset = ((r / {stride}u) * {width}u + c) * {stride}u + r % {stride}u;
           uint16_t bits = tile[(i % 32u) / 16u * 512u + (i / 32u) * 16u + i % 16u];
+          {check}
           result[offset] = {store};
         }}
       }}
@@ -1184,7 +1187,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _staged_phase(tiles, match, op, entry):
+def _staged_phase(tiles, match, op, entry, *, mapping=None, image_dir=None):
     selection = tiles.selection
     geometry = selection.geometry
     row, _, operands, width, stride = match
@@ -1201,13 +1204,15 @@ def _staged_phase(tiles, match, op, entry):
     count = -(-groups // launches) * parts
     key = row, width, count
     def build(work):
+        work = image_dir or work
         image, ports = vpu_image.compile_staged_image(
             row, count, selection.design, geometry, selection.binaries, work, group_width=width)
         return image, ports, True, None, work
 
     index, _, ports, _, _ = tiles.image(key, build)
     source = _staged_source(index, entry, ports, rows, width, stride,
-                            tuple(zip(row.inputs, operands, strict=True)), output_dtype)
+                            tuple(zip(row.inputs, operands, strict=True)), output_dtype,
+                            finite=mapping is not None and selection.design.reduction_policy(mapping)["nonfinite"] == "forbid")
     dma_bytes = launches * sum(port["bytes"] for port in (*ports[0], *ports[1]))
     return source, [index] * launches, dma_bytes
 
@@ -1790,9 +1795,12 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
         elif step.target == "device" and row is not None and row.sequence:
             if row.plan == "staged_row":
                 match = adapter.staged[ops[0]]
+                mapping = None
+                if ops[0] in adapter.reductions:
+                    mapping, calls[index]["reduction_interface"] = adapter.reductions[ops[0]]
                 if reads != match[2]:
                     raise ValueError("a VPU phase differs from its source operand order")
-                source, launches, dma_bytes = _staged_phase(tiles, match, ops[0], entry)
+                source, launches, dma_bytes = _staged_phase(tiles, match, ops[0], entry, mapping=mapping)
             else:
                 literal = adapter.vpu_literal(ops[0])
                 _, chain = vpu_match(ops[0], literal)

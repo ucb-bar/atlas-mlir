@@ -1,6 +1,6 @@
 # Compile a placed program on Atlas
 
-Merlin passes a single straight-line entry function containing
+For matrix work Merlin passes a single straight-line entry function containing
 `merlin_iface.tile` operations. The Atlas compiler consumes its input, output
 and intermediate SSA values. Each image selects one pinned K32 contract.
 MXU0 consumes raw finite FP8 tiles and rounds the partial to BF16 after each
@@ -9,6 +9,25 @@ for an ordered K32 continuation. The host owns input encoding and surrounding
 work. On authored deployment, the terminal image applies BF16 scale with VMUL
 and optional intrinsic bias with VADD. The raw tile interface supplies the
 partial to its caller for surrounding arithmetic.
+
+## Standalone rows
+
+The other entry form is one `merlin_iface.reduction` with a typed operand and a BF16 result. The compiler checks the capture recipe in the context and converts the operation to `atlas_tile.reduction`. The registered verifier checks the mapping, numerical digest, entry dtype and width. The same staged emitter supplies the device image for standalone compilation and authored deployment. The standalone ABI describes one physical frame, its repetition count and the generated host packing phase in `row/phase.c`. Use the authored deployment for a complete application.
+
+| Mapping | Entry | Last dimension | Arithmetic |
+| --- | --- | --- | --- |
+| `rms_norm` | BF16 | 1 to 2048 | Mean of squares, BF16 epsilon 0x3728, square root, reciprocal and scale |
+| `softmax` | BF16 | 1 to 1024 | Maximum, subtract, floor at -128, exp, sum, reciprocal and multiply |
+| `softmax_rne` | FP32 | 1 to 1024 | Round scores once to BF16, then use the same softmax |
+
+Authored capture requires the authenticated chip BF16 policy. It binds a last-axis source call or a closed group ending in a BF16 cast before lowering mean or RMSNorm. A feature weight multiply stays separate. Real FP32 scores follow the chip profile's nearest-even conversion at both the maximum and subtraction. Raw and rounded inputs and outputs must be finite. The minimum finite BF16 score is allowed. Capture checks the authenticated fixture before offering softmax. It accepts finite score tensors, a private widening, or the checked QK scale. An additive mask must be a known finite fixture tensor and remains in the score producer. Unknown score producers, negative infinity, and FP32 minimum stay on the host. The bound packer independently checks for nonfinite values. The reduction treats every finite score as a value and has no separate fully masked row rule.
+
+After changing an Atlas mapping, regenerate the native contract table from the selected Merlin design and rebuild the tools. The capture and compiler compare each implemented staged sequence with the same design. Keep earlier supported matrix recipes in `schemes.json` when adding the new design's recipes.
+
+```sh
+python global-opt/quantization/capture.py "$MERLIN_OOT_DESIGN" --row-contracts > dialect/tile/RowContracts.inc
+python global-opt/quantization/capture.py "$MERLIN_OOT_DESIGN"
+```
 
 ## Python environments
 

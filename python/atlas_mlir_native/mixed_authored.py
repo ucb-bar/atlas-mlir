@@ -333,20 +333,32 @@ def _staged_bounds(row, members, root, literal):
     if not shape or any(size <= 0 for size in shape):
         return None
     args = Block(arg_types=[value.type for value in root]).args
+    bound = literal and "binding" in literal
     if row.name == "softmax":
         marked = [member for member in members if _at(member, "prov.atlas_precision") == "chip_bf16"]
         if len(marked) != 1 or len(args) != 1:
             return None
         axis = int(_at(marked[0], "prov.atlas_axis") or "-1")
-        if not 0 <= axis < len(shape) or shape[axis] > 1024:
+        if not 0 <= axis < len(shape) or (not bound and shape[axis] > 1024):
             return None
-        templates = softmax_templates(args[0], axis)
+        if literal and len(literal.get("cover", ())) > 1:
+            from m2m.ir.decompositions import _cast_tensor
+
+            if axis != len(shape) - 1:
+                return None
+            prefix, x = _cast_tensor(args[0], shape, f32) if args[0].type.element_type == bf16 else ([], args[0])
+            templates = []
+            for ops, value in softmax_templates(x, axis):
+                suffix, result = _cast_tensor(value, shape, bf16)
+                templates.append(([*prefix, *ops, *suffix], result))
+        else:
+            templates = softmax_templates(args[0], axis)
         return row, args, templates, shape[axis], prod(shape[axis + 1:])
     if not literal or not literal["primary_only"]:
         return None
     suffix = tuple(literal["shape"])
     limit = 2048 if row.name == "rms_norm" else 1024
-    if not suffix or shape[-len(suffix):] != suffix or prod(suffix) > limit:
+    if not suffix or shape[-len(suffix):] != suffix or (not bound and prod(suffix) > limit):
         return None
     names = ("x", *({"weight": "w", "bias": "b"}[name] for name in literal["affine"]))
     if len(args) != len(names) or any(value.type.get_shape() != suffix for value in root[1:]):
@@ -384,8 +396,9 @@ def staged_match(op, precision, literals, source_sites):
         return None
     name = site.data[0].data
     literal = literals.get(name)
-    fused_rms = literal and literal["target"] == "aten.rms_norm.default"
-    target = literal["target"] if fused_rms else _at(op, "prov.aten")
+    composite = literal and ("cover" in literal or literal["target"] == "aten.rms_norm.default")
+    cover = set(literal.get("cover", (name,))) if composite else {name}
+    target = literal["target"] if composite else _at(op, "prov.aten")
     row = source_family(target)
     if row is None or row.plan != "staged_row" or source_sites.get(name) != row.name:
         return None
@@ -393,17 +406,23 @@ def staged_match(op, precision, literals, source_sites):
         return None
     members = [op]
     previous = op.prev_op
-    while (previous is not None and previous.attributes.get("prov.original_sites") == site
-           and (fused_rms or _at(previous, "prov.aten") == target)):
+    while previous is not None and (
+            _site(previous) in cover and (composite or _at(previous, "prov.aten") == target)
+            or len(cover) > 1 and isinstance(previous, EmptyOp) and "prov.original_sites" not in previous.attributes):
         members.append(previous)
         previous = previous.prev_op
     members.reverse()
+    if {_site(member) for member in members} - {None} != cover:
+        return None
     internal = {nested for member in members for nested in member.walk()}
     if any(use.operation not in internal for member in members[:-1]
            for result in member.results for use in result.uses):
         return None
     root = list(_external_tensors(members))
-    if not root or any(value.type.element_type != bf16 for value in root):
+    if literal and "cover" in literal and row.name == "softmax":
+        if len(root) != 1 or root[0].type.element_type not in (bf16, f32):
+            return None
+    elif not root or any(value.type.element_type != bf16 for value in root):
         return None
     bounds = _staged_bounds(row, members, root, literal)
     if bounds is None:
@@ -516,6 +535,8 @@ class AuthoredSource(TypedSource):
         self.gathers = {}
         self.gather_sites = receipt["atlas"].get("static_gathers", {})
         self.staged = {}
+        self.reductions = {}
+        self.reduction_members = set()
         self.permutation_sites = receipt["atlas"].get("permutation_sites", {})
         self.concat_sites = receipt["atlas"].get("concat_sites", {})
         self.affine_view_sites = receipt["atlas"].get("affine_view_sites", {})
@@ -854,6 +875,31 @@ class AuthoredSource(TypedSource):
         self._bind_rotaries(block)
         self._bind_fp32_casts(block)
         self._bind_integral_exp2(block)
+        self._bind_reductions()
+
+    def _bind_reductions(self):
+        from .authored_application import _staged_phase
+        from .reduction_mapping import select
+
+        self.reductions.clear()
+        self.reduction_members.clear()
+        for name, item in self.norm_literals.items():
+            if "cover" not in item:
+                continue
+            op = self.source_results[(name, 0)].owner
+            match = staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)
+            claimed = (self._fp32_cast_cover, self._fp32_cast_members, self._rotary_cover, self._rotary_members,
+                       self.reduction_members)
+            if (match is None or match[2] != [self.source_results[(item["operand"], 0)]]
+                    or any(m in group for m in match[1] for group in claimed)):
+                raise ValueError(f"captured reduction differs from its source at {name}")
+            match, interface = select(self.image_selection.design, item["binding"], match, op, item["cover"])
+            mapping = item["binding"]["recipe"]["mapping"]
+            if not self.image_selection.allows(_staged_phase, match, op, "proof", mapping=mapping):
+                raise ValueError(f"selected reduction has no proved image at {name}")
+            self.reductions[op] = mapping, interface
+            self.staged[op] = match
+            self.reduction_members.update(match[1])
 
     def _bind_integral_exp2(self, block):
         if not self.integral_exp2_sites:
@@ -1057,6 +1103,10 @@ class AuthoredSource(TypedSource):
         return selection is not None and selection.allows(_fp32_phase, match, op, "proof", operation=op, **layout)
 
     def covers(self, op):
+        if op in self.reductions:
+            return self.staged[op][1][:-1]
+        if op in self.reduction_members:
+            return ()
         from .authored_application import _layout_parts, _layout_phase
 
         if (repeat := self._repeat_reshape_match(op)) is not None:

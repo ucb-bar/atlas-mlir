@@ -16,7 +16,9 @@ from atlas_mlir.deploy_session import SessionStages
 from atlas_mlir.toolchain import bin_dir, data_root
 from atlas_mlir_native import authored_application, device_image
 from atlas_mlir_native.authored_application import publish_application
-from atlas_mlir_native.authored_capture import _permutation_sites, _repeat_reshape_sites, _staged_source_sites, _vpu_literals
+from atlas_mlir_native.authored_capture import (
+    _finite_softmax_sites, _permutation_sites, _repeat_reshape_sites, _staged_source_sites, _vpu_literals,
+)
 from atlas_mlir_native.authored_images import ImageSelection
 from atlas_mlir_native.mixed import MixedProgram, _describe, digest
 from atlas_mlir_native.mixed_authored import AuthoredSource, TypedSource, vpu_match
@@ -132,7 +134,8 @@ def test_refused_image_preserves_original_route(tmp_path, monkeypatch, family):
     saved = torch.export.export(Probes(), args)
     precision = "chip_bf16"
     imported = convert(saved, args, decompositions=decompositions(precision))
-    receipt = dict(calls=[], reduction_precision=precision, staged_source_sites=_staged_source_sites(saved),
+    sites = _staged_source_sites(saved, finite_softmax=_finite_softmax_sites(saved, args))
+    receipt = dict(calls=[], reduction_precision=precision, staged_source_sites=sites,
                    vpu_literals=_vpu_literals(saved))
     if family == "quantize_act":
         append_quantizer(imported, receipt)

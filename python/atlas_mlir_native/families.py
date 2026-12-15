@@ -266,11 +266,12 @@ LAYERNORM_STEPS = (
     ("n", "mul", ("d", "r")),
 )
 
+RMS_EPSILON = 1e-5
 RMSNORM_STEPS = (
     ("q", "square", ("x",)),
     ("s", "row_sum", ("q", 0)),
     ("v", "mul", ("s", "inv_n")),
-    ("p", "add", ("v", 0x3728)),
+    ("p", "add", ("v", _bf16_word(RMS_EPSILON))),
     ("sd", "sqrt", ("p",)),
     ("r", "recip", ("sd",)),
     ("n", "mul", ("x", "r")),
