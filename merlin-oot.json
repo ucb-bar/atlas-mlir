@@ -3,7 +3,7 @@
   "target": "atlas",
   "kind": "compiler",
   "flavor": "cpp",
-  "input": "merlin_iface",
+  "input": "merlin.placed",
   "accepts": ["dispatch_tile"],
   "tile_mappings": ["mxu0_matmul", "mxu1_matmul"],
   "dialects": [
