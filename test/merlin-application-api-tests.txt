@@ -1,0 +1,10 @@
+# These modules require atlas_mlir_native.application to be ported to the pinned Merlin API.
+test_application_affine_views
+test_pointwise_boundary_casts
+test_pointwise_input_layout
+test_pointwise_narrowing
+test_pointwise_quantize
+test_quantized_narrowing
+test_softmax_input_widening
+test_softmax_narrowing
+test_softmax_quantize

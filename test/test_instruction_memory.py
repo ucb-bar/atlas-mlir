@@ -3,9 +3,7 @@
 import unittest
 import os
 import json
-import tempfile
 from itertools import product
-from pathlib import Path
 
 from test_virtual_spilling import run
 
@@ -45,36 +43,35 @@ class InstructionMemoryTest(unittest.TestCase):
                         self.assertTrue('atlas.branch_trampoline' in result.stdout, 'missing long-branch expansion')
                     self.assertFalse('atlas.delay_slots_pending' in result.stdout)
 
-    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "select the pinned model")
+    @unittest.skipUnless(os.environ.get("ATLAS_PENGUIN_ROOT"), "ATLAS_PENGUIN_ROOT is unset")
     def test_relaxed_branches_preserve_delay_slot_side_effects_on_model(self):
-        import torch
-        from npu_model.configs import isa_definition as isa
-        from npu_model.configs.hardware.default import DefaultHardwareConfig
-        from npu_model.logging import LoggerConfig
-        from npu_model.simulation import Simulation
-        from npu_model.software.program import InstantiableProgram
+        # Executes on penguin-perfmodel. The model has no register dump, so the program stores
+        # x4 and x3 to VMEM bytes 4 and 8 just before its halt (scalar stores land in VMEM) and the test reads them back.
+        import penguin_model
         from tools.check_program_decode import decode_binary
-        from tools.model_instructions import model_instruction
         from test_virtual_ssa import ROOT
 
-        torch.set_num_threads(1)
         inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
 
         def add(dst, src, immediate):
             return ("alu_imm", f'kind="addi", dst={dst}:i32, src={src}:i32, immediate={immediate}:i32')
 
-        with tempfile.TemporaryDirectory() as temporary:
-            for pending, timing, (backward, count) in product(
-                (False, True), ('--insert-atlas-delays', '--schedule-atlas-stream'),
-                ((False, 0), (False, 1), (True, 1), (True, 2)),
-            ):
+        def store(src, offset):
+            return ("scalar_store", f'kind="sw", src={src}:i32, base=0:i32, offset={offset}:i32')
+
+        stores_then_halt = [store(4, 4), store(3, 8), HALT]
+        for pending, timing, (backward, count) in product(
+            (False, True), ('--insert-atlas-delays', '--schedule-atlas-stream'),
+            ((False, 0), (False, 1), (True, 1), (True, 2)),
+        ):
+            with self.subTest(pending=pending, timing=timing, backward=backward, count=count):
                 prefix = [add(2, 0, count), add(4, 0, 0), add(3, 0, 0)]
                 branch = ("branch", f'kind="bne", lhs=2:i32, rhs=0:i32, offset_bytes={-4096 if backward else 4094}:i32')
                 load = ("scalar_load", 'kind="lw", dst=1:i32, base=0:i32, offset=0:i32')
                 body = (
-                    [load, add(3, 1, 1)] + [NOP] * 2045 + [add(2, 2, -1), branch, add(4, 4, 1), HALT]
+                    [load, add(3, 1, 1)] + [NOP] * 2045 + [add(2, 2, -1), branch, add(4, 4, 1)] + stores_then_halt
                     if backward
-                    else [branch, add(4, 4, 1), load, add(3, 1, 1)] + [NOP] * 2043 + [HALT]
+                    else [branch, add(4, 4, 1), load, add(3, 1, 1)] + [NOP] * 2043 + stores_then_halt
                 )
                 source = stream(prefix + body)
                 if pending:
@@ -84,27 +81,14 @@ class InstructionMemoryTest(unittest.TestCase):
                 emitted = run(machine.stdout, tool="atlas-emit")
                 self.assertEqual(emitted.returncode, 0, emitted.stderr[:1000])
                 binary = b"".join(int(line, 16).to_bytes(4, "little") for line in emitted.stdout.splitlines())
-                decoded = decode_binary(inventory, binary)
-                program = InstantiableProgram(
-                    [model_instruction(row, inventory, isa) for row in decoded["instructions"]]
-                )
-                simulation = Simulation(
-                    DefaultHardwareConfig(),
-                    LoggerConfig(filename=str(Path(temporary) / f"{pending}-{timing}-{backward}-{count}.json")),
-                    program,
-                    verbose=False,
-                )
-                state = simulation.core.arch_state
-                try:
-                    state.vmem[:4] = torch.tensor([42, 0, 0, 0], dtype=torch.uint8)
-                    simulation.run(max_cycles=100000)
-                    self.assertTrue(state.halted)
-                    self.assertEqual(simulation.get_stats().runtime_errors, 0)
-                    increments = (count if backward else 1) if not pending else (1 if backward or count == 0 else 0)
-                    self.assertEqual(state.read_xrf(4), increments)
-                    self.assertEqual(state.read_xrf(3), 43 if backward or count == 0 else 0)
-                finally:
-                    state.close()
+                decode_binary(inventory, binary)  # the selected decoder admits every emitted word
+                result = penguin_model.run_program(binary, vmem=[(0, bytes([42, 0, 0, 0]))], dump_vmem=[(4, 8)],
+                                                   max_cycles=100000, interlocked=True)
+                self.assertTrue(result.halted, f"{result.stop} {result.halt} {result.error}")
+                x4, x3 = (int.from_bytes(result.vmem[0][i:i + 4], "little") for i in (0, 4))
+                increments = (count if backward else 1) if not pending else (1 if backward or count == 0 else 0)
+                self.assertEqual(x4, increments)
+                self.assertEqual(x3, 43 if backward or count == 0 else 0)
 
     def test_capacity_includes_every_final_instruction(self):
         for count, accepted in ((2100, True), (32768, True), (32769, False)):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check and measure a connected resident graph on the pinned npu_model.
+"""Check and measure a connected resident graph on the pinned penguin-perfmodel.
 
 This evaluator consumes runtime samples only after compilation. Device cycles
 and optional native C runtime timings are separate execution tiers.
@@ -7,7 +7,6 @@ and optional native C runtime timings are separate execution tiers.
 
 import argparse
 import hashlib
-import importlib.metadata
 import json
 import struct
 import sys
@@ -184,18 +183,27 @@ def rtl_fixture(root, compiled, request, execution, values, variant, max_cycles)
     }
 
 
+class FinishedLaunch:
+    """A finished penguin-perfmodel launch as the host-runtime profile reads it: halted, and the CSRs the
+    generated runtime polls, retired-instruction count 0xC01 and status 0xC02 (bit 0 halted, bits 2:1 reason)."""
+
+    def __init__(self, run, retired):
+        self.halted = run.halted
+        reason = {None: 0, "illegal": 1, "ecall": 2, "ebreak": 3}.get(run.halt, 1)
+        self._csrs = {0xC01: retired & 0xFFFFFFFF, 0xC02: (reason << 1) | int(run.halted)}
+
+    def read_csrf(self, address):
+        return self._csrs[address]
+
+
 def measure(args):
     import numpy as np
-    import torch
     from atlas_mlir_native.binding import check_io_memory_manifest
     from atlas_mlir_native.graph_precision import diagnostic_graph_input_spec
-    from npu_model.configs import isa_definition as isa
-    from npu_model.configs.hardware.default import DefaultHardwareConfig
-    from npu_model.logging import LoggerConfig
-    from npu_model.simulation import Simulation
-    from npu_model.software.program import InstantiableProgram
     from tools.check_program_decode import decode_binary
-    from tools.model_instructions import model_instruction
+
+    sys.path.insert(0, str(ROOT / "python/atlas_mlir/exactness"))
+    import penguin_model
 
     from merlin.compiler.frontend.inputs import (
         load_compile_inputs,
@@ -205,17 +213,7 @@ def measure(args):
     from merlin.compiler.semantic.reference import TensorValue
     from merlin.compiler.semantic.target_binding import verify_native_publication
 
-    revision = "337e9f249f938a1dff007ddf8a763e5cd4b3aa2b"
-    origin = json.loads(
-        importlib.metadata.distribution("npu-model").read_text("direct_url.json")
-        or "{}"
-    )
-    if (
-        revision not in origin.get("url", "")
-        and origin.get("vcs_info", {}).get("commit_id") != revision
-    ):
-        raise ValueError("install the pinned model revision")
-    torch.set_num_threads(1)
+    identity = penguin_model.penguin_identity()
     root = args.compiled
     manifest = json.loads((root / "manifest.json").read_text())
     check_io_memory_manifest(manifest)
@@ -294,10 +292,7 @@ def measure(args):
         )
     binary = (root / "program.bin").read_bytes()
     inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
-    instructions = [
-        model_instruction(row, inventory, isa)
-        for row in decode_binary(inventory, binary)["instructions"]
-    ]
+    decode_binary(inventory, binary)  # every word decodes as a selected variant
     locations = {row["node"]: row for row in execution["buffers"]}
     base = min(row["address"] for row in locations.values()) - 64
     stop = max(row["address"] + row["bytes"] for row in locations.values()) + 64
@@ -314,6 +309,7 @@ def measure(args):
         )
         host = HostRuntimeProfile(work / "host-runtime", record, files, binary, ROOT)
     samples = []
+    retired = 0
     for iteration in range(args.warmup + args.repetitions):
         expected_values = panels[iteration % 2]
         memory = bytearray((i * 17 + 31) % 256 for i in range(stop - base))
@@ -328,53 +324,45 @@ def measure(args):
             expected[offset : offset + len(payload)] = payload
             if key in immutable:
                 memory[offset : offset + len(payload)] = payload
-        instance = InstantiableProgram(instructions)
-        instance.dram_base = base
-        instance.memory_regions = [(0, torch.tensor(list(memory), dtype=torch.uint8))]
-        config = DefaultHardwareConfig()
-        config.arch_state_config = replace(
-            config.arch_state_config,
-            numerics="rtl",
-            randomize_init=True,
-            init_seed=73 + iteration,
+        kind, at = penguin_model.bus_target(base, len(memory))
+        run = penguin_model.run_program(
+            binary,
+            interlocked=True,
+            max_cycles=2000000,
+            trace=True,
+            **{kind: [(at, bytes(memory))], f"dump_{kind}": [(at, len(memory))]},
         )
-        simulation = Simulation(
-            config,
-            LoggerConfig(filename=str(work / f"run-{iteration}.log")),
-            instance,
-            verbose=False,
-        )
-        state = simulation.core.arch_state
-        try:
-            if host is not None:
-                host.begin(state)
-            simulation.run(max_cycles=2000000)
-            if not state.halted or simulation.get_stats().runtime_errors:
-                raise ValueError("resident model execution failed or timed out")
-            actual = bytes(state.read_dram(base, len(memory)).tolist())
-            if actual != bytes(expected):
-                first = next(
-                    i
-                    for i, (a, b) in enumerate(zip(actual, expected, strict=True))
-                    if a != b
-                )
-                raise ValueError(
-                    f"resident output/intermediate/input/guard mismatch at 0x{base + first:x}: "
-                    f"{actual[first]:02x} != {expected[first]:02x}"
-                )
-            host_sample = host.end(state) if host is not None else None
-            samples.append(
-                {
-                    "input_set": iteration % 2,
-                    "warmup": iteration < args.warmup,
-                    "device_cycles": simulation.get_stats().cycles,
-                    **(
-                        {"host_runtime": host_sample} if host_sample is not None else {}
-                    ),
-                }
+        (work / f"run-{iteration}.log").write_text(run.trace or "")
+        if not run.halted or run.halt != "ecall":
+            raise ValueError("resident model execution failed or timed out")
+        # The runtime's retired-instruction counter advances across launches.
+        retired += run.instructions
+        state = FinishedLaunch(run, retired)
+        host_sample = None
+        if host is not None:
+            # penguin-perfmodel runs a launch to completion, so the host loads and starts the image, then sees it halted.
+            host.begin(state)
+            host_sample = host.end(state)
+        actual = getattr(run, kind)[0]
+        if actual != bytes(expected):
+            first = next(
+                i
+                for i, (a, b) in enumerate(zip(actual, expected, strict=True))
+                if a != b
             )
-        finally:
-            state.close()
+            raise ValueError(
+                f"resident output/intermediate/input/guard mismatch at 0x{base + first:x}: "
+                f"{actual[first]:02x} != {expected[first]:02x}"
+            )
+        samples.append(
+            {
+                "input_set": iteration % 2,
+                "warmup": iteration < args.warmup,
+                "device_cycles": run.cycles,
+                "unit_busy_cycles": run.busy_cycles(),
+                **({"host_runtime": host_sample} if host_sample is not None else {}),
+            }
+        )
     if host is not None:
         host_samples = [row["host_runtime"] for row in samples]
         if (
@@ -386,13 +374,15 @@ def measure(args):
     physical = json.loads((root / "physical-program.json").read_text())
     return {
         "correctness": "passed",
-        "execution_tier": "npu_model_with_native_C_control"
+        "execution_tier": "penguin-perfmodel_with_native_C_control"
         if host is not None
-        else "npu_model_device_image",
-        "model_revision": revision,
+        else "penguin-perfmodel_device_image",
+        "model_revision": identity["revision"],
+        "reference_model": identity,
         "program_sha256": hashlib.sha256(binary).hexdigest(),
         "program_bytes": len(binary),
         "device_cycles": [r["device_cycles"] for r in samples if not r["warmup"]],
+        "unit_busy_cycles": [r["unit_busy_cycles"] for r in samples if not r["warmup"]],
         "samples": samples,
         "spills": physical["spill_stores"],
         "reloads": physical["spill_reloads"],

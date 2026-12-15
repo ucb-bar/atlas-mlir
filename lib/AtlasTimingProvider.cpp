@@ -36,9 +36,9 @@ std::string mlir::atlas::timing::validateTimingProvider(
   return {};
 }
 
-TimingProvider mlir::atlas::timing::npuModelTimingProvider() {
+TimingProvider mlir::atlas::timing::atlasStaticTimingProvider() {
   TimingProvider p;
-  p.id = kNpuModelTimingProviderId.str();
+  p.id = kAtlasStaticTimingProviderId.str();
   p.validateScope = [](const mlir::atlas::AtlasStream &) { return std::string{}; };
   p.footprint = footprintOf;
   p.dependence = [](const Instr &a, const Footprint &fa, const Instr &b,
@@ -70,8 +70,8 @@ struct Registry {
 Registry &registry() {
   static Registry *table = [] {
     auto *r = new Registry;
-    r->factories[kNpuModelTimingProviderId] = [](mlir::ModuleOp) {
-      return TimingRuleResult<TimingProvider>{npuModelTimingProvider(), {}};
+    r->factories[kAtlasStaticTimingProviderId] = [](mlir::ModuleOp) {
+      return TimingRuleResult<TimingProvider>{atlasStaticTimingProvider(), {}};
     };
     return r;
   }();

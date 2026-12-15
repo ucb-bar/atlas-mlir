@@ -126,8 +126,13 @@ def _run_arc(modelir, model, state, words, memory, max_cycles):
 def _execute(mapping, raw, abi, inputs, output_buffers, *, modelir, model, state, max_cycles):
     if not raw or len(raw) % 4 or len(raw) > abi["geometry"]["imem_bytes"]:
         raise ValueError("invalid instruction stream length for the compiled instruction memory")
-    if mapping == "mxu0_matmul" and any((code & 0x78) == 0x78 for operand in inputs for code in operand):
-        raise ValueError("FP8 exponent 15 is outside the pinned MXU0 operand domain")
+    if mapping == "mxu0_matmul":
+        for slot, data in zip(abi["inputs"], inputs, strict=True):
+            if slot["dtype"] == "fp8_e4m3fn" and any(code & 0x7f == 0x7f for code in data):
+                raise ValueError("FP8 NaN is outside the pinned MXU0 operand domain")
+            if slot["dtype"] == "bf16" and any(word & 0x7fff and not 0 < (word >> 7 & 255) < 255
+                                               for word, in struct.iter_unpack("<H", data)):
+                raise ValueError("MXU0 requires finite normal BF16 seeds or signed zero")
     init, outputs, guards = _frame(abi, inputs, output_buffers)
     words = struct.unpack(f"<{len(raw) // 4}I", raw)
     # The Arc harness temporarily changes the process working directory and CosimCore class.
@@ -187,7 +192,7 @@ def check_signature(abi, signature, geometry, mapping):
                 expected = ("f8E4M3FN", (geometry.tile_m, geometry.tile_k), geometry.register_bytes, "row_major")
             else:
                 expected = ("bf16", (geometry.tile_m, geometry.tile_n), geometry.result_bytes, "bf16_column_halves")
-                if slot["dtype"] != "bf16" or (group == "inputs" and mapping != "mxu1_matmul"):
+                if slot["dtype"] != "bf16" or (group == "inputs" and mapping not in ("mxu0_matmul", "mxu1_matmul")):
                     raise ValueError(f"unsupported Atlas buffer type for {mapping}: {slot['dtype']}")
             actual = (str(tensor.element_type), tensor.get_shape(), slot["bytes"], slot["layout"])
             if actual != expected:

@@ -6,11 +6,8 @@ from .binding import io_memory_base as selected_io_base
 from dataclasses import dataclass
 from math import prod
 from .binding import DRAM_BASE
+from .native_support import _aligned
 from .shared_dispatch_c import REGION_TYPES, guarded
-
-
-def _aligned(n, alignment=32):
-    return (n + alignment - 1) // alignment * alignment
 
 
 @dataclass(frozen=True)
@@ -67,7 +64,7 @@ class QuantizePlan:
             result.update(schema='atlas.activation_quantize_vector_plan.v1',
                           engine='vector' if vector_path else 'unsupported_device_body',
                           qualification='ordinary virtual scheduling, allocation, DMA, MXU, tile, CFG, source-memory and buffer contracts',
-                          exceptional_correction='read-only scalar finite-only reduction on exceptional tiles',
+                          exceptional_correction='scalar finite-only scan of exceptional groups',
                           exponent_selection='scalar once per authored group')
         return result
 

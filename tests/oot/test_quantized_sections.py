@@ -86,10 +86,12 @@ def test_only_bound_native_recipe_is_admitted():
 
 @pytest.mark.skipif(not (os.environ.get("ATLAS_TORCHAO_ROOT") and os.environ.get("MERLIN_OOT_DESIGN")),
                     reason="pinned Atlas exporter and selected design are required")
-def test_complete_reduction_observes_parents_before_positive_zero_tail(tmp_path):
+@pytest.mark.parametrize("mapping", ["mxu0_matmul", "mxu1_matmul"])
+def test_complete_reduction_observes_parents_before_positive_zero_tail(tmp_path, mapping):
     from pathlib import Path
 
-    from atlas_mlir_native.mxu1_capture import capture, instruction_inputs
+    from atlas_mlir_native.mxu1_capture import instruction_inputs
+    from merlin.oot.repository.quantization import QuantizationProvider
     from merlin.contracts import load_design
 
     design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
@@ -99,7 +101,8 @@ def test_complete_reduction_observes_parents_before_positive_zero_tail(tmp_path)
     a[-1, 0] = 8.
     w[0, -1] = 32.
     dest = tmp_path / "capture"
-    r = capture(oot, design, a, w, dest, full_reduction=True)
+    r = QuantizationProvider(oot, design).capture(mapping, a, w, dest, full_reduction=True)
+    assert r["mapping"] == mapping
     assert r["instruction_count"] == 2 and r["logical_k"] == 33
     assert r["scale_exponents"] == [-5, -3]
     assert [o["logical_shape"] for o in r["scale_observations"]] == [[33, 33], [33, 35]]
@@ -114,3 +117,35 @@ def test_complete_reduction_observes_parents_before_positive_zero_tail(tmp_path)
         np.testing.assert_array_equal(raw.view(torch.uint16).numpy(), data["result_bf16"], strict=True)
         restored = torch.from_numpy(data["restored_bf16"]).view(torch.bfloat16)
         assert torch.all(restored == 33.)
+
+
+@pytest.mark.parametrize("capture_first", [False, True])
+def test_ordered_registration_and_seed_are_shared(monkeypatch, capture_first):
+    from pathlib import Path
+    from m2m import contract_tile
+    from merlin.compiler.interface.tiles import reference_recipe
+    from merlin.contracts import load_design
+    from merlin.testgen.workload.tile_references import register_tile
+    from atlas_mlir_native import mxu1_capture
+
+    monkeypatch.setattr(contract_tile, "_implementations", {})
+    spec = os.environ.get("MERLIN_OOT_DESIGN", Path(__file__).resolve().parents[3] / "merlin/examples/designs/atlas/spec")
+    design = load_design(spec)
+    mapping = "mxu0_matmul"
+    recipe = reference_recipe(design, mapping)
+    reference = {"kind": "ordered_fp8_bf16", "unit": design.name, "output_shape": [32, 32]}
+    if capture_first:
+        mxu1_capture.register_tile(design, mapping)
+    identity = register_tile(recipe, reference)
+    assert identity == mxu1_capture.register_tile(load_design(spec), mapping)
+    a = torch.zeros(32, 32, dtype=torch.uint8)
+    a[0, :2] = 0x38
+    panel = a.view(torch.float8_e4m3fn)
+    seed = torch.full((32, 32), -0., dtype=torch.bfloat16)
+    seed[0, 0] = 256
+    result = contract_tile.tile(panel, panel, *identity, seed)
+    assert torch.equal(result.view(torch.uint16), seed.view(torch.uint16))
+    assert contract_tile.tile(panel, panel, *identity)[0, 0] == 2
+    seed[1, 1] = float("inf")
+    with pytest.raises(ValueError, match="BF16"):
+        contract_tile.tile(panel, panel, *identity, seed)

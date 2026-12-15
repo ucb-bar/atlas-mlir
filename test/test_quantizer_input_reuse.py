@@ -12,12 +12,12 @@ from test_activation_quantize_device import dynamic_source, host_reference
 from test_exponent_restoration import compile_fixture
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_RUST_NPU_MODEL') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select Rust simulator and Atlas tools')
+@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
+                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
 @pytest.mark.parametrize('width', [32,64,96,128,256,512,1024,2048])
 def test_exact_group_codes_exponents_guards_and_read_traffic(tmp_path, pipeline, width):
-    from rust_model import execute
+    from penguin_application import execute
 
     source = dynamic_source(shape=(3,width), reduce='token', rule='nc')
     with codegen_options(replace(current_codegen_options(), io_memory_bytes=1048576)):

@@ -5,6 +5,7 @@ from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
 import torch
@@ -71,26 +72,30 @@ def mixed_phase(root, plan_path, source, mlir, design_sha, runs):
 
 
 def machine(receipt, evidence):
+    """Check every image-service reply (tools/run_model_images.py) against the pinned penguin-perfmodel reference."""
+    oot = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(oot / "python/atlas_mlir/exactness"))
+    import penguin_model
+
     calls = receipt["calls"]
     verify(len(calls) == receipt["contractions"] > 0, "missing physical calls")
     instructions = launches = tile_ops = 0
     images = set()
     revisions = set()
-    qualifications = set()
+    binaries = set()
     geometry = receipt["tile_abi"]
-    qualification = digest(evidence / "qualification.json")
-    oot = Path(__file__).resolve().parents[2]
+    # The reference binary must be the clean, pinned, rtl-numerics build in this environment (ATLAS_PENGUIN_ROOT).
+    binary = penguin_model.penguin_identity()["binary_sha256"]
     driver = digest(oot / "tools/run_model_images.py")
-    batched_dot = digest(oot / "python/atlas_mlir/exactness/batched_dot.c")
-    qualified_dot = digest(oot / "python/atlas_mlir/exactness/qualified_native_dot.c")
     for call in calls:
-        revisions.add(call["npu_model"])
-        qualifications.add(call["qualification_sha256"])
-        verify(call["backend"] == "functional" and call["numerics"] == "qualified_native_model47",
+        verify(call.get("reference_model") == "penguin-perfmodel", "unrecognized device execution engine")
+        revisions.add(call["reference_model_revision"])
+        binaries.add(call["reference_model_binary_sha256"])
+        verify(call["reference_model"] == call["backend"] == "penguin-perfmodel" and call["numerics"] == "rtl"
+               and call["reference_model_revision"] == penguin_model.PENGUIN_PIN,
                "unrecognized device execution engine")
-        verify(call["qualification_sha256"] == qualification and call["model_driver_sha256"] == driver
-               and call["batched_adapter_sha256"] == batched_dot and call["dot_build"]["c_source_sha256"] == qualified_dot,
-               "physical runner or arithmetic qualification differs from the saved execution")
+        verify(call["reference_model_binary_sha256"] == binary and call["model_driver_sha256"] == driver,
+               "physical runner or reference model binary differs from the saved execution")
         tile_ops += call["k32_instructions"]
         m, k, n = call["mkn"]
         tm, tk, tn = ((length + geometry[key] - 1) // geometry[key] for length, key in
@@ -119,10 +124,11 @@ def machine(receipt, evidence):
             instructions += program["instructions_executed"]
             launches += program["launches"]
         verify(panels == tk and call["k32_instructions"] == tm * tn * tk, "incomplete physical tile coverage")
-    verify(len(revisions) == len(qualifications) == 1, "mixed simulator revisions or numeric qualifications")
+    verify(len(revisions) == len(binaries) == 1, "mixed reference model revisions or binaries")
     return {"contractions": len(calls), "k32_instructions": tile_ops, "image_launches": launches,
             "physical_instructions": instructions, "image_sha256": sorted(images),
-            "npu_model": revisions.pop(), "qualification_sha256": qualifications.pop(), "tile_abi": geometry}
+            "reference_model": "penguin-perfmodel", "reference_model_revision": revisions.pop(),
+            "reference_model_binary_sha256": binaries.pop(), "numerics": "rtl", "tile_abi": geometry}
 
 
 def tiny_llama(root):

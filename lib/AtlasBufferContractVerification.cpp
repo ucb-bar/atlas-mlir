@@ -39,6 +39,7 @@ struct Derived {
   std::set<int32_t> zeroStores, indexedStores;
   struct Initialization { int32_t block; uint32_t first, bytes; };
   std::vector<Initialization> initializations;
+  std::set<uint32_t> residentSlots;
 };
 
 // A counted, straight-line store loop can establish a complete footprint at
@@ -197,6 +198,7 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
   std::set<int32_t> slotReads;
   std::map<uint32_t, std::pair<uint32_t, StringRef>> slots;
   auto values = cfg.getAs<ArrayAttr>("values");
+  bool hasResident = cfg.get("contraction_side_frame") != nullptr;
   auto declareSlot = [&](uint32_t word, uint32_t words, StringRef kind) {
     unsigned alignment = words == 1 ? 1 : kAtlasRegisterWords;
     if (word < fixed.spillWord || word % alignment ||
@@ -216,18 +218,44 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
     if (!op) return failure();
     StringRef name = contractString(op, "name");
     bool save = name == "atlas.virtual_save", restore = name == "atlas.virtual_restore",
-         copy = name == "atlas.virtual_slot_copy";
+         copy = name == "atlas.virtual_slot_copy", splice = name == VirtualBF16SpliceOp::getOperationName();
     bool byteLoad = name == "atlas.virtual_slot_load", byteStore = name == "atlas.virtual_slot_store";
-    if (!save && !restore && !copy && !byteLoad && !byteStore) continue;
+    if (!save && !restore && !copy && !splice && !byteLoad && !byteStore) continue;
     if (!values) return failure();
     auto word = contractI32(op, "slot_word"), words = contractI32(op, "slot_words");
     StringRef kind = contractString(op, "slot_kind");
+    StringRef purpose = contractString(op, "slot_purpose");
+    if (purpose == "contraction_side" || purpose == "contraction_side_init") {
+      if (!hasResident || !word || !words || !(restore || (purpose == "contraction_side_init" && save)) || kind != "bf16" ||
+          !atlasContractionSideSlot(*word, *words))
+        return failure();
+      if (purpose == "contraction_side")
+        d.residentSlots.insert(*word);
+    } else if (hasResident && word && words &&
+               int64_t(*word) + *words > kAtlasContractionSideWord) {
+      return failure();
+    }
     if (!word || !words || *words <= 0 ||
         (kind == "bf16"                ? *words != kAtlasBF16TileWords
          : kind == "fp8"               ? *words != kAtlasRegisterWords
          : kind == "i1" || kind == "i32" ? *words != 1
                                        : kind != "raw" || *words % kAtlasRegisterWords) ||
         !declareSlot(*word, *words, kind)) return failure();
+    if (splice) {
+      auto commands = contractI32Array(op, "tile_commands");
+      if (kind != "raw" || *words != kAtlasRegisterWords || commands.size() != 2 ||
+          commands[0] < 0 || commands[1] != commands[0] + 1 || commands[1] >= int32_t(tiles.size()))
+        return failure();
+      const Tile &store = tiles[commands[0]], &load = tiles[commands[1]];
+      if (store.kind != "vstore" || load.kind != "vload" || store.vmem != uint32_t(*word) * 4 ||
+          load.vmem != store.vmem || store.bytes != kAtlasRegisterBytes || load.bytes != store.bytes ||
+          !store.after.empty() || load.after != std::vector<int32_t>{commands[0]})
+        return failure();
+      d.slotWrites[commands[0]] = {commands[0], 0};
+      d.reads.push_back({commands[1], commands[0], load.vmem, load.bytes, 0, false});
+      slotReads.insert(commands[1]);
+      continue;
+    }
     if (byteLoad || byteStore) {
       auto offset = contractI32(op, "byte_offset");
       StringRef access = contractString(op, "kind");
@@ -255,7 +283,9 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
     uint32_t destination = *word;
     if (copy) {
       auto other = contractI32(op, "destination_word");
-      if (!other || *other == *word || !declareSlot(*other, *words, kind)) return failure();
+      if (!other || *other == *word ||
+          (hasResident && int64_t(*other) + *words > kAtlasContractionSideWord) ||
+          !declareSlot(*other, *words, kind)) return failure();
       destination = *other;
     }
     auto commands = contractI32Array(op, "tile_commands");
@@ -315,7 +345,7 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
           t.vmem != base + half * kAtlasRegisterBytes ||
           base % kAtlasRegisterBytes || base < fixed.spillWord * 4 ||
           uint64_t(base) + halves * kAtlasRegisterBytes >
-              uint64_t(fixed.spillWord + fixed.spillWindowWords) * 4 ||
+              uint64_t(hasResident ? kAtlasContractionSideWord : fixed.spillWord + fixed.spillWindowWords) * 4 ||
           !spillWriters.emplace(id, std::make_pair(*source, half)).second) return failure();
       for (auto [word, geometry] : slots)
         if (uint64_t(t.vmem) < uint64_t(word + geometry.first) * 4 &&
@@ -774,7 +804,10 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
     if (helpers.count(block)) next.erase(std::remove(next.begin(), next.end(), block), next.end());
     return next;
   };
-  auto paths = atlasForwardEntries(s, State(), [&](size_t block, State &state) { return run(block, state, false); }, merge, successors, &budget);
+  State entry;
+  for (uint32_t word : derived->residentSlots)
+    write(entry, -int32_t(word) - 1, Tile{"", word * 4, kAtlasBF16TileBytes, {}});
+  auto paths = atlasForwardEntries(s, entry, [&](size_t block, State &state) { return run(block, state, false); }, merge, successors, &budget);
   if (failed(paths)) return failure();
   for (size_t block = 0; block < s.starts.size(); ++block) {
     if (!paths->reached[block]) continue;

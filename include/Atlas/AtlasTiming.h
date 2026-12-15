@@ -3,7 +3,7 @@
 
 #include "Atlas/AtlasWorkBudget.h"
 
-// npu_model rtl-match timing rules, ported from atlas-compiler-experiments
+// Atlas timing rules, ported from atlas-compiler-experiments
 // 3ae2b5d (src/core) with its names. DMA VMEM addresses count words, as in
 // Atlas RTL. An age counts cycles after an instruction issues.
 
@@ -124,11 +124,14 @@ struct Footprint {
   int doneAge = 0;
   int dmaCycles = 0;
   std::string error;
+  std::optional<int> successorAge;
+
+  int lastAgeBeforeSuccessor() const { return successorAge.value_or(doneAge); }
 };
 
 Footprint footprintOf(const Instr &in, const RegValues &regs);
 // Supplied timing rules; the built-in footprintOf provider is the unqualified
-// npu-model rtl-match model, not an independently qualified RTL contract.
+// model, not an independently qualified RTL contract.
 using FootprintResolver = std::function<Footprint(const Instr &, const RegValues &)>;
 
 enum class EdgeKind { RAW, WAR, WAW, Rule, Order };
@@ -176,10 +179,10 @@ bool vpuUsesBothSlots(const OpInfo &op);
 int unitCapacity(Unit u, int index);
 const char *unitName(Unit u);
 // Cycles from launching one DMA transfer on an idle engine to its completed
-// wait, by npu_model main's DMA model: the beat-level engine against its
-// default DRAM, the bandwidth-latency curves measured on VCS EE290SimConfig
-// (ee290sim_vcs_probe.json). Beats stream at the curve's peak bandwidth after a
-// fixed start; transfers queued behind one another pay only the beats.
+// wait, fitted to penguin-perfmodel bb2d5cd's DMA unit against its default
+// DRAM model (src/hardware/dma.rs, dram.rs) with --interlocked. Beats stream at
+// the fitted peak bandwidth after a fixed start; transfers queued behind one
+// another pay only the beats.
 int dmaTransferCycles(long long bytes, bool store);
 
 class ReservationTable {

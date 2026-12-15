@@ -354,12 +354,35 @@ def parse_program(source: str, *, function: str | None = None) -> ParsedProgram:
 
 
 def _numerics(unit: str):
+    """penguin-perfmodel's RTL arithmetic (atlas_mlir/exactness/penguin_numerics.py over the pinned rtl-math)."""
     try:
-        import torch
-        from npu_model.configs.numerics import RtlNumerics
-    except ModuleNotFoundError as error:
-        raise ImportError(f"{unit} execution requires the npu-model Python environment and its source root on PYTHONPATH") from error
-    return torch, RtlNumerics
+        import penguin_numerics
+    except ModuleNotFoundError:
+        import importlib.util
+        import sys
+        from pathlib import Path
+
+        # This checkout's atlas_mlir first, so the arithmetic matches these tools; else the importable atlas_mlir.
+        exactness = Path(__file__).resolve().parents[1] / "python/atlas_mlir/exactness"
+        if not (exactness / "penguin_numerics.py").is_file():
+            spec = importlib.util.find_spec("atlas_mlir")
+            exactness = Path(spec.origin).parent / "exactness" if spec is not None and spec.origin else exactness
+        if not (exactness / "penguin_numerics.py").is_file():
+            raise ImportError(f"{unit} execution requires atlas_mlir/exactness/penguin_numerics.py") from None
+        sys.path.insert(0, str(exactness))
+        import penguin_numerics
+    import numpy
+
+    return numpy, penguin_numerics
+
+
+def _extremum(numerics, rows, name: str):
+    """The ordered-bit min/max over each row. That order is total, so a left-to-right
+    fold of the binary min/max selects the same raw bits."""
+    result = rows[:, :1]
+    for column in range(1, rows.shape[1]):
+        result = numerics.binary(name, result, rows[:, column:column + 1])
+    return result
 
 
 def evaluate_tile_operation(op: Operation, operands: tuple[Tile, ...]) -> Tile:
@@ -387,41 +410,37 @@ def evaluate_tile_operation(op: Operation, operands: tuple[Tile, ...]) -> Tile:
         from atlas_mlir_native.exp_lane import vexp_bf16_bits
 
         return Tile("bf16", tuple(vexp_bf16_bits(code) for code in operands[0].bits))
-    torch, RtlNumerics = _numerics("VPU")
-    # Reinterpret owned raw bits: floating-point conversion would lose encodings.
-    owned = tuple(torch.tensor(tile.bits, dtype=torch.uint16).view(torch.bfloat16).reshape(32, 32) for tile in operands)
+    np, numerics = _numerics("VPU")
+    # Owned raw bits: floating-point conversion would lose encodings.
+    owned = tuple(np.array(tile.bits, dtype=np.uint16).reshape(32, 32) for tile in operands)
     if kind in ("add", "sub", "mul", "row_sum"):
         # Require nearest-even rounding and gradual underflow.
-        probe_a = torch.tensor((0x0001, 0x0080, 0x3F80, 0xBF80), dtype=torch.uint16).view(torch.bfloat16)
-        probe_b = torch.tensor((0x0001, 0x8081, 0x8001, 0x0001), dtype=torch.uint16).view(torch.bfloat16)
-        if tuple(RtlNumerics.add(probe_a, probe_b).view(torch.uint16).tolist()) != (0x0002, 0x8001, 0x3F80, 0xBF80):
+        probe_a = np.array((0x0001, 0x0080, 0x3F80, 0xBF80), dtype=np.uint16)
+        probe_b = np.array((0x0001, 0x8081, 0x8001, 0x0001), dtype=np.uint16)
+        if tuple(numerics.binary("add", probe_a, probe_b).tolist()) != (0x0002, 0x8001, 0x3F80, 0xBF80):
             raise UnsupportedVirtualMode(f"BF16 {kind} requires FP32 round-to-nearest-even with gradual underflow")
     if name == "atlas.virtual_vpu_reduce":
         if kind == "row_sum":
-            result = RtlNumerics.row_sum(owned[0])
+            result = numerics.row_sum(owned[0])[:, None]
         elif kind == "row_min":
-            result = RtlNumerics.amin(owned[0], dim=1)
+            result = _extremum(numerics, owned[0], "min")
         elif kind == "row_max":
-            result = RtlNumerics.amax(owned[0], dim=1)
-        result = result.expand_as(owned[0])
-    elif kind == "add":
-        result = RtlNumerics.add(*owned)
-    elif kind == "sub":
-        result = RtlNumerics.sub(*owned)
-    elif kind == "mul":
-        result = RtlNumerics.mul(*owned)
+            result = _extremum(numerics, owned[0], "max")
+        result = np.broadcast_to(result, owned[0].shape)
+    elif kind in ("add", "sub", "mul"):
+        result = numerics.binary(kind, *owned)
     elif kind == "relu":
-        result = RtlNumerics.unary("relu", owned[0])
+        result = numerics.unary("relu", owned[0])
     elif kind == "exp2":
-        result = RtlNumerics.unary("exp2", owned[0])
+        result = numerics.unary("exp2", owned[0])
     elif kind == "recip":
-        result = RtlNumerics.unary("rcp", owned[0])
+        result = numerics.unary("rcp", owned[0])
     elif kind in ("pack_fp8", "pack_roundtrip_bf16"):
-        result = RtlNumerics.to_fp8(owned[0], _integer_attribute(op, "scale_code"))
+        result = numerics.to_fp8(owned[0], _integer_attribute(op, "scale_code"))
         if kind == "pack_roundtrip_bf16":
-            result = RtlNumerics.from_fp8(result, 127)
+            result = numerics.from_fp8(result, 127)
     fp8 = kind == "pack_fp8"
-    return Tile("fp8" if fp8 else "bf16", tuple(result.contiguous().view(torch.uint8 if fp8 else torch.uint16).flatten().tolist()))
+    return Tile("fp8" if fp8 else "bf16", tuple(np.asarray(result, np.uint8 if fp8 else np.uint16).flatten().tolist()))
 
 
 def _mxu_unit(op: Operation) -> int:
@@ -431,21 +450,20 @@ def _mxu_unit(op: Operation) -> int:
 
 
 def _mxu_tile(kind: str, operands: tuple[Tile, ...], scale: int = 127, *, unit: int = 0) -> Tile:
-    torch, RtlNumerics = _numerics("MXU")
-    tensors = tuple(torch.tensor(tile.bits, dtype=torch.uint8 if tile.format == "fp8" else torch.uint16)
-                    .view(torch.float8_e4m3fn if tile.format == "fp8" else torch.bfloat16).reshape(32, 32) for tile in operands)
+    np, numerics = _numerics("MXU")
+    arrays = tuple(np.array(tile.bits, dtype=np.uint8 if tile.format == "fp8" else np.uint16).reshape(32, 32)
+                   for tile in operands)
     if kind == "matmul":
         # These integer datapaths interpret every raw addend, including IEEE
         # special encodings; using a host BF16 matmul would change their bits.
         # Stored weights are W[N,K], while the numerical helper consumes B[K,N].
-        matmul = RtlNumerics.systolic_matmul if unit == 0 else RtlNumerics.inner_product_matmul
-        result = matmul(tensors[0], tensors[1].T.contiguous(), tensors[2])
+        result = numerics.matmul("mxu0" if unit == 0 else "mxu1", arrays[0], arrays[1].T, arrays[2])
     elif kind == "seed_fp8":
-        result = RtlNumerics.from_fp8(tensors[0], 127)
+        result = numerics.from_fp8(arrays[0], 127)
     else:
-        result = RtlNumerics.acc_to_fp8(tensors[0], scale)
+        result = numerics.to_fp8(arrays[0], scale, accumulator=True)
     fp8 = kind == "readout_fp8"
-    return Tile("fp8" if fp8 else "bf16", tuple(result.contiguous().view(torch.uint8 if fp8 else torch.uint16).flatten().tolist()))
+    return Tile("fp8" if fp8 else "bf16", tuple(np.asarray(result, np.uint8 if fp8 else np.uint16).flatten().tolist()))
 
 
 def _check_mxu_handles(operations: tuple[Operation, ...]) -> None:

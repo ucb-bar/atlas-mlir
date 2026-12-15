@@ -1,6 +1,5 @@
 """Exact float routes using counted tile and lane loops in common virtual IR."""
-from .scalar_ssa import ScalarBuilder
-from .binding import DRAM_BASE
+from .scalar_ssa import ScalarBuilder, round_f32_to_bf16
 
 S='!atlas.virtual_state'
 T='!atlas.virtual_bf16'
@@ -33,14 +32,17 @@ class Builder(ScalarBuilder):
             index, lane_offset = index
         operand='' if isinstance(index,int) else f',{index}'
         type_='' if isinstance(index,int) else ',i32'
-        offset=(index if isinstance(index,int) else lane_offset)*width
-        self.lines.append(f'    {state}, {value} = "atlas.virtual_slot_load"({self.state},%{slot}{operand}) {{kind = "{"lhu" if width==2 else "lw"}", byte_offset = {offset} : i32}} : ({S},{P}{type_}) -> ({S},i32)')
+        offset=((index if isinstance(index,int) else 0) + lane_offset)*width
+        kind = {1: 'lbu', 2: 'lhu', 4: 'lw'}[width]
+        self.lines.append(f'    {state}, {value} = "atlas.virtual_slot_load"({self.state},%{slot}{operand}) {{kind = "{kind}", byte_offset = {offset} : i32}} : ({S},{P}{type_}) -> ({S},i32)')
         self.state=state; return value
     def store(self,slot,index,value,width):
+        index, lane_offset = index if isinstance(index, tuple) else (index, 0)
         operand='' if isinstance(index,int) else f',{index}'
         type_='' if isinstance(index,int) else ',i32'
-        offset=index*width if isinstance(index,int) else 0
-        self.state=self.value(f'"atlas.virtual_slot_store"({self.state},%{slot},{value}{operand}) {{kind = "{"sh" if width==2 else "sw"}", byte_offset = {offset} : i32}} : ({S},{P},i32{type_}) -> {S}')
+        offset=((index if isinstance(index,int) else 0) + lane_offset)*width
+        kind = {1: 'sb', 2: 'sh', 4: 'sw'}[width]
+        self.state=self.value(f'"atlas.virtual_slot_store"({self.state},%{slot},{value}{operand}) {{kind = "{kind}", byte_offset = {offset} : i32}} : ({S},{P},i32{type_}) -> {S}')
     def unary_lanes(self,count,accumulators,body):
         """Use immediate slot offsets within one bounded unary tile.
 
@@ -103,6 +105,11 @@ class Builder(ScalarBuilder):
         size=self.constant(bytes_)
         self.state=self.value(f'"atlas.virtual_dma_store_bf16"({self.state},{tile},{address},{size}) : ({S},{T},i32,i32) -> {S}')
     def inputs(self,p,index):
+        if p.width == 8:
+            if isinstance(index, int):
+                return self.load('left', 2 * index, 4), self.load('left', 2 * index + 1, 4)
+            base = self.binary('shl', index, self.constant(1))
+            return self.load('left', base, 4), self.load('left', (base, 1), 4)
         a=self.load('left',index,p.width)
         d=self.load('right',index,p.width) if len(p.operands)>1 else a
         if p.op=='bf16_sub': d=self.binary('xor',d,self.constant(32768))
@@ -274,6 +281,47 @@ def binary_slow_flags(b, left, right):
                                  op('shl', invalid, c(2))))
 
 
+def widen_bf16(builder, word):
+    return builder.binary("shl", word, builder.constant(16))
+
+
+def signed_integer_to_f32(builder, low, high):
+    """Pack signed two-word magnitude with FP32 round-to-nearest-even."""
+    op, cmp, choose, c = builder.binary, builder.compare, builder.select, builder.constant
+    zero = c(0)
+    sign = op('shr', high, c(31))
+    borrow = cmp('ne', low, zero)
+    high = choose(op('sub', op('sub', zero, high), borrow), high, sign)
+    low = choose(op('sub', zero, low), low, sign)
+    is_zero = cmp('eq', op('or', low, high), zero)
+    low_only = cmp('eq', high, zero)
+    high = choose(low, high, low_only)
+    low = choose(zero, low, low_only)
+    exponent = choose(c(158), c(190), low_only)
+    for bits in (16, 8, 4, 2, 1):
+        shift = cmp('ult', high, c(1 << (32 - bits)))
+        shifted = op('or', op('shl', high, c(bits)), op('shr', low, c(32 - bits)))
+        high = choose(shifted, high, shift)
+        low = choose(op('shl', low, c(bits)), low, shift)
+        exponent = op('sub', exponent, choose(c(bits), zero, shift))
+    significand = op('shr', high, c(8))
+    guard = op('and', op('shr', high, c(7)), c(1))
+    sticky_or_odd = op('or', op('and', high, c(0x7f)), op('or', low, op('and', significand, c(1))))
+    rounded = op('add', significand, op('and', guard, cmp('ne', sticky_or_odd, zero)))
+    packed = op('add', op('shl', op('sub', exponent, c(1)), c(23)), rounded)
+    return choose(zero, op('or', op('shl', sign, c(31)), packed), is_zero)
+
+
+def narrow_bf16(builder, word, *, canonical_nan):
+    op, c = builder.binary, builder.constant
+    rounded = round_f32_to_bf16(builder, word)
+    if canonical_nan:
+        magnitude = op("and", word, c(0x7fffffff))
+        nan = builder.compare("ult", c(0x7f800000), magnitude)
+        return builder.select(c(0x7fc0), rounded, nan)
+    return rounded
+
+
 def virtual_program(p):
     from .exact_float_device import _valid,_compute
     from atlas_mlir_native.options import current_codegen_options
@@ -302,7 +350,7 @@ def virtual_program(p):
         from .float_operand_cache import initialize_cache, restore_cached_input
         initialize_cache(b,p)
     flag=c(0)
-    phases = ('private',) if private else ('check','compute') if not p.op.endswith('_neg') else ('compute',)
+    phases = ('private',) if private else ('check','compute') if p.requires_preflight else ('compute',)
     for phase in phases:
         right_index=[n.id for n in p.operands].index(p.node.inputs[-1])
         pointers=[c(p.input_addresses[0]),c(p.input_addresses[right_index]),c(p.output_address)]
@@ -411,7 +459,14 @@ def virtual_program(p):
                     lines.append(f'    cf.cond_br {accepted}, ^publish({b.state} : {S}), ^scalar({b.state} : {S})')
                     lines.append(f'  ^scalar(%scalar_state: {S}):');b.state='%scalar_state'
                 def calculate(index,unused):
-                    a,d=b.inputs(p,index);b.store('result',index,_compute(b,p,a,d),p.output_width)
+                    a, d = b.inputs(p, index)
+                    value = _compute(b, p, a, d)
+                    if p.output_width == 8:
+                        base = 2 * index if isinstance(index, int) else op('shl', index, c(1))
+                        b.store('result', base, value[0], 4)
+                        b.store('result', (base, 1), value[1], 4)
+                    else:
+                        b.store('result', index, value, p.output_width)
                     return []
                 if expand_unary and p.op in ('bf16_to_f32', 'bf16_neg'):
                     b.unary_word_pairs(p.op, lanes)

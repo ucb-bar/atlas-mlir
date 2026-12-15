@@ -878,11 +878,17 @@ private:
           scalarSlotBases[index] = address;
         }
         unsigned temporary = fixed().scalarTemporary;
-        if (shift) {
-          emit<ALUImmOp>(loc, "slli", temporary, scalar(runtimeIndex), shift);
-          emit<ALURegOp>(loc, "add", temporary, base, temporary);
-        } else {
-          emit<ALURegOp>(loc, "add", temporary, base, scalar(runtimeIndex));
+        auto previous = dyn_cast_or_null<VirtualSlotStoreOp>(op.getPrevNode());
+        bool sameStoreAddress = !load && previous &&
+            atlasAccessedSlot(previous) == slot.getSlot() &&
+            atlasSlotIndex(previous) == runtimeIndex && previous.getKind() == kind;
+        if (!sameStoreAddress) {
+          if (shift) {
+            emit<ALUImmOp>(loc, "slli", temporary, scalar(runtimeIndex), shift);
+            emit<ALURegOp>(loc, "add", temporary, base, temporary);
+          } else {
+            emit<ALURegOp>(loc, "add", temporary, base, scalar(runtimeIndex));
+          }
         }
         unsigned reg = scalar(atlasSlotValue(&op));
         if (load) emit<ScalarLoadOp>(loc, kind, reg, temporary, offset);
@@ -908,6 +914,15 @@ private:
       else
         emit<ScalarStoreOp>(loc, kind, reg, base, offset);
       tagTileCommand();
+      return success();
+    }
+    if (auto splice = dyn_cast<VirtualBF16SpliceOp>(op)) {
+      auto slot = splice.getSlot().getDefiningOp<VirtualSlotOp>();
+      unsigned base = fixed().dmaBaseReg, dst = tile(splice.getValue());
+      materializeScalar(base, slot.getSlotWord(), loc);
+      emit<VStoreOp>(loc, /*src=*/tile(splice.getRight()), base, /*offset=*/0, "raw");
+      emitCopy(dst, tile(splice.getLeft()), /*tensor=*/true, loc);
+      emit<VLoadOp>(loc, /*dst=*/dst + 1, base, /*offset=*/0, "raw");
       return success();
     }
     if (isAtlasSlotAccess(&op)) {

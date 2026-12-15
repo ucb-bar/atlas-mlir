@@ -18,11 +18,12 @@ def tensor(raw, dtype):
 
 
 def rules(unit="mxu0"):
-    root = os.environ.get("ATLAS_NPU_MODEL_ROOT")
+    # The device reference is penguin-perfmodel's rtl-math (reference_eval/device.py), pinned at device.MODEL_REVISION.
+    root = os.environ.get("ATLAS_PENGUIN_ROOT")
     if not root:
-        raise AssertionError("ATLAS_NPU_MODEL_ROOT must name the pinned model; qualification never skips")
-    return {"npu_model_revision": device.MODEL_REVISION, "numerics": "rtl", "selected_unit": unit,
-            "k_order": "ascending-k32", "npu_model_root": root}
+        raise AssertionError("ATLAS_PENGUIN_ROOT must name the pinned penguin-perfmodel; qualification never skips")
+    return {"reference_model_revision": device.MODEL_REVISION, "numerics": "rtl", "selected_unit": unit,
+            "k_order": "ascending-k32", "reference_model_root": root}
 
 
 def qlinear_args(a, b, *, exponent_a=0, exponent_b=0, dtype="bfloat16"):
@@ -155,7 +156,7 @@ class DeviceReferenceTest(TestCase):
         args = qlinear_args([[0x38]], [[0x38]])
         cases = [("selected_unit", None, "selected_unit"), ("k_order", "K32", "k_order"),
                  ("numerics", "pytorch", "numerics=rtl"),
-                 ("npu_model_revision", "other", "pinned npu_model")]
+                 ("reference_model_revision", "other", "pinned penguin-perfmodel")]
         for key, value, message in cases:
             selected = rules()
             selected[key] = value

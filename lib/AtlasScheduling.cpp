@@ -96,7 +96,7 @@ LogicalResult scheduleBlock(const AtlasStream &s, size_t block, bool generated,
     if (!waitingPreds[i]) ready.set(i);
   }
 
-  // npu_model's DMA timing only decides when to issue a dma.wait; after the
+  // DMA timing only decides when to issue a dma.wait; after the
   // wait the schedule assumes nothing.
   int channelRelease[kAtlasDMAChannels] = {};
   int dmaQueueEnd = 0;
@@ -263,8 +263,11 @@ LogicalResult scheduleBlock(const AtlasStream &s, size_t block, bool generated,
   }
 
   int drain = 0;
+  bool useSuccessorAge = s.usesSuccessorAge(block);
   for (int i : body)
-    drain = std::max(drain, issue[i] + g.footprints[i].doneAge + 1);
+    drain = std::max(drain, issue[i] + 1 +
+                                (useSuccessorAge ? g.footprints[i].lastAgeBeforeSuccessor()
+                                                 : g.footprints[i].doneAge));
 
   int termCycle = nextFree;
   std::string termReason;
@@ -347,12 +350,15 @@ LogicalResult scheduleStream(ModuleOp module, bool insertDelays, StringRef reque
   // A block without a branch or halt drains as its own trailing delays, so a
   // branch into the next block does not run them.
   std::vector<DelayInsertion> after(stream->starts.size());
-  for (size_t b = 0; b < stream->starts.size(); ++b)
-    if (tailIdle[b] > 0)
-      after[b] = {idleDelays(tailIdle[b]), false,
-                  stream->fallsThrough(b)
-                      ? "this block finishes before the next one starts"
-                      : "work finishes before the stream ends"};
+  for (size_t b = 0; b < stream->starts.size(); ++b) {
+    if (tailIdle[b] <= 0)
+      continue;
+    bool guard = stream->fallsThrough(b) && !stream->usesSuccessorAge(b);
+    after[b] = {idleDelays(tailIdle[b] - guard), guard,
+                stream->fallsThrough(b)
+                    ? "this block finishes before the next one starts"
+                    : "work finishes before the stream ends"};
+  }
   if (!insertDelays) {
     before.assign(stream->ops.size(), DelayInsertion{});
     after.clear();
@@ -360,9 +366,9 @@ LogicalResult scheduleStream(ModuleOp module, bool insertDelays, StringRef reque
   if (failed(writeAtlasStream(module, *stream, order, before, after,
                               insertDelays ? StringRef(provider->id) : StringRef())))
     return failure();
-  // The list scheduler spaces work with the npu-model graph; a timed result
+  // The list scheduler spaces work with the built-in provider's graph; a timed result
   // under any other provider must pass that provider's verification.
-  if (insertDelays && provider->id != kNpuModelTimingProviderId)
+  if (insertDelays && provider->id != kAtlasStaticTimingProviderId)
     return verifyAtlasTiming(module, *provider);
   return success();
 }
@@ -376,7 +382,7 @@ struct ScheduleAtlasStreamPass
                            llvm::cl::desc("Insert timing delays after reordering"),
                            llvm::cl::init(true)};
   Option<std::string> provider{*this, "provider",
-                               llvm::cl::desc("Registered timing provider id (default: the retained atlas.timing_provider, else npu-model-rtl-match-v1)"),
+                               llvm::cl::desc("Registered timing provider id (default: the retained atlas.timing_provider, else atlas-static-timing-v1)"),
                                llvm::cl::init("")};
 
   StringRef getArgument() const final { return "schedule-atlas-stream"; }

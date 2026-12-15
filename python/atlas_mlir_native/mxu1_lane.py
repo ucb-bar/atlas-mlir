@@ -3,7 +3,7 @@
 def mxu1_cap448_lane(lhs: tuple[int, ...], rhs: tuple[int, ...], seed: int = 0) -> int:
     """E4M3 anchor arithmetic of the functional model, including its BF16 partial.
 
-    Attributed to unmodified npu_model b97b2f5 configs/rtl_math.py ipt_row,
+    Attributed to penguin-perfmodel rtl-math/src/mxu.rs inner_product_dot,
     including its RTL normalization of short sums. This is a verification
     oracle, never an executable compiler or runtime fallback. Each 32-K
     contraction rounds to BF16; the seed participates in anchor selection.

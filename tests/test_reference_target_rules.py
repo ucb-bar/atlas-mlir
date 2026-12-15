@@ -40,7 +40,7 @@ def test_route_and_policy_validation():
 def test_device_uses_route_and_explicit_override(monkeypatch):
     monkeypatch.setattr(device, "_authenticate", lambda root: (root, ()))
     monkeypatch.setattr(device, "_qualify", lambda *args: None)
-    rules = dict(npu_model_revision=device.MODEL_REVISION[:7], numerics="rtl", k_order="ascending-k32", npu_model_root="unused")
+    rules = dict(reference_model_revision=device.MODEL_REVISION[:7], numerics="rtl", k_order="ascending-k32", reference_model_root="unused")
     assert device._rules(rules, contraction=True, k_extent=32) == "mxu1"
     assert device._rules(rules, contraction=True, k_extent=33) == "mxu1"
     assert device._rules(dict(rules, selected_unit="mxu1"), contraction=True, k_extent=33) == "mxu1"

@@ -280,10 +280,12 @@ def instruction_bound(source, machine, program, *, max_instructions=None,
     for bound, trips in source_loops:
         trips_by_bound[bound].add(trips)
     contract = machine.split('atlas.virtual_cfg_contract = ', 1)[1]
-    block_text, remaining = contract.split('blocks = [', 1)[1].split('], edges = [', 1)
+    block_text, remaining = re.split(r'\], (?:contraction_side_frame, )?edges = \[',
+                                     contract.split('blocks = [', 1)[1], maxsplit=1)
     edge_text, remaining = remaining.split('], operations = [', 1)
-    operation_text = remaining.split('], output_buffer = ', 1)[0]
-    value_text = remaining.split('values = [', 1)[1].split(']}', 1)[0]
+    operation_text, value_text = re.split(r'\], (?:output_buffer = (?:\{[^{}]*\}|[^,{}\[\]]*), )?values = \[',
+                                          remaining, maxsplit=1)
+    value_text = value_text.split(']}', 1)[0]
     def records(text):
         return re.findall(r'\{([^{}]*)\}', text)
     def integer(text, key):

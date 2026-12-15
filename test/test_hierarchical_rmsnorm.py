@@ -88,14 +88,10 @@ class HierarchicalRMSNormTest(unittest.TestCase):
             self.assertLessEqual(exact.numerator.bit_length(),24)
 
     def test_width2048_native_semantics_match_original47_arithmetic(self):
-        # Direct original47 arithmetic is a separate oracle, not an instruction
-        # execution claim. The production compiler never imports npu_model.
-        try:
-            import torch
-            from npu_model.configs.numerics import RtlNumerics as rtl
-        except ImportError:
-            self.skipTest("original47 arithmetic is an optional external oracle")
-        torch.set_num_threads(1)
+        # Direct rtl-math arithmetic (penguin-perfmodel penguin_numerics) is a separate
+        # oracle, not an instruction execution claim. The production compiler never imports it.
+        import numpy as np
+        import penguin_numerics as rtl
         source=source_request()
         plan=prepare_source(source,selected(source))
         hidden=[(0x3a80,0x3b00,0x3b80,0x3c00,0x3c80,0x3d00,0xba80,0xbc80)[i%8]for i in range(2048)]
@@ -119,20 +115,20 @@ class HierarchicalRMSNormTest(unittest.TestCase):
             self.assertTrue(all(x==0 for x in result[32:]))
             output.extend(result[:32])
         def tensor(words):
-            return torch.tensor(words,dtype=torch.uint16).view(torch.bfloat16)
+            return np.array(words,dtype=np.uint16)
         h,g=tensor(hidden),tensor(gamma)
-        square=rtl.mul(h,h).reshape(2,32,32)
+        square=rtl.binary("mul",h,h).reshape(64,32)
         partial=rtl.row_sum(square).reshape(2,32)
         groups=rtl.row_sum(partial).reshape(2)
-        padded=torch.zeros(32,dtype=torch.bfloat16);padded[:2]=groups
-        summed=rtl.row_sum(padded)
-        mean=rtl.mul(summed,tensor([0x3a00]))
-        shifted=rtl.add(mean,tensor([0x3728]))
+        padded=np.zeros(32,dtype=np.uint16);padded[:2]=groups
+        summed=rtl.row_sum(padded.reshape(1,32))
+        mean=rtl.binary("mul",summed,tensor([0x3a00]))
+        shifted=rtl.binary("add",mean,tensor([0x3728]))
         inv=rtl.unary("rcp",rtl.unary("sqrt",shifted))
-        normalized=rtl.mul(rtl.mul(h,inv),g)
-        reference=rtl.to_fp8(rtl.mul(normalized,tensor([0x4300])),127).view(torch.uint8).tolist()
+        normalized=rtl.binary("mul",rtl.binary("mul",h,inv),g)
+        reference=rtl.to_fp8(rtl.binary("mul",normalized,tensor([0x4300])),127).tolist()
         self.assertEqual(list(output),reference)
-        self.assertEqual(inverse[0],inv.view(torch.uint16).item())
+        self.assertEqual(inverse[0],int(inv[0]))
         # The operation-domain check refuses a rounded FP32 epsilon addition.
         with self.assertRaises(ValueError):
             evaluate_stage(plan.stages["inverse"],{"total":(0x5f80,)*1024})

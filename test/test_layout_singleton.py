@@ -16,15 +16,15 @@ def singleton_transpose(shape, permutation, dtype):
                                                     for i in range(len(shape))), (0,)*len(shape)))
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_RUST_NPU_MODEL') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select Rust simulator and Atlas tools')
+@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
+                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
 @pytest.mark.parametrize('shape,permutation,dtype', [
     ((32,32,1), (2,0,1), 'bf16'), ((1,3,32), (1,0,2), 'i8'),
     ((32,1,32), (2,1,0), 'i8'), ((1,3,7), (1,2,0), 'f32'),
 ])
 def test_public_layouts_execute_exactly_with_tails_and_real_permutations(tmp_path, pipeline, shape, permutation, dtype):
-    from rust_model import execute
+    from penguin_application import execute
 
     source = singleton_transpose(shape, permutation, dtype)
     plan = prepare_source(source)

@@ -1,4 +1,4 @@
-"""Capture a model47 section and verify its frontend quantization and raw instruction boundary."""
+"""Capture a contraction section and verify its frontend quantization and raw instruction boundary."""
 
 import hashlib
 import importlib.util
@@ -16,6 +16,7 @@ from .pack_lane import pack_bf16_lane
 from .tile_abi import MAPPING
 
 POLICY = "mxu1-model47-e4m3-cap448-anchor-bf16-seeded-ordered-v1"
+POLICIES = {MAPPING: POLICY, "mxu0_matmul": "mxu0-systolic-e4m3-cap448-step-rne-bf16-seeded-ordered-v1"}
 EXPORTER_REVISION = "6400f1258dadc7c14ce623320062adda42cd826f"
 EXPORTER_FILE = "src/reference/ref_numerics.py"
 EXPORTER_SHA256 = "3d9c8c4284121c6f8b71b75643619b61669796597112cd1969173223eedea470"
@@ -37,12 +38,12 @@ def _exporter_module(filename, digest):
     return module
 
 
-def recipe(design):
+def recipe(design, mapping=MAPPING):
     from merlin.compiler.interface.tiles import contract_digest
 
-    return {"schema": "merlin.oot.tile_recipe.v1", "mapping": MAPPING,
-            "design_sha256": design.sha256, "contract_sha256": contract_digest(design, MAPPING),
-            "precision_authorization": POLICY, "quantizer": "atlas-torchao.ref_numerics.quantize",
+    return {"schema": "merlin.oot.tile_recipe.v1", "mapping": mapping,
+            "design_sha256": design.sha256, "contract_sha256": contract_digest(design, mapping),
+            "precision_authorization": POLICIES[mapping], "quantizer": "atlas-torchao.ref_numerics.quantize",
             "granularity": "tensor", "scale_rule": "ref"}
 
 
@@ -96,13 +97,12 @@ def abstract_tile(lhs, rhs, seed=None):
     return lhs.new_empty((lhs.shape[0], rhs.shape[0]), dtype=torch.bfloat16)
 
 
-def register_tile(design):
-    """Register the checked recipe's eager and abstract semantics, including for PT2 replay."""
-    from m2m.contract_tile import register_implementation
+def register_tile(design, mapping=MAPPING):
+    """Use the same eager and abstract functions for capture and workload replay."""
+    from .tile_reference import register_tile as register_reference
 
-    identity = (design.name, MAPPING, design.sha256, recipe(design)["contract_sha256"])
-    register_implementation(*identity, reference_tile, fake=abstract_tile)
-    return identity
+    kind = "atlas_anchored_fp8_bf16" if mapping == MAPPING else "ordered_fp8_bf16"
+    return register_reference(recipe(design, mapping), {"kind": kind, "unit": design.name})
 
 
 def _inputs(lhs, rhs):
@@ -122,7 +122,7 @@ def _observe(source, operands, scale):
     exponents = tuple(int(source.po2_scale_exp(value).item()) for value in operands)
     if (not all(scale["exponent"][0] <= exponent <= scale["exponent"][1] for exponent in exponents)
             or not scale["sum"][0] <= sum(exponents) <= scale["sum"][1]):
-        raise ValueError("operand or paired exponent outside model47 contract")
+        raise ValueError("operand or paired exponent outside the section contract")
     return exponents
 
 
@@ -168,6 +168,12 @@ class CalibratedMatmul(torch.nn.Module):
                     or value.dtype != torch.float32 or value.device.type != "cpu"):
                 return f"expected a calibrated CPU FP32 operand of shape {shape}"
         return None
+
+    @staticmethod
+    def linear_config(design, mapping, model, samples):
+        from .torchao_linear import linear_config
+
+        return linear_config(design, mapping, model, samples)
 
     def quantizer(self):
         from m2m.quantize.authored import AuthoredQuantizer, AuthoredRule
@@ -233,11 +239,11 @@ def _restore(raw, exponent_sum):
     return np.where(nz, (raw_words & 0x807f) | (exp.astype(np.uint16) << 7), 0).astype(np.uint16)
 
 
-def capture(oot, design, lhs, rhs, directory, *, full_reduction=False):
+def capture(oot, design, lhs, rhs, directory, *, mapping=MAPPING, full_reduction=False):
     """Create a complete post-quantization source and independent expected words."""
     from merlin.oot.repository.hooks import admit_recipe
 
-    body = recipe(design)
+    body = recipe(design, mapping)
     schemes = json.loads((Path(oot) / "global-opt/quantization/schemes.json").read_text())
     reasons = admit_recipe(schemes, body)
     if reasons:
@@ -258,10 +264,11 @@ def _capture(design, body, lhs, rhs, directory, full_reduction):
     from m2m import convert
     from m2m.contract_tile import tile
 
+    mapping = body["mapping"]
     encoded, exponents = quantize_section(lhs, rhs, directory, full_reduction=full_reduction,
-                                         scale_policy=design.reduction_policy(MAPPING)["scale"])
+                                         scale_policy=design.reduction_policy(mapping).get("scale"))
     args = instruction_inputs(*encoded)
-    identity = register_tile(design)
+    identity = register_tile(design, mapping)
 
     class Product(torch.nn.Module):
         def forward(self, a, w, *following):
@@ -276,12 +283,18 @@ def _capture(design, body, lhs, rhs, directory, full_reduction):
     if converted.opaque_calls:
         raise ValueError("unlowered operation in the contracted product")
     raw = program.module()(*args)
-    # The current b97b2f5 RTL normalizes short sums. The exporter's default
+    # The RTL normalizes short sums. The exporter's default
     # "numba" IPT semantics include that correction; the historical "model47"
     # variant of accum_torch predates it and omits short-sum normalization.
-    ipt = _exporter_module(IPT_FILE, IPT_SHA256)
+    arithmetic = _exporter_module(IPT_FILE, IPT_SHA256)
     a, w = (op.contiguous().view(torch.uint8) for op in encoded)
-    upstream = ipt.ipt_linear_bits(a, w, vec_len=32, variant="numba", compile=False)
+    if mapping == MAPPING:
+        upstream = arithmetic.ipt_linear_bits(a, w, vec_len=32, variant="numba", compile=False)
+        evidence = dict(exporter_ipt_sha256=IPT_SHA256, exporter_ipt_variant="numba",
+                        checked_exporter_ipt_words=raw.numel(), model47_source="exported and converted")
+    else:
+        upstream = arithmetic.sa_linear_bits(a, w, compile=False)
+        evidence = dict(exporter_sa_sha256=IPT_SHA256, checked_exporter_sa_words=raw.numel())
     np.testing.assert_array_equal(upstream.to(torch.uint16).numpy(), raw.view(torch.uint16).numpy(), strict=True)
     restored = _restore(raw, sum(exponents))
     torch.export.save(program, directory / "program.pt2")
@@ -291,13 +304,12 @@ def _capture(design, body, lhs, rhs, directory, full_reduction):
              lhs_fp8=a.numpy(), rhs_fp8=w.numpy(),
              lhs_exponent=np.int32(exponents[0]), rhs_exponent=np.int32(exponents[1]),
              result_bf16=raw.contiguous().view(torch.uint16).numpy(), restored_bf16=restored)
-    report = {"mapping": MAPPING, "contract_sha256": body["contract_sha256"],
+    report = {"mapping": mapping, "contract_sha256": body["contract_sha256"],
               "atlas_torchao_revision": EXPORTER_REVISION, "exporter_file_sha256": EXPORTER_SHA256,
-              "exporter_ipt_sha256": IPT_SHA256, "exporter_ipt_variant": "numba",
-              "checked_exporter_ipt_words": raw.numel(), "scale_exponents": exponents, "scale_granularity": "one per section operand",
+              **evidence, "scale_exponents": exponents, "scale_granularity": "one per section operand",
               "checked_operand_bytes": sum(x.numel() for x in args), "raw_reference_words": raw.numel(),
               "quantizer": "TorchAO export and interpreted model2MLIR agree with exporter and RTL pack",
-              "model47_source": "exported and converted", "restoration": "host, after raw instruction",
+              "restoration": "host, after raw instruction",
               "full_model_accuracy": "unmeasured"}
     if full_reduction:
         report.update(scale_granularity="one per full parent operand", instruction_count=len(args) // 2,

@@ -13,8 +13,8 @@ from test_already_quantized import quantizer_source
 from test_exponent_restoration import compile_fixture
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_RUST_NPU_MODEL') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select Rust simulator and Atlas tools')
+@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
+                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
 @pytest.mark.parametrize('source', [
     pytest.param(quantizer_source(count=32), id='static-prefix'),
@@ -26,7 +26,7 @@ from test_exponent_restoration import compile_fixture
     pytest.param(dynamic_source(shape=(1,4096), reduce='tensor'), id='tensor-multiple-tiles'),
 ])
 def test_source_outputs_and_exponent_broadcasts(tmp_path, pipeline, source):
-    from rust_model import execute
+    from penguin_application import execute
 
     with codegen_options(replace(current_codegen_options(), io_memory_bytes=1048576)):
         plan = prepare_plan(source)

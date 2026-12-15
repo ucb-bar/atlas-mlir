@@ -45,14 +45,8 @@ class KitTests(unittest.TestCase):
         window = b'\0' * 16
         changed = b'\x80' + window[1:]
         sha = lambda data: hashlib.sha256(data).hexdigest()
-        qualification = self.root / 'qualification'
-        qualification.mkdir()
-        qualified = {}
-        for name in ('qualification.json', 'memory-qualification.json'):
-            path = qualification / name
-            path.write_text(json.dumps({'fixture': name}))
-            qualified[name] = digest(path)
         self.receipt.write_text(json.dumps(dict(schema='atlas.model_check.v1', status='PASS',
+            reference_model='penguin-perfmodel',
             positive=dict(result='EXACT'), negative=dict(result='MISMATCH', first_mismatch={},
                 outputs=[dict(index=0, name='output', path='output-0.bin', bytes=2,
                               address=0x200c0004, sha256=sha(negative.read_bytes()))]),
@@ -61,12 +55,11 @@ class KitTests(unittest.TestCase):
                 before_byte=0, after_byte=128, window_before_sha256=sha(window),
                 window_after_sha256=sha(changed), input_before_sha256=sha(window[:2]),
                 input_after_sha256=sha(changed[:2])), same_application_library=True,
-            same_instruction_images=True, independent_expected_unchanged=True, qualification_sha256=qualified)))
+            same_instruction_images=True, independent_expected_unchanged=True)))
         names = ('manifest.json', 'window.bin', 'application/deployment.json', 'reference/expected.npz')
         hashes = {str(self.bundle / name): digest(self.bundle / name) for name in names}
         hashes[str(self.receipt)] = digest(self.receipt)
         hashes[str(negative)] = digest(negative)
-        hashes.update({str(qualification / name): value for name, value in qualified.items()})
         self.gate = Gate(self.receipt, hashes)
         self.elf = self.root / 'model.elf'
         raw = bytearray(512)
@@ -101,7 +94,6 @@ class KitTests(unittest.TestCase):
         self.out.mkdir()
         self.settings = board_settings('onchip')
         self.context = dict(out=self.out, bundle=self.bundle, elf=self.elf, gate=self.gate, transport='jtag',
-            checker_qualification=qualification,
             settings=self.settings, elf_record=dict(sha256=digest(self.elf), entry=0x08000000,
             loads=[dict(address=0x08000000, file_bytes=64, memory_bytes=64, flags=7),
                    dict(address=0x200c0000, file_bytes=16, memory_bytes=16, flags=6)],
@@ -132,8 +124,9 @@ class KitTests(unittest.TestCase):
                 package(self.context, runner_tools={name: path for name, path in self.runners.items() if name != missing})
             self.assertFalse((self.out / 'kit').exists())
 
-    def test_simulator_qualification_upgrade_boundary(self):
-        qualified = json.loads(self.receipt.read_text())['qualification_sha256']
+    def test_step_runtime_binds_the_verified_manifest(self):
+        """composed_sim.step_runtime refuses a kit manifest changed after verification and passes the runtime only the
+        verified deployment, model root, images, and plans."""
         manifest = self.root / 'manifest.json'
         program = self.root / 'image.bin'
         plan = self.root / 'plan.json'
@@ -141,29 +134,25 @@ class KitTests(unittest.TestCase):
         plan.write_text('{}')
         request = dict(manifest=str(manifest), atlas_root=str(self.root), model_root=str(self.root),
                        images=[dict(program=program, plan=plan)])
-        qualification = self.context['checker_qualification']
-        qualification.rename(self.root / 'checker-files')
         runtime = Mock()
-        with patch.dict(sys.modules, functional_runtime=runtime):
-            manifest.write_text('{}')
+        deployment = dict(provider={}, calls=[])
+        with patch.dict(sys.modules, penguin_runtime=runtime):
+            manifest.write_text(json.dumps(dict(deployment=deployment)))
+            verified = dict(request, manifest_sha256=digest(manifest))
             step_runtime(request, self.out, 0, 0)
+            step_runtime(verified, self.out, 0, 0)
+            self.assertEqual(runtime.PenguinFunctionalRuntime.call_count, 2)
+            updated = dict(provider={}, calls=[dict(launches_per_invocation=1)])
+            manifest.write_text(json.dumps(dict(deployment=updated)))
+            with self.assertRaisesRegex(ValueError, 'kit manifest changed after verification'):
+                step_runtime(verified, self.out, 0, 0)
             step_runtime(dict(request, manifest_sha256=digest(manifest)), self.out, 0, 0)
-            self.assertEqual(runtime.FunctionalModelRuntime.call_count, 2)
-            manifest.write_text(json.dumps(dict(simulation_qualification=qualified)))
-            with self.assertRaisesRegex(ValueError, 'runner that passes the verified manifest digest'):
-                step_runtime(request, self.out, 0, 0)
-            request['manifest_sha256'] = digest(manifest)
-            with self.assertRaisesRegex(ValueError, 'missing packaged simulator qualification'):
-                step_runtime(request, self.out, 0, 0)
-            (self.root / 'checker-files').rename(qualification)
-            (qualification / 'qualification.json').write_text('damaged')
-            with self.assertRaisesRegex(ValueError, 'packaged simulator qualification digest differs'):
-                step_runtime(request, self.out, 0, 0)
-            manifest.write_text('{}')
-            request['manifest_sha256'] = digest(manifest)
-            with self.assertRaisesRegex(ValueError, 'missing packaged simulator qualification digests'):
-                step_runtime(request, self.out, 0, 0)
-            self.assertEqual(runtime.FunctionalModelRuntime.call_count, 2)
+            self.assertEqual(runtime.PenguinFunctionalRuntime.call_count, 3)
+            args, kwargs = runtime.PenguinFunctionalRuntime.call_args
+            self.assertEqual(args[1], self.root)
+            self.assertEqual(args[2], [b'image'])
+            self.assertEqual(kwargs['deployment'], updated)
+            self.assertNotIn('math_proxy', kwargs)
     def test_inventory_tool_names_refuse_line_separators(self):
         for separator in ('\n', '\r', '\v', '\f', '\x85', '\u2028', '\u2029'):
             with self.subTest(separator=repr(separator)), self.assertRaises(Refusal):
@@ -229,9 +218,8 @@ class KitTests(unittest.TestCase):
         self.assertEqual(json.loads((kit / 'memory-plan.json').read_text()), {'plan': True})
         self.assertIn('loader-manifest.json', (kit / 'SHA256SUMS').read_text())
         manifest = json.loads((kit / 'manifest.json').read_text())
-        for name, expected in manifest['simulation_qualification'].items():
-            self.assertEqual(digest(kit / 'qualification' / name), expected)
-            self.assertIn(f'{expected}  qualification/{name}', (kit / 'SHA256SUMS').read_text())
+        self.assertNotIn('simulation_qualification', manifest)
+        self.assertEqual(sorted(path.name for path in (kit / 'qualification').iterdir()), ['check.json'])
         self.assertFalse((kit / 'run.sh').exists())
         self.assertEqual(sorted(path.name for path in (kit / 'bench').iterdir()), ['soc.json'])
         self.assertIn("refuses until the board's SPI loader exists", (kit / 'README.md').read_text())

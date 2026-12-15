@@ -1,7 +1,6 @@
 """Native tile selection inside compact whole-contraction M/N/K loops."""
 
 import dataclasses
-import importlib.metadata
 import json
 import os
 import struct
@@ -481,68 +480,45 @@ class LoopedMNKTest(unittest.TestCase):
         )
         self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
 
-    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "set ATLAS_RUN_NPU_MODEL=1")
-    def test_full_output_buffers_inputs_and_guards_on_model(self):
-        import torch
-        from npu_model.configs import isa_definition as isa
-        from npu_model.configs.hardware.default import DefaultHardwareConfig
-        from npu_model.logging import LoggerConfig
-        from npu_model.simulation import Simulation
-        from npu_model.software.program import InstantiableProgram
-        from test_spill_model_execution import MODEL_REVISION, model_instruction
+    def test_full_output_buffers_inputs_and_guards(self):
+        """penguin-perfmodel (run_program, interlocked): full output, inputs and guard bytes after one launch."""
+        if not os.environ.get("ATLAS_PENGUIN_ROOT"):
+            self.skipTest("set ATLAS_PENGUIN_ROOT for penguin-perfmodel")
+        from penguin_model import run_program
         from tools.check_program_decode import decode_binary
+        from tools.model_instructions import model_instruction
 
-        origin = json.loads(importlib.metadata.distribution("npu-model").read_text("direct_url.json") or "{}")
-        self.assertTrue(
-            MODEL_REVISION in origin.get("url", "") or origin.get("vcs_info", {}).get("commit_id") == MODEL_REVISION
-        )
         inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
-        torch.set_num_threads(1)
         cases = [(shape, None) for shape in SHAPES] + [((1, 7, 65), panel) for panel in ("ties", "cancellation")]
         cases.append(((3, 35, 72), "source"))
+        base = 0x90000000
         for shape, panel in cases:
             with self.subTest(shape=shape, panel=panel):
-                destination = self.root / ("model_" + "_".join(map(str, shape)) + ("_" + panel if panel else ""))
+                destination = self.root / ("penguin_" + "_".join(map(str, shape)) + ("_" + panel if panel else ""))
                 source = self.source_bound_contraction().request if panel == "source" else None
                 _, _, inputs, expected, execution = compile_case(self.snapshot, shape, destination, source=source)
                 if panel in ("ties", "cancellation"):
                     inputs, expected = rounding_case_data(panel)
                 binary = (destination / "program.bin").read_bytes()
-                decoded = decode_binary(inventory, binary)
-                program = InstantiableProgram(
-                    [model_instruction(row, inventory, isa) for row in decoded["instructions"]]
-                )
-                program.dram_base = 0x90000000
+                for row in decode_binary(inventory, binary)["instructions"]:
+                    model_instruction(row, inventory)  # decodes and re-encodes under penguin's ISA table
                 output = execution["output_addresses"][0]
                 length = (
                     max(output + len(expected), *(a + len(x) for a, x in zip(execution["input_addresses"], inputs)))
-                    - program.dram_base
+                    - base
                     + 1024
                 )
                 initial = bytearray((i * 19 + 31) % 256 for i in range(length))
                 for address, payload in zip(execution["input_addresses"], inputs):
-                    start = address - program.dram_base
+                    start = address - base
                     initial[start : start + len(payload)] = payload
-                program.memory_regions = [(0, torch.tensor(list(initial), dtype=torch.uint8))]
-                config = DefaultHardwareConfig()
-                config.arch_state_config = dataclasses.replace(
-                    config.arch_state_config, numerics="rtl", randomize_init=True, init_seed=213
-                )
-                simulation = Simulation(
-                    config, LoggerConfig(filename=str(destination / "model.json")), program, verbose=False
-                )
-                state = simulation.core.arch_state
-                try:
-                    state.vmem.fill_(0xCD)
-                    simulation.run(max_cycles=500000)
-                    self.assertTrue(state.halted)
-                    self.assertEqual(simulation.get_stats().runtime_errors, 0)
-                    start = output - program.dram_base
-                    initial[start : start + len(expected)] = expected
-                    actual = bytes(state.read_dram(program.dram_base, len(initial)).tolist())
-                    self.assertEqual(actual, bytes(initial))
-                finally:
-                    state.close()
+                run = run_program(binary, dram=[(base, bytes(initial))], dump_dram=[(base, len(initial))],
+                                  max_cycles=500000, interlocked=True, vmem_fill=0xCD,
+                                  scratch=Path(os.environ["TMPDIR"]) if os.environ.get("TMPDIR") else None)
+                self.assertTrue(run.halted, (run.stop, run.halt, run.error))
+                start = output - base
+                initial[start : start + len(expected)] = expected
+                self.assertEqual(run.dram[0], bytes(initial))
 
 
 if __name__ == "__main__":

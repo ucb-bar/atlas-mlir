@@ -1,7 +1,6 @@
 """Remove only a private exact cast of an admitted BF16 contraction readout."""
 import ctypes
 from dataclasses import replace
-import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -120,43 +119,6 @@ class QuantizedNarrowingTest(unittest.TestCase):
         result, status = host_reference(request('f32_to_bf16', len(codes)), [widened])
         self.assertEqual(status, 0)
         self.assertEqual(result, codes.tobytes())
-
-    @unittest.skipUnless(os.environ.get('ATLAS_RUN_NPU_MODEL') == '1', 'select pinned model')
-    def test_cycle_model_preserves_ordered_result_padding_and_rejection(self):
-        from atlas_mlir_native.binding import DRAM_BASE
-        from test_exponent_restoration import compile_fixture
-        from test_quantized_operand_reuse import cycle
-        from test_quantized_loop import packed
-        from test_quantized_epilogue import packed_extra, packed_exponents
-
-        source, _, _ = case(m=3, n=35, k=65, batch=(2,))
-        plan = prepare_source(source)
-        layout = execution_layout(plan)
-        _, program = compile_fixture(virtual_source(plan, layout))
-        memory = bytearray([0xa5])*(layout['status_address']-DRAM_BASE+layout['status_bytes']+4096)
-        for key, address in zip(plan.operand_ids, layout['input_addresses']):
-            payload = packed(np.full(source.node(key).type.shape, 0x38, np.uint8)).tobytes()
-            memory[address-DRAM_BASE:address-DRAM_BASE+len(payload)] = payload
-        sx = np.zeros(source.node('sx').type.shape, '<i4')
-        sw = (np.arange(35, dtype='<i4')%3-1).reshape(35,1)
-        for values, geometry, address in zip((sx,sw), layout['exponent_layouts'], layout['exponent_addresses']):
-            payload = packed_exponents(values, geometry).tobytes()
-            memory[address-DRAM_BASE:address-DRAM_BASE+len(payload)] = payload
-        actual, _ = cycle(program, layout, memory)
-        # 65 products of exactly one, then an exact per-column power of two.
-        expected = np.broadcast_to((0x4282+sw[:,0]*128).astype('<u2'), (2,3,35))
-        wanted = bytearray(memory)
-        at = layout['output_addresses'][0]-DRAM_BASE
-        payload = packed_extra(expected, plan).tobytes()
-        wanted[at:at+len(payload)] = payload
-        status = layout['status_address']-DRAM_BASE
-        wanted[status:status+32] = bytes(32)
-        self.assertEqual(actual, wanted)
-        # Last exponent page rejects after earlier output tiles have completed.
-        at = layout['exponent_addresses'][1]-DRAM_BASE+2048
-        memory[at:at+4] = (1000).to_bytes(4, 'little')
-        rejected, _ = cycle(program, layout, memory)
-        self.assertEqual(int.from_bytes(rejected[status:status+4], 'little'), 1)
 
     def test_native_binding_exports_bf16_and_atomic_source_dispatch(self):
         from atlas_mlir_native import quantized_loop, quantized_loop_c

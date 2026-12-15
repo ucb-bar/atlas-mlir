@@ -66,7 +66,8 @@ def bundle(root, timeout=120, steps=1, **options):
     for i, value in enumerate(data):
         (root / ('v%d.bin' % i)).write_bytes(value)
     output = dict(id='y', address=BASE + 64, bytes=4)
-    (root / 'deployment.json').write_text(json.dumps(dict(hash_ranges=[dict(output, role='public_output')])))
+    (root / 'deployment.json').write_text(json.dumps(dict(
+        provider=dict(regions=[]), hash_ranges=[dict(output, role='public_output')])))
     regions = []
     for i in range(steps):
         build(root, 'step%d.elf' % i, hashlib.sha256(data[i + 1]).hexdigest(), **options)

@@ -5,16 +5,19 @@ actually compute there, and where the RTL disagrees with `npu_model`.
 
 All results are for the pinned RTL, `atlas-npu`
 `0079c0541111197741a231c002e3843fa6f545b2` (its `sp26-fp-units` submodule is
-at `9a0cc09c41ab918a3548580185f39cca8d559e0d`). The software model it is
-compared against is `npu_model`
-`b97b2f5a97e432141c4ef8504bec396651d77a8f`, the revision pinned in
-`python/atlas_mlir/provenance.py`. Later revisions of either may behave
-differently.
+at `9a0cc09c41ab918a3548580185f39cca8d559e0d`). The software model it was
+compared against is `npu_model` `b97b2f5a97e432141c4ef8504bec396651d77a8f`.
+Later revisions of either may behave differently.
+
+penguin-perfmodel, pinned by `PENGUIN_PIN` in `python/atlas_mlir/exactness/penguin_model.py`, is the Atlas reference model. The model comparisons on this page were measured on npu_model b97b2f5 and are NOT RUN on penguin-perfmodel.
 
 "Tested on the RTL" means: the test builds a short Atlas program from the
-dialect, checks that its words match both the RTL repo's own assembler
-(`baremetal/assembler.py`) and the object file produced through LLVM, then
-runs those words on an ARC (arcilator) build of the standalone `AtlasCore`.
+dialect, checks that its words match the object file produced through LLVM,
+then runs those words on an ARC (arcilator) build of the standalone `AtlasCore`.
+The results on this page were recorded when those words also matched the RTL
+repo's own assembler (`baremetal/assembler.py`). The tests now take reference
+words from `test/atlas_assembler.py`, which encodes with penguin-perfmodel's
+ISA table.
 ModeLIR's TileLink driver preloads DRAM, starts the program at reset and runs
 it to `ECALL`. The test compares every output byte against an expected result
 computed in Python, either with exact rational arithmetic or with a port of
@@ -132,7 +135,7 @@ jumps have one delay slot.
 
 ## RTL vs npu_model differences
 
-Where they disagree, the compiler follows the RTL.
+Where they disagree, the compiler follows the RTL. This table describes npu_model b97b2f5 and is NOT RUN on penguin-perfmodel.
 
 | Area | RTL | npu_model |
 | --- | --- | --- |
@@ -179,10 +182,8 @@ Set these for the Python tests in `test/`:
 | --- | --- |
 | `ATLAS_OOT_BIN_DIR` | `bin/` of this repo's build (`atlas-opt`, `atlas-emit`) |
 | `ATLAS_LLVM_BIN` | LLVM tools used to build object files (`mlir-translate`, `llc`) |
-| `ATLAS_ASSEMBLER_ROOT` | `baremetal/` of the pinned `atlas-npu` checkout |
 | `ATLAS_RTL_ROOT` | the pinned `atlas-npu` checkout |
-| `ATLAS_MODEL_ROOT` | the pinned `npu_model-atlas` checkout (inventory check only) |
-| `ATLAS_ISSUE_RULES_ROOT` | an `npu_model` checkout with `npu_model/scheduling/issue_rules.py` (staleness check of `lib/AtlasIssueRulesTable.inc` only) |
+| `ATLAS_PENGUIN_ROOT` | the pinned `penguin-perfmodel` checkout, built with `--features rtl-numerics`; its `src/hardware/*.rs` also feed the staleness check of `lib/AtlasIssueRulesTable.inc` |
 | `ATLAS_ARC_MODEL`, `ATLAS_ARC_STATE` | ARC build of the standalone `AtlasCore` from the pinned RTL: shared library and state JSON |
 | `ATLAS_MODELIR_ROOT` | ModeLIR checkout providing `mlc.backends.cosim_atlas` |
 
@@ -224,10 +225,11 @@ ATLAS_MXU0_HEAD_PAD_FIXTURE="$WORK/mxu0-head-pad" \
 `CompiledProgramScalarCoreDiagnosticTest.scala` run whole compiled programs;
 [native-merlin-binding.md](native-merlin-binding.md) covers them.
 
-`tools/check_variant_inventory.py --rtl-root ... --model-root ...` checks the
-inventory JSON against the pinned sources (bit patterns, decoder controls,
-dialect op names, test names) and exits nonzero on drift. The CTest run does
-the same when `ATLAS_RTL_ROOT` and `ATLAS_MODEL_ROOT` are set.
+`tools/check_variant_inventory.py --rtl-root ...` checks the inventory JSON
+against the pinned RTL (bit patterns, decoder controls, dialect op names, test
+names) and exits nonzero on drift. The CTest run does the same when
+`ATLAS_RTL_ROOT` is set. `tools/model_instructions.py` parses
+penguin-perfmodel's ISA table for `test/atlas_assembler.py`.
 
 ## Limits
 

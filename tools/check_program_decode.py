@@ -33,6 +33,21 @@ def _signed(value: int, width: int) -> int:
     return (value ^ sign) - sign
 
 
+def redirect_slot(pc, count):
+    slot = pc + 1
+    if slot >= count:
+        raise ValueError("redirect is missing its delay slot")
+    return slot
+
+
+def redirect_target(pc, count, offset):
+    # Each instruction word occupies two encoded displacement units.
+    target = pc + offset // 2
+    if not 0 <= target <= count:
+        raise ValueError("redirect leaves the program")
+    return target
+
+
 def _operands(operation: str, word: int, fields: dict) -> dict[str, int]:
     """Extract operand bits independently of AtlasEncoding.cpp's word builder."""
     rd = (word >> 7) & 31

@@ -68,7 +68,7 @@ remapped 4-MiB DRAM, staged checked-in weights, and a uniform FP8 0.5 activation
 The adapter corrects DMA VMEM operands to RTL word addressing for both bank
 footprints and functional execution; runtime errors are fatal. Output bytes
 match between implementations for every output. These are model diagnostics,
-not RTL qualification.
+not RTL qualification. They were measured on npu_model `2170649` and are NOT RUN on penguin-perfmodel.
 
 Seven additional examples emit identical words: attention, transposed-key
 attention, two-layer FP8 MLP, softmax, FP8 and BF16 explicit-DMA MXU examples,

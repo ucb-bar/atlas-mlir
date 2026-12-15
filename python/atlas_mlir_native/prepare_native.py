@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 from atlas_mlir_native.mixed import MixedProgram, _describe, digest
 from atlas_mlir_native.mixed_authored import TypedSource
+from atlas_mlir_native.families import family
 from atlas_mlir_native.native_fx import load_phase, load_plan
 from atlas_mlir_native.model_import import decompositions
 from m2m import convert
@@ -17,6 +18,14 @@ from merlin.verification.reference import storage_dtype
 
 class ApplicationSource(TypedSource):
     """Native-only preparation has no Python simulation implementation."""
+
+    def target(self, op, implementation):
+        target = super().target(op, implementation)
+        row = family(implementation)
+        if self.image_selection is not None and target == "device" and row is not None and row.name == "quantize_act":
+            # Checkpoint preparation has no authenticated quantizer reference binding.
+            return "host"
+        return target
 
     def bind(self, region):
         def native_only(args, runtime):

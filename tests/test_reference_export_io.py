@@ -1,5 +1,6 @@
 """Serialized source intake uses raw bits, never framework execution/goldens."""
 import builtins
+from dataclasses import replace
 import hashlib
 import json
 import sys
@@ -235,12 +236,12 @@ def test_in_place_add_on_qlinear_requires_a_single_reader(monkeypatch):
              results=[dict(id="value:updated", dtype="bf16", shape=[2])]),
         dict(id="out", op="output", args=[[ref("updated"), ref("residual")]]),
     ])
-    result = evaluate(nodes, {}, inputs)
+    result = evaluate(nodes, {}, inputs, target_rules={})
     assert [value.raw.tolist() for value in result.outputs] == [[0x4000, 0x4040], [0x3f80, 0x3f80]]
 
     nodes[-1]["args"][0].append(ref("qlinear"))
     with pytest.raises(ValueError, match="aten.add_.Tensor.*fresh storage"):
-        evaluate(nodes, {}, inputs)
+        evaluate(nodes, {}, inputs, target_rules={})
 
 
 def test_in_place_op_refuses_aliased_broadcast_result(tmp_path):
@@ -376,6 +377,93 @@ def test_export_evaluator_refuses_conflicting_capture_capability(tmp_path, monke
                                       "--receipt-sha256", hashlib.sha256(binding.read_bytes()).hexdigest()])
     assert cli.main() == 1
     assert "override conflicts with the authenticated capture" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("target", "family", "args", "kwargs", "inputs", "result", "reason"), [
+    pytest.param("mul.Tensor", "mul", ("x", "p"), {}, ((7, (2, 4)), (7, (2, 4))), (7, (2, 4)),
+                 "one CPU BF16 source result", id="fp32-mul"),
+    pytest.param("relu.default", "relu", ("x",), {}, ((7, (2, 4)),), (13, (2, 4)),
+                 "BF16 result's dtype", id="unary-operand-dtype"),
+    pytest.param("mul.Tensor", "mul", ("x", "p"), {}, ((13, (2, 4)), (13, (4,))), (13, (2, 4)),
+                 "operand maps differ from the admitted source shapes", id="binary-broadcast"),
+    pytest.param("mul.Tensor", "mul", ("x", "x"), {}, ((13, (2, 4)),), (13, (2, 4)),
+                 "distinct source operands", id="binary-repeated-value"),
+    pytest.param("mul.Tensor", "mul", ("x", "forwarded"), {}, ((13, (2, 4)),), (13, (2, 4)),
+                 "distinct source operands", id="binary-forwarded-value"),
+    pytest.param("pow.Tensor_Scalar", "pow2", ("x", 2), {}, ((7, (2, 4)),), (7, (2, 4)),
+                 "one CPU BF16 source result", id="fp32-power"),
+    pytest.param("pow.Tensor_Scalar", "pow2", ("x", 3), {}, ((13, (2, 4)),), (13, (2, 4)),
+                 "requires the declared source scalar literals", id="power-exponent"),
+    pytest.param("mul.Tensor", "add", ("x", "p"), {}, ((13, (2, 4)), (13, (2, 4))), (13, (2, 4)),
+                 "differs from family row add", id="wrong-operator"),
+    pytest.param("add.Tensor", "add", ("x", "p"), {"alpha": 2}, ((13, (2, 4)), (13, (2, 4))), (13, (2, 4)),
+                 "requires the declared source keyword values", id="wrong-alpha"),
+])
+def test_export_evaluator_checks_claimed_standalone_row(tmp_path, monkeypatch, target, family,
+                                                       args, kwargs, inputs, result, reason):
+    from atlas_mlir_native.reference_eval import __main__ as cli, placed_device
+
+    target = f"aten.{target}"
+    names = ("x", "p")[:len(inputs)]
+    output = tensor("product")
+    arguments = [argument(name, tensor(value) if isinstance(value, str) else {"as_int": value})
+                 for name, value in zip(("self", "exponent" if family == "pow2" else "other"), args)]
+    arguments.extend(argument(name, {"as_int": value}, kind=2) for name, value in kwargs.items())
+    graph = dict(inputs=[tensor(name) for name in names], outputs=[output],
+                 tensor_values={name: meta(*spec) for name, spec in zip((*names, "product"), (*inputs, result))},
+                 nodes=[dict(name="arithmetic", target=f"torch.ops.{target}", outputs=[output], inputs=arguments)],
+                 is_single_tensor_return=False)
+    if "forwarded" in args:
+        graph["tensor_values"]["forwarded"] = graph["tensor_values"]["x"]
+        graph["nodes"].insert(0, dict(name="forwarded", target="torch.ops.aten.to.dtype",
+                                     inputs=[argument("self", tensor("x")), argument("dtype", {"as_scalar_type": 13})],
+                                     outputs=[tensor("forwarded")]))
+    signature = dict(input_specs=[{"user_input": {"arg": tensor(name)}} for name in names],
+                     output_specs=[{"user_output": {"arg": output}}])
+    doc = dict(schema_version={"major": 8, "minor": 17}, graph_module=dict(graph=graph, signature=signature))
+    source = bundle(tmp_path, doc, config={})
+    inventory, tensors = dict(source.inventory), []
+    for name, (dtype, shape) in zip(names, inputs, strict=True):
+        raw = (np.full(shape, 1.001, dtype="<f4") if dtype == 7 else np.full(shape, 0x3f80, dtype="<u2")).tobytes()
+        path = tmp_path / f"{name}.raw"
+        path.write_bytes(raw)
+        inventory[path.name] = dict(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        tensors.append(TensorRecord(name, "F32" if dtype == 7 else "BF16", shape, path, 0, len(raw)))
+    source = replace(source, inventory=inventory, fixtures=(FixtureCase(0, tuple(tensors), (PoisonOutput(),)),))
+    capture = tmp_path / "bundle"
+    capture.mkdir()
+    manifest = b'{"environment":{"cpu_capability":"default"}}'
+    (capture / "bundle.json").write_bytes(manifest)
+    binding = tmp_path / "source.json"
+    binding.write_text(json.dumps(dict(schema="atlas.authored_capture.v1", source_files=inventory,
+                                       bundle_sha256=hashlib.sha256(manifest).hexdigest(), host_orders={})))
+    rules = tmp_path / "rules.json"
+    monkeypatch.setattr(cli, "load_export", lambda _: source)
+
+    def run(name, selection):
+        out = tmp_path / name
+        rules.write_text(json.dumps({"execution": "host", **selection}))
+        monkeypatch.setattr(sys, "argv", ["reference_eval", str(tmp_path), "--evaluate-export",
+                                          "--target-rules", str(rules), "--export-capture-binding", str(binding),
+                                          "--receipt-sha256", hashlib.sha256(binding.read_bytes()).hexdigest(),
+                                          "--out", str(out)])
+        return cli.main(), out
+
+    if result[0] == 7:
+        code, out = run("host", {})
+        assert code == 0
+        with np.load(out / "expected.npz") as data:
+            assert data["output_0"].flat[0] == 0x3f804192
+    with (patch.object(placed_device, "call", wraps=placed_device.call) as call,
+          patch.object(placed_device, "_rtl", side_effect=AssertionError("device arithmetic was reached")) as rtl):
+        code, out = run("claimed", {"device_source_sites": {"product": family}})
+    call.assert_not_called()
+    rtl.assert_not_called()
+    assert code == 1
+    receipt = json.loads((out / "reference.json").read_bytes())
+    assert receipt["status"] == "REFUSED"
+    assert reason in receipt["reason"]
+    assert not (out / "expected.npz").exists()
 
 
 @pytest.mark.parametrize("index", [-1, 1, True])

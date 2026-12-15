@@ -1,10 +1,9 @@
 """The checker and the staged step worker load only declared code, from the files the gate hashes.
 
-Each case runs in its own interpreter, which must import npu_model, with an audit hook that records every module
-import, dynamic ones included. It binds the sources as the checker (check_model.bind_sources) or a staged worker
-(composed_sim.bind_sources) does, then executes: a functional runtime over the pinned model, the native dot build,
-and the sparse memory. A compiler module loaded at any depth, or a declared module loaded from another file, is a
-violation. The negative cases show the check fails for a compiler import inside a declared interface and for a
+Each case runs in its own interpreter with an audit hook that records every module import, dynamic ones included. It
+binds the sources as the checker (check_model.bind_sources) or a staged worker (composed_sim.bind_sources) does, then
+builds and finishes a penguin-perfmodel runtime over the pinned checkout at ATLAS_PENGUIN_ROOT. A compiler module
+loaded at any depth, or a declared module loaded from another file, is a violation. The negative cases show the check fails for a compiler import inside a declared interface and for a
 runtime in the Atlas root under the workers' old import order, and that binding refuses a runtime already loaded
 from another file.
 """
@@ -25,7 +24,8 @@ COMPILER = ('atlas_mlir', 'atlas_mlir_native', 'atlas_m2m_adapter', 'm2m', 'xdsl
 # The staged worker's runner (chiprunner/kit_manifest.py) reads its memory windows from the SoC declaration when it
 # runs outside a kit; that declaration is its one other interface. The checker loads none of it.
 SOC = ('atlas_mlir_native', 'atlas_mlir_native.soc')
-SHIPPED = ('check_model', 'model_runtime', 'functional_runtime', 'qualified_native_dot')
+SHIPPED = ('check_model', 'model_runtime', 'penguin_model', 'penguin_runtime')
+RUNTIME = ('model_runtime.py', 'penguin_model.py', 'penguin_runtime.py')
 INTERFACES = ('tools.check_variant_inventory', 'tools.check_program_decode', 'tools.model_instructions')
 
 DRIVER = textwrap.dedent('''
@@ -45,31 +45,22 @@ DRIVER = textwrap.dedent('''
 
     if mode in ("checker", "preloaded"):
         if mode == "preloaded":
-            import functional_runtime  # a colliding file from PYTHONPATH, loaded before the checker binds
+            import penguin_runtime  # a colliding file from PYTHONPATH, loaded before the checker binds
         sys.path.insert(0, exactness)  # as when the gate runs check_model.py by path
         load("check_model", Path(exactness) / "check_model.py").bind_sources(
-            Path(atlas), ("model_runtime", "qualified_native_dot", "functional_runtime"))
+            Path(atlas), ("model_runtime", "penguin_model", "penguin_runtime"))
     elif mode == "worker":
         sys.path.insert(0, str(Path(exactness).parent / "chiprunner"))  # as when composed_sim.py runs by path
         load("composed_sim", Path(exactness).parent / "chiprunner/composed_sim.py").bind_sources(
-            dict(runtime=exactness, atlas_root=atlas, model_root=model))
+            dict(runtime=exactness, atlas_root=atlas))
         from atlas_mlir_native import soc
         assert soc.SOC.memory_region("ddr").capacity_bytes > 0
     else:  # "old-worker": the step worker's import path before binding, then imports by name
         for root in (exactness, atlas, model):  # its runtime, atlas_root, and model_root, each inserted at index zero
             sys.path.insert(0, root)
-    from functional_runtime import FunctionalModelRuntime
-    FunctionalModelRuntime(Path(atlas), Path(model), [], Path(work) / "execution", memory_base=0x90000000,
-                           memory_bytes=4096).finish()
-    if mode == "checker":
-        import qualified_native_dot
-        from npu_model.configs import numerics, rtl_math
-        from npu_model.functional import state
-        qualified_native_dot.candidate_for_qualification(rtl_math.product, Path(work) / "native")
-        import torch
-        memory = state.SparseByteMemory(8192)
-        memory[4096:4100] = torch.ones(4, dtype=torch.uint8)
-        assert memory[4096:4100].tolist() == [1, 1, 1, 1]
+    from penguin_runtime import PenguinFunctionalRuntime
+    PenguinFunctionalRuntime(Path(atlas), Path(model), [], Path(work) / "execution", memory_base=0x90000000,
+                             memory_bytes=4096).finish()
 ''')
 
 
@@ -83,8 +74,6 @@ def violations(record, atlas, model, allowed=()):
     for name, path in record['files'].items():
         if name in expected and Path(path).resolve() != expected[name].resolve():
             found.append(f'{name} from {path}')
-        if name.split('.')[0] == 'npu_model' and path and not Path(path).resolve().is_relative_to(model.resolve()):
-            found.append(f'{name} from {path}')
     return found
 
 
@@ -93,11 +82,11 @@ class ExactnessIsolationTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.atlas, self.model = data_root(), Path(os.environ['ATLAS_NPU_MODEL_ROOT'])
+        self.atlas, self.model = data_root(), Path(os.environ['ATLAS_PENGUIN_ROOT'])
         # Same-named runtime and a regular tools package with the decoder, ahead of everything on the import path.
         self.collider = self.root / 'collider'
         (self.collider / 'tools').mkdir(parents=True)
-        for name in ('functional_runtime.py', 'model_runtime.py'):
+        for name in RUNTIME:
             shutil.copy(CHECKER / name, self.collider)
         (self.collider / 'tools/__init__.py').write_text('')
         for name in INTERFACES:
@@ -128,7 +117,7 @@ class ExactnessIsolationTest(unittest.TestCase):
         done, record = self.run_case(mode, collide=collide)
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         self.assertEqual(violations(record, self.atlas, self.model, SOC if mode == 'worker' else ()), [])
-        loaded = {'functional_runtime', 'model_runtime', *INTERFACES} | ({'qualified_native_dot'} if mode == 'checker' else set())
+        loaded = {'model_runtime', 'penguin_model', 'penguin_runtime', *INTERFACES}
         self.assertLessEqual(loaded, set(record['files']))
 
     def test_checker_loads_only_declared_code_from_bound_files(self):
@@ -144,11 +133,11 @@ class ExactnessIsolationTest(unittest.TestCase):
 
     def test_runtime_in_the_atlas_root_wins_the_old_worker_order_and_not_the_binding(self):
         atlas = self.copy_atlas()
-        for name in ('functional_runtime.py', 'model_runtime.py'):
+        for name in RUNTIME:
             shutil.copy(CHECKER / name, atlas)
         done, record = self.run_case('old-worker', atlas=atlas)
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
-        self.assertIn(f'functional_runtime from {atlas / "functional_runtime.py"}', violations(record, atlas, self.model))
+        self.assertIn(f'penguin_runtime from {atlas / "penguin_runtime.py"}', violations(record, atlas, self.model))
         done, record = self.run_case('worker', atlas=atlas)
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         self.assertEqual(violations(record, atlas, self.model, SOC), [])

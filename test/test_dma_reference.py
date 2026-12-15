@@ -28,12 +28,16 @@ def _emitted() -> tuple[int, ...]:
     return tuple(int(line, 16) for line in run.stdout.splitlines())
 
 
-def _assembler():
-    root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
+BASE = 0x90000000
+OUTPUT = BASE + 0x400  # EXPECTED loads 128 bytes from BASE into VMEM and stores them at BASE + 0x400.
+INPUT_WORDS = tuple((0x9E3779B9 * (index + 1)) & 0xFFFFFFFF for index in range(32))
+
+
+def _assembly() -> str:
+    root = os.environ.get("ATLAS_RTL_ROOT")
     if not root:
-        raise unittest.SkipTest("set ATLAS_ASSEMBLER_ROOT for selected public assembler")
-    assembly = (pathlib.Path(root) / "assembly/dma_loopback.S").read_text()
-    return assembler, assembly
+        raise unittest.SkipTest("set ATLAS_RTL_ROOT for the Atlas checkout's baremetal assembly")
+    return (pathlib.Path(root) / "baremetal/assembly/dma_loopback.S").read_text()
 
 
 def _object_words() -> tuple[int, ...]:
@@ -70,17 +74,15 @@ class DMAReferenceTest(unittest.TestCase):
         self.assertIn("~{memory}", run.stdout)
 
     def test_words_match_independent_selected_assembler(self) -> None:
-        assembler, assembly = _assembler()
-        self.assertEqual(tuple(assembler.assemble(assembly)[:len(EXPECTED)]), _emitted())
+        self.assertEqual(tuple(assembler.assemble(_assembly())[:len(EXPECTED)]), _emitted())
 
     def test_riscv_object_program_words_match_independent_emitter(self) -> None:
         self.assertEqual(_object_words(), _emitted())
 
     def test_selected_core_executes_dma_and_preserves_guards(self) -> None:
-        keys = ("ATLAS_ARC_MODEL", "ATLAS_ARC_STATE", "ATLAS_MODELIR_ROOT", "ATLAS_RTL_ROOT",
-                "ATLAS_ASSEMBLER_ROOT", "ATLAS_LLVM_BIN")
+        keys = ("ATLAS_ARC_MODEL", "ATLAS_ARC_STATE", "ATLAS_MODELIR_ROOT", "ATLAS_RTL_ROOT", "ATLAS_LLVM_BIN")
         if not all(os.environ.get(key) for key in keys):
-            self.skipTest("set explicit ARC, ModeLIR, RTL, assembler and LLVM paths")
+            self.skipTest("set explicit ARC, ModeLIR, RTL and LLVM paths")
         model, state, modelir, rtl = (pathlib.Path(os.environ[key]).resolve(strict=True)
                                        for key in keys[:4])
         names = {entry["name"] for entry in json.loads(state.read_text())[0]["states"]}
@@ -93,13 +95,13 @@ class DMAReferenceTest(unittest.TestCase):
         self.assertNotIn("io.dmaTL.d.bits.opcode", dma)
         self.assertNotIn("io.dmaTL.d.bits.size", dma)
 
-        assembler, assembly = _assembler()
-        parsed = assembler.inline_golden(assembly, 32)
-        assert parsed is not None
-        base, preload_addrs, preload_words, check_addrs, check_words = parsed
-        self.assertEqual(base, 0x90000000)
-        self.assertEqual(len(preload_addrs), 32)
-        self.assertEqual(len(check_addrs), 32)
+        # The input and its expected copy, written here from the program's addresses (the inline golden
+        # directives of the Atlas checkout's dma_loopback.S needed Atlas's own atlas_asm.py to parse).
+        base = BASE
+        preload_addrs = tuple(BASE + 4 * index for index in range(32))
+        preload_words = INPUT_WORDS
+        check_addrs = tuple(OUTPUT + 4 * index for index in range(32))
+        check_words = INPUT_WORDS
         preload = [(address, value.to_bytes(4, "little"))
                    for address, value in zip(preload_addrs, preload_words, strict=True)]
         guards = {base + offset: bytes([value] * 4)

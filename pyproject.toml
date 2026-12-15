@@ -17,13 +17,13 @@ dependencies = [
 
 [project.optional-dependencies]
 oot = [
-  "xdsl==0.72.0",
-  "merlin @ https://github.com/ucb-bar/merlin/archive/fb6ddf93c82be2bd84bc43905380268184c80fb7.zip",
-  "m2m @ git+https://github.com/ucb-bar/model2MLIR.git@2893209d5ec6f24633faf8b16ca1a0d4a2ffe9a3",
+  "xdsl==0.75.0",
+  "merlin @ https://github.com/ucb-bar/merlin/archive/65f35c86c0c90c8b6d13e92662dc88aad5f465e2.zip",
+  "m2m @ git+https://github.com/ucb-bar/model2MLIR.git@370739266b416fcdc9b22c1cc7760c6748782f17",
   "ml_dtypes>=0.5",
   "z3-solver==4.16.0.0",
 ]
-test = ["pytest", "numpy", "safetensors"]
+test = ["pytest", "numpy", "safetensors", "torchao==0.17.0"]
 # Captured Linalg and the native tools do not need a PyTorch installation.
 capture = [
   "xdsl==0.68.0",

@@ -71,13 +71,11 @@ class VariantInventoryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "required variant drift"):
             validate_rows(inventory, instructions, added)
 
-    def test_selected_source_pins_and_model_identities(self) -> None:
+    def test_selected_source_pins(self) -> None:
         rtl = os.environ.get("ATLAS_RTL_ROOT")
-        model = os.environ.get("ATLAS_MODEL_ROOT")
-        if not rtl or not model:
-            self.skipTest("set ATLAS_RTL_ROOT and ATLAS_MODEL_ROOT for source-bound census")
-        inventory = load_inventory()
-        validate_sources(inventory, pathlib.Path(rtl), pathlib.Path(model))
+        if not rtl:
+            self.skipTest("set ATLAS_RTL_ROOT for source-bound census")
+        validate_sources(load_inventory(), pathlib.Path(rtl))
 
 
 if __name__ == "__main__":

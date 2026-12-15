@@ -330,10 +330,11 @@ class VirtualEvaluatorVpuTest(unittest.TestCase):
                 evaluate_tile_operation(op, (tile,) * arity)
 
     def test_integer_unary_tables_do_not_require_the_host_arithmetic_probe(self) -> None:
-        from npu_model.configs.numerics import RtlNumerics
+        from atlas_virtual_evaluator import _numerics
 
+        _, numerics = _numerics("vpu")
         # Unary tables bypass the host arithmetic probe.
-        with patch.object(RtlNumerics, "add", side_effect=AssertionError("integer tables need no FP probe")):
+        with patch.object(numerics, "binary", side_effect=AssertionError("integer tables need no FP probe")):
             for source, cases in ((EXP2, EXP2_CASES), (RECIP, RECIP_CASES)):
                 tile, expected = (repeated([case[i] for case in cases]) for i in range(2))
                 with self.subTest(source=source):
@@ -500,8 +501,8 @@ def mxu_tiles(x: Tile = ZERO8, w: Tile = ZERO8, initial: Tile = ZERO16) -> dict[
 
 
 def rtl_arithmetic_cases():
-    import npu_model.configs.numerics as numerics
-    data = (Path(numerics.__file__).resolve().parents[2] / "tests/rtl/arithmetic.json").read_bytes()
+    # RTL-captured MXU vectors, frozen from npu_model b97b2f5 tests/rtl/arithmetic.json (same SHA-256).
+    data = (Path(__file__).resolve().parent / "fixtures/rtl-arithmetic.json").read_bytes()
     if hashlib.sha256(data).hexdigest() != "8b2ebb3cb98b4c9e7c7c0f4cb71e86d8a6675c698abec0c3e0525bc693736840":
         raise AssertionError("pinned MXU RTL arithmetic fixture changed")
     return tuple(json.loads(data))

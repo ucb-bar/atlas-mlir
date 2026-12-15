@@ -1,4 +1,4 @@
-"""Run the exported C driver and its actual launches through the Rust model."""
+"""Run the exported C driver and its actual launches on penguin-perfmodel."""
 from dataclasses import replace
 import ctypes
 import json
@@ -17,10 +17,10 @@ from test_already_quantized import _policy
 from test_looped_mnk import ROOT, build_snapshot
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_RUST_NPU_MODEL') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select Rust simulator and Atlas tools')
+@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
+                    reason='select penguin-perfmodel and Atlas tools')
 def test_affine_alias_removes_a_real_launch_and_its_transfers(tmp_path):
-    from rust_model import Application
+    from penguin_application import Application
 
     tensor = TensorType((32, 32, 1), 'bf16', 'raw-bit-pattern')
     x = SemanticNode('x', 'input', (), tensor, effect='input')

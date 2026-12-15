@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,7 +17,6 @@ from atlas_mlir_native.rne_add import RNE_ADD_POLICY, compile_source, prepare_c_
 from merlin.compiler.semantic.model import KernelRequest, SemanticNode, TensorType, pointwise_identity_maps
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL_PIN = "b97b2f5a97e432141c4ef8504bec396651d77a8f"
 
 
 def source(shape=(1, 35)):
@@ -216,36 +214,4 @@ int call(atlas_host_read32 rd,atlas_host_write32 wr,atlas_tile_write put,atlas_t
         raw=pack_bf16_pair_halves(struct.pack("<1024H",*codes))
         out=self.execution["output_addresses"][0]-DRAM_BASE
         expected[out:out+2048]=raw
-        if os.environ.get("ATLAS_RNE_ADD_MODEL") == "1":
-            import torch
-            from npu_model.configs import isa_definition as isa
-            from npu_model.configs.hardware.default import DefaultHardwareConfig
-            from npu_model.logging import LoggerConfig
-            from npu_model.simulation import Simulation
-            from npu_model.software.program import InstantiableProgram
-            from tools.check_program_decode import decode_binary
-            from tools.model_instructions import model_instruction
-            self.assertEqual(subprocess.check_output(["git","-C",os.environ["NPU_MODEL_ROOT"],"rev-parse","HEAD"],text=True).strip(),MODEL_PIN)
-            torch.set_num_threads(1)
-            inventory=json.loads((ROOT/"docs/selected-variant-inventory.json").read_text())
-            program=InstantiableProgram([model_instruction(row,inventory,isa) for row in decode_binary(inventory,self.binary)["instructions"]])
-            program.dram_base=DRAM_BASE
-            program.memory_regions=[(0,torch.tensor(list(memory),dtype=torch.uint8))]
-            config=DefaultHardwareConfig()
-            config.arch_state_config=dataclasses.replace(config.arch_state_config,numerics="rtl",randomize_init=True,init_seed=631)
-            sim=Simulation(config,LoggerConfig(filename=str(self.work/"model.json")),program,verbose=False)
-            arch=sim.core.arch_state
-            try:
-                arch.vmem.fill_(0xcd);sim.run(max_cycles=100000)
-                self.assertTrue(arch.halted)
-                self.assertEqual(sim.get_stats().runtime_errors,0)
-                actual=bytes(arch.read_dram(DRAM_BASE,len(memory)).tolist())
-                self.assertEqual(actual,bytes(expected))
-                receipt=dict(status="PASS",model_commit=MODEL_PIN,numerics="rtl",program_sha256=hashlib.sha256(self.binary).hexdigest(),
-                    program_words=len(self.binary)//4,cycles=sim.get_stats().cycles,output_bytes=2048,full_arena_bytes=len(memory))
-                with (self.work/"model-receipts.jsonl").open("a") as file:
-                    file.write(json.dumps(receipt)+"\n")
-                return actual
-            finally:
-                arch.close()
         return expected

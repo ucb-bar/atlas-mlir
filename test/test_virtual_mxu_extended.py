@@ -437,9 +437,8 @@ class VirtualMXUExtendedTest(unittest.TestCase):
                 self.assertEqual(object_words(machine), emitted(machine))
 
     def test_selected_assembler_matches_seed_and_fp8_readout_encodings(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
+        if not os.environ.get("ATLAS_PENGUIN_ROOT"):
+            self.skipTest("set ATLAS_PENGUIN_ROOT for penguin-perfmodel's ISA table")
         for unit in (0, 1):
             for fmt in ("fp8", "bf16"):
                 for entry in instructions(lower(seeded_chain(unit, fmt))):

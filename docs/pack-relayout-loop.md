@@ -106,7 +106,7 @@ Full ctest passes (104 skips, as on main). Each program was lowered through
 schedule-atlas-stream`) with main (`aea28c5`), with this branch before the
 change, and after it, then simulated on the pinned npu_model (`0c4a1f9`) and
 npu_model main (`9e6313b`). Output bytes are identical across all three builds
-for every program on both models.
+for every program on both models. These results are NOT RUN on penguin-perfmodel.
 
 A PACK drops from about 1,430 to 1,550 cycles to about 980 to 1,110.
 

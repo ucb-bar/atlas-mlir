@@ -16,8 +16,8 @@ import numpy as np
 
 from .evaluator import Tensor, _axis, _convert, _cpu_options, _dtype, _round_f32_to_bf16, _tensor
 from .source_io import (
-    AVX512_BF16_MATVEC, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN, DEFAULT_X86_F32_MEAN,
-    HOST_ORDER_TARGETS, MATMUL_TARGETS, checked_path,
+    AVX512_BF16_MATVEC, CAPTURED_BF16_LAYER_NORM, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN, DEFAULT_X86_F32_MEAN,
+    DEFAULT_X86_F32_SOFTMAX, HOST_ORDER_TARGETS, MATMUL_TARGETS, checked_path,
 )
 from ..export_loader import _safe_path
 
@@ -34,7 +34,7 @@ _UNARY = {"aten.neg.default": "neg", "aten.abs.default": "abs",
           "aten.logical_not.default": "logical_not"}
 _MATH = {f"aten.{op}.default": name for op, name in
          (("sin", "sinf"), ("cos", "cosf"), ("exp", "expf"), ("log", "logf"),
-          ("rsqrt", "rsqrtf"), ("sqrt", "sqrtf"), ("tanh", "tanhf"), ("erf", "erff"))}
+          ("rsqrt", "rsqrtf"), ("sqrt", "sqrtf"), ("tanh", "tanhf"), ("erf", "erff"), ("exp2", "exp2f"))}
 _REDUCTIONS = {"aten.sum.default", "aten.sum.dim_IntList", "aten.mean.default",
                "aten.mean.dim", "aten.amax.default", "aten.amin.default"}
 _COMPOSITES = {"aten.softmax.int", "aten._softmax.default", "aten.silu.default", "aten.sigmoid.default",
@@ -53,7 +53,7 @@ _EXTRA = {"aten.rsub.Scalar", "aten.reciprocal.default", "aten.flatten.using_int
           "aten.repeat.default", "aten.repeat_interleave.self_int",
           "aten.broadcast_tensors.default", "aten.im2col.default", "aten.cumsum.default",
           "aten.to.device", "aten.max_pool2d.default", "aten.batch_norm.default", "aten.dropout.default",
-          "aten.index.Tensor", "aten.argmax.default"}
+          "aten.index.Tensor", "aten.argmax.default", "aten.diff.default"}
 
 
 def handles(target):
@@ -274,7 +274,7 @@ def _ordered(rules, target):
     return order
 
 
-def _host_math(function, raw, rules):
+def _host_math(function, raw, rules, *, prefix=()):
     config = (rules or {}).get("host_math")
     if not isinstance(config, Mapping) or not {"binding_path", "build_dir"} <= config.keys():
         raise ValueError(f"{function} requires the merlin.runtime.host_math binding_path/build_dir and shared policy")
@@ -303,8 +303,8 @@ def _host_math(function, raw, rules):
     engine = module.HostMath(build, policy_path=policy, required=[function])
     raw = np.asarray(raw, dtype=np.uint32)
     result = np.empty(raw.shape, np.uint32)
-    for index in np.ndindex(raw.shape):
-        result[index] = engine.call_bits(function, int(raw[index]))
+    for index in np.ndindex(result.shape):
+        result[index] = engine.call_bits(function, *prefix, int(raw[index]))
     return result.view(np.float32)
 
 
@@ -312,6 +312,10 @@ def _unary_math(function, value, rules):
     value = _tensor(value)
     if value.dtype not in {"f32", "bf16"}:
         raise ValueError("host transcendental requires F32 or BF16 input")
+    if function == "exp2f":
+        # Correctly rounded pow(2, x) is exp2(x); use the admitted binary ABI.
+        return _pack(_host_math("powf", _numbers(value).view(np.uint32), rules,
+                               prefix=(0x40000000,)), value.dtype)
     return _pack(_host_math(function, _numbers(value).view(np.uint32), rules), value.dtype)
 
 
@@ -345,7 +349,7 @@ def _constructor(target, args, kwargs):
     return _pack(np.full(shape, fill), dtype)
 
 
-def _binary(target, args, kwargs):
+def _binary(target, args, kwargs, rules):
     op = _BINARY[target]
     _signature(args, kwargs, 2, allowed=("alpha",) if op in {"add", "sub"} else ())
     dtype = _result_dtype(*args, integer_multiply=op == "mul")
@@ -370,15 +374,20 @@ def _binary(target, args, kwargs):
                   "eq": np.equal, "ne": np.not_equal, "lt": np.less,
                   "le": np.less_equal, "gt": np.greater, "ge": np.greater_equal}
     if op == "pow":
-        if not isinstance(args[1], (int, float)) or args[1] != 2:
-            raise ValueError("host pow is qualified only for the source square exponent 2")
-        result = np.multiply(a, a, dtype=np.float32 if dtype in {"f32", "bf16"} else None)
-    else:
-        if op == "div" and dtype not in {"f32", "bf16"}:
-            raise ValueError("integer true-division promotion is not qualified")
-        with np.errstate(all="ignore"):
-            result = operations[op](a, b)
-    return _pack(result, "bool" if op in {"eq", "ne", "lt", "le", "gt", "ge"} else dtype)
+        if type(args[1]) not in (int, float) or args[1] != 2:
+            raise ValueError("host pow requires the source square exponent 2")
+        return _pack(np.multiply(a, a, dtype=np.float32 if dtype in {"f32", "bf16"} else None), dtype)
+    if op == "div" and dtype not in {"f32", "bf16"}:
+        raise ValueError("integer true-division promotion is not qualified")
+    with np.errstate(all="ignore"):
+        result = operations[op](a, b)
+    if op in {"eq", "ne", "lt", "le", "gt", "ge"}:
+        return _pack(result, "bool")
+    if dtype == "bf16" and "source_family" in rules:
+        result = np.asarray(result, np.float32)
+        bits = _round_f32_to_bf16(result.view(np.uint32))
+        return Tensor(np.where(np.isnan(result), np.uint16(0x7fc0), bits), "bf16")
+    return _pack(result, dtype)
 
 
 def _reduce(value, dims, keepdim, kind, rules, target, dtype=None, *, capture_order=None):
@@ -508,7 +517,7 @@ def call(target, args, kwargs, target_rules=None, *, capture_order=None):
     if target in _CONSTRUCTORS:
         return _constructor(target, args, kwargs)
     if target in _BINARY:
-        return _binary(target, args, kwargs)
+        return _binary(target, args, kwargs, rules)
     if target in MATMUL_TARGETS:
         return _matmul(target, args, kwargs, rules, capture_order=capture_order)
     if target in _ANTIALIAS:
@@ -517,13 +526,13 @@ def call(target, args, kwargs, target_rules=None, *, capture_order=None):
         return _conv2d(target, args, kwargs, rules)
     if target in _MATH:
         _signature(args, kwargs, 1)
-        if target == "aten.rsqrt.default" and _tensor(args[0]).dtype == "f32":
+        if target == "aten.rsqrt.default" and _tensor(args[0]).dtype in {"f32", "bf16"}:
             # The wheel's kernel rounds twice: the IEEE square root, then its reciprocal.
             x = _numbers(_tensor(args[0]))
-            if not np.isfinite(x).all() or (x < 0).any():
+            if _tensor(args[0]).dtype == "f32" and (not np.isfinite(x).all() or (x < 0).any()):
                 raise ValueError("source f32 rsqrt is qualified for finite nonnegative inputs")
-            with np.errstate(divide="ignore"):
-                return _pack(np.divide(np.float32(1), np.sqrt(x)), "f32")
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return _pack(np.divide(np.float32(1), np.sqrt(x)), _tensor(args[0]).dtype)
         return _unary_math(_MATH[target], args[0], rules)
     if target in _UNARY:
         _signature(args, kwargs, 1)
@@ -549,7 +558,7 @@ def call(target, args, kwargs, target_rules=None, *, capture_order=None):
         return _reduce(args[0], dims, keep, kind, rules, target, _dtype(kwargs["dtype"]) if kwargs.get("dtype") else None,
                        capture_order=capture_order)
     if target in _COMPOSITES:
-        return _composite(target, args, kwargs, rules)
+        return _composite(target, args, kwargs, rules, capture_order=capture_order)
     if target == "aten.where.self":
         _signature(args, kwargs, 3)
         condition = _tensor(args[0])
@@ -636,7 +645,7 @@ def _extra(target, args, kwargs, rules):
         value = _tensor(args[0])
         if value.dtype not in {"f32", "bf16"}:
             raise ValueError("integer reciprocal promotion is not qualified")
-        return _binary("aten.div.Tensor", [1, value], {})
+        return _binary("aten.div.Tensor", [1, value], {}, rules)
     if target == "aten.where.ScalarOther":
         _signature(args, kwargs, 3)
         return call("aten.where.self", args, kwargs, rules)
@@ -688,7 +697,7 @@ def _extra(target, args, kwargs, rules):
         value = _tensor(args[0])
         return Tensor(value.raw.copy(), value.dtype)
     if target == "aten.max_pool2d.default":
-        return _max_pool2d(args, kwargs)
+        return _max_pool2d(args, kwargs, canonical_nan=rules.get("source_family") == "max_pool2d")
     if target == "aten.batch_norm.default":
         return _batch_norm(args, kwargs)
     if target == "aten.im2col.default":
@@ -732,6 +741,27 @@ def _extra(target, args, kwargs, rules):
             return tuple(Tensor(value.raw, value.dtype) for _ in range(chunks))
         step = (size + chunks - 1) // chunks
         return _split_by_step(value, dim, step)
+    if target == "aten.diff.default":
+        names = ("n", "dim", "prepend", "append")
+        _signature(args, kwargs, 1, 5, names)
+        supplied = dict(zip(names, args[1:]))
+        if supplied.keys() & kwargs.keys():
+            raise ValueError("duplicate diff argument")
+        options = {"n": 1, "dim": -1, "prepend": None, "append": None} | supplied | kwargs
+        value = _tensor(args[0])
+        if value.dtype != "i64" or type(options["n"]) is not int or options["n"] != 1:
+            raise ValueError("diff requires first-order signed INT64 difference")
+        axis = _axis(options["dim"], value.raw.ndim)
+        endpoints = {}
+        for key in ("prepend", "append"):
+            if options[key] is not None:
+                part = _tensor(options[key])
+                if (part.dtype != value.dtype or part.raw.ndim != value.raw.ndim
+                        or part.raw.shape[:axis] != value.raw.shape[:axis]
+                        or part.raw.shape[axis + 1:] != value.raw.shape[axis + 1:]):
+                    raise ValueError("diff endpoint differs from the source dtype or shape")
+                endpoints[key] = part.raw
+        return Tensor(np.diff(value.raw, axis=axis, **endpoints), value.dtype)
     _signature(args, kwargs, 1, {"aten.flatten.using_ints": 3, "aten.expand_as.default": 2,
                                 "aten.split.Tensor": 3, "aten.min.dim": 3,
                                 "aten.cumsum.default": 2}.get(target, 1),
@@ -890,11 +920,11 @@ def _batch_norm(args, kwargs):
     return Tensor(result, "bf16")
 
 
-def _max_pool2d(args, kwargs):
+def _max_pool2d(args, kwargs, *, canonical_nan):
     """PyTorch's CPU scan per window in row-major order: take a value only if it is greater.
 
     Equal values (including -0 and +0) keep the first. Padding reads are -inf and never win.
-    NaN input is refused: PyTorch's BF16 kernel returns a canonical NaN, not an input payload.
+    Only the placed BF16 kernel admits NaNs and reproduces the CPU canonical word.
     ceil_mode is refused.
     """
     _signature(args, kwargs, 2, 6)
@@ -918,7 +948,7 @@ def _max_pool2d(args, kwargs):
     if oh <= 0 or ow <= 0:
         raise ValueError("max_pool2d output shape must be positive")
     numbers = _numbers(value)
-    if np.isnan(numbers).any():
+    if not (canonical_nan and value.dtype == "bf16") and np.isnan(numbers).any():
         raise ValueError("max_pool2d NaN input is unqualified")
     result = np.empty((batch, channels, oh, ow), value.raw.dtype)
     for b, c, r, q in np.ndindex(batch, channels, oh, ow):
@@ -927,6 +957,9 @@ def _max_pool2d(args, kwargs):
             row, col = r*sh - ph + i*dh, q*sw - pw + j*dw
             if 0 <= row < height and 0 <= col < width:
                 number = numbers[b, c, row, col]
+                if np.isnan(number):
+                    best = 0x7fc0
+                    break
                 if best is None or number > best_number:
                     best, best_number = value.raw[b, c, row, col], number
         result[b, c, r, q] = (0xff80 if value.dtype == "bf16" else 0xff800000) if best is None else best
@@ -1107,18 +1140,22 @@ def _antialias(target, args, kwargs, rules):
     return Tensor(np.ascontiguousarray(values), "f32")
 
 
-def _add_moments_vec(add, m1_add, m2_add, m0, m1, m2):
-    """torch AddMomentsVec as the pinned wheel dispatches it: rounded m1 update, fused m2 update."""
+def _separate_multiply_add(a, b, c):
+    return np.add(np.multiply(a, b), c)
+
+
+def _add_moments_vec(add, m1_add, m2_add, m0, m1, m2, *, madd=_fma32):
+    """Combine Torch row moments with the caller’s DEFAULT or fused AVX multiply-add order."""
     n = m0 + add
     c = np.float32(np.float32(add) / np.float32(n)) if n else np.float32(0)
     delta = np.subtract(m1_add, m1)
     m2_tmp = np.add(m2, m2_add)
     c_delta = np.multiply(c, delta)
     m0_delta = np.multiply(delta, np.float32(m0))
-    return n, np.add(m1, c_delta), _fma32(m0_delta, c_delta, m2_tmp)
+    return n, np.add(m1, c_delta), madd(m0_delta, c_delta, m2_tmp)
 
 
-def _torch_bf16_row_moments(x):
+def _torch_bf16_row_moments(x, madd=_fma32):
     """torch RowwiseMoments for one widened BF16 row: chunked Welford, cascade, lane combination."""
     width = x.size
     vectors = width // (2 * _LANES)
@@ -1136,19 +1173,19 @@ def _torch_bf16_row_moments(x):
                 start = (i * _CHUNK + j) * 2 * _LANES + h * _LANES
                 v = x[start:start + _LANES]
                 delta = np.subtract(v, m1)
-                m1 = _fma32(delta, weights[j], m1)
-                m2 = _fma32(delta, np.subtract(v, m1), m2)
+                m1 = madd(delta, weights[j], m1)
+                m2 = madd(delta, np.subtract(v, m1), m2)
             halves.append((m1, m2))
         for m1, m2 in halves:
-            stack[0] = list(_add_moments_vec(count, m1, m2, *stack[0]))
+            stack[0] = list(_add_moments_vec(count, m1, m2, *stack[0], madd=madd))
         mask, level = i + 1, 1
         while level < depth and not mask & 1:
-            stack[level] = list(_add_moments_vec(*stack[level - 1], *stack[level]))
+            stack[level] = list(_add_moments_vec(*stack[level - 1], *stack[level], madd=madd))
             stack[level - 1] = [0, zero.copy(), zero.copy()]
             mask >>= 1
             level += 1
     for level in range(1, depth):
-        stack[0] = list(_add_moments_vec(*stack[level], *stack[0]))
+        stack[0] = list(_add_moments_vec(*stack[level], *stack[0], madd=madd))
     m0, m1, m2 = 0, np.float32(0), np.float32(0)
     for v in x[vectors * 2 * _LANES:]:
         delta = np.float32(v - m1)
@@ -1160,17 +1197,17 @@ def _torch_bf16_row_moments(x):
         n = m0 + add
         c = np.float32(np.float32(add) / np.float32(n)) if n else np.float32(0)
         delta = np.float32(stack[0][1][lane] - m1)
-        m1 = _fma32(c, delta, m1)
+        m1 = madd(c, delta, m1)
         term = np.float32(np.float32(delta * delta) * c)
-        m2 = np.float32(m2 + _fma32(term, np.float32(m0), stack[0][2][lane]))
+        m2 = np.float32(m2 + madd(term, np.float32(m0), stack[0][2][lane]))
         m0 = n
     return m1, np.float32(m2 / np.float32(width))
 
 
-def _torch_bf16_layer_norm(target, value, shape, options):
-    """torch eager CPU BF16 layer_norm as the pinned 2.11.0+cpu wheel dispatches it on AVX2 and AVX512 hosts.
+def _torch_bf16_layer_norm(target, value, shape, options, madd=_fma32):
+    """Torch eager CPU BF16 LayerNorm with the pinned wheel’s execution order.
 
-    Its DEFAULT capability does not fuse multiply-adds and is not matched.
+    Authenticated DEFAULT captures use separate multiply and add. AVX2 and AVX512 use fused updates.
     """
     eps = options.get("eps", 1e-5)
     rows = _numbers(value).reshape(-1, int(np.prod(shape)))
@@ -1187,10 +1224,10 @@ def _torch_bf16_layer_norm(target, value, shape, options):
     result = np.empty(rows.shape, np.float32)
     means, inverses = np.empty(rows.shape[0], np.float32), np.empty(rows.shape[0], np.float32)
     for r, row in enumerate(rows):
-        mean, variance = _torch_bf16_row_moments(row)
+        mean, variance = _torch_bf16_row_moments(row, madd)
         rstd = np.float32(np.float32(1) / np.sqrt(np.float32(variance + np.float32(eps))))
         offset = np.float32(np.float32(-mean) * rstd)
-        result[r] = _fma32(_fma32(row, rstd, offset), affine[0], affine[1])
+        result[r] = madd(madd(row, rstd, offset), affine[0], affine[1])
         means[r], inverses[r] = mean, rstd
     output = _pack(result.reshape(value.raw.shape), "bf16")
     if target != "aten.native_layer_norm.default":
@@ -1199,7 +1236,7 @@ def _torch_bf16_layer_norm(target, value, shape, options):
     return output, _pack(means.reshape(keep), "bf16"), _pack(inverses.reshape(keep), "bf16")
 
 
-def _composite(target, args, kwargs, rules):
+def _composite(target, args, kwargs, rules, *, capture_order=None):
     if target == "aten.sigmoid.default":
         # PyTorch's CPU BF16 kernel: binary32 1/(1+exp(-x)), one BF16 rounding.
         _signature(args, kwargs, 1)
@@ -1246,6 +1283,22 @@ def _composite(target, args, kwargs, rules):
         maximum = _reduce(value, [args[1]], True, "max", rules, target)
         shifted = np.subtract(_numbers(value), _numbers(maximum))
         exp = _host_math("expf", shifted.view(np.uint32), rules)
+        if capture_order == DEFAULT_X86_F32_SOFTMAX:
+            if _axis(args[1], exp.ndim) != exp.ndim - 1:
+                raise ValueError("captured softmax requires the last axis")
+            width = exp.shape[-1]
+            blocks, tail = divmod(width, 8)
+            if blocks:
+                lanes = exp[..., :8].copy()
+                for start in range(8, blocks * 8, 8):
+                    lanes += exp[..., start:start + 8]
+                if tail:
+                    lanes[..., :tail] += exp[..., -tail:]
+            else:
+                lanes = exp
+            total = _left_sum(np.moveaxis(lanes[..., 1:], -1, 0), lanes[..., 0])
+            reciprocal = np.divide(np.float32(1), total)
+            return _pack(np.multiply(exp, reciprocal[..., None]), dtype)
         total = _reduce(_pack(exp, "f32"), [args[1]], True, "sum", rules, target)
         return _pack(np.divide(exp, _numbers(total)), dtype)
     names = ("weight", "eps") if target == "aten.rms_norm.default" else ("weight", "bias", "eps", "cudnn_enable")
@@ -1260,6 +1313,8 @@ def _composite(target, args, kwargs, rules):
     rms = target == "aten.rms_norm.default"
     order = (rules or {}).get("host_order")
     ordered_norm = not rms and isinstance(order, Mapping) and order.get(target) == "lexicographic-f32"
+    if capture_order == CAPTURED_BF16_LAYER_NORM:
+        return _torch_bf16_layer_norm(target, value, shape, options, _separate_multiply_add)
     if not rms and value.dtype == "bf16" and not ordered_norm:
         return _torch_bf16_layer_norm(target, value, shape, options)
     weight = options.get("weight")
@@ -1267,10 +1322,11 @@ def _composite(target, args, kwargs, rules):
     eps = options.get("eps", None if rms else 1e-5)
     eps = (0.0078125 if value.dtype == "bf16" else 1.1920928955078125e-7) if eps is None else eps
     mean = _pack(np.zeros(tuple(1 if i in dims else n for i,n in enumerate(value.raw.shape)), np.float32), "f32") if rms else _reduce(x, dims, True, "mean", rules, target)
-    centered = np.subtract(_numbers(x), _numbers(mean))
-    variance = _reduce(_pack(np.multiply(centered, centered), "f32"), dims, True, "mean", rules, target)
+    centered = _numbers(x) if rms else np.subtract(_numbers(x), _numbers(mean))
+    variance = _reduce(_pack(np.multiply(centered, centered), "f32"), dims, True, "mean", rules, target,
+                       capture_order=capture_order if rms else None)
     radicand = np.add(_numbers(variance), np.float32(eps))
-    inv = (np.divide(np.float32(1), np.sqrt(radicand)) if ordered_norm
+    inv = (np.divide(np.float32(1), np.sqrt(radicand)) if ordered_norm or (rms and capture_order is not None)
            else _host_math("rsqrtf", radicand.view(np.uint32), rules))
     result = np.multiply(centered, inv)
     for affine, operation in ((weight, np.multiply), (bias, np.add)):

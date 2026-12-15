@@ -4,9 +4,18 @@
     "fba7d5d7862e46c47dedb375d7044c6f09e5aeba3487f40f65c7229e7fce959e": {
       "8dfe96cee480744493cfde94b0eaf27d1a6f6a83258bd15d67d17baf4a6d3440": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32"
     },
-    "9fdd1188c14661126ec163449f41ffb8f63583f05fb3d616dfb672fb160d6340": {
-      "6ccd7986559d640de62f543578836eaee04484c411eb24eb258307968b28b5fb": "mxu0_matmul / raw finite FP8 / per-step BF16 RNE / K32",
-      "99c96324bb6275dfd566982c25f544d05a2f2c1323a27ea741cd2e4a2dacb3fd": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32"
+    "85056702a753abab3b360570c88f0bd49f737d19e7a41292fee6ab3d0772199d": {
+      "95f3b4c9144a6300f7de01bf012537ebd8b0383d27d627cdb833fba3de082690": "mxu0_matmul / systolic cap448 / signed power-of-two exponents / BF16 per step",
+      "5c97416d0374b8b608a268fd6f2313bf3107cbdd81f8e8c42235deba9943e420": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32",
+      "6eff42388cfacc3483cf840fbf040caf74aff06e6b3757ec80a89008ce3d1bab": "mxu0_matmul / raw finite FP8 / per-step BF16 RNE / K32"
+    },
+    "e46e45683d3f4b7eb9d100d920d5e48ee852c96f98e638e3d99c04619ede4e21": {
+      "37ff109f6d783cbdb3f3363399c0686aa70f09ea7151c9d65ba817b1c1deb8c2": "mxu0_matmul / systolic cap448 / signed power-of-two exponents / BF16 per step",
+      "8bcdc200113f3ed63835b089b15d5ff92e2a3b3f5869b4a5b743bf95c26e2c26": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32",
+      "3c97ee21ff1325fe0251c6b04ddee862e013710c5c03c5443f7f3df7356a0506": "mxu0_matmul / raw finite FP8 / per-step BF16 RNE / K32",
+      "2db574582e08a2132c7c250e5b5cdcd8c0f0605bf34a78e505b698eaad5d0136": "rms_norm / staged BF16 last-axis reduction",
+      "c2822d313795ed7c4c7be0d879b1e64694ee9752c7d75136b33be03db8f7583c": "softmax / staged BF16 last-axis reduction",
+      "08da28e2938a5f4659481a2ef71e0a8d7c0f32059df931dda726b8f98019e481": "softmax_rne / staged BF16 last-axis reduction"
     }
   }
 }

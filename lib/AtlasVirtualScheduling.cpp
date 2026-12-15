@@ -244,7 +244,7 @@ FailureOr<BlockGraph> buildGraph(Block &block, bool enhancedVirtualScheduling,
       if (!isAtlasSlotAccess(op))
         continue;
       accessSlot(atlasAccessedSlot(op), i,
-                 isa<VirtualSaveOp, VirtualSlotStoreOp>(op));
+                 isa<VirtualSaveOp, VirtualSlotStoreOp, VirtualBF16SpliceOp>(op));
       if (auto copy = dyn_cast<VirtualSlotCopyOp>(op))
         accessSlot(copy.getDst(), i, true);
     }
@@ -367,7 +367,7 @@ struct Cost {
 // Explicit transfers in flight at once: one per DMA channel and staging window.
 constexpr unsigned kMaxQueuedDMA = kAtlasDMAChannels;
 
-// A machine operation's timing by npu_model's rules: cycles until its work
+// A machine operation's timing: cycles until its work
 // is done, and until the same operation on other registers and slots can
 // issue behind it on its unit.
 struct MachineTiming {

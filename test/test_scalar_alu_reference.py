@@ -114,9 +114,6 @@ def _object_words(path: pathlib.Path, count: int, directory: pathlib.Path) -> tu
 
 class ScalarALUReferenceTest(unittest.TestCase):
     def test_typed_words_match_selected_assembler_and_llvm_object(self) -> None:
-        assembler_root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not assembler_root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for the selected assembler")
         with tempfile.TemporaryDirectory() as temporary:
             directory = pathlib.Path(temporary)
             source_path = directory / "program.mlir"

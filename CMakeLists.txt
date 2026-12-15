@@ -132,33 +132,44 @@ add_subdirectory(runtime)
 enable_testing()
 add_subdirectory(test)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
-# These portable suites require the model even when no RTL tests are enabled.
-# Validate it with the test interpreter, independently of ambient PYTHONPATH.
-set(ATLAS_NPU_MODEL_ROOT "" CACHE PATH
-  "npu-model checkout containing npu_model, required for CTest")
-if("${ATLAS_NPU_MODEL_ROOT}" STREQUAL "" OR
-    NOT EXISTS "${ATLAS_NPU_MODEL_ROOT}/npu_model/__init__.py")
+# The reference model is penguin-perfmodel (ucb-ee194-tapeout/penguin-perfmodel at the pin in
+# python/atlas_mlir/exactness/penguin_model.py), built with `cargo build --release --features rtl-numerics`.
+set(ATLAS_PENGUIN_ROOT "" CACHE PATH
+  "penguin-perfmodel checkout at the pinned commit, built with --features rtl-numerics, required for CTest")
+if("${ATLAS_PENGUIN_ROOT}" STREQUAL "" OR
+    NOT EXISTS "${ATLAS_PENGUIN_ROOT}/target/release/npu-model-rs")
   message(FATAL_ERROR
-    "CTest requires -DATLAS_NPU_MODEL_ROOT=/path/to/npu-model "
-    "(a checkout containing npu_model).")
+    "CTest requires -DATLAS_PENGUIN_ROOT=/path/to/penguin-perfmodel with target/release/npu-model-rs built "
+    "(cargo build --release --features rtl-numerics).")
 endif()
 execute_process(
   COMMAND "${Python3_EXECUTABLE}" -I -c
-    "import sys; sys.path.insert(0, sys.argv[1]); from npu_model.configs import isa_definition; from npu_model.configs.numerics import RtlNumerics; from npu_model.util.converter import input_to_program"
-    "${ATLAS_NPU_MODEL_ROOT}"
-  RESULT_VARIABLE atlas_model_import_result
-  OUTPUT_VARIABLE atlas_model_import_output
-  ERROR_VARIABLE atlas_model_import_error
+    "import sys, os; sys.path.insert(0, sys.argv[1]); os.environ['ATLAS_PENGUIN_ROOT'] = sys.argv[2]; import penguin_model; penguin_model.penguin_identity()"
+    "${PROJECT_SOURCE_DIR}/python/atlas_mlir/exactness" "${ATLAS_PENGUIN_ROOT}"
+  RESULT_VARIABLE atlas_model_identity_result
+  OUTPUT_VARIABLE atlas_model_identity_output
+  ERROR_VARIABLE atlas_model_identity_error
   TIMEOUT 60)
-if(NOT "${atlas_model_import_result}" STREQUAL "0")
+if(NOT "${atlas_model_identity_result}" STREQUAL "0")
   message(FATAL_ERROR
-    "Cannot import the required npu_model assembler and RTL numerics from "
-    "ATLAS_NPU_MODEL_ROOT=${ATLAS_NPU_MODEL_ROOT} with ${Python3_EXECUTABLE}. "
-    "Install the model dependencies in that interpreter.\n"
-    "${atlas_model_import_output}${atlas_model_import_error}")
+    "ATLAS_PENGUIN_ROOT=${ATLAS_PENGUIN_ROOT} is not a clean penguin-perfmodel checkout at the pinned commit "
+    "with an rtl-numerics release build.\n"
+    "${atlas_model_identity_output}${atlas_model_identity_error}")
 endif()
-set(atlas_model_python_path
-  "PYTHONPATH=path_list_prepend:${ATLAS_NPU_MODEL_ROOT}")
+# Modules in test/merlin-frontend-api-tests.txt run on penguin-perfmodel or need no model, but they import the Merlin
+# frontend API that Merlin removed before every pinned revision. They are
+# registered, with the label merlin-frontend-api, only when ATLAS_MERLIN_FRONTEND_SRC names a Merlin src folder that
+# still has that API.
+set(ATLAS_MERLIN_FRONTEND_SRC "" CACHE PATH
+  "Merlin src folder with merlin.compiler.frontend.inputs, for the tests in test/merlin-frontend-api-tests.txt")
+file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-frontend-api-tests.txt atlas_merlin_api_tests REGEX "^test_")
+if("${ATLAS_MERLIN_FRONTEND_SRC}" STREQUAL "")
+  list(LENGTH atlas_merlin_api_tests atlas_merlin_api_count)
+  message(STATUS "Skipping ${atlas_merlin_api_count} test modules that need the removed Merlin frontend API "
+                 "(set ATLAS_MERLIN_FRONTEND_SRC to run them)")
+elseif(NOT EXISTS "${ATLAS_MERLIN_FRONTEND_SRC}/merlin/compiler/frontend/inputs.py")
+  message(FATAL_ERROR "ATLAS_MERLIN_FRONTEND_SRC=${ATLAS_MERLIN_FRONTEND_SRC} has no merlin/compiler/frontend/inputs.py.")
+endif()
 # One test per Python test module, run from test/ as discovery would, with the
 # native binding package importable. Modules with test functions or pytest
 # fixtures use pytest; the rest are unittest suites.
@@ -168,10 +179,17 @@ set(atlas_python_paths
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/tools
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/python/atlas_mlir/exactness
-  "${atlas_model_python_path}"
-  "ATLAS_NPU_MODEL_ROOT=set:${ATLAS_NPU_MODEL_ROOT}")
+  "ATLAS_PENGUIN_ROOT=set:${ATLAS_PENGUIN_ROOT}")
+file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-application-api-tests.txt atlas_merlin_application_api_tests REGEX "^test_")
 foreach(test_file IN LISTS atlas_python_tests)
   get_filename_component(module ${test_file} NAME_WE)
+  if(module IN_LIST atlas_merlin_application_api_tests)
+    continue()
+  endif()
+  list(FIND atlas_merlin_api_tests ${module} atlas_merlin_api_index)
+  if(NOT atlas_merlin_api_index EQUAL -1 AND "${ATLAS_MERLIN_FRONTEND_SRC}" STREQUAL "")
+    continue()
+  endif()
   file(STRINGS ${test_file} unittest_suite REGEX "unittest\\.TestCase")
   file(STRINGS ${test_file} pytest_suite REGEX "^def test_")
   file(STRINGS ${test_file} pytest_fixtures REGEX "^@pytest\\.fixture")
@@ -187,4 +205,9 @@ foreach(test_file IN LISTS atlas_python_tests)
     ENVIRONMENT ATLAS_OOT_BIN_DIR=$<TARGET_FILE_DIR:atlas-opt>
     ENVIRONMENT_MODIFICATION
       "${atlas_python_paths}")
+  if(NOT atlas_merlin_api_index EQUAL -1)
+    set_tests_properties(atlas-python-${module} PROPERTIES LABELS merlin-frontend-api)
+    set_property(TEST atlas-python-${module} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+      "PYTHONPATH=path_list_prepend:${ATLAS_MERLIN_FRONTEND_SRC}")
+  endif()
 endforeach()

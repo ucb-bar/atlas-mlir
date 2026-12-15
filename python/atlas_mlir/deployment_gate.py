@@ -11,14 +11,15 @@ import subprocess
 import sys
 
 from .deploy import Gate, Refusal, check_hashes, digest, safe_path
+from .exactness.penguin_model import PENGUIN_PIN
 
 # Completion deadline of one composed step, in simulation and on the bench. The slowest staged step measured in
 # simulation takes under 30 s, so 300 s leaves a tenfold margin and bounds how long a hung step holds the bench.
 STEP_TIMEOUT_SECONDS = 300
-# The exactness checker this atlas-mlir ships (README.md there); qualified_native_dot.* are bound by its qualification.
+# The exactness checker this atlas-mlir ships (README.md there). It runs every launch in penguin-perfmodel at
+# PENGUIN_PIN.
 CHECKER = Path(__file__).resolve().with_name('exactness')
-CHECKER_FILES = ('check_model.py', 'functional_runtime.py', 'model_runtime.py', 'qualified_native_dot.py',
-                 'qualified_native_dot.c', 'sources.py')
+CHECKER_FILES = ('check_model.py', 'penguin_runtime.py', 'penguin_model.py', 'model_runtime.py', 'sources.py')
 # The checker's declared Atlas interfaces, under toolchain.data_root().
 CHECKER_INTERFACES = ('tools/check_program_decode.py', 'tools/check_variant_inventory.py', 'tools/model_instructions.py',
                       'docs/selected-variant-inventory.json')
@@ -195,6 +196,20 @@ def _reference(context, deployment):
     return record, expected_hashes
 
 
+def _copy_evaluator(record, root, destination):
+    """Copy the evaluator files the reference recorded, refusing any that changed since it ran."""
+    if not record.get('implementation_sha256'):
+        raise Refusal('independent evaluator implementation identity missing')
+    for name, expected in record['implementation_sha256'].items():
+        source = _member(root, name)
+        if digest(source) != expected:
+            raise Refusal('independent evaluator source changed')
+        target = _member(destination, name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source.read_bytes())
+    return record['implementation_sha256']
+
+
 def bind(context):
     """Publish a checker bundle without modifying the verified application."""
     prepared = prepare_binding(context)
@@ -249,20 +264,12 @@ def bind(context):
         (reference / ('source-reference.json' if name == 'reference.json' else name)).write_bytes(source.read_bytes())
     from atlas_mlir_native import reference_eval
     session = context.get('session_invocation')
-    evaluator_root = session.evaluator.parent if session else Path(reference_eval.__file__).parent
+    evaluator_root = session.evaluator.parent if session else Path(reference_eval.__file__).parents[1]
     members = {'expected.npz': digest(reference / 'expected.npz'),
                'source-reference.json': digest(reference / 'source-reference.json')}
-    if not record.get('implementation_sha256'):
-        raise Refusal('independent evaluator implementation identity missing')
-    for name, expected in record['implementation_sha256'].items():
-        source = _member(evaluator_root, name)
-        if digest(source) != expected:
-            raise Refusal('independent evaluator source changed')
-        destination = _member(reference / 'evaluator', name)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(source.read_bytes())
+    for name, expected in _copy_evaluator(record, evaluator_root, reference / 'evaluator').items():
         members['evaluator/' + name] = expected
-        hashes[str(source)] = expected
+        hashes[str(_member(evaluator_root, name))] = expected
     _write(reference / 'reference.json', dict(record, evaluator_members=members))
     _write(bundle / 'binding.json', dict(settings=context['settings'],
         source_application_manifest_sha256=digest(application / 'manifest.json'),
@@ -323,7 +330,12 @@ def _case(bundle, output, label, record, deployment):
             or record.get('immutable_buffers_unchanged') is not True):
         raise Refusal('executed model case evidence missing')
     dma = record.get('dma', {})
-    if (dma.get('bounds_checked_before_execution') is not True
+    # penguin-perfmodel reports DMA transfers only after it runs, so its checker checks every transfer against the
+    # window before it takes the launch's memory back, never before execution.
+    bounded = (record.get('reference_model') == 'penguin-perfmodel'
+               and dma.get('bounds_checked_before_execution') is False
+               and dma.get('bounds_checked_per_transfer') is True and dma.get('transfers', 0) > 0)
+    if (not bounded
             or any(dma.get('commands', {}).get(name, 0) <= 0 for name in ('load', 'store'))):
         raise Refusal('executed bounded DMA evidence missing')
     runtime = _member(output / label, record['runtime_path'])
@@ -381,55 +393,45 @@ def mutation_input(manifest):
     return rows[0]
 
 
-def _sign_offset(bundle, deployment, row):
-    """Byte offset of the most significant byte of the first nonzero input element, or None."""
+def _sign_offsets(bundle, deployment, row):
+    """Most significant bytes of nonzero elements near the start, middle, and end of the input."""
     from math import prod
     start = row['address'] - deployment['window']['address']
     data = (bundle / 'window.bin').read_bytes()[start:start + row['bytes']]
     size = row['bytes'] // max(1, prod(row['type']['shape']))
-    first = next((i for i in range(0, len(data), size) if any(data[i:i + size])), None)
-    return None if first is None else first + size - 1
+    middle = len(data) // size // 2 * size
+    offsets = (
+        next((i for i in range(0, len(data), size) if any(data[i:i + size])), None),
+        next((i for i in range(middle, len(data), size) if any(data[i:i + size])), None),
+        next((i for i in range(len(data) - size, -1, -size) if any(data[i:i + size])), None),
+    )
+    return tuple(dict.fromkeys(i + size - 1 for i in offsets if i is not None))
 
 
 def checker_inputs():
-    """The shipped checker, its Atlas support root and qualification directory, and every file it reads, hashed.
+    """The shipped checker, its Atlas support root, and every file it reads, hashed.
 
-    Refuses when a file is missing, when ATLAS_CHECKER_QUALIFICATION is unset, and when ATLAS_MODEL_CHECKER
-    (the retired path to an external checker) is set, even to an empty value, so no other checker can gate a deploy.
+    Refuses when a file is missing and when ATLAS_MODEL_CHECKER (the retired path to an external checker) is set,
+    even to an empty value, so no other checker can gate a deploy.
     """
     from .toolchain import ToolchainError, data_root
     if 'ATLAS_MODEL_CHECKER' in os.environ:
         raise Refusal('ATLAS_MODEL_CHECKER is retired: deploy runs the checker atlas-mlir ships in '
                       f'{CHECKER}; unset it')
-    qualification_value = os.environ.get('ATLAS_CHECKER_QUALIFICATION')
-    if not qualification_value:
-        raise Refusal('exactness checker qualification unavailable: set ATLAS_CHECKER_QUALIFICATION to the directory '
-                      'with qualification.json and memory-qualification.json')
-    qualification = safe_path(qualification_value)
     try:
         atlas = data_root()
     except ToolchainError as error:
         raise Refusal(str(error)) from error
-    files = ([CHECKER / name for name in CHECKER_FILES] + [atlas / name for name in CHECKER_INTERFACES]
-             + [qualification / name for name in ('qualification.json', 'memory-qualification.json')])
+    files = [CHECKER / name for name in CHECKER_FILES] + [atlas / name for name in CHECKER_INTERFACES]
     for path in files:
         if not safe_path(path).is_file():
             raise Refusal(f'exactness checker input missing: {path}')
-    return CHECKER / 'check_model.py', atlas, qualification, {str(path): digest(path) for path in files}
-
-
-def checker_environment(environment):
-    env = dict(environment)
-    roots = [env[key] for key in ('ATLAS_NPU_MODEL_ROOT', 'ATLAS_MODEL_CHECKER_PYTHONPATH', 'PYTHONPATH')
-             if env.get(key)]
-    if roots:
-        env['PYTHONPATH'] = os.pathsep.join(roots)
-    return env
+    return CHECKER / 'check_model.py', atlas, {str(path): digest(path) for path in files}
 
 
 def exact(context):
     """Run both cases and retain the checker PASS plus all bound identities."""
-    checker, atlas, qualification, inputs = checker_inputs()
+    checker, atlas, inputs = checker_inputs()
     hashes = {**context['bound_hashes'], **inputs}
     check_hashes(hashes)
     output = context['out'] / 'exact'
@@ -439,27 +441,25 @@ def exact(context):
     interpreter_command = os.environ.get('ATLAS_MODEL_CHECKER_PYTHON', sys.executable)
     interpreter = safe_path(Path(interpreter_command).resolve(strict=True))
     hashes[str(interpreter)] = digest(interpreter)
-    environment = checker_environment(os.environ)
-    # The checker's mutation flips bit 7 of the first byte of the selected input with a nonzero low seven bits. When that
-    # reaches no output (a low mantissa bit), the one retry flips the sign of the first nonzero element instead. The
-    # checker writes no receipt when it refuses, so its log line is the only signal of that case.
     manifest = _json(context['bundle'] / 'manifest.json')
     deployment, input_row = manifest['deployment'], mutation_input(manifest)
-    sign = _sign_offset(context['bundle'], deployment, input_row)
-    for retry in (False, True):
+    offsets = (None, *_sign_offsets(context['bundle'], deployment, input_row))
+    for attempt, offset in enumerate(offsets):
         output.mkdir()
         # Preserve the virtual environment selected by the executable path.
         command = [str(interpreter_command), str(checker), '--bundle', str(context['bundle']),
                    '--out', str(output), '--receipt', str(receipt), '--atlas-root', str(atlas),
-                   '--qualification', str(qualification), *(['--flip-offset', str(sign)] if retry else [])]
+                   *(['--flip-offset', str(offset)] if offset is not None else [])]
         with (context['out'] / 'exact.log').open('w') as log:
-            completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=environment)
+            completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
         check_hashes(hashes)
-        if (retry or not completed.returncode or sign is None
-                or 'negative byte flip did not influence a declared output' not in (context['out'] / 'exact.log').read_text()):
+        if attempt == len(offsets) - 1 or not completed.returncode:
             break
-        output.rename(context['out'] / 'exact-first-flip')
-        (context['out'] / 'exact.log').rename(context['out'] / 'exact-first-flip.log')
+        if 'negative byte flip did not influence a declared output' not in (context['out'] / 'exact.log').read_text():
+            break
+        suffix = 'first-flip' if attempt == 0 else f'flip-{attempt}'
+        output.rename(context['out'] / f'exact-{suffix}')
+        (context['out'] / 'exact.log').rename(context['out'] / f'exact-{suffix}.log')
     if completed.returncode:
         raise Refusal('bound model execution refused; see ' + str(context['out'] / 'exact.log'))
     record = _json(receipt)
@@ -475,12 +475,12 @@ def exact(context):
         record['phases'] = {name: dict(positive='EXACT', negative='MISMATCH' if name == 'decode' else 'EXACT',
                                       outputs=indices) for name, indices in groups.items()}
         _write(receipt, record)
-    pin = 'b97b2f5a97e432141c4ef8504bec396651d77a8f'
     identity = record.get('model_checkout', {})
-    if (record.get('model_revision') != pin or record.get('backend') != 'qualified_native'
-            or identity.get('revision') != pin or identity.get('clean') is not True
-            or identity.get('status_porcelain') != ''):
-        raise Refusal('qualified pinned model identity missing')
+    if (record.get('model_revision') != PENGUIN_PIN or record.get('reference_model') != 'penguin-perfmodel'
+            or identity.get('revision') != PENGUIN_PIN or identity.get('clean') is not True
+            or identity.get('status_porcelain') != ''
+            or identity.get('numerics') != 'rtl' or identity.get('hardware') != 'atlas'):
+        raise Refusal('pinned reference model identity missing')
     expected_images = [{key: row[key] for key in ('path', 'sha256', 'bytes')}
                        for row in deployment['provider']['images']]
     if record.get('instruction_images') != expected_images:
@@ -529,7 +529,6 @@ def exact(context):
                       output / 'negative-byte-flip.json']
     for path in checked_files:
         hashes[str(path)] = digest(path)
-    context['checker_qualification'] = qualification
     hashes[str(receipt)] = digest(receipt)
     gate = Gate(receipt=receipt, hashes=hashes)
     gate.verify()

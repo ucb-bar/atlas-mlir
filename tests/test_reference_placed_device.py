@@ -11,9 +11,9 @@ from atlas_mlir_native.reference_eval.evaluator import Tensor
 
 
 def rules(**updates):
-    root = os.environ.get("ATLAS_NPU_MODEL_ROOT")
-    assert root, "ATLAS_NPU_MODEL_ROOT must name the pinned model; qualification never skips"
-    return {"npu_model_revision": device.MODEL_REVISION, "numerics": "rtl", "npu_model_root": root, **updates}
+    root = os.environ.get("ATLAS_PENGUIN_ROOT")
+    assert root, "ATLAS_PENGUIN_ROOT must name the pinned penguin-perfmodel checkout; qualification never skips"
+    return {"reference_model_revision": device.MODEL_REVISION, "numerics": "rtl", "reference_model_root": root, **updates}
 
 
 def f32(raw):
@@ -105,7 +105,7 @@ def test_nonnegative_reduction_requires_explicit_policy():
 
 def test_fail_closed_rules_arguments_domains_and_table_identity():
     value = f32([0x3f800000])
-    with pytest.raises(ValueError, match="pinned npu_model"):
+    with pytest.raises(ValueError, match="pinned penguin-perfmodel"):
         placed.call("aten.mul.Tensor", [value, value], {}, {})
     with pytest.raises(ValueError, match="square exponent"):
         placed.call("aten.pow.Tensor_Scalar", [value, 3], {}, rules())

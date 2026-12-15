@@ -12,6 +12,11 @@ from . import EvaluationError, evaluate, inspect_ops
 from .source_io import capture_inputs, capture_sources, checked_path, digest, export_capture_rules, export_nodes, safetensor_constants
 
 
+EVALUATOR_FILES = ("__init__.py", "evaluator.py", "source_io.py", "__main__.py", "host.py", "device.py", "export_io.py", "target_rules.py", "compare.py", "decisions.py", "placed_device.py", "stages.py", "coverage.py", "constant_rows.py", "gather_rows.py")
+IMPLEMENTATION = ("__init__.py", "affine_layout.py", "authored_readout.py", "export_loader.py", "families.py", "layout_transport.py",
+                  *(f"reference_eval/{file}" for file in EVALUATOR_FILES))
+
+
 class _Audited(Exception):
     """An audit ends the capture branch without reference outputs."""
 
@@ -39,9 +44,8 @@ def main():
               "ordinary_framework_kernels_called": False}
     if args.target_rules:
         record["target_rules_sha256"] = digest(args.target_rules)
-    implementation_paths = [Path(__file__).parent / name for name in
-                            ("__init__.py", "evaluator.py", "source_io.py", "__main__.py", "host.py", "device.py", "export_io.py", "target_rules.py", "compare.py", "decisions.py", "placed_device.py", "stages.py", "coverage.py")]
-    implementation_hashes = {p.name: digest(p) for p in implementation_paths}
+    package = Path(__file__).parents[1]
+    implementation_hashes = {name: digest(package / name) for name in IMPLEMENTATION}
     outputs = None
     comparison = None
     decisions = None
@@ -103,8 +107,9 @@ def main():
                 if args.export_capture_binding is None or not args.receipt_sha256:
                     raise ValueError("--evaluate-export requires --export-capture-binding and --receipt-sha256")
                 nodes, constants, inputs = export_sources(bundle)
-                capability, host_orders = export_capture_rules(args.export_capture_binding, args.receipt_sha256,
-                                                               bundle.inventory, nodes)
+                capability, host_orders = export_capture_rules(
+                    args.export_capture_binding, args.receipt_sha256, bundle.inventory, nodes,
+                    rules.get("device_source_sites"))
                 record["export_capture_binding_sha256"] = args.receipt_sha256
                 record["host_orders"] = host_orders
                 declared = rules.get("source_cpu_capability")
@@ -139,7 +144,7 @@ def main():
     if any(digest(path) != expected for path, expected in supplier_hashes.items()):
         record.update(status="REFUSED", reason="host-math supplier identity changed during evaluation")
         outputs = None
-    if any(digest(p) != implementation_hashes[p.name] for p in implementation_paths):
+    if any(digest(package / name) != expected for name, expected in implementation_hashes.items()):
         record.update(status="REFUSED", reason="evaluator implementation changed during evaluation")
         outputs = None
     if decisions is not None:

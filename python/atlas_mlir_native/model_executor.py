@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -53,10 +54,12 @@ def _compiler_inputs():
     for name in ("atlas-opt", "atlas-emit"):
         inputs[name] = _digest(binaries / name)
     module_root = Path(__file__).resolve().parent
-    for name in ("model_executor.py", "mxu1_capture.py", "tile_abi.py"):
+    for name in ("device_image.py", "model_executor.py", "mxu1_capture.py", "tile_abi.py"):
         inputs[f"python/atlas_mlir_native/{name}"] = _digest(module_root / name)
     sources = [
         ROOT / "tools/compile.py",
+        ROOT / "tools/check_delay_floors.py",
+        ROOT / "tools/check_program_decode.py",
         ROOT / "merlin-oot.json",
         *sorted(_source_files(ROOT / "global-opt", ".json")),
     ]
@@ -65,16 +68,21 @@ def _compiler_inputs():
     return inputs
 
 
-def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False):
+def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, readout=None, load_sides=0,
+             tile_count=1, rows=1, mapping=MAPPING):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
     from m2m.contract_tile import tile
     from merlin.oot.grading.probe import compile as oot_compile
+    from merlin.oot.repository.forms import forms_of
     from merlin.oot.repository.hooks import lower
     from atlas_mlir_native.mxu1_capture import recipe, register_tile
 
-    identity = register_tile(design)
+    identity = register_tile(design, mapping)
+
+    if type(rows) is not int or rows < 1 or rows > 1 and seeded:
+        raise ValueError("independent output tiles require a positive count and unseeded accumulation")
 
     class Block(torch.nn.Module):
         def forward(self, *args):
@@ -83,13 +91,27 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False)
                 partial = tile(args[2 * k], args[2 * k + 1], *identity, partial)
             return partial
 
+    class Rows(torch.nn.Module):
+        # Each panel's operands are the activations of every output tile, then
+        # their one shared weight. Every tile starts its own accumulation.
+        def forward(self, *args):
+            partials = [None] * rows
+            for k in range(panels):
+                weight = args[(rows + 1) * k + rows]
+                for r in range(rows):
+                    partials[r] = tile(args[(rows + 1) * k + r], weight, *identity, partials[r])
+            return tuple(partials)
+
     # Runtime inputs are bound by the image ABI. The zero inputs here are used only
     # to capture the program's static signature and independently known zero golden.
     lhs = torch.zeros(geometry.tile_m, geometry.tile_k, dtype=torch.float8_e4m3fn)
     rhs = torch.zeros(geometry.tile_n, geometry.tile_k, dtype=torch.float8_e4m3fn)
     zero = torch.zeros(geometry.tile_m, geometry.tile_n, dtype=torch.bfloat16)
-    args = tuple(x.clone() for _ in range(panels) for x in (lhs, rhs)) + ((zero,) if seeded else ())
-    ep = torch.export.export(Block(), args)
+    if rows == 1:
+        args = tuple(x.clone() for _ in range(panels) for x in (lhs, rhs)) + ((zero,) if seeded else ())
+    else:
+        args = tuple(x.clone() for _ in range(panels) for x in (*(lhs,) * rows, rhs))
+    ep = torch.export.export(Block() if rows == 1 else Rows(), args)
     bundle = dest / "bundle"
     bundle.mkdir(parents=True)
     torch.export.save(ep, bundle / "export.pt2")
@@ -100,10 +122,10 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False)
         bundle / "programs" / "tile",
         mlir_text=captured.mlir_text,
         arguments=captured.arguments,
-        outputs=[zero],
+        outputs=[zero.clone() for _ in range(rows)],
     )
     (bundle / "workload.toml").write_text('name = "contract"\n')
-    policy = recipe(design)
+    policy = recipe(design, mapping)
     policy_path = bundle / "recipe.json"
     policy_path.write_text(json.dumps(policy, sort_keys=True))
     write_manifest(
@@ -139,14 +161,22 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False)
     validate_bundle(bundle)
     lowered = dest / "lowered"
     result = lower(root, bundle, [design], lowered, check_level="none")
-    if not result["ok"] or result["programs"]["tile"]["forms"] != {"dispatch_tile": panels}:
+    interface = lowered / "tile/interface.mlir"
+    forms = forms_of(interface.read_text())
+    if (not result["ok"] or result["programs"]["tile"]["forms"] != {"dispatch_tile": len(forms)}
+            or [name for form in forms for name in form.get("mappings", [form["mapping"]])] != [mapping] * (panels * rows)):
         raise ValueError("OOT did not place all the source contractions")
     context = lowered / "tile/context.json"
-    if onchip:
+    if onchip or readout is not None:
         record = json.loads(context.read_text())
-        record["atlas_placement"] = "onchip"
+        if onchip:
+            record["atlas_placement"] = "onchip"
+        if readout is not None:
+            record["atlas_authored_readout"] = readout
+            record["atlas_load_sides"] = load_sides
+            record["atlas_tile_count"] = tile_count
         context.write_text(json.dumps(record, indent=2) + "\n")
-    oot_compile(root, lowered / "tile/interface.mlir", dest / "compiled", context=context)
+    oot_compile(root, interface, dest / "compiled", context=context)
 
 
 class ModelExecutor:
@@ -230,7 +260,7 @@ class ModelExecutor:
             raise ValueError("operand bytes are outside the selected FP8 contract")
         images = [str(self._image(count, seeded)) for count, seeded in self.geometry.segments(k)]
         if self._process is None:
-            python = os.environ.get("ATLAS_MODEL_CHECKER_PYTHON") or os.environ["NPU_PYTHON"]
+            python = os.environ.get("ATLAS_MODEL_CHECKER_PYTHON", sys.executable)
             self._process = subprocess.Popen(
                 [python, str(ROOT / "tools/run_model_images.py")],
                 stdin=subprocess.PIPE,
@@ -271,7 +301,7 @@ class ModelExecutor:
 
     def receipt(self):
         return {
-            "engine": "npu_model physical instruction exec, batched independent functional states",
+            "engine": "penguin-perfmodel physical image execution, one launch per image",
             "design_sha256": self.design.sha256,
             "tile_abi": asdict(self.geometry),
             "contractions": len(self._runs),

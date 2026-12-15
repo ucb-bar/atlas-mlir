@@ -40,13 +40,15 @@ def _write_cache(block, existing, updates, start, length):
 
 
 def _clone_phase(block, source, substitutions):
-    # The source maps were authenticated against complete typed SSA in prepare().
-    for op in source.nodes.values():
+    # Compose the complete authenticated SSA before choosing device coverage.
+    for op in source.block.ops:
+        if isinstance(op, ReturnOp):
+            break
         block.add_op(op.clone(value_mapper=substitutions))
     return [substitutions[source.slots[key]] for key in source.returns]
 
 
-def compose(prefill, decode, *, prefill_token, decode_token, out):
+def compose(prefill, decode, *, prefill_token, decode_token, out, image_selection=None):
     for key in ("bundle_sha256", "policy_sha256"):
         if prefill.manifest[key] != decode.manifest[key]:
             raise ValueError(f"phases disagree about {key}")
@@ -119,7 +121,7 @@ def compose(prefill, decode, *, prefill_token, decode_token, out):
     module.verify()
     path = out / "program.mlir"
     path.write_text(module_to_text(module))
-    adapter = ApplicationSource(path, arguments=bindings, values=values)
+    adapter = ApplicationSource(path, arguments=bindings, values=values, image_selection=image_selection)
     boundary = len(p_outputs)
     groups = {"prefill": list(range(boundary)), "decode": list(range(boundary, len(returns)))}
     input_names = (binding.name for binding in bindings if binding.kind == "input")
@@ -146,7 +148,7 @@ def load_tokens(root, bundle, phase):
         return data["input_ids"]
 
 
-def prepare_session(root, out):
+def prepare_session(root, out, *, image_selection=None):
     out.mkdir(parents=True, exist_ok=True)
     bundle_path = root / "model2mlir/bundle.json"
     bundle = json.loads(bundle_path.read_text())
@@ -162,5 +164,6 @@ def prepare_session(root, out):
         phases[name] = prepare(source, **kw, out=folder)
         tokens[name] = load_tokens(root, bundle, name)
         print("prepared", name, flush=True)
-    mixed = compose(**phases, prefill_token=tokens["prefill"], decode_token=tokens["decode"], out=out)
+    mixed = compose(**phases, prefill_token=tokens["prefill"], decode_token=tokens["decode"], out=out,
+                    image_selection=image_selection)
     return mixed, tokens

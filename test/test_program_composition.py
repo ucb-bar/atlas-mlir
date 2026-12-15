@@ -1,11 +1,9 @@
 """One resident image for explicitly ordered virtual regions, including K loops."""
 
-import dataclasses
 import json
 import os
 import struct
 import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -128,15 +126,12 @@ class ProgramCompositionTest(unittest.TestCase):
         )
         self.assertNotEqual(invalid.returncode, 0)
 
-    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "enable the pinned model")
     def test_whole_program_unroll_variants_execute_in_one_launch(self):
-        import torch
+        """penguin-perfmodel (run_program, interlocked) executes every unroll variant in one launch."""
+        if not os.environ.get("ATLAS_PENGUIN_ROOT"):
+            self.skipTest("set ATLAS_PENGUIN_ROOT for penguin-perfmodel")
         from atlas_mlir_native.looped_tiling import prepare_plan
-        from npu_model.configs import isa_definition as isa
-        from npu_model.configs.hardware.default import DefaultHardwareConfig
-        from npu_model.logging import LoggerConfig
-        from npu_model.simulation import Simulation
-        from npu_model.software.program import InstantiableProgram
+        from penguin_model import run_program
         from tools.check_program_decode import decode_binary
         from tools.model_instructions import model_instruction
 
@@ -144,85 +139,45 @@ class ProgramCompositionTest(unittest.TestCase):
             materialize_looped_mnk_inputs,
         )
 
-        torch.set_num_threads(1)
         inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
         plan = prepare_plan(source_request(1, 1, 257))
+        base = 0x90000000
         rows = []
-        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
-            for factor in (1, 2, 4, 8):
-                program = self.compile(composed_source(factor, 257), pipeline="mandatory")
-                binary = b"".join(struct.pack("<I", row["word_u32"]) for row in program["instructions"])
-                instructions = [
-                    model_instruction(row, inventory, isa) for row in decode_binary(inventory, binary)["instructions"]
-                ]
-                cycles = []
-                for iteration in range(6):
+        for factor in (1, 2, 4, 8):
+            program = self.compile(composed_source(factor, 257), pipeline="mandatory")
+            binary = b"".join(struct.pack("<I", row["word_u32"]) for row in program["instructions"])
+            for row in decode_binary(inventory, binary)["instructions"]:
+                model_instruction(row, inventory)  # every word decodes and re-encodes under penguin's ISA table
+            cycles = []
+            for iteration in range(6):
+                with self.subTest(factor=factor, iteration=iteration):
                     variant = iteration % 2
                     a = bytes((0x38 if variant == 0 else 0x40) if i in (0, 256) else 0 for i in range(257))
                     w = bytes((0x38 if variant == 0 else 0xB8) if i in (0, 256) else 0 for i in range(257))
                     packed = materialize_looped_mnk_inputs(plan, {"a": a, "w": w})
-                    base = 0x90000000
                     initial = bytearray((i * 13 + 31) % 256 for i in range(0x14000))
                     for offset, payload in zip((0, 0x4000), packed, strict=True):
                         initial[offset : offset + len(payload)] = payload
-                    instance = InstantiableProgram(instructions)
-                    instance.dram_base = base
-                    instance.memory_regions = [(0, torch.tensor(list(initial), dtype=torch.uint8))]
-                    config = DefaultHardwareConfig()
-                    config.arch_state_config = dataclasses.replace(
-                        config.arch_state_config,
-                        numerics="rtl",
-                        randomize_init=True,
-                        init_seed=iteration + 73,
-                    )
-                    simulation = Simulation(
-                        config,
-                        LoggerConfig(filename=str(Path(directory) / f"{factor}-{iteration}.log")),
-                        instance,
-                        verbose=False,
-                    )
-                    state = simulation.core.arch_state
-                    try:
-                        simulation.run(max_cycles=500000)
-                        self.assertTrue(state.halted)
-                        self.assertEqual(simulation.get_stats().runtime_errors, 0)
-                        expected = bytearray(2048)
-                        struct.pack_into("<H", expected, 0, 0x4000 if variant == 0 else 0xC080)
-                        for offset in (0x10000, 0x10800):
-                            initial[offset : offset + 2048] = expected
-                        self.assertEqual(
-                            bytes(state.read_dram(base, len(initial)).tolist()),
-                            bytes(initial),
-                        )
-                        if iteration:
-                            cycles.append(simulation.get_stats().cycles)
-                    finally:
-                        state.close()
-                rows.append(
-                    {
-                        "factor": factor,
-                        "bytes": len(binary),
-                        "spills": program["spill_stores"],
-                        "reloads": program["spill_reloads"],
-                        "device_cycles": cycles,
-                        "outputs": 2,
-                        "launches_per_invocation": 1,
-                        "correctness": "passed",
-                    }
-                )
+                    run = run_program(binary, dram=[(base, bytes(initial))], dump_dram=[(base, len(initial))],
+                                      max_cycles=500000, interlocked=True, scratch=Path(os.environ["TMPDIR"])
+                                      if os.environ.get("TMPDIR") else None)
+                    self.assertTrue(run.halted, (run.stop, run.halt, run.error))
+                    expected = bytearray(2048)
+                    struct.pack_into("<H", expected, 0, 0x4000 if variant == 0 else 0xC080)
+                    for offset in (0x10000, 0x10800):
+                        initial[offset : offset + 2048] = expected
+                    self.assertEqual(run.dram[0], bytes(initial))
+                    if iteration:
+                        cycles.append(run.cycles)
+            rows.append({"factor": factor, "bytes": len(binary), "spills": program["spill_stores"],
+                         "reloads": program["spill_reloads"], "device_cycles": cycles, "outputs": 2,
+                         "launches_per_invocation": 1})
         if os.environ.get("ATLAS_COMPOSITION_PROFILE_OUT"):
             destination = Path(os.environ["ATLAS_COMPOSITION_PROFILE_OUT"])
             self.assertFalse(destination.exists())
-            destination.write_text(
-                json.dumps(
-                    {
-                        "scope": "two independent (1,257,1) contractions in one resident image",
-                        "variants": rows,
-                    },
-                    indent=2,
-                )
-                + "\n"
-            )
+            destination.write_text(json.dumps({"scope": "two independent (1,257,1) contractions in one resident image",
+                                               "reference_model": "penguin-perfmodel", "variants": rows},
+                                              indent=2) + "\n")
 
 
 if __name__ == "__main__":

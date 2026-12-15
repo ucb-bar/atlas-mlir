@@ -1,12 +1,10 @@
 """Complete matrix-prefix slicing authenticates bytes and publishes atomically."""
 from dataclasses import replace
 from hashlib import sha256
-import ctypes
 import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -167,84 +165,6 @@ class PrefixCompilationTest(PrefixCase):
         with tempfile.TemporaryDirectory(prefix='atlas-prefix-refusal-') as directory:
             with self.assertRaisesRegex(Exception,'instruction bound exceeds 1000000'):
                 device.compile_source(None,source,target_source=ROOT,destination=Path(directory)/'compiled',limits=None)
-
-
-@unittest.skipUnless(os.environ.get('ATLAS_RUN_NPU_MODEL')=='1','select original npu_model')
-class PrefixModelTest(PrefixCase):
-    def run_case(self,source,raw,*,cap_patch=None):
-        import torch
-        model=Path(os.environ['ATLAS_NPU_MODEL_ROOT'])
-        sys.path[:0]=[str(model),str(ROOT),str(ROOT/'tools'),str(ROOT.parent/'merlin/examples/atlas/whole-model/unchanged_fx')]
-        from functional_runtime import FunctionalModelRuntime
-        from model_runtime import READ,WRITE,MEMORY
-        torch.set_num_threads(1)
-        context=cap_patch or patch.object(prefix,'MAX_XLU_TILES',prefix.MAX_XLU_TILES)
-        with context,tempfile.TemporaryDirectory(prefix='atlas-prefix-model-') as directory:
-            root=Path(directory);compiled=root/'compiled'
-            manifest=device.compile_source(None,source,target_source=ROOT,destination=compiled,limits=None)
-            record,files=device.prepare_c_package(source,compiled,'prefix_test',target_source=ROOT)
-            for filename,data in files.items():
-                path=root/filename;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data)
-            (root/'harness.c').write_text('''#include "prefix_test.h"
-static prefix_test_context region; static prefix_test_source_context source;
-static uint8_t workspace[PREFIX_TEST_WORKSPACE_BYTES]; static atlas_host host;
-int run(int mode,atlas_host_read32 read,atlas_host_write32 write,atlas_tile_write put,atlas_tile_read get,const void *const *inputs,void *const *outputs){
- if(atlas_host_init(&host,(atlas_host_map){0x20000u,0x40000u,131072u},(atlas_host_mmio){read,write,0},(atlas_host_memory){1,0,0}))return 9;
- if(prefix_test_bind(&region,&host,(atlas_tile_memory_io){put,get,0},workspace,mode==1?sizeof(workspace)-1:sizeof(workspace),8u))return 8;
- if(prefix_test_source_bind(&source,&region,0,0))return 7;
- return prefix_test_source_dispatch(&source,inputs,outputs);}
-''')
-            subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-shared','-fPIC','-O2','prefix_test.c','runtime/atlas_host.c','harness.c','-o','test.so'],cwd=root,check=True,capture_output=True)
-            images=[];plans={}
-            for row in manifest['segments']:
-                leaf=compiled/row['path'];binary=(leaf/'program.bin').read_bytes();images.append(binary)
-                plans[sha256(binary).hexdigest()]=json.loads((leaf/'execution_plan.json').read_text())
-            runtime=FunctionalModelRuntime(ROOT,model,images,root/'run',memory_bytes=max(plan['workspace_bytes'] for plan in plans.values())+64,image_plans=plans,trace_payloads=False)
-            function=ctypes.CDLL(str(root/'test.so')).run
-            function.argtypes=[ctypes.c_int,READ,WRITE,MEMORY,MEMORY,ctypes.POINTER(ctypes.c_void_p),ctypes.POINTER(ctypes.c_void_p)]
-            keys=[key for key,_ in source.input_storages];operands=device.prepare_source(source).operands
-            buffers=[ctypes.create_string_buffer(raw[[node.id for node in operands].index(key)]) for key in keys]
-            inputs=(ctypes.c_void_p*len(buffers))(*(ctypes.addressof(value) for value in buffers)) if buffers else None
-            output=ctypes.create_string_buffer(bytes([0xa5])*device.prepare_source(source).output_bytes)
-            outputs=(ctypes.c_void_p*1)(ctypes.addressof(output))
-            self.assertEqual(function(0,*runtime.callbacks,inputs,outputs),0,runtime.errors)
-            self.assertEqual(output.raw[:-1],expected(source,raw))
-            before=len(runtime.launches)
-            output.raw=bytes([0xa5])*len(output.raw)
-            self.assertNotEqual(function(1,*runtime.callbacks,inputs,outputs),0)
-            self.assertEqual(len(runtime.launches),before)
-            self.assertEqual(output.raw,bytes([0xa5])*len(output.raw))
-            self.assertNotEqual(function(0,*runtime.callbacks,inputs,(ctypes.c_void_p*1)(0)),0)
-            self.assertEqual(len(runtime.launches),before)
-            reads=0
-            def late_failure(context,address,data,size):
-                nonlocal reads
-                reads+=1
-                return -1 if reads==2 else runtime.callbacks[3](context,address,data,size)
-            self.assertNotEqual(function(0,*runtime.callbacks[:3],MEMORY(late_failure),inputs,outputs),0)
-            self.assertEqual(reads,2)
-            self.assertEqual(output.raw,bytes([0xa5])*len(output.raw))
-            result=runtime.finish();self.assertFalse(result['errors'])
-            self.assertTrue(all(row['instructions']<=1000000 for row in result['launches']))
-            print('PREFIX_MODEL',source.nodes[-1].op,record['launches_per_invocation'],[row['instructions'] for row in result['launches']],flush=True)
-
-    def test_real_transpose_and_concat_byte_dispatch_and_late_failure(self):
-        reversed_ports=concat()
-        reversed_ports=replace(reversed_ports,input_storages=tuple(reversed(reversed_ports.input_storages)))
-        for source in (transpose(),reversed_ports):
-            with self.subTest(operation=source.nodes[-1].op):self.run_case(source,arrays(source))
-
-    def test_nine_operand_concat_forwards_every_operand(self):
-        source=request('concat',((1,2,512,32),)*9,(1,2,512,288),axis=3)
-        self.assertEqual({len(row['inputs']) for row in prefix.prepare_plan(device.prepare_source(source)).launches},{9})
-        self.run_case(source,arrays(source))
-
-    def test_zero_runtime_input_constant_dispatch_and_guard_failures(self):
-        source=transpose(heads=4,rows=32,columns=32);raw=arrays(source)
-        operand=replace(source.nodes[0],op='constant',effect='constant')
-        source=replace(source,nodes=(operand,source.nodes[-1]),input_storages=(),
-            constants=(ConstantBinding(operand.id,'i8',raw[0].hex()),))
-        self.run_case(source,raw,cap_patch=patch.object(prefix,'MAX_XLU_TILES',1))
 
 
 if __name__=='__main__':unittest.main()

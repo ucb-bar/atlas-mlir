@@ -47,12 +47,14 @@ StringRef mlir::atlas::atlasSlotKind(Type type) {
 }
 
 bool mlir::atlas::isAtlasSlotAccess(Operation *op) {
-  return isa<VirtualSaveOp, VirtualRestoreOp, VirtualSlotCopyOp, VirtualSlotLoadOp, VirtualSlotStoreOp>(op);
+  return isa<VirtualSaveOp, VirtualRestoreOp, VirtualSlotCopyOp, VirtualSlotLoadOp,
+             VirtualSlotStoreOp, VirtualBF16SpliceOp>(op);
 }
 
 Value mlir::atlas::atlasAccessedSlot(Operation *op) {
   return llvm::TypeSwitch<Operation *, Value>(op)
-      .Case<VirtualSaveOp, VirtualRestoreOp, VirtualSlotLoadOp, VirtualSlotStoreOp>([](auto x) { return x.getSlot(); })
+      .Case<VirtualSaveOp, VirtualRestoreOp, VirtualSlotLoadOp, VirtualSlotStoreOp,
+            VirtualBF16SpliceOp>([](auto x) { return x.getSlot(); })
       .Case([](VirtualSlotCopyOp copy) { return copy.getSrc(); })
       .Default([](Operation *) { return Value(); });
 }
@@ -117,20 +119,26 @@ LogicalResult mlir::atlas::verifyAtlasSlotOperation(Operation *op) {
     StringRef kind = slot.getKind();
     int64_t words = slot.getWordsAttr().getInt();
     auto fixed = VirtualAllocationPlan().fixed();
-    if ((kind == "bf16" ? words != kAtlasBF16TileWords : kind == "fp8" ? words != kAtlasRegisterWords :
-         kind == "i1" || kind == "i32" ? words != 1 :
-         kind != "raw" || words <= 0 || words % kAtlasRegisterWords) ||
-        words > fixed.spillWindowWords ||
-        (slot.getPurpose() != "spill" && slot.getPurpose() != "edge" &&
-         slot.getPurpose() != "scratch"))
-      return op->emitOpError("invalid VMEM slot kind, extent or purpose");
     int64_t word = slot.getSlotWordAttr().getInt();
-    unsigned alignment = words == 1 ? 1 : kAtlasRegisterWords;
-    if (word != -1 && (word < fixed.spillWord || word % alignment ||
-        uint64_t(word) + words > uint64_t(fixed.spillWord) + fixed.spillWindowWords))
-      return op->emitOpError("VMEM slot is unaligned or outside the temporary pool");
-    if (slot.getPinned() && word == -1)
-      return op->emitOpError("pinned VMEM slot needs an address");
+    if (slot.getPurpose() == "contraction_side" || slot.getPurpose() == "contraction_side_init") {
+      if (kind != "bf16" || !slot.getPinned() || word < 0 ||
+          !atlasContractionSideSlot(word, words))
+        return op->emitOpError("invalid resident contraction side slot");
+    } else {
+      if ((kind == "bf16" ? words != kAtlasBF16TileWords : kind == "fp8" ? words != kAtlasRegisterWords :
+           kind == "i1" || kind == "i32" ? words != 1 :
+           kind != "raw" || words <= 0 || words % kAtlasRegisterWords) ||
+          words > fixed.spillWindowWords ||
+          (slot.getPurpose() != "spill" && slot.getPurpose() != "edge" &&
+           slot.getPurpose() != "scratch"))
+        return op->emitOpError("invalid VMEM slot kind, extent or purpose");
+      unsigned alignment = words == 1 ? 1 : kAtlasRegisterWords;
+      if (word != -1 && (word < fixed.spillWord || word % alignment ||
+          uint64_t(word) + words > uint64_t(fixed.spillWord) + fixed.spillWindowWords))
+        return op->emitOpError("VMEM slot is unaligned or outside the temporary pool");
+      if (slot.getPinned() && word == -1)
+        return op->emitOpError("pinned VMEM slot needs an address");
+    }
     auto function = op->getParentOfType<func::FuncOp>();
     if (!function || op->getBlock() != &function.front())
       return op->emitOpError("VMEM slots must be declared in the entry block");
@@ -139,6 +147,20 @@ LogicalResult mlir::atlas::verifyAtlasSlotOperation(Operation *op) {
   auto slot = atlasAccessedSlot(op).getDefiningOp<VirtualSlotOp>();
   if (!slot || slot->getParentOp() != op->getParentOp())
     return op->emitOpError("VMEM access needs a slot in the same function");
+  if (slot.getPurpose() == "contraction_side" && !isa<VirtualRestoreOp>(op))
+    return op->emitOpError("resident contraction slots are read-only BF16 operands");
+  if (slot.getPurpose() == "contraction_side_init" && !isa<VirtualSaveOp, VirtualRestoreOp>(op))
+    return op->emitOpError("resident contraction initializer must write a full BF16 tile");
+  if (auto copy = dyn_cast<VirtualSlotCopyOp>(op))
+    if (auto dst = copy.getDst().getDefiningOp<VirtualSlotOp>();
+        dst && (dst.getPurpose() == "contraction_side" || dst.getPurpose() == "contraction_side_init"))
+      return op->emitOpError("cannot copy into a resident contraction slot");
+  if (isa<VirtualBF16SpliceOp>(op)) {
+    if (slot.getKind() != "raw" || slot.getPurpose() != "scratch" || slot.getWords() != kAtlasRegisterWords ||
+        !llvm::all_of(slot.getSlot().getUsers(), [](Operation *user) { return isa<VirtualBF16SpliceOp>(user); }))
+      return op->emitOpError("BF16 half splice requires a one-register raw scratch slot");
+    return success();
+  }
   if (isa<VirtualSlotLoadOp, VirtualSlotStoreOp>(op)) {
     bool load = isa<VirtualSlotLoadOp>(op);
     StringRef kind = op->getAttrOfType<StringAttr>("kind").getValue();
@@ -689,9 +711,17 @@ struct SpillAtlasVirtualPass
         unsigned peak = 0, stores = 0, loads = 0, copies = 0, rematerialized = 0;
         unsigned mxuSaves = 0, mxuRestores = 0;
         for (auto slot : slotsOf(function)) {
-          peak = std::max(peak, slot.word + slot.words - fixed.spillWord);
+          auto declared = dyn_cast<VirtualSlotOp>(slot.store);
+          if (!declared || (declared.getPurpose() != "contraction_side" &&
+                            declared.getPurpose() != "contraction_side_init"))
+            peak = std::max(peak, slot.word + slot.words - fixed.spillWord);
         }
         function.walk([&](Operation *op) {
+          auto slot = isa<VirtualSaveOp, VirtualRestoreOp>(op)
+              ? atlasAccessedSlot(op).getDefiningOp<VirtualSlotOp>() : VirtualSlotOp();
+          if (slot && (slot.getPurpose() == "contraction_side" ||
+                       slot.getPurpose() == "contraction_side_init"))
+            return;
           stores += isAtlasSpillStore(op) || isa<VirtualSaveOp>(op);
           loads += isAtlasSpillLoad(op) || isa<VirtualRestoreOp>(op);
           copies += isa<VirtualSlotCopyOp>(op);
@@ -851,6 +881,10 @@ LogicalResult mlir::atlas::verifyAtlasSpillSlots(func::FuncOp function) {
   llvm::DenseMap<Block *, Initialized> entries;
   llvm::DenseSet<Block *> reached{&function.front()};
   std::deque<Block *> work{&function.front()};
+  for (const Slot &slot : slots)
+    if (auto resident = dyn_cast<VirtualSlotOp>(slot.store);
+        resident && resident.getPurpose() == "contraction_side")
+      entries[&function.front()].insert(resident.getSlot());
   auto transfer = [&](Block *block, Initialized &state, bool diagnose) -> LogicalResult {
     for (Operation &op : *block) {
       if (!isAtlasSlotAccess(&op)) continue;

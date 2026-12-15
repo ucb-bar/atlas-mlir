@@ -272,7 +272,12 @@ def test_split_qlinear_cast_then_host_bias(selected, monkeypatch, dtype):
     rules = _install_split(policy, _split_rows())
     # Contraction readout has already rounded to BF16 before output cast/add.
     monkeypatch.setattr(device, '_rules', lambda *a, **kw: 'mxu1')
-    monkeypatch.setattr(device, '_contraction', lambda *a: np.array([[0x3f80, 0xc000]], np.uint16))
+
+    def readout(*args, authored):
+        assert not authored
+        return np.array([[0x3f80, 0xc000]], np.uint16)
+
+    monkeypatch.setattr(device, '_contraction', readout)
     bias = Tensor(np.array([0x3f00, 0x4040], np.uint16) if dtype == 'bf16' else
                   np.array([0.5, 3], np.float32), dtype)
     args = [Tensor(np.ones((1, 32), np.uint8), 'u8'), Tensor(np.array(0, np.int32), 'i32'),

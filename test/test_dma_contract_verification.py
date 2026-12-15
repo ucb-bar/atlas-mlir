@@ -156,12 +156,19 @@ class DMAContractVerificationTest(BoundaryChecks, unittest.TestCase):
 
     def test_captured_registers_are_free_after_launch_but_not_before(self) -> None:
         machine = lower(copy())
+        captured = {4: STAGING_WORD, 7: 0x80000000, 9: 2048}
         for direction, register, kind in product(("load", "store"), (4, 7, 9), ("alu_reg", "alu_imm", "upper")):
             fields = {"alu_reg": f'kind = "add", dst = {register} : i32, lhs = 0 : i32, rhs = 0 : i32',
                       "alu_imm": f'kind = "addi", dst = {register} : i32, src = 0 : i32, immediate = 1 : i32',
                       "upper": f'kind = "lui", dst = {register} : i32, immediate = 33 : i32'}[kind]
             with self.subTest(direction=direction, register=register, kind=kind):
-                self.accepted(insert_after(machine, launch(machine, direction), [(kind, fields)]))
+                instructions = [(kind, fields)]
+                if direction == "load" and register == 4:
+                    self.rejected(insert_after(machine, launch(machine), instructions),
+                                  "tile contract captured vector VMEM byte address mismatch")
+                if direction == "load":
+                    instructions += constant(register, captured[register])
+                self.accepted(insert_after(machine, launch(machine, direction), instructions))
         for register, field, value in ((4, "staging word", 1), (7, "DRAM byte address", 1), (9, "byte length", 32)):
             with self.subTest(before=register):
                 clobber = ("alu_imm", f'kind = "addi", dst = {register} : i32, src = 0 : i32, immediate = {value} : i32')

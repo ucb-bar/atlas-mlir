@@ -53,15 +53,13 @@ struct TimingProvider {
 };
 
 std::string validateTimingProvider(const TimingProvider &provider);
-constexpr llvm::StringLiteral kNpuModelTimingProviderId = "npu-model-rtl-match-v1";
-// Explicit adapter for existing unqualified npu-model rtl-match rules.
-TimingProvider npuModelTimingProvider();
+constexpr llvm::StringLiteral kAtlasStaticTimingProviderId = "atlas-static-timing-v1";
+TimingProvider atlasStaticTimingProvider();
 // Builds the provider for one, possibly null, module whose attributes may carry
 // evidence; the returned id must equal the registered id.
 using TimingProviderFactory =
     std::function<TimingRuleResult<TimingProvider>(mlir::ModuleOp module)>;
-// Adds `id` to the process-wide registry, which is seeded with the npu-model
-// provider. Returns an error for an empty, duplicate or null registration.
+// Registers a timing provider. An empty, duplicate, or null registration returns an error.
 std::string registerAtlasTimingProvider(const std::string &id,
                                         TimingProviderFactory factory);
 // Only complete registered policies are returned; unknown and footprint-only

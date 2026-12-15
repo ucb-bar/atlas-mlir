@@ -10,8 +10,8 @@ from test_exponent_restoration import compile_fixture
 from test_layout_device import reference, request
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_RUST_NPU_MODEL') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select Rust simulator and Atlas tools')
+@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
+                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
 @pytest.mark.parametrize('source', [
     request('copy', ((192,),), (192,), dtype='i8'),
@@ -29,7 +29,7 @@ from test_layout_device import reference, request
             mapping=IndexMap(3, ((0,1,0),(1,0,0),(0,0,1)), (0,0,0))),
 ])
 def test_bursts_execute_every_byte_with_affine_rows_and_outer_guards(tmp_path, pipeline, source):
-    from rust_model import execute
+    from penguin_application import execute
 
     plan = prepare_source(source)
     virtual = virtual_program(plan)

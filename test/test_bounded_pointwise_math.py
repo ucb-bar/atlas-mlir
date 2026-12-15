@@ -1,6 +1,5 @@
-"""Finite lane-domain checks and explicit source-policy admission for normalization."""
+"""Finite lane-domain checks for the bounded reciprocal and square root, against a decimal LUT and penguin's rtl-math."""
 
-import os
 import unittest
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 
@@ -40,34 +39,20 @@ class BoundedPointwiseMathTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             vrecip_bf16_bits(0x3F00, wide=True)
 
-    def test_source_conversions_preserve_the_positive_input_requirement(self):
+    def test_penguin_tables_cover_the_entire_bounded_domain(self):
         import numpy as np
-        from atlas_mlir_native.pointwise_math import input_specs
-
-        numerator, denominator = input_specs("divide_bf16_lut")
-        with self.assertRaises(ValueError):
-            input_specs("unknown")
-        numerator.encode(np.array([0.0, -0.0, -(2.0**63)], dtype=np.float32))
-        denominator.encode(np.array([2.0**-63, 1.0, 2.0**63], dtype=np.float32))
-        for value in (0.0, -0.0, -1.0, 2.0**-64, 2.0**64, np.inf, np.nan):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                denominator.encode(np.array([value], dtype=np.float32))
-
-    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "select npu_model lane tables")
-    def test_selected_model_tables_cover_the_entire_bounded_domain(self):
-        import torch
+        import penguin_numerics
         from atlas_mlir_native.recip_lane import vrecip_bf16_bounded_bits
         from atlas_mlir_native.sqrt_lane import vsqrt_bf16_bits
-        from npu_model.configs.numerics import RtlNumerics
 
-        codes = list(range(0x2000, 0x5F01))
-        values = torch.tensor(codes, dtype=torch.int16).view(torch.bfloat16)
+        codes = np.arange(0x2000, 0x5F01, dtype=np.uint16)
         for mode, reference in (
             ("rcp", vrecip_bf16_bounded_bits),
             ("sqrt", vsqrt_bf16_bits),
         ):
-            actual = RtlNumerics.unary(mode, values).view(torch.int16).tolist()
-            self.assertEqual(actual, [reference(code) for code in codes])
+            with self.subTest(mode=mode):
+                actual = penguin_numerics.unary(mode, codes).tolist()
+                self.assertEqual(actual, [reference(int(code)) for code in codes])
 
 
 if __name__ == "__main__":

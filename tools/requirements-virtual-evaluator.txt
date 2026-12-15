@@ -1,3 +1,4 @@
-# Parser only. Install into the pinned npu-model environment (Python 3.14, Torch 2.11.0, NumPy 2.4.4), which supplies
-# the numerical dependencies, with the model source root on PYTHONPATH.
+# Parser only. The tile arithmetic is penguin-perfmodel's rtl-math (atlas_mlir/exactness/penguin_numerics.py), which
+# needs NumPy and ATLAS_PENGUIN_ROOT naming a clean penguin-perfmodel checkout at penguin_model.PENGUIN_PIN built with
+# --features rtl-numerics. Its numerics library is built with cargo at first use, unless atlascc setup already built it.
 xdsl==0.65.0

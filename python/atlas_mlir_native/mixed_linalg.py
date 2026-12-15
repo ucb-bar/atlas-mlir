@@ -140,9 +140,8 @@ class LinalgSource:
         functions = list(module.body.block.ops)
         body, = [func for func in functions if isinstance(func, FuncOp) and func.body.blocks]
         block = self.block = body.body.block
-        decls = {op.sym_name.data: op for op in functions if isinstance(op, FuncOp) and not op.body.blocks}
+        self._decls = {op.sym_name.data: op for op in functions if isinstance(op, FuncOp) and not op.body.blocks}
         self.inputs = [f"arg{i}" for i in range(len(block.args))]
-        self.slots = dict(zip(self.inputs, block.args, strict=True))
         self.fixture, self.bindings, self.constants = (), {}, {}
         if arguments:
             inputs, fixture = [], []
@@ -154,11 +153,23 @@ class LinalgSource:
                     self.bindings[slot] = argument.name
                     self.constants[slot] = value
             self.inputs, self.fixture = inputs, tuple(fixture)
+        self._place()
+
+    def _place(self):
+        block = self.block
+        self.slots = {f"arg{i}": value for i, value in enumerate(block.args)}
         names = {value: key for key, value in self.slots.items()}
         self.commands, self.nodes, self.intrinsics = [], {}, {}
-        for index, op in enumerate(block.ops):
+        indexed = self.bind_source(block)
+        covering = {op: tuple(self.covers(op)) for _, op in indexed}
+        covered = {inner for inners in covering.values() for inner in inners}
+        for index, op in indexed:
             key = f"op{index}"
-            reads = [names[v] for v in op.operands]
+            if op in covered:
+                continue
+            bound = self.covered_inputs(op)
+            reads = ([names[v] for v in bound] if bound is not None else
+                     [names[v] for inner in (*covering[op], op) for v in inner.operands if v.owner not in covered])
             # Linalg regions can capture a tensor used by a nested extract.
             reads.extend(dict.fromkeys(names[v] for inner in op.walk() if inner is not op
                                        for v in inner.operands if v in names and names[v] not in reads))
@@ -168,12 +179,26 @@ class LinalgSource:
             writes = [f"{key}_{i}" for i in range(len(op.results))]
             names.update(zip(op.results, writes, strict=True))
             self.slots.update(zip(writes, op.results, strict=True))
-            implementation = self.implementation(op, decls)
+            implementation = self.implementation(op, self._decls)
             if implementation:
                 self.intrinsics[key] = (implementation, index, op)
             self.nodes[key] = op
-            self.commands.append(instruction(key, "device" if implementation in self.device_operations else "host",
+            self.commands.append(instruction(key, self.target(op, implementation),
                                             implementation or op.name, reads, writes, intrinsic=bool(implementation)))
+
+    def target(self, op, implementation):
+        return "device" if implementation in self.device_operations else "host"
+
+    def bind_source(self, block):
+        """Authenticate imported values and retain original command indices."""
+        return list(enumerate(block.ops))
+
+    def covers(self, op):
+        """Earlier ops whose only use is inside this op's own command, which get no command of their own."""
+        return ()
+
+    def covered_inputs(self, op):
+        return None
 
     def implementation(self, op, decls):
         if not isinstance(op, CallOp):

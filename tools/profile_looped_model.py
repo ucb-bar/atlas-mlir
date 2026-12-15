@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Check and measure a compact contraction on npu_model; not a compiler input."""
+"""Check and measure a compact contraction on the pinned penguin-perfmodel; not a compiler input."""
 
 import argparse
-import dataclasses
 import hashlib
-import importlib.metadata
 import json
 import struct
 import sys
@@ -15,16 +13,12 @@ sys.path.insert(0, str(ROOT))
 
 
 def measure(args):
-    import torch
     from atlas_mlir_native.binding import check_io_memory_manifest
     from atlas_mlir_native.looped_tiling import prepare_execution_plan
-    from npu_model.configs import isa_definition as isa
-    from npu_model.configs.hardware.default import DefaultHardwareConfig
-    from npu_model.logging import LoggerConfig
-    from npu_model.simulation import Simulation
-    from npu_model.software.program import InstantiableProgram
     from tools.check_program_decode import decode_binary
-    from tools.model_instructions import model_instruction
+
+    sys.path.insert(0, str(ROOT / "python/atlas_mlir/exactness"))
+    import penguin_model
 
     from merlin.semantic_compiler.model import KernelRequest
     from merlin.semantic_compiler.ordered_mnk_tiling import materialize_looped_mnk_inputs
@@ -39,14 +33,9 @@ def measure(args):
     execution = json.loads((root / "execution_plan.json").read_text())
     binary = (root / "program.bin").read_bytes()
     inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
-    decoded = decode_binary(inventory, binary)
-    instructions = [model_instruction(row, inventory, isa) for row in decoded["instructions"]]
-    origin = json.loads(importlib.metadata.distribution("npu-model").read_text("direct_url.json") or "{}")
-    revision = "337e9f249f938a1dff007ddf8a763e5cd4b3aa2b"
-    if revision not in origin.get("url", "") and origin.get("vcs_info", {}).get("commit_id") != revision:
-        raise ValueError("install the documented model revision before profiling")
-    torch.set_num_threads(1)
-    samples = []
+    decode_binary(inventory, binary)  # every word decodes as a selected variant
+    identity = penguin_model.penguin_identity()
+    samples, busy = [], []
     for iteration in range(args.warmup + args.repetitions):
         variant = iteration % 2
         # Two sparse, signed witnesses. Nonzero terms in the first and final
@@ -77,38 +66,31 @@ def measure(args):
         initial = bytearray((i * 13 + 71) % 256 for i in range(end - base))
         for addr, data in zip(execution["input_addresses"], packed, strict=True):
             initial[addr - base : addr - base + len(data)] = data
-        program = InstantiableProgram(instructions)
-        program.dram_base = base
-        program.memory_regions = [(0, torch.tensor(list(initial), dtype=torch.uint8))]
-        config = DefaultHardwareConfig()
-        config.arch_state_config = dataclasses.replace(
-            config.arch_state_config, numerics="rtl", randomize_init=True, init_seed=317 + iteration
+        kind, at = penguin_model.bus_target(base, len(initial))
+        run = penguin_model.run_program(
+            binary, interlocked=True, max_cycles=500000, trace=True,
+            **{kind: [(at, bytes(initial))], f"dump_{kind}": [(at, len(initial))]},
         )
-        simulation = Simulation(
-            config, LoggerConfig(filename=str(args.out.with_suffix(f".{iteration}.log"))), program, verbose=False
-        )
-        state = simulation.core.arch_state
-        try:
-            state.vmem.fill_(0xCD)
-            simulation.run(max_cycles=500000)
-            stats = simulation.get_stats()
-            if not state.halted or stats.runtime_errors:
-                raise ValueError("model failed to finish the selected program")
-            initial[output - base : output - base + len(expected)] = expected
-            if bytes(state.read_dram(base, len(initial)).tolist()) != initial:
-                raise ValueError("model output, preserved input or surrounding memory differs")
-            if iteration >= args.warmup:
-                samples.append(stats.cycles)
-        finally:
-            state.close()
+        args.out.with_suffix(f".{iteration}.log").write_text(run.trace or "")
+        if not run.halted or run.halt != "ecall":
+            raise ValueError(f"model failed to finish the selected program: stop={run.stop} halt={run.halt} "
+                             f"error={run.error}")
+        initial[output - base : output - base + len(expected)] = expected
+        if getattr(run, kind)[0] != bytes(initial):
+            raise ValueError("model output, preserved input or surrounding memory differs")
+        if iteration >= args.warmup:
+            samples.append(run.cycles)
+            busy.append(run.busy_cycles())
     return {
         "program_sha256": hashlib.sha256(binary).hexdigest(),
         "correctness": "passed",
         "device_cycles": samples,
+        "unit_busy_cycles": busy,
         "warm_host_ticks": None,
         "launch_overhead_ticks": None,
-        "execution_tier": "npu_model",
-        "model_revision": revision,
+        "execution_tier": "penguin-perfmodel",
+        "model_revision": identity["revision"],
+        "reference_model": identity,
         "checks": {"input_sets": 2, "output": "exact", "inputs_and_guards": "unchanged"},
         "spills": json.loads((root / "physical-program.json").read_text()).get("spill_stores"),
         "reloads": json.loads((root / "physical-program.json").read_text()).get("spill_reloads"),

@@ -14,8 +14,8 @@ from test_exponent_page_cache import fixture
 from test_quantized_loop import output_read_spans
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_RUST_NPU_MODEL') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select Rust simulator and Atlas tools')
+@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
+                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline',['mandatory','optimized'])
 @pytest.mark.parametrize('shape',[
     (35,37,65,(2,),'row','row',True),
@@ -29,7 +29,7 @@ def test_host_prefixes_keep_padding_and_late_refusal_atomic(tmp_path,pipeline,sh
     from atlas_mlir_native.application import AtlasApplicationAdapter
     from merlin.compiler.build.regions import compile_semantic_application, verify_semantic_application
     from merlin.compiler.semantic.search.exploration import SearchLimits
-    from rust_model import Application
+    from penguin_application import Application
     from test_already_quantized import _policy
     from test_looped_mnk import ROOT, build_snapshot
 

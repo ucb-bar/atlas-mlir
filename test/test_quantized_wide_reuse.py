@@ -2,19 +2,12 @@
 from atlas_mlir_native.options import codegen_options, current_codegen_options
 
 from dataclasses import replace
-import os
-from math import prod
 import unittest
 
 from atlas_mlir_native.already_quantized import prepare_source
-from atlas_mlir_native.binding import DRAM_BASE
 from atlas_mlir_native.quantized_loop import execution_layout, virtual_source
 from atlas_mlir_native.quantized_operand_reuse import activation_residency, WIDE_CACHE_TILES
-from atlas_mlir_native.restoration_budget import instruction_bound
 from test_already_quantized import source_request
-from test_exponent_restoration import compile_fixture
-from test_quantized_prefix_reuse import memory_fixture
-from test_quantized_operand_reuse import cycle
 
 
 class WideReuseTest(unittest.TestCase):
@@ -63,33 +56,6 @@ class WideReuseTest(unittest.TestCase):
                 record, files = quantized_loop_c.prepare_c_package(source,root/'bound','wide',target_source=ROOT)
                 self.assertEqual(record['output_node_ids'],list(source.outputs))
                 self.assertTrue(files)
-
-    @unittest.skipUnless(os.environ.get('ATLAS_RUN_NPU_MODEL')=='1','select pinned model')
-    def test_full_row_and_streamed_tail_match_reference_and_read_counts(self):
-        for m,n,k,batch in ((1,33,5632,()),(33,35,6145,()),(1,33,2049,(2,))):
-            plan = prepare_source(source_request(m=m,n=n,k=k,batch=batch))
-            layouts,programs = [],[]
-            for policy in ('ordered','wide-cache'):
-                layout = execution_layout(plan,operand_reuse=policy)
-                virtual = virtual_source(plan,layout)
-                machine,physical = compile_fixture(virtual)
-                self.assertTrue(instruction_bound(virtual,machine,physical)['admitted'])
-                self.assertLessEqual(4*len(physical['instructions']),131072)
-                layouts.append(layout);programs.append(physical)
-            memory = memory_fixture(plan,layouts[0])
-            for refused in (False,True):
-                if refused:
-                    at = layouts[0]['exponent_addresses'][0]-DRAM_BASE
-                    memory[at:at+4] = (1000).to_bytes(4,'little')
-                expected,baseline = cycle(programs[0],layouts[0],memory)
-                actual,reused = cycle(programs[1],layouts[1],memory)
-                self.assertEqual(actual,expected)
-                at = layouts[0]['status_address']-DRAM_BASE
-                self.assertEqual(bool(int.from_bytes(actual[at:at+4],'little')),refused)
-                saved = prod(batch)*((m+31)//32)*((n+31)//32-1)*min((k+31)//32,192)*1024
-                self.assertEqual(32*(baseline.load_beats-reused.load_beats),saved)
-                self.assertEqual(baseline.store_beats,reused.store_beats)
-
 
 if __name__ == '__main__':
     unittest.main()

@@ -63,9 +63,6 @@ def _panel(phase: int) -> tuple[bytes, bytes]:
 
 class VpuReluReferenceTest(unittest.TestCase):
     def test_typed_stream_matches_selected_assembler_and_llvm_object(self) -> None:
-        selected_root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not selected_root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for independent selected assembler")
         emitted = _emitted()
         self.assertEqual(len(emitted), 36)
         self.assertEqual(emitted, tuple(assembler.assemble(ASSEMBLY.read_text())))

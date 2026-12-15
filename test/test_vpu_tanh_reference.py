@@ -1,9 +1,6 @@
 """Finite VTANH arithmetic and generated native-rule checks."""
 
 import dataclasses
-import gzip
-import hashlib
-import importlib.metadata
 import json
 import os
 import struct
@@ -60,19 +57,17 @@ class TanhReferenceTest(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(ValueError):
                 vtanh_bf16_bits(code)
 
-    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "enable the pinned model table")
     def test_all_finite_codes_match_the_selected_model_rtl_table(self):
-        from npu_model.configs import rtl_math
+        """penguin-perfmodel's rtl-math C ABI (penguin_numerics.unary) over every finite BF16 code."""
+        if not os.environ.get("ATLAS_PENGUIN_ROOT"):
+            self.skipTest("set ATLAS_PENGUIN_ROOT for penguin-perfmodel rtl-math")
+        import numpy as np
+        import penguin_numerics
 
-        origin = json.loads(importlib.metadata.distribution("npu-model").read_text("direct_url.json"))
-        self.assertIn("337e9f249f938a1dff007ddf8a763e5cd4b3aa2b", origin["url"])
-        data = gzip.decompress((Path(rtl_math.__file__).with_name("data") / "tanh.bin.gz").read_bytes())
-        self.assertEqual(hashlib.sha256(data).hexdigest(),
-                         "b3aa936ac8b5591f3cf38ded8b7d383b9c6729a3ab304d0b53f029af55accbc6")
-        expected = struct.unpack("<65536H", data)
-        codes = tuple(code for code in range(65536) if (code >> 7) & 255 != 255)
+        codes = np.array([code for code in range(65536) if (code >> 7) & 255 != 255], dtype=np.uint16)
         self.assertEqual(len(codes), 65280)
-        self.assertEqual(tuple(vtanh_bf16_bits(code) for code in codes), tuple(expected[code] for code in codes))
+        got = penguin_numerics.unary("tanh", codes)
+        self.assertEqual(tuple(int(x) for x in got), tuple(vtanh_bf16_bits(int(code)) for code in codes))
 
 
 @unittest.skipUnless(os.environ.get("MERLIN_NATIVE_ROOT") and os.environ.get("ATLAS_OOT_BIN_DIR"),

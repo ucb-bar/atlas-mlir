@@ -90,19 +90,24 @@ def checkpoint_outputs(root, tokens):
     return receipt, expected
 
 
-def publish_f2(mixed, out, *, profile, design):
-    from atlas_mlir.deploy import Refusal, board_settings
+def _f2_memory(profile):
     from atlas_mlir.deployment_pmu import deploy_memory
-    from atlas_mlir.toolchain import bin_dir, data_root
-    from atlas_mlir_native.authored_application import publish_application
 
     memory = deploy_memory(profile)
     if memory is None:
         raise Refusal("F2 publication requires a staged F2 memory profile")
+    return memory
+
+
+def publish_f2(mixed, out, *, profile, design):
+    from atlas_mlir.deploy import board_settings
+    from atlas_mlir.toolchain import bin_dir, data_root
+    from atlas_mlir_native.authored_application import publish_application
+
     settings = board_settings("ddr", f2_pmu=True)
     publish_application(mixed, design, out / "compiled" / "application",
                         clock=settings["clock_hz"], binaries=bin_dir(), runtime=data_root() / "runtime",
-                        target_memory=memory)
+                        target_memory=_f2_memory(profile))
 
 
 class SessionStages:
@@ -117,9 +122,12 @@ class SessionStages:
         self.hashes = hashes
 
     def admit(self, export, out):
+        from atlas_mlir.toolchain import bin_dir
+        from atlas_mlir_native.authored_images import ImageSelection
         from atlas_mlir_native.compose_native import prepare_session
 
-        mixed, tokens = prepare_session(export, out)
+        selection = ImageSelection(self.design, bin_dir(), target_memory=_f2_memory(self.profile))
+        mixed, tokens = prepare_session(export, out, image_selection=selection)
         check_hashes(self.hashes)
         return mixed, tokens, out, self.hashes
 

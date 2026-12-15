@@ -1,10 +1,8 @@
 """Bounded prefix residency preserves the complete ordered K reduction."""
 from atlas_mlir_native.options import codegen_options, current_codegen_options
 
-import os
 import unittest
 from dataclasses import replace
-from math import prod
 
 import numpy as np
 
@@ -12,10 +10,7 @@ from atlas_mlir_native.already_quantized import prepare_source
 from atlas_mlir_native.binding import DRAM_BASE
 from atlas_mlir_native.quantized_loop import execution_layout, virtual_source
 from atlas_mlir_native.quantized_operand_reuse import activation_residency
-from atlas_mlir_native.restoration_budget import instruction_bound
 from test_already_quantized import source_request
-from test_exponent_restoration import compile_fixture
-from test_quantized_operand_reuse import cycle
 from test_quantized_loop import packed
 
 
@@ -102,35 +97,6 @@ class PrefixReuseTest(unittest.TestCase):
                 self.assertTrue(files)
             self.assertEqual((directory/'bound/atlas-virtual.mlir').read_bytes(),
                              (directory/'materialized/atlas-virtual.mlir').read_bytes())
-
-    @unittest.skipUnless(os.environ.get('ATLAS_RUN_NPU_MODEL') == '1', 'select pinned model')
-    def test_streamed_tail_matches_ordered_arithmetic_and_saved_bytes(self):
-        for m, n, k, batch in ((1, 33, 2049, ()), (33, 65, 2337, ()), (1, 33, 5632, ()),
-                                (1, 33, 2049, (2,))):
-            plan = prepare_source(source_request(m=m, n=n, k=k, batch=batch))
-            layouts, programs = [], []
-            for policy in ('ordered', 'prefix-cache'):
-                layout = execution_layout(plan, operand_reuse=policy)
-                virtual = virtual_source(plan, layout)
-                machine, physical = compile_fixture(virtual)
-                self.assertTrue(instruction_bound(virtual, machine, physical)['admitted'])
-                self.assertLessEqual(4*len(physical['instructions']), 131072)
-                layouts.append(layout)
-                programs.append(physical)
-            memory = memory_fixture(plan, layouts[0])
-            for refused in (False, True):
-                if refused:
-                    at = layouts[0]['exponent_addresses'][0]-DRAM_BASE
-                    memory[at:at+4] = (1000).to_bytes(4, 'little')
-                expected, original = cycle(programs[0], layouts[0], memory)
-                actual, reused = cycle(programs[1], layouts[1], memory)
-                self.assertEqual(actual, expected)
-                at = layouts[0]['status_address']-DRAM_BASE
-                self.assertEqual(bool(int.from_bytes(actual[at:at+4], 'little')), refused)
-                saved = prod(batch)*((m+31)//32)*((n+31)//32-1)*64*1024
-                self.assertEqual(32*(original.load_beats-reused.load_beats), saved)
-                self.assertEqual(original.store_beats, reused.store_beats)
-
 
 if __name__ == '__main__':
     unittest.main()

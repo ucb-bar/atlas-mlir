@@ -13,8 +13,8 @@ from test_exponent_restoration import compile_fixture
 from test_quantized_prefix_reuse import memory_fixture
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_RUST_NPU_MODEL') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select Rust simulator and Atlas tools')
+@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
+                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline',['mandatory','optimized'])
 @pytest.mark.parametrize('shape,policy',[
     ((3,65,65,(),'row','row',True),'batch-panel-cache'),
@@ -25,7 +25,7 @@ from test_quantized_prefix_reuse import memory_fixture
     ((32,32,33,(),'row','row',True),'ordered'),
 ])
 def test_output_prefix_matches_full_store_and_preserves_padding(tmp_path,pipeline,shape,policy):
-    from rust_model import execute
+    from penguin_application import execute
 
     with options():
         plan = prepare_source(fixture(*shape))

@@ -41,6 +41,144 @@ def _layout_only(placement):
     return decisions
 
 
+@pytest.mark.parametrize(("target", "literals"), [
+    ("aten.permute.default", [[1, 0, 2]]),
+    ("aten.transpose.int", [-3, -2]),
+])
+def test_authored_permutation_claim_binds_the_source_axes(target, literals):
+    shape = (2, 2, 16)
+    words = np.arange(np.prod(shape), dtype=np.uint16).reshape(shape) * 0x111
+    words[0, 1, :4] = [0x8000, 0x7f81, 0x0001, 0xff80]
+    graph = [_input("x", "bfloat16", shape),
+             _call("p", target, [_value("x"), *literals], "bfloat16", shape), _output("p")]
+    rules = {"device_source_sites": {"p:v0": "permute"}, "device_permutations": {"p:v0": [1, 0, 2]}}
+    result = evaluate(graph, {}, {"x": words}, rules)
+    np.testing.assert_array_equal(result.outputs.raw, words.transpose((1, 0, 2)))
+
+    for axes in ([0, 1, 2], [True, 0, 2], None):
+        rules["device_permutations"]["p:v0"] = axes
+        with pytest.raises(EvaluationError, match="claimed device permutation differs"):
+            evaluate(graph, {}, {"x": words}, rules)
+
+
+def test_authored_permutation_requires_whole_aligned_byte_runs():
+    from atlas_mlir_native.layout_transport import aligned_permutation_segment
+
+    plan = aligned_permutation_segment((2, 3, 1, 16), (3, 2, 1, 16), (1, 0, 2, 3))
+    assert plan["mode"] == "dma" and plan["block_bytes"] == 32
+    assert plan["source_strides"] == [32, 96] and plan["output_strides"] == [64, 32]
+    with pytest.raises(ValueError, match="whole aligned DMA runs"):
+        aligned_permutation_segment((2, 3, 15), (3, 2, 15), (1, 0, 2))
+    with pytest.raises(ValueError, match="complete dimension permutation"):
+        aligned_permutation_segment((2, 3, 16), (2, 3, 16), (1, 0, 2))
+
+
+@pytest.mark.parametrize("extra_reader", [None, "p", "u", "e"])
+def test_authored_repeat_fold_binds_the_exclusive_source_permutation(extra_reader):
+    x = np.arange(2 * 3 * 16, dtype=np.uint16).reshape(2, 3, 16) * 109
+    y = x ^ 0x8080
+    graph = [_input("x", "bfloat16", x.shape), _input("y", "bfloat16", y.shape),
+             _call("p", "aten.transpose.int", [_value("x"), 0, 1], "bfloat16", (3, 2, 16)),
+             _call("q", "aten.transpose.int", [_value("y"), 0, 1], "bfloat16", (3, 2, 16)),
+             _call("u", "aten.unsqueeze.default", [_value("p"), 1], "bfloat16", (3, 1, 2, 16)),
+             _call("e", "aten.expand.default", [_value("u"), [3, 4, 2, 16]], "bfloat16", (3, 4, 2, 16)),
+             _call("r", "aten.reshape.default", [_value("e"), [12, 2, 16]], "bfloat16", (12, 2, 16)),
+             _output("r")]
+    rules = {"device_source_sites": {"p:v0": "permute", "r:v0": "repeat_reshape"},
+             "device_permutations": {"p:v0": [1, 0, 2]},
+             "device_repeat_reshape_inputs": {"r:v0": [3, 1, 2, 16]},
+             "device_repeat_reshape_permutations": {"r:v0": "p:v0"}}
+    inputs = {"x": x, "y": y}
+    if extra_reader is not None:
+        graph[-1]["args"] = [[_value("r"), _value(extra_reader)]]
+        with pytest.raises(EvaluationError, match="exclusive"):
+            evaluate(graph, {}, inputs, rules)
+        return
+
+    result = evaluate(graph, {}, inputs, rules)
+    np.testing.assert_array_equal(result.outputs.raw, np.repeat(x.transpose(1, 0, 2), 4, axis=0))
+
+    rules["device_source_sites"] = {"q:v0": "permute", "r:v0": "repeat_reshape"}
+    rules["device_permutations"] = {"q:v0": [1, 0, 2]}
+    rules["device_repeat_reshape_permutations"] = {"r:v0": "q:v0"}
+    with pytest.raises(EvaluationError, match="needs the claimed permutation as its exclusive source"):
+        evaluate(graph, {}, inputs, rules)
+
+
+def test_authored_concat_claim_binds_axis_and_whole_dma_runs():
+    x = (np.arange(32, dtype=np.uint16) * 0x111).reshape(2, 16)
+    y = (np.arange(64, dtype=np.uint16) * 0x551).reshape(2, 32)
+    x[1, :4] = [0x8000, 0x7f81, 0x0001, 0xff80]
+    graph = [_input("x", "bfloat16", x.shape), _input("y", "bfloat16", y.shape),
+             _call("c", "aten.cat.default", [[_value("x"), _value("y")], -1], "bfloat16", (2, 48)),
+             _output("c")]
+    rules = {"device_source_sites": {"c:v0": "concat"}, "device_concat_axes": {"c:v0": 1}}
+    result = evaluate(graph, {}, {"x": x, "y": y}, rules)
+    np.testing.assert_array_equal(result.outputs.raw, np.concatenate([x, y], axis=1))
+    for axis in (0, True, None):
+        rules["device_concat_axes"]["c:v0"] = axis
+        with pytest.raises(EvaluationError, match="claimed device concat differs"):
+            evaluate(graph, {}, {"x": x, "y": y}, rules)
+    rules["device_concat_axes"]["c:v0"] = 1
+    graph[0]["results"][0]["shape"] = [2, 15]
+    graph[2]["results"][0]["shape"] = [2, 47]
+    with pytest.raises(EvaluationError, match="whole aligned DMA runs"):
+        evaluate(graph, {}, {"x": x[:, :15], "y": y}, rules)
+
+
+def test_authored_affine_claim_binds_the_normalized_slice_bounds():
+    raw = np.arange(64, dtype=np.uint16).reshape(2, 32)
+    graph = [_input("x", "bfloat16", raw.shape),
+             _call("s", "aten.slice.Tensor", [_value("x"), -1, -16, 100], "bfloat16", (2, 16)),
+             _output("s")]
+    rules = {"device_source_sites": {"s:v0": "materialize_slice"},
+             "device_affine_views": {"s:v0": [1, 16, 16, 1]}}
+    np.testing.assert_array_equal(evaluate(graph, {}, {"x": raw}, rules).outputs.raw, raw[:, 16:])
+    rules["device_affine_views"]["s:v0"][1] = 0
+    with pytest.raises(EvaluationError, match="claimed materialized affine geometry differs"):
+        evaluate(graph, {}, {"x": raw}, rules)
+
+
+def test_authored_byte_swap_checks_the_complete_map():
+    shape = (2, 64, 1, 32)
+    output_shape = (2, 32, 1, 64)
+    data = (np.arange(np.prod(shape), dtype=np.uint16) * 33).astype(np.uint8).reshape(shape)
+    graph = [_input("x", "uint8", shape),
+             _call("p", "aten.permute.default", [_value("x"), [0, 3, 2, 1]], "uint8", output_shape),
+             _output("p")]
+    rules = {"device_source_sites": {"p:v0": "permute"}, "device_permutations": {"p:v0": [0, 3, 2, 1]}}
+    result = evaluate(graph, {}, {"x": data}, rules)
+    np.testing.assert_array_equal(result.outputs.raw, data.transpose((0, 3, 2, 1)))
+
+    graph[0]["results"][0]["shape"] = [2, 63, 1, 32]
+    graph[1]["results"][0]["shape"] = [2, 32, 1, 63]
+    tail = data[:, :63]
+    result = evaluate(graph, {}, {"x": tail}, rules)
+    np.testing.assert_array_equal(result.outputs.raw, tail.transpose((0, 3, 2, 1)))
+
+    graph[0]["results"][0]["shape"] = [2, 63, 1, 31]
+    graph[1]["results"][0]["shape"] = [2, 31, 1, 63]
+    with pytest.raises(EvaluationError, match="32-aligned source rows"):
+        evaluate(graph, {}, {"x": tail[..., :31]}, rules)
+
+    graph[0]["results"][0].update(dtype="bfloat16", shape=list(shape))
+    graph[1]["results"][0].update(dtype="bfloat16", shape=list(output_shape))
+    with pytest.raises(EvaluationError, match="one matrix of whole 16 by 16 tiles"):
+        evaluate(graph, {}, {"x": data.astype(np.uint16)}, rules)
+
+
+def test_authored_word_gather_preserves_bf16_bits():
+    shape = (1, 32, 16)
+    words = (np.arange(np.prod(shape), dtype=np.uint16) * 0x111).reshape(shape)
+    words[0, 1, :4] = [0x8000, 0x7f81, 0x0001, 0xff80]
+    graph = [_input("x", "bfloat16", shape),
+             _call("p", "aten.transpose.int", [_value("x"), -2, -1], "bfloat16", (1, 16, 32)),
+             _output("p")]
+    rules = {"device_source_sites": {"p:v0": "permute"}, "device_permutations": {"p:v0": [0, 2, 1]}}
+    result = evaluate(graph, {}, {"x": words}, rules)
+    np.testing.assert_array_equal(result.outputs.raw, words.swapaxes(-1, -2))
+
+
 class SourceExpandAsTest(TestCase):
     def check(self, x, other, placement):
         dtype = {torch.bfloat16: "bfloat16", torch.float32: "float32", torch.int64: "int64"}[x.dtype]

@@ -10,18 +10,25 @@ import zipfile
 import numpy as np
 
 
+SOFTMAX_TARGETS = {"aten._softmax.default", "aten.softmax.int"}
+RMS_NORM_TARGET = "aten.rms_norm.default"
 MEAN_TARGETS = {"aten.mean.default", "aten.mean.dim"}
 MATVEC_TARGETS = {"aten.mm.default", "aten.linear.default"}
 MATMUL_TARGETS = MATVEC_TARGETS | {"aten.matmul.default", "aten.bmm.default"}
+DEFAULT_X86_F32_SOFTMAX = "torch-default-x86-f32-softmax-v1"
 DEFAULT_X86_F32_MEAN = "torch-default-x86-f32-inner-mean-v1"
 AVX512_BF16_MATVEC = "onednn-avx512-bf16-matvec-v1"
 CAPTURED_F32_MEAN = "captured-left-to-right-f32-mean-v1"
 CAPTURED_F32_MATMUL = "captured-zero-initialized-f32-matmul-v1"
+CAPTURED_BF16_LAYER_NORM = "captured-default-x86-bf16-layer-norm-v1"
+LAYER_NORM_TARGETS = {"aten.layer_norm.default", "aten.native_layer_norm.default"}
 HOST_ORDER_TARGETS = {
-    DEFAULT_X86_F32_MEAN: MEAN_TARGETS,
+    DEFAULT_X86_F32_MEAN: MEAN_TARGETS | {RMS_NORM_TARGET},
+    DEFAULT_X86_F32_SOFTMAX: SOFTMAX_TARGETS,
     AVX512_BF16_MATVEC: MATVEC_TARGETS,
-    CAPTURED_F32_MEAN: MEAN_TARGETS,
+    CAPTURED_F32_MEAN: MEAN_TARGETS | {RMS_NORM_TARGET},
     CAPTURED_F32_MATMUL: MATMUL_TARGETS,
+    CAPTURED_BF16_LAYER_NORM: LAYER_NORM_TARGETS,
 }
 
 
@@ -45,7 +52,7 @@ def digest(path):
     return result.hexdigest()
 
 
-def export_capture_rules(path, binding_sha256, inventory, nodes):
+def export_capture_rules(path, binding_sha256, inventory, nodes, device_sites=None):
     binding = checked_path(path)
     raw = binding.read_bytes()
     if sha256(raw).hexdigest() != binding_sha256:
@@ -59,12 +66,112 @@ def export_capture_rules(path, binding_sha256, inventory, nodes):
     orders = record.get("host_orders")
     if not isinstance(orders, dict):
         raise ValueError("authored capture has no authenticated host orders")
-    targets = {node["id"]: node["target"] for node in nodes if node["op"] == "call_function"}
+    from .evaluator import _sites
+    from .constant_rows import authenticate_constant_rows
+    from .gather_rows import authenticate_gather_rows
+
+    atlas = record.get("adapter", {}).get("atlas", {})
+    if atlas.get("folded_constants") or atlas.get("static_gathers"):
+        constants = authenticate_constant_rows(nodes, atlas.get("folded_constants", {}))
+        authenticate_gather_rows(nodes, atlas.get("static_gathers", {}), constants)
+
+    targets = {site: node["target"] for node in nodes if node["op"] == "call_function"
+               for site in (node["id"], *_sites(node))}
     for site, order in orders.items():
         target = targets.get(site)
         if target not in HOST_ORDER_TARGETS.get(order, ()):
             raise ValueError(f"reference cannot reproduce captured host order {order!r} at {site} ({target})")
+    _bind_reductions(nodes, device_sites or {}, atlas.get("reduction_precision"))
     return json.loads(bundle)["environment"]["cpu_capability"], orders
+
+
+def _bind_reductions(nodes, device_sites, precision):
+    """Reconstruct the claimed arithmetic from exported edges independently of the compiler."""
+    from .evaluator import _CAST_TARGETS, _conversion_dtype, _dtype, _references, _resolve, _sites
+
+    if not {"softmax", "rms_norm"}.intersection(device_sites.values()):
+        return
+    hidden = set()
+    by_value = {result["id"]: node for node in nodes for result in node.get("results") or ()}
+
+    def read(ref, targets, dtype):
+        node = by_value.get(ref["value_id"]) if isinstance(ref, dict) and set(ref) == {"value_id"} else None
+        if node is None or node["target"] not in targets:
+            raise ValueError
+        result, = node["results"]
+        if _dtype(result["dtype"]) != dtype or result.get("device") != "cpu":
+            raise ValueError
+        if node["target"] in _CAST_TARGETS:
+            args = [None, *_resolve(node["args"][1:], {}, {})]
+            if _conversion_dtype(node["target"], args, _resolve(node["kwargs"], {}, {})) != dtype:
+                raise ValueError
+        elif node.get("kwargs"):
+            raise ValueError
+        return node["args"], result
+
+    for terminal in nodes:
+        if terminal.get("op") != "call_function" or terminal["target"] not in _CAST_TARGETS:
+            continue
+        claims = {device_sites.get(site) for site in _sites(terminal)}
+        if not claims & {"rms_norm", "softmax"}:
+            continue
+        if precision != "chip_bf16":
+            raise ValueError("a reduction claim requires the authenticated chip policy")
+        try:
+            (product, *_), output = read({"value_id": terminal["results"][0]["id"]}, _CAST_TARGETS, "bf16")
+            if "softmax" in claims:
+                args, result = read(product, SOFTMAX_TARGETS, "f32")
+                x, axis, *options = args
+                shape = output["shape"]
+                source, = by_value[x["value_id"]]["results"]
+                target = by_value[product["value_id"]]["target"]
+                if (not shape or min(shape) <= 0 or source["shape"] != shape or result["shape"] != shape or _dtype(source["dtype"]) != "f32"
+                        or type(axis) is not int or axis not in (-1, len(shape) - 1) or not 1 <= shape[-1] <= 1024
+                        or options and (len(options) != 1 or options[0] is not (
+                            None if target == "aten.softmax.int" else False))):
+                    raise ValueError
+                hidden.add(product["value_id"])
+                terminal.update(target=target, args=[x, axis], kwargs={}, chip_score_entry=True)
+                continue
+            (wide, inverse), _ = read(product, {"aten.mul.Tensor"}, "f32")
+            (shifted,), _ = read(inverse, {"aten.rsqrt.default"}, "f32")
+            (mean, epsilon), _ = read(shifted, {"aten.add.Tensor"}, "f32")
+            (square, axes, keep), _ = read(mean, {"aten.mean.dim"}, "f32")
+            (base, exponent), _ = read(square, {"aten.pow.Tensor_Scalar"}, "f32")
+            (x, *_), _ = read(wide, _CAST_TARGETS, "f32")
+            shape = by_value[x["value_id"]]["results"][0]["shape"]
+            valid = (base == wide and type(exponent) is int and exponent == 2 and keep is True
+                     and axes in ([-1], [len(shape) - 1]) and type(axes[0]) is int
+                     and type(epsilon) in (int, float) and epsilon == 1e-5 and output["shape"] == shape
+                     and shape and min(shape) > 0 and shape[-1] <= 2048
+                     and _dtype(by_value[x["value_id"]]["results"][0]["dtype"]) == "bf16")
+        except (KeyError, TypeError, IndexError, ValueError):
+            valid = False
+        if not valid:
+            raise ValueError("claimed reduction terminal differs from its source chain")
+        hidden.update(ref["value_id"] for ref in (wide, square, mean, shifted, inverse, product))
+        terminal.update(target=RMS_NORM_TARGET, args=[x, [shape[-1]], None, float(epsilon)], kwargs={})
+
+    if not hidden:
+        return
+    internal = {by_value[value]["id"] for value in hidden}
+    claimed = hidden | internal
+    kept = []
+    for node in nodes:
+        if node["id"] in internal:
+            continue
+        reads = set(_references((node.get("args"), node.get("kwargs")))) & claimed
+        if not reads:
+            kept.append(node)
+            continue
+        if (node["target"] != "aten._assert_tensor_metadata.default" or node.get("results")
+                or len(node["args"]) != 1 or len(reads) != 1):
+            raise ValueError("claimed reduction has another reader")
+        result, = by_value[node["args"][0]["value_id"]]["results"]
+        actual = dict(dtype=result["dtype"], device=result["device"], layout="strided", size=result["shape"])
+        if any(v is not None and actual.get(k) != v for k, v in _resolve(node["kwargs"], {}, {}).items()):
+            raise ValueError("claimed reduction has inconsistent metadata")
+    nodes[:] = kept
 
 
 def capture_sources(path, *, receipt_sha256):
@@ -180,6 +287,6 @@ def export_nodes(path):
             raise ValueError("expected one serialized export graph")
         document = json.loads(archive.read(candidates[0]))
     nodes = document["graph_module"]["graph"]["nodes"]
-    return [{"id": n.get("name", f"node_{i}"), "op": "call_function",
+    return [{"id": (n.get("name") or f"source_node_{i}"), "op": "call_function",
              "target": n["target"].removeprefix("torch.ops."),
              "args": n.get("inputs", []), "kwargs": {}} for i, n in enumerate(nodes)]

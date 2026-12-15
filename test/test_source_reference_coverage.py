@@ -79,11 +79,12 @@ class CoverageAuditTest(TestCase):
 
 
 def _device_rules():
-    root = os.environ.get("ATLAS_NPU_MODEL_ROOT")
+    # The device reference is penguin-perfmodel's rtl-math (reference_eval/device.py), pinned at device.MODEL_REVISION.
+    root = os.environ.get("ATLAS_PENGUIN_ROOT")
     if not root:
-        raise AssertionError("ATLAS_NPU_MODEL_ROOT must name the pinned model; qualification never skips")
-    return {"npu_model_revision": device.MODEL_REVISION, "numerics": "rtl", "selected_unit": "mxu1",
-            "k_order": "ascending-k32", "npu_model_root": root}
+        raise AssertionError("ATLAS_PENGUIN_ROOT must name the pinned penguin-perfmodel; qualification never skips")
+    return {"reference_model_revision": device.MODEL_REVISION, "numerics": "rtl", "selected_unit": "mxu1",
+            "k_order": "ascending-k32", "reference_model_root": root}
 
 
 def _qlinear_graph(output=True):

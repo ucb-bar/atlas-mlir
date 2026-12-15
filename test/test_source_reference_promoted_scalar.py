@@ -13,7 +13,7 @@ from atlas_mlir_native.reference_eval import EvaluationError, device, evaluate
 from atlas_mlir_native.reference_eval.decisions import SelectedDecisions, _source_provenance
 
 _NODE = "g:quantized:root:n1"
-_RULES = {"npu_model_revision": device.MODEL_REVISION, "numerics": "rtl", "k_order": "ascending-k32",
+_RULES = {"reference_model_revision": device.MODEL_REVISION, "numerics": "rtl", "k_order": "ascending-k32",
           "host_order": {"default": "lexicographic-f32"}}
 
 
