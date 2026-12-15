@@ -958,6 +958,10 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 def _layout_phase(tiles, match, op, entry, *, parts=1):
     from .layout_transport import transfer_dma_bytes
 
+    if match[0].transport == "window":
+        from .window_image import window_phase
+
+        return window_phase(tiles, match[1]["window"], entry, parts)
     _, _, segments = match
     if segments[0]["mode"] == "word_gather":
         return _word_gather_phase(tiles, match, op, entry, segments[0], parts)
@@ -1832,7 +1836,11 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             sources.append(source)
             entries.append((entry, None))
             site, = op.attributes["prov.original_sites"]
-            calls[index].update(family=match[0].name, source_sites=[site.data], **match[1],
+            sites = [site.data]
+            if window := match[1].get("window"):
+                sites = window["sites"][:1]
+                calls[index]["elided_sites"] = ([window["pad_site"]] if window["pad_site"] else []) + window["sites"][1:]
+            calls[index].update(family=match[0].name, source_sites=sites, **match[1],
                                 launches_per_invocation=len(launches), dma_bytes_per_invocation=dma_bytes)
         elif step.target == "device":
             if len(ops) != 1 or reads != list(ops[0].operands):

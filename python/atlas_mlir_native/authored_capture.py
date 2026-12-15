@@ -28,6 +28,7 @@ from atlas_mlir.export_intake import load_saved_program
 from atlas_m2m_adapter import atlas_fp8_adapter
 from .authored_constants import fold_constants, prove_constants
 from .authored_gather import gather_sites
+from .authored_windows import window_sites
 from .authored_rmsnorm import rms_norm_body
 from .export_loader import ExportBundle, load_export
 from .families import FP32_MUL_ONE, QK_SCALE, bf16_literal_word, source_families, source_family
@@ -906,6 +907,12 @@ def capture_authored(source, output):
                       if value["input_index"] is None and value["node_id"] not in native_sites}
     source_results.update((site, 0) for name, item in candidates.items()
                           for site in (name, item["operand"]) if site not in native_sites)
+    if windows := window_sites(live_nodes):
+        receipt["atlas"]["windows"] = windows
+        for name, claim in windows.items():
+            source_results.add((name, 0))
+            if claim["source"] not in native_sites:
+                source_results.add((claim["source"], 0))
     from .dense_alias import saved_sites
 
     if views := saved_sites(saved, live_nodes):

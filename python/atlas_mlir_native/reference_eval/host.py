@@ -697,7 +697,7 @@ def _extra(target, args, kwargs, rules):
         value = _tensor(args[0])
         return Tensor(value.raw.copy(), value.dtype)
     if target == "aten.max_pool2d.default":
-        return _max_pool2d(args, kwargs)
+        return _max_pool2d(args, kwargs, canonical_nan=rules.get("source_family") == "max_pool2d")
     if target == "aten.batch_norm.default":
         return _batch_norm(args, kwargs)
     if target == "aten.im2col.default":
@@ -920,11 +920,11 @@ def _batch_norm(args, kwargs):
     return Tensor(result, "bf16")
 
 
-def _max_pool2d(args, kwargs):
+def _max_pool2d(args, kwargs, *, canonical_nan):
     """PyTorch's CPU scan per window in row-major order: take a value only if it is greater.
 
     Equal values (including -0 and +0) keep the first. Padding reads are -inf and never win.
-    NaN input is refused: PyTorch's BF16 kernel returns a canonical NaN, not an input payload.
+    Only the placed BF16 kernel admits NaNs and reproduces the CPU canonical word.
     ceil_mode is refused.
     """
     _signature(args, kwargs, 2, 6)
@@ -948,7 +948,7 @@ def _max_pool2d(args, kwargs):
     if oh <= 0 or ow <= 0:
         raise ValueError("max_pool2d output shape must be positive")
     numbers = _numbers(value)
-    if np.isnan(numbers).any():
+    if not (canonical_nan and value.dtype == "bf16") and np.isnan(numbers).any():
         raise ValueError("max_pool2d NaN input is unqualified")
     result = np.empty((batch, channels, oh, ow), value.raw.dtype)
     for b, c, r, q in np.ndindex(batch, channels, oh, ow):
@@ -957,6 +957,9 @@ def _max_pool2d(args, kwargs):
             row, col = r*sh - ph + i*dh, q*sw - pw + j*dw
             if 0 <= row < height and 0 <= col < width:
                 number = numbers[b, c, row, col]
+                if np.isnan(number):
+                    best = 0x7fc0
+                    break
                 if best is None or number > best_number:
                     best, best_number = value.raw[b, c, row, col], number
         result[b, c, r, q] = (0xff80 if value.dtype == "bf16" else 0xff800000) if best is None else best

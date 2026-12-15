@@ -541,6 +541,7 @@ class AuthoredSource(TypedSource):
         self.concat_sites = receipt["atlas"].get("concat_sites", {})
         self.affine_view_sites = receipt["atlas"].get("affine_view_sites", {})
         self.repeat_reshape_sites = receipt["atlas"].get("repeat_reshape_sites", {})
+        self.window_sites = receipt["atlas"].get("windows", {})
         self.layouts = {}
         self.layout_inputs = {}
         self.dense_alias_sites = receipt["atlas"].get("dense_alias_sites", {})
@@ -840,6 +841,8 @@ class AuthoredSource(TypedSource):
                 raise ValueError(f"imported constant differs from the authenticated source at {site}")
 
     def bind_source(self, block):
+        self.layouts.clear()
+        self.layout_inputs.clear()
         self.gathers.clear()
         self.qk_scales.clear()
         self.fp32_binaries.clear()
@@ -876,6 +879,27 @@ class AuthoredSource(TypedSource):
         self._bind_fp32_casts(block)
         self._bind_integral_exp2(block)
         self._bind_reductions()
+        self.cover_search = None
+        if not self.window_sites:
+            return super().bind_source(block)
+
+        from merlin.compiler.placement.automatic import apply_patterns
+        from .authored_windows import window_regions
+        from atlas_mlir.toolchain import data_root
+
+        ops = list(block.ops)
+        regions = window_regions(ops, self.window_sites, producers, self.image_selection)
+        plan = json.loads((data_root() / "global-opt/plan.json").read_text())
+        fusion = plan["placement"]["automatic"].get("fusion", {})
+        indexed, placement = apply_patterns(block, self.image_selection.design, regions, fusion)
+        self.cover_search = placement.search
+        for _, region, _ in placement.regions:
+            op = ops[region["ops"][-1]]
+            params = region["parameters"]
+            claim = params["window"]
+            self.layouts[op] = ((source_family(region["mapping"]), {"window": claim}, ()), params["band"])
+            self.layout_inputs[op] = (producers[claim["source"], 0],)
+        return indexed
 
     def _bind_reductions(self):
         from .authored_application import _staged_phase
@@ -1108,6 +1132,9 @@ class AuthoredSource(TypedSource):
         if op in self.reduction_members:
             return ()
         from .authored_application import _layout_parts, _layout_phase
+
+        if op in self.layouts:
+            return ()
 
         if (repeat := self._repeat_reshape_match(op)) is not None:
             for candidate in (self._fold_repeat_permutation(op, repeat), repeat):

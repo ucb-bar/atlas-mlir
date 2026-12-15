@@ -160,10 +160,10 @@ class LinalgSource:
         self.slots = {f"arg{i}": value for i, value in enumerate(block.args)}
         names = {value: key for key, value in self.slots.items()}
         self.commands, self.nodes, self.intrinsics = [], {}, {}
-        self.bind_source(block)
-        covering = {op: tuple(self.covers(op)) for op in block.ops}
+        indexed = self.bind_source(block)
+        covering = {op: tuple(self.covers(op)) for _, op in indexed}
         covered = {inner for inners in covering.values() for inner in inners}
-        for index, op in enumerate(block.ops):
+        for index, op in indexed:
             key = f"op{index}"
             if op in covered:
                 continue
@@ -190,7 +190,8 @@ class LinalgSource:
         return "device" if implementation in self.device_operations else "host"
 
     def bind_source(self, block):
-        """Authenticate imported values before selecting placement."""
+        """Authenticate imported values and retain original command indices."""
+        return list(enumerate(block.ops))
 
     def covers(self, op):
         """Earlier ops whose only use is inside this op's own command, which get no command of their own."""

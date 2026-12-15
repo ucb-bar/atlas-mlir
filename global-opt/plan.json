@@ -1,6 +1,6 @@
 {
   "schema": "merlin.plan",
   "transforms": [],
-  "placement": {"prefer": "largest", "automatic": {"fusion": {"prefer": ["chain"]}}},
+  "placement": {"prefer": "largest", "automatic": {"fusion": {"prefer": ["chain", "window"]}}},
   "why": "Select the largest region admitted by the bound numerical contract and storage guards."
 }

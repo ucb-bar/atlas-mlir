@@ -871,6 +871,11 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, s
 
 def _call(target, args, kwargs, target_rules=None, *, capture_order=None, require_capture_order=False):
     from . import host, device, placed_device
+    if (target_rules or {}).get("source_family") in {"patch_gather", "max_pool2d"}:
+        if _tensor(args[0]).dtype != "bf16":
+            raise ValueError("device windows require BF16 pixels")
+        _route("placed_device")
+        return host.call(target, args, kwargs, target_rules)
     if (target_rules or {}).get("source_family") == "static_gather":
         from .gather_rows import check_gather_call
 
