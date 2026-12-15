@@ -31,7 +31,9 @@ llvm::json::Object abiSlot(unsigned index, uint64_t address, bool bf16) {
 LogicalResult selectedReuse(ModuleOp module, ArrayRef<Operation *> tiles,
                             llvm::DenseMap<unsigned, unsigned> &weightProducer,
                             llvm::DenseMap<unsigned, unsigned> &partialProducer) {
-  auto attr = module->getAttr("merlin_iface.tile_reuse");
+  auto attr = module->getAttr("atlas.tile_reuse");
+  if (!attr)
+    attr = module->getAttr("merlin_iface.tile_reuse");
   if (!attr)
     return success();
   auto requests = dyn_cast<ArrayAttr>(attr);

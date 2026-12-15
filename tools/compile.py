@@ -14,13 +14,15 @@ import sys
 import tempfile
 
 from check_dma_ring import check_binary
-from merlin.compiler.frontend.ir import op_name, parse
+from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
 from merlin.compiler.interface.tiles import REUSE, contract_digest
 from merlin.contracts import isa, load_design
 from merlin.contracts.forbidden import forbidden
 from merlin.contracts.machine import isa_digest
 from merlin.oot.repository import hooks, manifest
+from xdsl.dialects.builtin import UnitAttr
+from xdsl.rewriter import Rewriter
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,8 +33,8 @@ from atlas_mlir_native.tile_abi import TileABI
 
 
 def checked_input(source: Path, context: dict):
-    if context.get("schema") != hooks.CONTEXT_SCHEMA or context.get("input") != "merlin_iface":
-        raise ValueError("expected a merlin.oot.context for merlin_iface")
+    if context.get("schema") != hooks.CONTEXT_SCHEMA or context.get("input") not in manifest.PLACED_INPUTS:
+        raise ValueError("expected a merlin.oot.context for placed MLIR")
     selected = context.get("designs", {}).get("atlas")
     if not selected:
         raise ValueError("missing Atlas design in the compile context")
@@ -40,8 +42,18 @@ def checked_input(source: Path, context: dict):
     text = source.read_bytes().decode("utf-8")
     module = parse(text)
     module.verify()
-    verify(module, [design])
-    tiles = [op for op in module.walk() if op_name(op) == "merlin_iface.tile"]
+    from merlin.compiler.placement import outlined
+
+    placed = outlined.UNITS in module.attributes
+    if placed:
+        outlined.verify(module, [design])
+        dispatches = outlined.dispatches(module)
+        if any(getattr(row.attributes.get("kind"), "data", None) != "tile" for row in dispatches):
+            raise ValueError("Atlas device images require a tile computation at every placed call")
+        tiles = [(row.call, row.attributes) for row in dispatches]
+    else:
+        verify(module, [design])
+        tiles = [(op, op.attributes) for op in module.walk() if op_name(op) == "merlin_iface.tile"]
     if not tiles:
         raise ValueError("input has no placed tile contractions")
     policy = hooks.load(ROOT, manifest.load(ROOT))
@@ -49,7 +61,7 @@ def checked_input(source: Path, context: dict):
         raise ValueError(str(policy.problems))
     if context.get("knobs", {}) != policy.knob_values():
         raise ValueError("unsupported OOT knob selection")
-    mappings = {tile.attributes["mapping"].data for tile in tiles}
+    mappings = {attrs["mapping"].data for _, attrs in tiles}
     if len(mappings) != 1 or not mappings.issubset(policy.manifest.tile_mappings):
         raise ValueError("a native image requires a single admitted Atlas tile mapping")
     mapping_id, = mappings
@@ -59,7 +71,7 @@ def checked_input(source: Path, context: dict):
     if recipe:
         body = recipe.get("recipe", recipe)
         pins = ("design_sha256", "contract_sha256", "mapping")
-        if any(body.get(pin) != tile.attributes[pin].data for tile in tiles for pin in pins):
+        if any(body.get(pin) != attrs[pin].data for _, attrs in tiles for pin in pins):
             raise ValueError("quantization recipe and tile program select different contracts")
     errors = hooks.admit_recipe(policy.schemes, recipe)
     if errors:
@@ -67,17 +79,39 @@ def checked_input(source: Path, context: dict):
     mapping = design.software["mappings"][mapping_id]
     roles = {stage["role"]: stage["instruction"] for stage in mapping["stages"]}
     expected = Counter({roles["first_product"]: 0, roles["next_product"]: 0})
-    expected.update(roles["next_product" if len(tile.operands) == 3 else "first_product"] for tile in tiles)
-    requests = module.attributes.get(REUSE)
+    expected.update(roles["next_product" if len(tile.operands) == 3 else "first_product"] for tile, _ in tiles)
+    requests = module.attributes.get(outlined.REUSE if placed else REUSE)
     residency = [{"id": row.data["id"].data, "kind": row.data["kind"].data, "producer": row.data["producer"].value.data,
                   "consumer": row.data["consumer"].value.data} for row in requests] if requests is not None else []
     if mapping_id == "mxu0_matmul":
         expected[roles["load_weights"]] = len(tiles) - len(residency)
-    elif tiles[0].attributes["contract_sha256"].data == contract_digest(design, mapping_id):
+    elif tiles[0][1]["contract_sha256"].data == contract_digest(design, mapping_id):
         selected = {row["producer"] for row in residency if row["kind"] == "retain_rounded_partial"}
-        expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile in tiles) - len(selected)
+        expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile, _ in tiles) - len(selected)
         expected[roles["readout"]] = len(tiles) - len(selected)
-    return text, design, policy, mapping_id, expected, residency
+    return text, design, policy, mapping_id, expected, residency, placed
+
+
+def lower_placed_tiles(text, mapping):
+    from merlin.compiler.frontend.ir import entry_function
+    from merlin.compiler.placement import outlined
+
+    module = parse(text)
+    dispatches = outlined.dispatches(module)
+    entry = entry_function(module)
+    if list(entry.body.block.ops) != [*(row.call for row in dispatches), entry.body.block.last_op]:
+        raise ValueError("a device image requires one straight-line region of placed Atlas tiles")
+    module.attributes.pop(outlined.UNITS)
+    if (requests := module.attributes.pop(outlined.REUSE, None)) is not None:
+        module.attributes["atlas.tile_reuse"] = requests
+    if mapping == "mxu1_matmul":
+        module.attributes["atlas.explicit_partial_residency"] = UnitAttr()
+    operation = ir_context().get_op(f"atlas_tile.{mapping}")
+    for dispatch in dispatches:
+        op = dispatch.call
+        Rewriter.replace_op(op, operation.create(operands=op.operands, result_types=op.result_types))
+        Rewriter.erase_op(dispatch.function)
+    return print_generic(module)
 
 
 def checked_image(design, words, products, *, mapping, residency):
@@ -129,7 +163,7 @@ def checked_image(design, words, products, *, mapping, residency):
 
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
-    text, design, policy, mapping, products, residency = checked_input(source, context)
+    text, design, policy, mapping, products, residency, placed = checked_input(source, context)
     geometry = TileABI.selected(design, binaries, mapping=mapping)
     if context.get("atlas_placement") == "onchip":
         geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)
@@ -151,8 +185,12 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
                             src, "-o", dest], cwd=work, check=True)
             passes.extend(name.partition("=")[0] for name in names)
 
-        lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
-              ["--allow-unregistered-dialect"])
+        if placed:
+            (work / "tile.mlir").write_text(lower_placed_tiles(text, mapping))
+            passes.append("convert-merlin-input-to-atlas-tile")
+        else:
+            lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
+                  ["--allow-unregistered-dialect"])
         lower("tile.mlir", "virtual.mlir",
               [f"lower-atlas-tile-to-virtual=abi-report=abi.json window-base={geometry.input_base}"])
         abi_path = work / "abi.json"
