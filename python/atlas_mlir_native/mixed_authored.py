@@ -505,7 +505,9 @@ class AuthoredSource(TypedSource):
 
     device_operations = (*TypedSource.device_operations, *LAYOUT_SOURCES, dense_alias.IMPLEMENTATION)
 
-    def __init__(self, path, *, arguments, values, receipt, image_selection, views=False):
+    def __init__(self, path, *, arguments, values, receipt, image_selection, views=False, prepared=None):
+        self.prepared = prepared
+        self.chains = {}
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})

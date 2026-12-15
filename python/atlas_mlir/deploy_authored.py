@@ -44,7 +44,7 @@ def tile_mapping(source):
     return MAPPINGS[selected]
 
 
-def _check_contraction_units(calls, unit, mixed, qk_scales):
+def _check_contraction_units(calls, unit, mixed, qk_scales, chains=None):
     from atlas_mlir_native import dense_alias
     from atlas_mlir_native.authored_application import _DEVICE_BUILDERS
     from atlas_mlir_native.families import FAMILIES, QK_SCALE, family, vpu_family
@@ -57,7 +57,15 @@ def _check_contraction_units(calls, unit, mixed, qk_scales):
         device = region['target'] == 'device'
         if call.get('context_index') != index or call.get('placement') != ('accelerator' if device else 'host'):
             raise Refusal('published call differs from its placed region')
+        if 'members' in call and (not device or len(region['operations']) < 2):
+            raise Refusal('unexpected chain members on a single call')
         if not device:
+            continue
+        if len(region['operations']) > 1:
+            keys = tuple(region['operations'])
+            if (not chains or keys not in chains or call.get('unit') != unit or call.get('launches_per_invocation') != 1
+                    or call.get('members') != chains[keys] or 'family' in call):
+                raise Refusal('published chain differs from its placed members or unit')
             continue
         key, = region['operations']
         op = instructions[key]
@@ -121,6 +129,18 @@ class AuthoredStages:
         adapter = mixed.adapter
         self.qk_scales = {key: (_site(op), _site(adapter.qk_scales[op]))
                           for key, op in adapter.nodes.items() if op in adapter.qk_scales}
+        self.chains = {}
+        for keys in adapter.chains:
+            records = []
+            for key in keys:
+                op = adapter.nodes[key]
+                site = _site(op)
+                name = {'atlas.quantize_act': 'quantize_act', 'atlas.qlinear': 'qlinear', 'linalg.generic': 'relu'}[op.name]
+                record = dict(family=name, source_sites=[site])
+                if name == 'quantize_act':
+                    record['reference_sites'] = [adapter.quantizer_reference_sites[site]]
+                records.append(record)
+            self.chains[keys] = records
         settings = board_settings('onchip' if self.jtag else 'ddr', f2_pmu=self.f2_pmu)
         publish_application(mixed, self.design, out / 'compiled' / 'application',
                             clock=settings['clock_hz'], binaries=bin_dir(),
@@ -182,14 +202,15 @@ class AuthoredStages:
                         })
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
         mixed = json.loads((out / 'compiled/mixed/program.json').read_text())
-        _check_contraction_units(deployment['calls'], unit, mixed, self.qk_scales)
+        _check_contraction_units(deployment['calls'], unit, mixed, self.qk_scales, self.chains)
         source = context['authored_export']
         binding = context['authored_capture_binding']
-        sites = {site: call['family'] for call in deployment['calls'] if call.get('family') not in (None, 'quantize_act')
+        calls = [member for call in deployment['calls'] for member in call.get('members', [call])]
+        sites = {site: call['family'] for call in calls if call.get('family') not in (None, 'quantize_act', 'qlinear')
                  for site in call.get('source_sites', ())}
         sites.update({site: family for call in deployment['calls']
                       for site, family in call.get('source_families', {}).items()})
-        quantizers = [call for call in deployment['calls'] if call.get('family') == 'quantize_act']
+        quantizers = [call for call in calls if call.get('family') == 'quantize_act']
         if quantizers:
             check_hashes(context['authored_hashes'])
             source.verify_unchanged()

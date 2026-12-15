@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
+from xdsl.dialects.linalg.ops import GenericOp
 
 from merlin.contracts import isa
 from merlin.compiler.semantic.model import KernelRequest, SemanticNode, TensorType, pointwise_identity_maps
@@ -1667,7 +1668,22 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
         writes = [adapter.slots[key] for key in step.outputs]
         implementation = adapter.intrinsics.get(region["operations"][0], ("",))[0] if len(ops) == 1 else ""
         row = family(implementation) or vpu_family(implementation)
-        if implementation == dense_alias.IMPLEMENTATION:
+        if step.target == "device" and len(ops) > 1:
+            from .connected import phase
+
+            dispatch = adapter.chains[tuple(region["operations"])]
+            expected_inputs = list(dict.fromkeys(
+                value for op in ops for value in (op.inputs if isinstance(op, GenericOp) else op.operands)
+                if value.owner not in ops
+            ))
+            if (reads != expected_inputs or writes != list(ops[-1].results)
+                    or [v.type for v in reads] != [v.type for v in dispatch.operands]):
+                raise ValueError("chain differs from its placed dispatch")
+            source, launches, details = phase(tiles, adapter, dispatch, entry)
+            sources.append(source)
+            entries.append((entry, None))
+            calls[index].update(details, launches_per_invocation=1)
+        elif implementation == dense_alias.IMPLEMENTATION:
             op, = ops
             if reads != [adapter.dense_aliases[op]] or writes != list(op.results):
                 raise ValueError("same-order view differs from its bound source and result")

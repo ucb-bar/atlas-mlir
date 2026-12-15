@@ -55,7 +55,7 @@ def test_deploy_refuses_missing_or_mismatched_contraction_unit(tmp_path, mxu, wr
     call = {"placement": "accelerator", "context_index": 0}
     mixed = tmp_path / "compiled/mixed/program.json"
     mixed.parent.mkdir()
-    stages = SimpleNamespace(qk_scales={})
+    stages = SimpleNamespace(qk_scales={}, chains={})
     if family == "qk_scale":
         call.update(fused_producer_site="qk_matmul", source_sites=["mul_6"])
         stages.qk_scales[0] = ("mul_6", "qk_matmul")
@@ -113,3 +113,23 @@ def test_deploy_distinguishes_zero_launch_views_from_contractions():
         _check_contraction_units([dict(view, launches_per_invocation=1), fused], "mxu1", mixed, scales)
     with pytest.raises(Refusal):
         _check_contraction_units([view], "mxu1", placed("atlas.qlinear"), {})
+
+
+def test_deploy_checks_every_member_of_a_selected_dispatch():
+    mixed = placed("atlas.quantize_act", "atlas.qlinear", "aten.relu.default")
+    keys = (0, 1, 2)
+    mixed["regions"] = [dict(target="device", operations=list(keys))]
+    members = [dict(family="quantize_act", source_sites=["pack"], reference_sites=["quant"]),
+               dict(family="qlinear", source_sites=["product"]), dict(family="relu", source_sites=["activation"])]
+    call = dict(context_index=0, placement="accelerator", members=members, unit="mxu1", launches_per_invocation=1)
+
+    def check(row):
+        _check_contraction_units([row], "mxu1", mixed, {}, {keys: members})
+
+    check(call)
+    for change in (dict(unit="mxu0"), dict(launches_per_invocation=2), dict(members=members[1:]),
+                   dict(members=members[::-1]), dict(members=[dict(members[0], reference_sites=["other"]), *members[1:]])):
+        with pytest.raises(Refusal, match="published chain"):
+            check(call | change)
+    with pytest.raises(Refusal, match="unexpected chain"):
+        _check_contraction_units([call], "mxu1", placed("atlas.qlinear"), {})

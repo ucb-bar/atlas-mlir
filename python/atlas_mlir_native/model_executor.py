@@ -75,6 +75,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     from m2m.bundle import write_manifest, write_program, validate_bundle
     from m2m.contract_tile import tile
     from merlin.oot.grading.probe import compile as oot_compile
+    from merlin.oot.repository.forms import forms_of
     from merlin.oot.repository.hooks import lower
     from atlas_mlir_native.mxu1_capture import recipe, register_tile
 
@@ -160,7 +161,10 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     validate_bundle(bundle)
     lowered = dest / "lowered"
     result = lower(root, bundle, [design], lowered, check_level="none")
-    if not result["ok"] or result["programs"]["tile"]["forms"] != {"dispatch_tile": panels * rows}:
+    interface = lowered / "tile/interface.mlir"
+    forms = forms_of(interface.read_text())
+    if (not result["ok"] or result["programs"]["tile"]["forms"] != {"dispatch_tile": len(forms)}
+            or [name for form in forms for name in form.get("mappings", [form["mapping"]])] != [mapping] * (panels * rows)):
         raise ValueError("OOT did not place all the source contractions")
     context = lowered / "tile/context.json"
     if onchip or readout is not None:
@@ -172,7 +176,7 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
             record["atlas_load_sides"] = load_sides
             record["atlas_tile_count"] = tile_count
         context.write_text(json.dumps(record, indent=2) + "\n")
-    oot_compile(root, lowered / "tile/interface.mlir", dest / "compiled", context=context)
+    oot_compile(root, interface, dest / "compiled", context=context)
 
 
 class ModelExecutor:

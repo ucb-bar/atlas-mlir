@@ -45,6 +45,8 @@ def checked_input(source: Path, context: dict):
     if not tiles:
         raise ValueError("input has no placed tile contractions")
     policy = load_policy(ROOT)
+    if hooks.refused_dispatches(policy.manifest, text):
+        raise ValueError("unsupported Atlas dispatch or tile mapping")
     if context.get("knobs", {}) != policy.knob_values():
         raise ValueError("unsupported OOT knob selection")
     mappings = {tile.attributes["mapping"].data for tile in tiles}
@@ -75,12 +77,12 @@ def checked_input(source: Path, context: dict):
         selected = {row["producer"] for row in residency if row["kind"] == "retain_rounded_partial"}
         expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile in tiles) - len(selected)
         expected[roles["readout"]] = len(tiles) - len(selected)
-    return text, design, policy, mapping_id, expected, residency
+    return text, design, policy, mapping_id, expected, residency, module
 
 
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
-    text, design, policy, mapping, products, residency = checked_input(source, context)
+    text, design, policy, mapping, products, residency, module = checked_input(source, context)
     geometry = TileABI.selected(design, binaries, mapping=mapping)
     readout = context.get("atlas_authored_readout")
     load_sides = context.get("atlas_load_sides", 0)
@@ -111,7 +113,21 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
                             src, "-o", dest], cwd=work, check=True)
             passes.extend(name.partition("=")[0] for name in names)
 
-        lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
+        tile_input = "input.mlir"
+        if any(op_name(op) == "merlin_iface.dispatch" for op in module.walk()):
+            from merlin.compiler.frontend.ir import entry_function, print_generic
+            from merlin.compiler.interface.tiles import inline_chains
+            from xdsl.rewriter import Rewriter
+
+            function = entry_function(module)
+            if [op_name(op) for op in function.body.block.ops] != ["merlin_iface.dispatch", "func.return"]:
+                raise ValueError("one raw tile chain is required per image")
+            Rewriter.replace_op(function, inline_chains(function))
+            module.verify()
+            verify(module, [design])
+            tile_input = "chain.mlir"
+            (work / tile_input).write_text(print_generic(module))
+        lower(tile_input, "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
               ["--allow-unregistered-dialect"])
         options = f"abi-report=abi.json window-base={geometry.input_base}"
         if readout is not None:

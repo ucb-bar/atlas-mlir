@@ -66,8 +66,9 @@ def _source(source, output, *, build, manifest, design=None, views=False):
                         or binding["bundle_sha256"] != digest(source / "bundle.json")
                         or binding["adapter"]["policy_sha256"] != manifest["policy_sha256"]):
                     raise ValueError("authored Atlas source binding differs from capture or policy")
-            source_text = prepare_program(program, bundle.format, elements=elements, dialects=dialects,
-                                          storage_type=storage_types).prepared_text
+            prepared = prepare_program(program, bundle.format, elements=elements, dialects=dialects,
+                                       storage_type=storage_types)
+            source_text = prepared.prepared_text
             arguments = program.arguments
             values = load_arguments(program)
         else:
@@ -90,18 +91,23 @@ def _source(source, output, *, build, manifest, design=None, views=False):
             selection = ImageSelection(design, bin_dir(), onchip=manifest.get("onchip", False),
                                        target_memory=manifest.get("target_memory"), mapping=manifest["recipe"]["mapping"])
             return AuthoredSource(path, arguments=arguments, values=values, receipt=binding["adapter"],
-                                  image_selection=selection, views=build or views)
+                                  image_selection=selection, views=build or views, prepared=prepared)
         return LinalgSource(path, arguments=arguments, values=values)
     from .mixed_torch import TorchSource
     return TorchSource(source, manifest)
 
 
-def _describe(adapter, *, views=False):
+def _describe(adapter, *, views=False, authored=False):
     commands, aliases = adapter.forward_affine_views() if views else (adapter.commands, {})
+    schedule = {}
+    if authored:
+        from .connected import schedule as select_schedule
+
+        commands, schedule = select_schedule(adapter, commands, aliases)
     edges = {"aliases": aliases} if aliases else {}
     regions = assemble_regions(commands, adapter.returns, inputs=(*adapter.inputs, *adapter.bindings), **edges)
     description = {"inputs": adapter.inputs, "bindings": adapter.bindings, "instructions": commands,
-                   "regions": regions, "returns": adapter.returns}
+                   "regions": regions, "returns": adapter.returns, **schedule}
     if views:
         # An empty map still tells load_mixed to repeat the forwarding proof.
         description["affine_views"] = aliases
@@ -154,7 +160,9 @@ def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, polic
         source_file = source if linalg else bundle_path if bundle else source / "model.pt2"
         manifest["source_sha256"] = digest(source_file)
         manifest["mlir_sha256"] = adapter.mlir_sha256
-        manifest.update(_describe(adapter, views=getattr(adapter, "views", False)))
+        manifest.update(_describe(adapter, views=getattr(adapter, "views", False), authored=authored))
+        if "interface" in manifest:
+            (stage / "interface.mlir").write_text(manifest["interface"])
         path = stage / "program.json"
         path.write_text(json.dumps(manifest, indent=1) + "\n")
         mixed = MixedProgram(adapter, manifest, digest(path)) if authored else None
@@ -206,7 +214,13 @@ def load_mixed(source, output, *, design=None):
         raise ValueError("mixed program source digest changed")
     views = "affine_views" in manifest
     adapter = _source(source, output, build=False, manifest=manifest, design=design, views=views)
+    description = _describe(adapter, views=views, authored=manifest["format"] == "authored_bundle")
+    interface = output / "interface.mlir"
+    if (manifest.get("dispatch_search") != description.get("dispatch_search")
+            or manifest.get("interface") != description.get("interface")
+            or (interface.read_text() if interface.exists() else None) != description.get("interface")):
+        raise ValueError("mixed program differs from its selected dispatches")
     if adapter.mlir_sha256 != manifest["mlir_sha256"] or any(
-            manifest[key] != value for key, value in _describe(adapter, views=views).items()):
+            manifest[key] != value for key, value in description.items()):
         raise ValueError("mixed program differs from the linked source or SSA placement")
     return MixedProgram(adapter, manifest, digest(path))

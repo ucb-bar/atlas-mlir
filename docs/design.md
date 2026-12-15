@@ -113,3 +113,13 @@ One dispatch per layer is not reached. The distinct images of one layer total mo
 The optimized pipeline and its switches follow separately, once the board spill limit is fixed.
 
 The priority order and fusion list are replaced by declared families with Merlin selecting the cover, as stated above.
+
+## Connected dispatch
+
+The authored DDR path binds supported source operations to numerical tile contracts before calling Merlin's prepared-program pipeline. The Atlas design lists legal transitions. The OOT manifest advertises the chain schedule and the raw mappings. The design limits raw chains to whole programs, and the plan prefers chains. A partial raw cover keeps the existing tile route. Only the authenticated authored path enables quantizer, scaled product, and sign clamp chains within a larger program. Merlin chooses the cover and writes one `merlin_iface.dispatch` per selected chain. Inspect `compiled/mixed/interface.mlir` and the dispatch search in `compiled/mixed/program.json` for the member sites, SSA edges, and reuse requests.
+
+For a full 32 by 32 BF16 tile, the static reference quantizer returns E4M3 codes and an i32 exponent. MXU1 uses the codes and unmodified weight bytes. The scale computation consumes the same quantizer's exponent and the stored per-channel weight exponents. A scaled Linear can exit directly after one or two 32-channel readouts. For one readout, a following ReLU can also feed another quantizer without a host round trip. When both quantizer results leave the chain, the image writes 1,024 code bytes and a 32-byte aligned block containing the signed i32 exponent with zero padding. The host reads the codes and four exponent bytes into separate outputs. Each selected chain produces one timed image. Any failed image proof stops compilation.
+
+The scaled product requires a bias and immutable parameters. Both admission and the independent evaluator read the scale and bias limits from the design numerics. Exponent sums in [-100, 95] keep the [K32 domain](already-quantized-k32-domain.md) within the normal BF16 range for every nonzero product. Bias magnitudes below BF16 word `0x7b00` exclude ambiguity at the upper bound. The device truncates the BF16 bias sum where FX rounds to nearest even. The device ReLU sign clamp maps negative zero and negative NaNs to positive zero where FX preserves them.
+
+Other shapes, dynamic quantizers, on-chip placement, and forwarded views keep their existing routes. An intervening host scan separates two dispatches. A raw reduction chain uses the existing native tile compiler and carries the unchanged weight or rounded partial retention requests. The standalone raw compiler rejects mixed mappings, which require the authenticated authored parameter binding.

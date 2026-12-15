@@ -380,7 +380,7 @@ def _policy():
     return load_policy(data_root())
 
 
-def compile_virtual(source, design, geometry, binaries, out):
+def compile_virtual(source, design, geometry, binaries, out, *, mapping=None, products=None):
     out = Path(out)
     out.mkdir(parents=True)
     (out / "virtual.mlir").write_text(source)
@@ -391,7 +391,7 @@ def compile_virtual(source, design, geometry, binaries, out):
     def lower(src, dest, names):
         subprocess.run([opt, *(f"--{name}" for name in names), src, "-o", dest], cwd=out, check=True)
 
-    image, words, counts, _ = virtual_to_image(out, lower, emit, design, _policy(), {}, geometry,
+    image, words, counts, _ = virtual_to_image(out, lower, emit, design, _policy(), products or {}, geometry,
                                                _tool_module("check_dma_ring").check_binary,
-                                               _tool_module("check_delay_floors").check_image)
+                                               _tool_module("check_delay_floors").check_image, mapping=mapping)
     return bytes(image), words, counts
