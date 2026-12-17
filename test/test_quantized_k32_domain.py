@@ -9,10 +9,7 @@ from fractions import Fraction
 from math import gcd
 import unittest
 
-import numpy as np
-
-from atlas_mlir_native.already_quantized import valid_codes
-from atlas_mlir_native.reference import mxu1_cap448_lane
+from atlas_mlir_native.mxu1_lane import mxu1_cap448_lane
 
 
 ADMITTED_CODES = (0, *range(8, 127), *range(136, 255))
@@ -78,11 +75,12 @@ def bf16_fraction(word):
 
 class QuantizedK32DomainTest(unittest.TestCase):
     def test_product_grid_uses_only_admitted_normal_codes_and_positive_zero(self):
-        valid_codes(np.array(ADMITTED_CODES, np.uint8))
+        for code in ADMITTED_CODES:
+            mxu1_cap448_lane([code] * 32, [0] * 32)
         excluded = sorted(set(range(256)) - set(ADMITTED_CODES))
         for code in excluded:
             with self.subTest(code=code), self.assertRaises(ValueError):
-                valid_codes(np.array([code], np.uint8))
+                mxu1_cap448_lane([code] * 32, [0] * 32)
         # Each normal code is an integer in units 2^-9, including exponent15.
         integers = [0 if not code else (-1 if code & 128 else 1) *
                     (8 | (code & 7)) * (1 << (((code >> 3) & 15)-1))

@@ -195,7 +195,7 @@ def test_emitted_readout_edges_and_seed(tmp_path):
     from atlas_mlir_native.authored_application import _tile_source
     from atlas_mlir_native.authored_readout import check_exponents, check_result
     from atlas_mlir_native.model_executor import _compile
-    from tools.check_delay_floors import check_image
+    from check_delay_floors import check_image
 
     design_path = os.environ.get("MERLIN_OOT_DESIGN")
     assert design_path, "set MERLIN_OOT_DESIGN to the selected Atlas spec"
@@ -354,8 +354,8 @@ def test_packed_sides_load_once_per_channel_slice_across_split_k(tmp_path, tail)
     from atlas_mlir.toolchain import bin_dir, data_root
     from atlas_mlir_native.authored_application import _linear, _tile_source, _tiles
     from atlas_mlir_native.authored_images import ImageSelection
-    from tools.check_delay_floors import check_image
-    from tools.run_model_images import EXACT, bind
+    from check_delay_floors import check_image
+    from run_model_images import EXACT, bind
 
     design_path = os.environ.get("MERLIN_OOT_DESIGN")
     assert design_path, "set MERLIN_OOT_DESIGN to the selected Atlas spec"
@@ -492,8 +492,8 @@ def test_row_batches_share_weights_and_match_single_tiles(tmp_path):
     from atlas_mlir_native.authored_weights import pack
     from atlas_mlir_native.authored_application import _linear, _row_batches, _tile_source, _tiles
     from atlas_mlir_native.authored_images import ImageSelection, ImageTiles
-    from tools.check_delay_floors import check_image
-    from tools.run_model_images import EXACT, bind
+    from check_delay_floors import check_image
+    from run_model_images import EXACT, bind
 
     design_path = os.environ.get("MERLIN_OOT_DESIGN")
     assert design_path, "set MERLIN_OOT_DESIGN to the selected Atlas spec"

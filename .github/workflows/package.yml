@@ -66,6 +66,25 @@ jobs:
           git rev-parse HEAD > SOURCE_REVISION
           python -m pip install build
           python -m build
+      - uses: actions/checkout@v4
+        with:
+          repository: riscv-software-src/riscv-tests
+          ref: 61d7d4863db26c864aeeb84c8381b614b762085e
+          path: out/runtime/toolchains/riscv-tools/riscv-tests
+          submodules: true
+      - uses: actions/checkout@v4
+        with:
+          repository: riscv-software-src/riscv-isa-sim
+          ref: 609dbe0b9994154833039209fa37151e7c05e9d4
+          path: out/spike
+      - name: Build Spike for the host phase execution test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y device-tree-compiler gcc-riscv64-unknown-elf
+          mkdir out/spike-build
+          cd out/spike-build
+          ../spike/configure --without-boost --without-boost-asio --without-boost-regex
+          make -j2 spike
       - name: Build and test compiler with the penguin-perfmodel reference model
         run: |
           "$MODEL_PYTHON" -m pip install "torch==2.10.0+cpu" --index-url https://download.pytorch.org/whl/cpu
@@ -73,6 +92,9 @@ jobs:
           "$MODEL_PYTHON" -c 'from atlas_mlir.torchao import setup; setup()'
           export MERLIN_NATIVE_ROOT="$GITHUB_WORKSPACE/out/package-merlin"
           export MERLIN_OOT_DESIGN="$MERLIN_NATIVE_ROOT/examples/designs/atlas/spec"
+          export SPIKE="$GITHUB_WORKSPACE/out/spike-build/spike"
+          export MERLIN_EXT_CHIPYARD="$GITHUB_WORKSPACE/out/runtime" RISCV=/usr
+          export MERLIN_MLIR_INSTALL="$CONDA_PREFIX" ATLAS_LLVM_BIN="$CONDA_PREFIX/bin"
           cmake -S . -B build -G Ninja -DMLIR_DIR="$CONDA_PREFIX/lib/cmake/mlir" -DPython3_EXECUTABLE="$MODEL_PYTHON" -DATLAS_PENGUIN_ROOT="$GITHUB_WORKSPACE/out/package-penguin"
           cmake --build build --parallel 2
           PYTHONPATH="$GITHUB_WORKSPACE/out/package-merlin/src:$GITHUB_WORKSPACE/out/package-merlin" ctest --test-dir build --output-on-failure --parallel 2 --no-tests=error

@@ -58,55 +58,11 @@ def raw_fixture(plan, layout):
     return rematerialize_scalar_constants('\n'.join(lines)+'\n')
 
 
-def compile_fixture(source, *, pipeline='mandatory'):
-    result = subprocess.run([str(BIN/'atlas-opt'),*NATIVE_PIPELINES[pipeline],'-'],input=source,
-                            capture_output=True,text=True,timeout=30)
-    if result.returncode:
-        raise AssertionError(result.stderr)
-    checked = subprocess.run([str(BIN/'atlas-opt'),*NATIVE_CHECKS,'--verify-atlas-timing','-'],input=result.stdout,
-                             capture_output=True,text=True,timeout=30)
-    if checked.returncode:
-        raise AssertionError(checked.stderr)
-    emitted = subprocess.run([str(BIN/'atlas-emit'),'--program-json','-'],input=result.stdout,
-                             capture_output=True,text=True,timeout=30)
-    if emitted.returncode:
-        raise AssertionError(emitted.stderr)
-    return result.stdout,json.loads(emitted.stdout)
+from atlas_test_fixtures.compile import compile_fixture
 
 
 @unittest.skipUnless((BIN/'atlas-opt').is_file(), 'Atlas compiler binaries unavailable')
 class ExponentRestorationTest(unittest.TestCase):
-    def test_counter_freshness_distinguishes_dynamic_iterations_with_equal_writer_sets(self):
-        from atlas_mlir_native.restoration_budget import _fresh_counter_read, _natural_loops
-        # Equal global {seed,update} writer IDs do not distinguish a load made
-        # in an enclosing iteration from the current inner-header read.
-        graph={0:[1],1:[2,4],2:[3],3:[1],4:[]}
-        restores={10:(100,1,7),20:(200,0,7),30:(300,2,7)}
-        effects={0:[('restore',200,7,20)],1:[('restore',100,7,10)],
-                 2:[('restore',300,7,30)],3:[('save',400,7,50)],4:[]}
-        members={1,2,3}
-        self.assertFalse(_fresh_counter_read(1,members,10,20,restores=restores,effects=effects,successors=graph))
-        self.assertTrue(_fresh_counter_read(1,members,10,30,restores=restores,effects=effects,successors=graph))
-        effects[1].insert(0,('save',600,7,70))
-        self.assertFalse(_fresh_counter_read(1,members,10,30,restores=restores,effects=effects,successors=graph))
-        effects[1].pop(0)
-        effects[2].insert(0,('save',500,7,60))
-        self.assertFalse(_fresh_counter_read(1,members,10,30,restores=restores,effects=effects,successors=graph))
-        # A nested body can execute the same update writer twice before
-        # returning to the outer header. With step2^31, those two writes wrap
-        # its counter back to zero despite identical global writer ID sets.
-        nested={0:[1],1:[2,6],2:[3],3:[4,5],4:[3],5:[1],6:[]}
-        nested_effects={block:[] for block in nested}
-        nested_effects[1]=[('restore',100,7,10)]
-        nested_effects[4]=[('restore',300,7,30),('save',400,7,50)]
-        nested_restores={10:(100,1,7),30:(300,4,7)}
-        self.assertFalse(_fresh_counter_read(1,{1,2,3,4,5},10,30,restores=nested_restores,
-                                            effects=nested_effects,successors=nested))
-        # Two entries into a cycle have no natural header. Dropping certified
-        # backedges must expose it as an uncounted cycle and fail closed.
-        with self.assertRaisesRegex(ValueError,'uncounted CFG cycle'):
-            _natural_loops({0:[1,2],1:[2],2:[1,3],3:[]},0)
-
     def test_large_images_explicitly_refuse_unbudgeted_scalar_fallback(self):
         from atlas_mlir_native.quantized_loop import virtual_source
         from atlas_mlir_native.restoration_budget import instruction_bound

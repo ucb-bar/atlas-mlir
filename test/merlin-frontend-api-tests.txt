@@ -9,12 +9,9 @@ test_bounded_pointwise_sources
 test_bounded_row_loops
 test_device_boundary
 test_dispatch_execution_budget
-test_dma_zero_reuse
-test_exact_float_application
 test_exact_float_binary_groups
 test_exact_float_device
 test_exact_float_unary_tiles
-test_exact_float_vector_preflight
 test_exponent_mask_setup
 test_exponent_page_cache
 test_exponent_page_prefix
@@ -24,7 +21,6 @@ test_float_operand_cache
 test_guarded_softmax
 test_hierarchical_rmsnorm
 test_hierarchical_rmsnorm_c
-test_layout_bursts
 test_layout_device
 test_layout_prefix_application
 test_layout_singleton
@@ -65,7 +61,6 @@ test_row_dispatch_budget
 test_scalar_broadcast_device
 test_shared_weight_panels
 test_sigmoid
-test_slot_scheduling
 test_softmax_c_package
 test_static_quantizer_dispatch
 test_vector_quantize_live

@@ -131,9 +131,6 @@ def test_layer_norm_restores_the_second_sum_tail(width, affine, penguin_rules, t
 
 @pytest.fixture(scope="module")
 def chip_router():
-    if os.environ.get("ATLAS_TEST_CHIP_PROFILE") != "1":
-        pytest.skip("set ATLAS_TEST_CHIP_PROFILE=1 with ATLAS_TORCHAO_ROOT at eea3fae and its reference submodules")
-
     from types import SimpleNamespace
 
     from atlas_mlir.provenance import OOT_EXPORTER

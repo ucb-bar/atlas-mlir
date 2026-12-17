@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import pytest
 
-from atlas_mlir.export_intake import admit_input_dtype, host_math_contract, wrapper_prefix
+from atlas_mlir.export_intake import admit_input_dtype, wrapper_prefix
 
 
 def test_unprefixed_and_prefixed_sites_select_one_prefix():
@@ -22,13 +22,26 @@ def test_missing_or_ambiguous_prefix_refuses(fx_sites, export_sites):
         wrapper_prefix(fx_sites, export_sites)
 
 
-def test_host_math_contract_declares_the_built_rv64_archive(tmp_path):
-    from merlin.compiler.lower.c.unary_math import validate_policy
+def test_authored_host_math_binds_both_archives(tmp_path):
+    import json
+    import subprocess
     from atlas_mlir.deploy import digest
+    from atlas_mlir.deployment_stages import authored_host_math
 
-    contract = host_math_contract(tmp_path)
-    assert validate_policy(contract) == contract
-    assert contract["linkage"]["archive_sha256"] == digest(tmp_path / "rv64" / "libmerlin-host-math.a")
+    handoff = tmp_path / "handoff"
+    handoff.mkdir()
+    phase = dict(entry="phase", rv64="phase.rv64.o", native="phase.native.o")
+    (handoff / "abi.json").write_text(json.dumps(dict(host_phases=[phase])))
+    for name in (phase["rv64"], phase["native"]):
+        subprocess.run(["cc", "-x", "c", "-c", "-o", handoff / name, "-"], check=True, text=True,
+                       input="extern float expf(float); float phase(float x) { return expf(x); }")
+    contract = authored_host_math(tmp_path, tmp_path)
+    assert contract["functions"] == ["expf"]
+    for target in ("rv64", "x86"):
+        archive = tmp_path / "host-math" / target / "libmerlin-host-math.a"
+        assert contract["archives"][target] == {"path": archive, "sha256": digest(archive)}
+    for path, expected in contract["reference_hashes"].items():
+        assert digest(path) == expected
 
 
 @pytest.mark.parametrize("dtype", ["BF16", "F32", "I64", "BOOL"])

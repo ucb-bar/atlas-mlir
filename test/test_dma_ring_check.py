@@ -109,26 +109,24 @@ class DMARingCheckTest(unittest.TestCase):
         self.assert_refused([jalr, NOP, HALT], 0, "JALR")
 
 class DeploymentRingCheckTest(unittest.TestCase):
-    def test_deployment_refuses_an_image_that_breaks_the_order_rule(self) -> None:
-        from atlas_mlir_native.provider_deployment import _check_dma_ring
+    def test_deployment_refuses_an_image_that_breaks_the_order_rule(self):
+        import os
+        from atlas_mlir.toolchain import bin_dir
+        from atlas_mlir_native.authored_images import ImageSelection
+        from merlin.contracts import load_design
 
-        refusals = []
-        with tempfile.TemporaryDirectory() as folder:
-            good, bad = Path(folder) / "good.bin", Path(folder) / "bad.bin"
-            good.write_bytes(b"".join(w.to_bytes(4, "little") for w in [dma(0), wait(0), HALT]))
-            bad.write_bytes(b"".join(w.to_bytes(4, "little") for w in [dma(0), HALT]))
-            _check_dma_ring([good, bad], lambda *args: refusals.append(args))
-        [(message, status)] = refusals
-        self.assertEqual(status, "unqualified_target")
-        self.assertIn("REFUSED", message)
-        self.assertIn("bad.bin", message)
+        selection = ImageSelection(load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), bin_dir())
+        bad = dma(0).to_bytes(4, "little") + HALT.to_bytes(4, "little")
+        with self.assertRaisesRegex(ValueError, "DMA ring order check failed at word 1: program ends"):
+            selection._prove(("bad",), lambda path: (bad, ([], []), True, False, path))
+        self.assertNotIn(("bad",), selection._images)
 
     def test_installed_wheel_layout_finds_the_check(self) -> None:
         import shutil
         from unittest.mock import patch
 
         from atlas_mlir import toolchain
-        from atlas_mlir_native import provider_deployment
+        from atlas_mlir_native.vpu_image import _tool_module
 
         with tempfile.TemporaryDirectory() as folder:
             package = Path(folder) / "site-packages" / "atlas_mlir"
@@ -141,15 +139,16 @@ class DeploymentRingCheckTest(unittest.TestCase):
                 shutil.copyfile(ROOT / name, dest)
             bad = Path(folder) / "bad.bin"
             bad.write_bytes(b"".join(w.to_bytes(4, "little") for w in [dma(0), HALT]))
-            refusals = []
             with (patch.object(toolchain, "PACKAGE", package),
                   patch.object(toolchain, "SOURCE_ROOT", Path(folder)),
-                  patch.dict("os.environ", {"ATLAS_ROOT": ""}),
-                  patch.object(provider_deployment.subprocess, "run", wraps=provider_deployment.subprocess.run) as scan):
-                provider_deployment._check_dma_ring([bad], lambda *args: refusals.append(args))
-        self.assertEqual(scan.call_args.args[0][2], str(share / "tools/check_dma_ring.py"))
-        [(message, _)] = refusals
-        self.assertIn(f"REFUSED {bad} word 1: program ends", message)
+                  patch.dict("os.environ", {"ATLAS_ROOT": ""})):
+                _tool_module.cache_clear()
+                self.addCleanup(_tool_module.cache_clear)
+                checker = _tool_module("check_dma_ring")
+                self.assertEqual(Path(checker.__file__), share / "tools/check_dma_ring.py")
+                result = checker.check_binary(bad.read_bytes())
+                self.assertEqual((result["status"], result["word"]), ("REFUSED", 1))
+                self.assertIn("program ends", result["reason"])
 
 
 if __name__ == "__main__":

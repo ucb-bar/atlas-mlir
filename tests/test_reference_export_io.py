@@ -100,10 +100,9 @@ def test_raw_source_and_fixture_bits_without_framework_or_goldens(tmp_path, comp
 
 
 def test_read_real_torch_export(tmp_path):
-    torch = pytest.importorskip("torch")
+    import torch
     minor = {"2.10": 15, "2.11": 17}.get(".".join(torch.__version__.split(".")[:2]))
-    if minor is None:
-        pytest.skip("requires a Torch release with a qualified export schema")
+    assert minor is not None, "requires a Torch release with a qualified export schema"
 
     class ReluWithWeight(torch.nn.Module):
         def __init__(self):

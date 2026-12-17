@@ -108,8 +108,21 @@ def swap_sources(machine: str, first: set[int], second: set[int]) -> str:
     moved = [n for n, line in enumerate(ops) if owner(line) in second]
     if not moved or moved[0] <= start:
         raise AssertionError("the second transfer must follow the first")
-    rest = [line for n, line in enumerate(ops[start:], start) if n not in set(moved)]
-    return reorder(machine, ops[:start] + [ops[n] for n in moved] + rest)
+    # Hoist shared scalar setup, but keep private staging addresses with
+    # their transfers. In particular the loop must keep its branch offsets.
+    def setup_register(line):
+        match = re.search(r'"atlas\.(?:upper|alu_imm)".*?dst = (\d+)', line)
+        return match[1] if match else None
+
+    written = {setup_register(ops[n]) for n in moved}
+    shared = [n for n in range(start, moved[0]) if setup_register(ops[n]) not in written]
+    # Following stores can reuse the moved load's staging address. Leave
+    # the address setup in place for those stores too.
+    removed = set(shared + moved)
+    if '"atlas.branch"' not in machine:
+        removed.difference_update(n for n in moved if setup_register(ops[n]))
+    rest = [line for n, line in enumerate(ops[start:], start) if n not in removed]
+    return reorder(machine, ops[:start] + [ops[n] for n in shared + moved] + rest)
 
 
 class SourceMemoryContractTest(unittest.TestCase):

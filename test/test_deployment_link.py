@@ -113,6 +113,27 @@ class LinkBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(Refusal, 'differs from the measured sizing link'):
                 d.link(self.context)
 
+    def test_board_link_enforces_fixed_window_bounds(self):
+        from atlas_mlir_native.soc import SOC
+
+        ddr = SOC.memory_region("ddr")
+        self.context["transport"] = "spi"
+        start = ddr.base + 0x7000
+        self.context["objects"]["host_linked"] = {"__stack_end": start}
+        path = self.bundle / "application/deployment.json"
+        for base, size in [(start, ddr.end - start), (start - 32, 32), (start, ddr.end - start + 32), (start, 0)]:
+            window = dict(address=base, bytes=size)
+            path.write_text(json.dumps(dict(placement="oot_fixed_window", window=window)))
+            record = dict(host_reservations={"__stack_end": start}, window_zero=[])
+            with self.subTest(base=base, size=size), patch.object(d, "_run"), \
+                    patch.object(d, "_elf_record", return_value=record), patch.object(d, "window_zero_spans", return_value=[]):
+                if base == start and size == ddr.end - start:
+                    d.link(self.context)
+                    self.assertEqual(record["memory_budget"], dict(free_ranges=[[start, ddr.end]], window=[start, ddr.end]))
+                else:
+                    with self.assertRaisesRegex(Refusal, "overlaps the OOT device window or exceeds DDR"):
+                        d.link(self.context)
+
     def test_object_drift_during_link_blocks_publication(self):
         with patch.object(d.shutil, 'which', return_value='/usr/bin/cmake'), \
              patch.object(d, '_run', side_effect=lambda *args, **kwargs: self.obj.write_bytes(b'changed')), \

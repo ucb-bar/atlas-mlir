@@ -42,6 +42,14 @@ Use MLIR and LLVM from one installation (tested with LLVM/MLIR 24.0.0git,
 ```sh
 python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.10.0+cpu'
 python -m pip install -e '.[oot,test]'
+python -c 'from atlas_mlir.torchao import setup; setup()'
+export MERLIN_NATIVE_ROOT=/path/to/merlin
+export MERLIN_OOT_DESIGN="$MERLIN_NATIVE_ROOT/examples/designs/atlas/spec"
+export MERLIN_MLIR_INSTALL=/path/to/llvm-install
+export ATLAS_LLVM_BIN="$MERLIN_MLIR_INSTALL/bin"
+export MERLIN_EXT_CHIPYARD=/path/to/chipyard RISCV=/path/to/riscv-tools
+export SPIKE=/path/to/spike
+export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 cmake -S . -B build -G Ninja \
   -DMLIR_DIR=/path/to/llvm-install/lib/cmake/mlir -DCMAKE_BUILD_TYPE=Release \
   -DPython3_EXECUTABLE="$(command -v python)" \
@@ -49,7 +57,7 @@ cmake -S . -B build -G Ninja \
 cmake --build build --parallel 2
 mkdir -p out/work
 export TMPDIR="$PWD/out/work"
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
 `atlas-opt`, `atlas-emit`, and CTest need the build compiler's C++ runtime.
@@ -65,18 +73,11 @@ CTest runs the portable tests with no hardware. Tests that run the RTL need
 skip. To run the Python tests against another build, set `ATLAS_OOT_BIN_DIR` to
 its `bin` directory.
 
-The full native suite also needs the selected Merlin source:
-
-```sh
-export MERLIN_NATIVE_ROOT=/path/to/merlin
-export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
-```
-
-Hardware and model-execution tests remain opt-in.
-
-The full native C export tests also need Clang with RISC-V target support, both
-on `PATH` and in `ATLAS_LLVM_BIN`. The native independence test uses
-`merlin-targetgen` beside the selected Python interpreter or on `PATH`.
+CTest includes `tests/`, `tests/oot/` and `adapter/tests/`. Use Merlin at the
+`oot` revision in pyproject.toml. The host phase test executes RV64 code with
+Spike and needs `riscv64-unknown-elf-gcc` under `$RISCV/bin` and riscv-tests
+(including its env submodule) under `$MERLIN_EXT_CHIPYARD/toolchains/riscv-tools/`.
+The [package workflow](.github/workflows/package.yml) sets up these inputs.
 
 `test/atlas_assembler.py` encodes assembly with penguin-perfmodel's ISA table (`ATLAS_PENGUIN_ROOT`). It is the only assembler the tests use.
 

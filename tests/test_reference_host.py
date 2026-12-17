@@ -208,7 +208,17 @@ def test_host_math_rules_require_explicit_configuration(monkeypatch):
         host_math_test_rules()
 
 
-def test_merlin_host_math_shared_policy_real_bit_abi():
+def test_merlin_host_math_shared_policy_real_bit_abi(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from merlin.runtime import host_math_supplier
+
+    root = Path(host_math_supplier.__file__).resolve().parent
+    subprocess.run([sys.executable, root / "build.py", "--target", "x86", "--out", tmp_path], check=True)
+    config = tmp_path / "rules.json"
+    config.write_text(json.dumps({"host_math": {"binding_path": str(root / "__init__.py"),
+                                               "build_dir": str(tmp_path / "x86")}}))
+    monkeypatch.setenv("ATLAS_REFERENCE_TEST_RULES", str(config))
     rules = host_math_test_rules()
     assert Path(rules["host_math"]["binding_path"]).is_file(), (
         "merlin.runtime.host_math_supplier binding is required for host-math qualification"

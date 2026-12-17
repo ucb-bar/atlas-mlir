@@ -15,7 +15,6 @@ BIN = Path(os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin")).resolve()
 EXAMPLE = ROOT / "examples/handoff/merlin_tile/continuation.mlir"
 
 
-@unittest.skipUnless((BIN / "atlas-opt").is_file(), "build atlas-opt and atlas-emit")
 class AtlasTileTests(unittest.TestCase):
     def opt(self, source, *flags, check=True):
         return subprocess.run([BIN / "atlas-opt", *flags, "-"], input=source, text=True,
@@ -75,7 +74,6 @@ class AtlasTileTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("error", result.stderr)
 
-    @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
     def test_manifest_entry_preserves_abi_and_refuses_contract_changes(self):
         from merlin.compiler.interface.tiles import contract_digest, tile_program
         from merlin.contracts import load_design

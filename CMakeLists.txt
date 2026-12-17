@@ -170,12 +170,19 @@ if("${ATLAS_MERLIN_FRONTEND_SRC}" STREQUAL "")
 elseif(NOT EXISTS "${ATLAS_MERLIN_FRONTEND_SRC}/merlin/compiler/frontend/inputs.py")
   message(FATAL_ERROR "ATLAS_MERLIN_FRONTEND_SRC=${ATLAS_MERLIN_FRONTEND_SRC} has no merlin/compiler/frontend/inputs.py.")
 endif()
-# One test per Python test module, run from test/ as discovery would, with the
-# native binding package importable. Modules with test functions or pytest
+# One test per Python test module, run from its suite directory, with the
+# compiler and adapter packages importable. Modules with test functions or pytest
 # fixtures use pytest; the rest are unittest suites.
-file(GLOB atlas_python_tests CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/test/test_*.py)
+file(GLOB atlas_python_tests CONFIGURE_DEPENDS
+  ${PROJECT_SOURCE_DIR}/test/test_*.py
+  ${PROJECT_SOURCE_DIR}/tests/test_*.py
+  ${PROJECT_SOURCE_DIR}/tests/oot/test_*.py
+  ${PROJECT_SOURCE_DIR}/python/atlas_mlir_native/elf_build/test_*.py
+  ${PROJECT_SOURCE_DIR}/adapter/tests/test_*.py)
 set(atlas_python_paths
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/python
+  PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/adapter
+  PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/test
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/tools
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/python/atlas_mlir/exactness
@@ -183,6 +190,13 @@ set(atlas_python_paths
 file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-application-api-tests.txt atlas_merlin_application_api_tests REGEX "^test_")
 foreach(test_file IN LISTS atlas_python_tests)
   get_filename_component(module ${test_file} NAME_WE)
+  get_filename_component(test_dir ${test_file} DIRECTORY)
+  set(test_name atlas-python-${module})
+  if(NOT test_dir STREQUAL "${PROJECT_SOURCE_DIR}/test")
+    file(RELATIVE_PATH suite "${PROJECT_SOURCE_DIR}" "${test_dir}")
+    string(REPLACE "/" "-" suite "${suite}")
+    set(test_name atlas-python-${suite}-${module})
+  endif()
   if(module IN_LIST atlas_merlin_application_api_tests)
     continue()
   endif()
@@ -196,18 +210,18 @@ foreach(test_file IN LISTS atlas_python_tests)
   if(unittest_suite AND NOT pytest_suite AND NOT pytest_fixtures)
     set(runner unittest -v ${module})
   else()
-    set(runner pytest -v -p no:cacheprovider ${module}.py)
+    set(runner pytest -v -rs -p no:cacheprovider ${module}.py)
   endif()
-  add_test(NAME atlas-python-${module}
+  add_test(NAME ${test_name}
     COMMAND ${Python3_EXECUTABLE} -m ${runner}
-    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/test)
-  set_tests_properties(atlas-python-${module} PROPERTIES
+    WORKING_DIRECTORY ${test_dir})
+  set_tests_properties(${test_name} PROPERTIES
     ENVIRONMENT ATLAS_OOT_BIN_DIR=$<TARGET_FILE_DIR:atlas-opt>
     ENVIRONMENT_MODIFICATION
       "${atlas_python_paths}")
   if(NOT atlas_merlin_api_index EQUAL -1)
-    set_tests_properties(atlas-python-${module} PROPERTIES LABELS merlin-frontend-api)
-    set_property(TEST atlas-python-${module} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+    set_tests_properties(${test_name} PROPERTIES LABELS merlin-frontend-api)
+    set_property(TEST ${test_name} APPEND PROPERTY ENVIRONMENT_MODIFICATION
       "PYTHONPATH=path_list_prepend:${ATLAS_MERLIN_FRONTEND_SRC}")
   endif()
 endforeach()
