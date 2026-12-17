@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import inspect
 import json
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
+import tempfile
 from threading import Lock
 from typing import TYPE_CHECKING
 
@@ -50,6 +52,11 @@ def _platform(*, modelir=None, model=None, state=None, arc=None):
 
 def _sha(data):
     return sha256(data).hexdigest()
+
+
+def _executable_digest(executable):
+    with executable.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
 
 
 def _frame(abi, inputs, output_buffers):
@@ -126,8 +133,7 @@ def _run_arc(modelir, model, state, words, memory, max_cycles):
 def _execute(mapping, raw, abi, inputs, output_buffers, *, modelir, model, state, max_cycles):
     if not raw or len(raw) % 4 or len(raw) > abi["geometry"]["imem_bytes"]:
         raise ValueError("invalid instruction stream length for the compiled instruction memory")
-    if mapping == "mxu0_matmul" and any((code & 0x78) == 0x78 for operand in inputs for code in operand):
-        raise ValueError("FP8 exponent 15 is outside the pinned MXU0 operand domain")
+    _check_operands(mapping, inputs)
     init, outputs, guards = _frame(abi, inputs, output_buffers)
     words = struct.unpack(f"<{len(raw) // 4}I", raw)
     # The Arc harness temporarily changes the process working directory and CosimCore class.
@@ -139,15 +145,69 @@ def _execute(mapping, raw, abi, inputs, output_buffers, *, modelir, model, state
     return result, physical, preserved, completed
 
 
+def _check_operands(mapping, inputs):
+    if mapping == "mxu0_matmul" and any((code & 0x78) == 0x78 for operand in inputs for code in operand):
+        raise ValueError("FP8 exponent 15 is outside the pinned MXU0 operand domain")
+
+
+def _execute_penguin(executable, code, abi, inputs, outputs, max_cycles, timeout):
+    """Run one pinned device image through Penguin's native binary interface."""
+    from merlin.common import cpu_pool
+
+    initial, written, guards = _frame(abi, inputs, outputs)
+    base = min(address for address, _ in (*initial, *written, *guards))
+    end = max(address + len(data) for address, data in (*initial, *written, *guards))
+    frame = bytearray(end - base)
+    for address, data in (*initial, *written, *guards):
+        frame[address - base:address - base + len(data)] = data
+    with tempfile.TemporaryDirectory(prefix="atlas-penguin-") as directory:
+        root = Path(directory)
+        (root / "program.bin").write_bytes(code)
+        (root / "input.bin").write_bytes(frame)
+        command = [str(executable), "program.bin", "--interlocked", "--max-cycles", str(max_cycles),
+                   "--dram", f"input.bin@{base}", "--dump-dram", f"output.bin@{base}:{len(frame)}",
+                   "--json", "timing.json"]
+        with cpu_pool.slot(1, label="Atlas Penguin image"):
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=timeout,
+                                    env=cpu_pool.child_env(), check=False)
+        if result.returncode:
+            raise ValueError(f"Atlas Penguin model failed: {result.stderr[-2000:]}")
+        timing = json.loads((root / "timing.json").read_text())
+        if (timing.get("stop") != "halt" or timing.get("halt") != "ecall" or timing.get("error") is not None
+                or timing.get("hardware") != "atlas" or timing.get("numerics") != "rtl"
+                or type(timing.get("cycles")) is not int or timing["cycles"] < 1):
+            raise ValueError("Atlas Penguin model has no completed RTL-numerics timing result")
+        memory = (root / "output.bin").read_bytes()
+    if len(memory) != len(frame):
+        raise ValueError("Atlas Penguin model returned a different DRAM frame")
+
+    def read(address, size):
+        return memory[address - base:address - base + size]
+
+    if any(read(address, len(data)) != data for address, data in (*initial, *guards)):
+        raise ValueError("Atlas Penguin image changed an input or guard")
+    return [read(address, len(data)) for address, data in written], timing
+
+
 def bind_image(
     image: DeviceImage, signature: FunctionType, *, design: Design,
     modelir: Path | None = None, model: Path | None = None, state: Path | None = None,
     arc: Path | None = None, native_bin: Path | None = None, max_cycles: int = 20000,
+    penguin: Path | None = None, penguin_sha256: str | None = None, timeout: float = 120,
 ):
-    """Bind one compiled image to Atlas Arc using the selected spec, without golden tensors."""
+    """Bind one compiled image to a selected Atlas execution platform."""
     from atlas_mlir_native.tile_abi import TileABI
 
-    modelir, model, state = _platform(modelir=modelir, model=model, state=state, arc=arc)
+    if (penguin is None) != (penguin_sha256 is None):
+        raise ValueError("select a Penguin executable with its expected SHA-256")
+    if penguin is None:
+        modelir, model, state = _platform(modelir=modelir, model=model, state=state, arc=arc)
+    else:
+        if any(option is not None for option in (arc, modelir, model, state)) or timeout <= 0:
+            raise ValueError("select one Atlas platform and a positive timeout")
+        penguin = Path(penguin).resolve(strict=True)
+        if not penguin.is_file() or _executable_digest(penguin) != penguin_sha256:
+            raise ValueError("Atlas Penguin model differs from its executable pin")
     native_bin = Path(native_bin or os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
     mapping = image.record["mapping"]
     geometry = TileABI.selected(design, native_bin, mapping=mapping)
@@ -164,6 +224,13 @@ def bind_image(
     outputs = [bytes([0xa5]) * slot["bytes"] for slot in image.abi["outputs"]]
 
     def invoke(arguments, context):
+        if penguin is not None:
+            _check_operands(mapping, arguments)
+            values, timing = _execute_penguin(penguin, image.code, image.abi, arguments, outputs, max_cycles, timeout)
+            if callable(context):
+                context(timing | {"engine": "penguin", "executable_sha256": penguin_sha256,
+                                  "image_sha256": image.record["device_image"]["sha256"]})
+            return [unpack_bf16_pair_halves(value) for value in values]
         _, values, preserved, completed = _execute(
             mapping, image.code, image.abi, arguments, outputs,
             modelir=modelir, model=model, state=state, max_cycles=max_cycles,

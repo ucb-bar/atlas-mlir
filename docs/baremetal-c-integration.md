@@ -288,3 +288,24 @@ application dispatch. Before other idle IMEM writes, invalidate residency with
 Model checks, standalone RTL checks, and an `lp64d` object build are separate
 from an integrated FPGA run. Record the binary hash, inputs, build identity,
 outputs, guards and repeated invocation results when the board is exercised.
+
+## Execute a typed Merlin image on Penguin
+
+Merlin's linked MLIR names `program.bin` and its checked ABI. Give the Atlas
+runtime a Penguin executable built with RTL numerics, and its expected
+SHA-256. The adapter uses the same input and output layout as the Arc route.
+It requires ECALL completion and checks that input and guard bytes survive.
+
+```python
+from merlin.runtime.device_image import image_binder, link_image_calls
+
+bind = image_binder(atlas_repo, design=design, penguin=penguin_executable,
+                    penguin_sha256=penguin_digest)
+invoke = link_image_calls(linked_mlir, design=design, bind=bind)
+reports = []
+outputs = invoke(input_buffers, reports.append)
+```
+
+The report identifies the simulator and image. Its interlocked cycle estimate
+covers device execution. Use independent output bytes and the same device
+engine when comparing compiled images.
