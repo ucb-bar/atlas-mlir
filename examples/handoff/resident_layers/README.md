@@ -22,7 +22,7 @@ and [Atlas MLIR](https://github.com/ucb-bar/atlas-mlir/tree/feat/atlas-model-com
 The Atlas Python backend uses the shared compiler APIs from that Merlin branch.
 
 Build the tools and install the Python packages using the
-[native compilation guide](../../../docs/native-merlin-binding.md). Select the
+[native compilation guide](../../../docs/merlin-oot.md). Select the
 same source checkouts and tool build throughout:
 
 ```sh

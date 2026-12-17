@@ -15,7 +15,7 @@ For layer programs with one image and one launch, start with the
 Build `atlas-opt` and `atlas-emit` using the LLVM/MLIR SDK described in the
 [repository README](../README.md). Install Merlin and this repository's Python
 package in the compiler environment. Cargo builds the pinned native selector.
-See [native compilation](native-merlin-binding.md) for dependencies.
+See [native compilation](merlin-oot.md) for dependencies.
 
 Use fresh output directories. Generated files belong under `out/`, and are not
 source files to commit.

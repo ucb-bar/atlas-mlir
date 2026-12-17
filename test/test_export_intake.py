@@ -1,10 +1,9 @@
 """Deployment intake binds the export wrapper prefix and admits inputs by declared dtype."""
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from atlas_mlir.export_intake import host_math_contract, prepare, wrapper_prefix
+from atlas_mlir.export_intake import admit_input_dtype, host_math_contract, wrapper_prefix
 
 
 def test_unprefixed_and_prefixed_sites_select_one_prefix():
@@ -32,62 +31,15 @@ def test_host_math_contract_declares_the_built_rv64_archive(tmp_path):
     assert contract["linkage"]["archive_sha256"] == digest(tmp_path / "rv64" / "libmerlin-host-math.a")
 
 
-class Reached(Exception):
-    pass
+@pytest.mark.parametrize("dtype", ["BF16", "F32", "I64", "BOOL"])
+def test_fixture_dtype_is_admitted(dtype):
+    admit_input_dtype(dtype)
 
 
-def bundle(root, dtypes, nbytes):
-    tensor = lambda dtype: SimpleNamespace(dtype=dtype, nbytes=nbytes)
-    fixture = SimpleNamespace(inputs=[tensor(d) for d in dtypes], outputs=[tensor('F32')])
-    return SimpleNamespace(fixtures=[fixture], metadata={}, inventory={}, root=root, export_dir=root)
-
-
-def admit(root, dtypes, nbytes=64):
-    """Run the real admission stage up to capture, which the test replaces."""
-    for name in ('manifest.json', 'policy.json'):
-        (root / name).write_text('{}')
-    with patch('atlas_mlir_native.export_loader.load_export', return_value=bundle(root, dtypes, nbytes)), \
-            patch('atlas_mlir.driver.capture', side_effect=Reached) as capture:
-        try:
-            prepare(root, root)
-        except Reached:
-            pass
-    return capture
-
-
-@pytest.mark.parametrize('dtypes', [['BF16', 'F32'], ['F32'], ['BF16', 'F32', 'I64', 'BOOL']])
-def test_mixed_declared_dtypes_reach_capture(tmp_path, dtypes):
-    assert admit(tmp_path, dtypes).call_count == 1
-    assert (tmp_path / 'export-intake.json').is_file()
-
-
-@pytest.mark.parametrize('dtype', ['F8_E4M3', 'F8_E5M2'])
-def test_float8_input_refuses_before_capture(tmp_path, dtype):
-    with pytest.raises(ValueError, match='float8 fixture input conversion is unqualified'):
-        admit(tmp_path, ['BF16', dtype])
-    assert not (tmp_path / 'export-intake.json').exists()
-
-
-def test_boundary_storage_over_the_window_reaches_capture(tmp_path):
-    import json
-
-    assert admit(tmp_path, ['BF16', 'F32'], nbytes=786432 // 2).call_count == 1
-    record = json.loads((tmp_path / 'export-intake.json').read_text())
-    assert record['input_output_lower_bound_bytes'] == 3 * 786432 // 2
-
-
-def test_user_without_passwd_entry_refuses_before_capture(tmp_path):
-    from atlas_mlir import driver
-
-    loader = tmp_path / 'loader.py'
-    loader.write_text('')
-    missing = KeyError('getpwuid(): uid not found')
-    with patch('pwd.getpwuid', side_effect=missing), patch.object(driver, '_run') as run:
-        with pytest.raises(ValueError, match='no passwd entry and USER is unset.*useradd.*set USER'):
-            driver.capture(loader, out=tmp_path / 'refused', env={'HOME': str(tmp_path)})
-        assert run.call_count == 0
-        driver.capture(loader, out=tmp_path / 'named', env={'HOME': str(tmp_path), 'USER': 'tester'})
-        assert run.call_count == 1
+@pytest.mark.parametrize("dtype", ["F8_E4M3", "F8_E5M2"])
+def test_float8_input_refuses_before_capture(dtype):
+    with pytest.raises(ValueError, match="float8 fixture input conversion is unqualified"):
+        admit_input_dtype(dtype)
 
 
 def test_board_capacity_bound_counts_every_captured_weight_and_the_fixture_io(tmp_path):

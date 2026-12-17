@@ -7,7 +7,7 @@ and weight data each time.
 
 Compile with `native-compile --ordered-m-tile 32 --ordered-n-tile 32
 --outer-tile-index 4 --ordered-k-tile 32` and verify with `native-verify` (see
-[native Merlin binding](../../../docs/native-merlin-binding.md)). Then bundle the
+[Merlin OOT guide](../../../docs/merlin-oot.md)). Then bundle the
 host data and build the RV64 bare-metal ELF:
 
 ```sh

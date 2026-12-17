@@ -1,8 +1,7 @@
-"""Saved export intake shared by deployment and its capture subprocess."""
+"""Saved export intake for authored deployment."""
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 
@@ -52,23 +51,6 @@ def load_saved_program(bundle):
     return program, tuple(args)
 
 
-def get_model_and_inputs():
-    """Load the saved program through the legacy capture adapter."""
-    from atlas_mlir_native.export_loader import load_export
-    from m2m.capture.external_quantization import ExternalQuantizationConfig, apply_external_quantization
-    from .deploy import digest
-
-    bundle = load_export(os.environ['ATLAS_DEPLOY_EXPORT'])
-    program, args = load_saved_program(bundle)
-    program = apply_external_quantization(program, tuple(args), ExternalQuantizationConfig(
-        'atlas_fp8', bundle.export_dir / 'manifest.json', bundle.export_dir / 'policy.json',
-        digest(bundle.export_dir / 'manifest.json'), digest(bundle.export_dir / 'policy.json')))
-    bundle.verify_unchanged()
-    # Preserve the saved program and its node identity through the external
-    # quantization capture route, which already accepts ExportedProgram.
-    return program, tuple(args)
-
-
 def host_math_contract(out):
     """Build the RV64 host-math archive and declare it as the target unary-math library."""
     from merlin.runtime import host_math_supplier as host_math
@@ -96,37 +78,3 @@ def check_board_capacity(weights, io_bytes):
     resident = sum(row['data_offsets'][1] - row['data_offsets'][0] for name, row in header.items() if name != '__metadata__')
     if resident + io_bytes > capacity:
         raise ValueError(f'DDR_CAPACITY_EXCEEDED: {resident + io_bytes} bytes > {capacity} bytes')
-
-
-def prepare(export, out, *, board_memory=False):
-    """Authenticate and capture the export with the legacy capture stack.
-
-    board_memory places the deployment in the declared board DDR instead of the on-chip window.
-    """
-    from atlas_mlir_native.export_loader import load_export
-    from .driver import capture
-    from .deploy import digest
-
-    bundle = load_export(export)
-    for item in bundle.fixtures[0].inputs:
-        admit_input_dtype(item.dtype)
-    # Boundary storage, never framework golden outputs. Merlin staging places
-    # inputs and outputs per region and refuses an unfit region by source name.
-    minimum = sum(item.nbytes for item in bundle.fixtures[0].inputs)
-    minimum += sum(item.nbytes for item in bundle.fixtures[0].outputs)
-    (out / 'export-intake.json').write_text(json.dumps(dict(
-        metadata=bundle.metadata, inventory=bundle.inventory,
-        input_output_lower_bound_bytes=minimum), indent=2) + '\n')
-    loader = out / 'export-loader.py'
-    loader.write_text('from atlas_mlir.export_intake import get_model_and_inputs\n'
-                      'from atlas_mlir_native.capture import normalize_capture\n')
-    env = os.environ.copy()
-    env['ATLAS_DEPLOY_EXPORT'] = str(bundle.root)
-    captured = capture(loader, out=out / 'capture', dtype='bf16',
-        contract=bundle.export_dir / 'manifest.json',
-        quant_policy=bundle.export_dir / 'policy.json',
-        expected_contract_sha256=digest(bundle.export_dir / 'manifest.json'),
-        expected_policy_sha256=digest(bundle.export_dir / 'policy.json'), env=env)
-    bundle.verify_unchanged()
-    if board_memory:
-        check_board_capacity(captured / 'weights.safetensors', minimum)

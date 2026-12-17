@@ -46,7 +46,7 @@ It does not infer fusion, layouts or whether a source model is supported.
 
 The public composed-loop test measures factors 1/2/4/8 on two independent
 (M,K,N)=(1,257,1) contractions with two outputs in one image. Select Merlin,
-Atlas tools and penguin-perfmodel (`ATLAS_PENGUIN_ROOT`) as in [native compilation](native-merlin-binding.md).
+Atlas tools and penguin-perfmodel (`ATLAS_PENGUIN_ROOT`) as in [native compilation](merlin-oot.md).
 Set `ATLAS_COMPOSITION_PROFILE_OUT` to a fresh JSON path, then run:
 
 ```sh

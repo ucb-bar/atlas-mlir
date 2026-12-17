@@ -100,7 +100,7 @@ PyTorch export, see [capture setup](../../../docs/host-launch.md#install-model2m
 
 This ELF takes six runtime f32 tiles per request through a mailbox. It needs a
 Merlin-native compilation of the two-output source (see
-[native Merlin binding](../../../docs/native-merlin-binding.md)), for example
+[Merlin OOT guide](../../../docs/merlin-oot.md)), for example
 with `--diagnostic-graph-policy test/examples/attention_mlp_graph_rounded_pack.json`,
 in `$COMPILED`. `MERLIN_ROOT` is the Merlin checkout.
 

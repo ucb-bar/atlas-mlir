@@ -222,8 +222,7 @@ ATLAS_MXU0_HEAD_PAD_FIXTURE="$WORK/mxu0-head-pad" \
 ```
 
 `CompiledProgramAtlasCoreDiagnosticTest.scala` and
-`CompiledProgramScalarCoreDiagnosticTest.scala` run whole compiled programs;
-[native-merlin-binding.md](native-merlin-binding.md) covers them.
+`CompiledProgramScalarCoreDiagnosticTest.scala` run whole compiled programs.
 
 `tools/check_variant_inventory.py --rtl-root ...` checks the inventory JSON
 against the pinned RTL (bit patterns, decoder controls, dialect op names, test

@@ -18,15 +18,15 @@ block in a RISC-V object. A RISC-V CPU cannot run those words; a host loads them
 into Atlas and starts it ([host launch](docs/host-launch.md)).
 
 The repository also ships the `atlas-mlir` Python package (modules `atlas_mlir`
-and `atlas_mlir_native`), which plugs Atlas into Merlin's native compiler,
+and `atlas_mlir_native`), which implements the Merlin OOT compiler interface,
 and a small C runtime for the host side.
 
-`pyproject.toml` pins the model2MLIR capture dependency.
+`pyproject.toml` pins Merlin and model2MLIR in the `oot` extra.
 The [design page](docs/design.md) explains how a model reaches Atlas.
 
 ## Merlin OOT compiler
 
-The migration branch exposes a second entry through `merlin-oot.json`. The
+Merlin finds the compiler through `merlin-oot.json`. The
 current Merlin environment verifies a placed tile program and calls this
 repository's native compiler. The returned directory contains the functional
 tile SSA, virtual resources, timed instructions, LLVM dialect, executable
@@ -110,7 +110,6 @@ products also provide callable C wrappers.
 | [Compiler pipeline](docs/compiler-pipeline.md) | Virtual lowering, interpreter, physical program, DMA, LLVM handoff. |
 | [Register spilling](docs/register-spilling.md) | FP8/BF16 pressure recovery, VMEM slots, checks and current limits. |
 | [Design](docs/design.md) | How a model reaches Atlas, numerics, and optional schedules. |
-| [Native Merlin binding](docs/native-merlin-binding.md) | Compiling graphs through Merlin. |
 | [Host launch](docs/host-launch.md) | Host runtime, memory map, mailbox, board builds. |
 | [Hardware status](docs/hardware-status.md) | Which instructions have run on the RTL, and known RTL/model differences. |
 

@@ -75,8 +75,6 @@ No schedule on this page changes arithmetic. Each one changes only where operand
 
 ## Pipelines
 
-`--native-pipeline mandatory` is the default and the only pipeline deploy uses. `--native-pipeline optimized` reschedules the program; only the compiler verifiers and encoding checks examine the rescheduled program, while the native semantic checks run on the mandatory lowering of the same virtual program. See [native binding](native-merlin-binding.md) for the full option list.
-
 ## Optional schedules
 
 These are off by default. Each is a field of `CodegenOptions` in `python/atlas_mlir_native/options.py`, so each enters the compilation identity and the materialization cache key. Pass the same flags to `native-verify` as to `native-compile`.

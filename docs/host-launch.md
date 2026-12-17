@@ -84,12 +84,6 @@ returns. A C fence is not a cache flush.
 
 The example hosts call this hook when built with `-DATLAS_PLATFORM_CACHE_SYNC=1`.
 
-## Install model2MLIR for capture
-
-Install Atlas with its `capture` extra in the Python environment used for
-PyTorch capture. The extra selects the model2MLIR commit in `pyproject.toml`
-and requires the PyTorch CPU build.
-
 ## Graph mailbox
 
 `build_c_package.sh` stops at `source_f32_softmax_unqualified` when it compiles the
