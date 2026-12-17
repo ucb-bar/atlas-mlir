@@ -187,21 +187,12 @@ def _native_name(node):
     return None
 
 
-def _calls(program, policy, buffers, *, allow_no_native_calls=False, authored=False):
-    if authored:
-        def literal(value):
-            if type(value) not in (str, bool, int, float, type(None)):
-                raise ValueError(f"unsupported authored Atlas literal: {value!r}")
-            return value
+def _calls(program, policy, buffers):
+    def literal(value):
+        if type(value) not in (str, bool, int, float, type(None)):
+            raise ValueError(f"unsupported authored Atlas literal: {value!r}")
+        return value
 
-        def node_id(node):
-            return node.name
-    else:
-        from m2m.capture.trace import _literal as literal, snapshot_exported_program
-
-        snapshot_exported_program(program, stage="original")
-        def node_id(node):
-            return node.meta["_m2m_node_id"]
     inputs = {spec.arg.name: (index, str(spec.target)) for index, spec in
               enumerate(program.graph_signature.input_specs) if hasattr(spec.arg, "name")}
     nodes = list(program.graph.nodes)
@@ -250,9 +241,9 @@ def _calls(program, policy, buffers, *, allow_no_native_calls=False, authored=Fa
         operands, literals = [], {}
         for role, value in _bound_arguments(node):
             if isinstance(value, torch.fx.Node):
-                producer, result = _authored_operand_source(value) if authored else _tuple_source(value)
+                producer, result = _authored_operand_source(value)
                 input_index, target = inputs.get(producer.name, (None, None))
-                operands.append({"role": role, "node_id": node_id(producer),
+                operands.append({"role": role, "node_id": producer.name,
                                  "result_index": result, "buffer": target if target in buffers else None,
                                  "input_index": input_index, **_type(value.meta.get("val"))})
             else:
@@ -262,18 +253,17 @@ def _calls(program, policy, buffers, *, allow_no_native_calls=False, authored=Fa
         values = node.meta.get("val")
         values = list(values) if isinstance(values, (tuple, list)) else [values]
         key = (site, name)
-        records.append({"node_id": node_id(node), "site_id": site,
+        records.append({"node_id": node.name, "site_id": site,
                         "invocation": counts[key], "target": str(node.target),
                         "schema": str(node.target._schema), "operands": operands, "literals": literals,
                         "results": [{"index": index, **_type(value)} for index, value in enumerate(values)]})
         counts[key] += 1
-    if not records and not allow_no_native_calls:
+    if not records:
         raise ValueError("capture contains no native Atlas calls")
     return records
 
 
-def atlas_fp8_adapter(model, example_inputs, *, contract_bytes, policy_bytes,
-                      original_frontend_snapshot=None, authored=False):
+def atlas_fp8_adapter(model, example_inputs, *, contract_bytes, policy_bytes):
     """Implement ``m2m.quantization_adapters`` without modifying export tensors."""
     saved = isinstance(model, torch.export.ExportedProgram)
     if not saved and (model.training or any(module.training for module in model.modules())):
@@ -361,8 +351,7 @@ def atlas_fp8_adapter(model, example_inputs, *, contract_bytes, policy_bytes,
     required = {name for name, record in before.items() if record["source_name"].endswith((".weight_codes", ".weight_scale_exp"))}
     if not required <= set(buffers):
         raise ValueError("capture dropped declared raw codes or exponents")
-    calls = _calls(program, policy, buffers, allow_no_native_calls=saved and not authored,
-                   authored=authored)
+    calls = _calls(program, policy, buffers)
     native_sites = {call["site_id"] for call in calls}
     site_records = []
     for name, site in policy["sites"].items():
@@ -399,7 +388,7 @@ def atlas_fp8_adapter(model, example_inputs, *, contract_bytes, policy_bytes,
         {"chip_vadd": "rn", "chip_vadd_sites": "residual", "chip_mxu": "model"},
         {"chip_vadd": "trunc", "chip_mxu": "model"},
     )
-    if authored and requirement in runtime.get("requirements", ()) and options in chip_reduction_options:
+    if requirement in runtime.get("requirements", ()) and options in chip_reduction_options:
         manifest["atlas"]["reduction_precision"] = "chip_bf16"
     json.dumps(manifest, sort_keys=True, allow_nan=False)
     return program, manifest

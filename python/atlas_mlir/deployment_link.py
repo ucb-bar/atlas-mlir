@@ -675,59 +675,6 @@ target_link_options(atlas_deployment PRIVATE "-T''' + str(generated / 'chip.ld')
     return context['objects']
 
 
-def _nm():
-    nm = shutil.which('riscv64-unknown-elf-nm')
-    if nm is None:
-        raise Refusal('RISC-V nm must be available on PATH to measure the host memory budget')
-    return nm
-
-
-def measure_host(context, arguments):
-    """Measure the host that a board DDR deployment places first, and return the compile that binds it.
-
-    The measuring compile takes the whole declared DDR as its window, with the host after the window data. Merlin
-    measures that host's code, runtime, and stack from the sizing link and derives the DDR budget with the host moved
-    to the DDR base; the bound compile places its window in that budget's free range (a resident arena, when selected,
-    takes the end of it), and its final link is measured again before linking ships.
-    """
-    from atlas_mlir_native.memory_budget import hosted_ddr_budget, window_record
-    out = context['out']
-    record = objects(context)
-    deployment = json.loads(safe_path(out / 'compiled/application/deployment.json').read_text())
-    try:
-        budget = hosted_ddr_budget(record['root'] / 'sizing.elf', deployment['host_allocation']['address'],
-                                   nm_tool=_nm(), timeout_s=60)
-    except ValueError as error:
-        raise Refusal(f"measured host does not fit the declared DDR: {error}") from error
-    measured = out / 'measure'
-    measured.mkdir()
-    for name in ('compiled', 'objects'):
-        (out / name).rename(measured / name)
-    del context['objects']
-    (measured / 'budget.json').write_text(json.dumps(window_record(budget), indent=2) + '\n')
-    (measured / 'host.json').write_text(json.dumps(dict(host_linked=record['host_linked'],
-        reserved_bytes=budget.free_ranges[0][0] - budget.region.base, window_base=budget.free_ranges[0][0]),
-        indent=2) + '\n')
-    arguments = [str(value) for value in arguments]
-    if '--memory-budget' in arguments:
-        raise Refusal('the board host is measured once')
-    return [*arguments, '--memory-budget', str(measured / 'budget.json')]
-
-
-def final_budget_check(elf, deployment):
-    """A board ELF's window and resident arena lie in the free range of Merlin's budget of that ELF's linked host."""
-    from atlas_mlir_native.memory_budget import final_ddr_budget
-    try:
-        budget = final_ddr_budget(elf, nm_tool=_nm(), timeout_s=60)
-    except ValueError as error:
-        raise Refusal(f'final link has no DDR budget: {error}') from error
-    window, arena = deployment['window'], deployment.get('resident')
-    start, end = window['address'], (arena['address'] + arena['bytes']) if arena else window['address'] + window['bytes']
-    if not any(base <= start and end <= limit for base, limit in budget.free_ranges):
-        raise Refusal('final link host overlaps the device window placed from the measured budget')
-    return dict(free_ranges=[list(row) for row in budget.free_ranges], window=[start, end])
-
-
 def _elf_symbols(raw):
     """Section headers and every symbol's (value, size, section index)."""
     shoff, = struct.unpack_from('<Q', raw, 40)
@@ -1306,7 +1253,7 @@ def _link(context, objects, receipt):
     if record['host_reservations']['__stack_end'] != objects['host_linked']['__stack_end']:
         raise Refusal('final link placement differs from the measured sizing link')
     if context['transport'] != 'jtag':
-        # A board ELF is measured again: its linked host must leave the window Merlin's budget placed.
+        # The linked host and the complete fixed device window must both fit DDR.
         if deployment.get('placement') == 'oot_fixed_window':
             from atlas_mlir_native.soc import deployment_ddr
 
@@ -1318,7 +1265,7 @@ def _link(context, objects, receipt):
                 raise Refusal('linked host overlaps the OOT device window or exceeds DDR')
             record['memory_budget'] = dict(free_ranges=[[free, ddr.end]], window=[start, end])
         else:
-            record['memory_budget'] = final_budget_check(elf, deployment)
+            raise Refusal('board link requires oot_fixed_window placement')
     record['gate_receipt_sha256'] = digest(gate.receipt)
     record['object_receipt_sha256'] = digest(objects['receipt'])
     (context['out'] / receipt).write_text(json.dumps(record, indent=2) + '\n')
@@ -1448,4 +1395,3 @@ def link_steps(context):
         context['steps'][package].update(result)
     gate.verify()
     return {package: context['steps'][package]['elf'] for package in linked}
-

@@ -9,10 +9,7 @@ from fractions import Fraction
 from math import gcd
 import unittest
 
-import numpy as np
-
-from atlas_mlir_native.already_quantized import valid_codes
-from atlas_mlir_native.reference import mxu1_cap448_lane
+from atlas_mlir_native.mxu1_lane import mxu1_cap448_lane
 
 
 ADMITTED_CODES = (0, *range(8, 127), *range(136, 255))
@@ -77,12 +74,31 @@ def bf16_fraction(word):
 
 
 class QuantizedK32DomainTest(unittest.TestCase):
+    def test_cap448_zero_ties_and_seed_domain(self):
+        zero = (0,) * 32
+        self.assertEqual(mxu1_cap448_lane(zero, zero), 0)
+        # A sum that cancels below eight bits is normalized to the exact sum.
+        self.assertEqual(mxu1_cap448_lane((0x7e, 0xfe, 0x08) + zero[3:],
+                                         (0x7e, 0x7e, 0x30) + zero[3:]), 0x3c00)
+        self.assertEqual(mxu1_cap448_lane((0x7e,)*32, (0x38,)*32), 0x4660)  # 14336
+        self.assertEqual(mxu1_cap448_lane(zero, zero, 0x3f81), 0x3f81)
+        a = (0x18,) + zero[1:]
+        self.assertEqual(mxu1_cap448_lane(a, a, 0x3f80), 0x3f80)
+        self.assertEqual(mxu1_cap448_lane(a, a, 0x3f81), 0x3f82)
+        for bad in (1, 0x80, 0x7f, 0xff):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                mxu1_cap448_lane((bad,) + zero[1:], zero)
+        for seed in (0x8000, 1, 0x7f80, 0x7fc0):
+            with self.subTest(seed=seed), self.assertRaises(ValueError):
+                mxu1_cap448_lane(zero, zero, seed)
+
     def test_product_grid_uses_only_admitted_normal_codes_and_positive_zero(self):
-        valid_codes(np.array(ADMITTED_CODES, np.uint8))
+        for code in ADMITTED_CODES:
+            mxu1_cap448_lane([code] * 32, [0] * 32)
         excluded = sorted(set(range(256)) - set(ADMITTED_CODES))
         for code in excluded:
             with self.subTest(code=code), self.assertRaises(ValueError):
-                valid_codes(np.array([code], np.uint8))
+                mxu1_cap448_lane([code] * 32, [0] * 32)
         # Each normal code is an integer in units 2^-9, including exponent15.
         integers = [0 if not code else (-1 if code & 128 else 1) *
                     (8 | (code & 7)) * (1 << (((code >> 3) & 15)-1))

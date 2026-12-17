@@ -10,13 +10,13 @@ import time
 import numpy as np
 import torch
 from safetensors.torch import load_file
-from torchvision.models import resnet50
 
 from atlas_mlir_native.mixed_product import DeviceContractions, tensor_sha
 from atlas_mlir_native.exporter_reference import SOURCE_REVISION, authenticate_reference_hw, sha
 
 
 def load_capture(bundle):
+    from torchvision.models import resnet50
     from m2m.bundle import validate_bundle
 
     manifest = validate_bundle(bundle)

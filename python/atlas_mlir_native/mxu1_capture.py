@@ -4,12 +4,13 @@ import hashlib
 import importlib.util
 import json
 import math
-import os
 import tempfile
 from pathlib import Path
 
 import numpy as np
 import torch
+
+from atlas_mlir.torchao import source_root
 
 from .mxu1_lane import mxu1_cap448_lane
 from .pack_lane import pack_bf16_lane
@@ -26,10 +27,8 @@ IPT_SHA256 = "68eebd2333ce30c6cc29d9a02308e37ee98646a7fc1941d70e88c3e015e525a9"
 
 def _exporter_module(filename, digest):
     """Load a standalone arithmetic implementation from the pinned exporter."""
-    root = os.environ.get("ATLAS_TORCHAO_ROOT")
-    if root is None:
-        root = Path.home() / ".cache" / "atlas-mlir" / "atlas-torchao" / EXPORTER_REVISION
-    path = Path(root) / filename
+    root = source_root()
+    path = root / filename
     if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         raise ValueError(f"expected {filename} from atlas-torchao {EXPORTER_REVISION} in {root}")
     spec = importlib.util.spec_from_file_location(f"atlas_exporter_{path.stem}", path)

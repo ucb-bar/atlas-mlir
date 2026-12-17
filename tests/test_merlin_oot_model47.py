@@ -13,8 +13,6 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin")).resolve()
 
 
-@unittest.skipUnless(os.environ.get("ATLAS_PENGUIN_ROOT") and (BIN / "atlas-opt").is_file(),
-                     "set ATLAS_PENGUIN_ROOT and build the native tools")
 class OrderedContinuationModelTest(unittest.TestCase):
     def test_retained_and_published_partials_match_all_bf16_words(self):
         import torch

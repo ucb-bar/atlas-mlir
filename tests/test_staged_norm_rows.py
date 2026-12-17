@@ -131,9 +131,6 @@ def test_layer_norm_restores_the_second_sum_tail(width, affine, penguin_rules, t
 
 @pytest.fixture(scope="module")
 def chip_router():
-    if os.environ.get("ATLAS_TEST_CHIP_PROFILE") != "1":
-        pytest.skip("set ATLAS_TEST_CHIP_PROFILE=1 with ATLAS_TORCHAO_ROOT at eea3fae and its reference submodules")
-
     from types import SimpleNamespace
 
     from atlas_mlir.provenance import OOT_EXPORTER
@@ -243,6 +240,7 @@ def test_finite_additive_mask(chip_router, target, tmp_path):
 
 def test_bound_packer_checks_the_selected_domain(target, tmp_path):
     import subprocess
+    from pathlib import Path
     from types import SimpleNamespace
     from xdsl.dialects.builtin import TensorType, bf16, f32
     from xdsl.ir import Block
@@ -261,9 +259,8 @@ def test_bound_packer_checks_the_selected_domain(target, tmp_path):
     assert "0x7f80u" not in unbound
     source = tmp_path / "check.c"
     source.write_text("""
-#include <stdint.h>
-#include <stddef.h>
-typedef struct { struct { void *context; int (*read)(); int (*write)(); } io; } atlas_authored_context;
+#include "atlas_host.h"
+typedef struct { atlas_tile_memory_io io; } atlas_authored_context;
 #define atlas_host_ensure_loaded(...) 1
 #define atlas_host_start(...) 1
 #define atlas_host_wait(...) 1
@@ -283,5 +280,5 @@ int main(void) {
 }
 """)
     executable = tmp_path / "check"
-    subprocess.run(["cc", source, "-o", executable], check=True)
+    subprocess.run(["cc", "-I", Path(__file__).parents[1] / "runtime", source, "-o", executable], check=True)
     subprocess.run([executable], check=True)

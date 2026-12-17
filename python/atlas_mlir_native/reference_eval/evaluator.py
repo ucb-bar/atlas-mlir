@@ -129,7 +129,7 @@ _VIEW_OPS = frozenset({"aten.slice.Tensor", "aten.select.int", "aten.view.defaul
                        "aten.unsqueeze.default", "aten.transpose.int", "aten.permute.default", "aten.expand.default",
                        "aten.alias.default", "aten.detach.default", "aten._assert_tensor_metadata.default"})
 _FRESH_RESULT_OPS = frozenset({"aten.add.Tensor", "aten.clone.default", "aten.lift_fresh_copy.default",
-                               "atlas.qlinear.default"})
+                               "aten.mul.Tensor", "atlas.qlinear.default"})
 
 
 def _out_of_place(target):

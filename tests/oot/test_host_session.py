@@ -3,11 +3,6 @@
 import subprocess
 from pathlib import Path
 
-import pytest
-
-from merlin.infra.toolchains import ToolNotFound
-from merlin.oot.engines.base import ToolsMissing
-from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_phase import HostProfile, compile_host
 from merlin.runtime.toolchain import Tools
 
@@ -15,17 +10,11 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 def test_spike_host_phase_runs_bf16_rounding_with_reused_heap(tmp_path):
-    try:
-        for name in ("mlir-opt", "mlir-translate", "llc"):
-            llvm_tool(name)
-        tools = Tools.find()
-    except (ToolNotFound, ToolsMissing) as error:
-        pytest.skip(str(error))
-    spike = tools.bin / "spike"
-    if not spike.is_file():
-        pytest.skip("Spike is required for RV64 object execution")
+    import os
+
     profile = HostProfile.load(REPO)
     tools = Tools.find(profile.toolchain)
+    spike = os.environ.get("SPIKE", tools.bin / "spike")
     source = tmp_path / "source.mlir"
     source.write_text("""
 module {

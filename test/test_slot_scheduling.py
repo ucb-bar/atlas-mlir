@@ -1,6 +1,6 @@
 """Mutable scratch dependencies allow independent transfers to overlap."""
 
-from atlas_mlir_native.binding import DRAM_BASE
+from atlas_mlir_native.native_support import DRAM_BASE
 from test_virtual_scheduling import (
     S,
     T,

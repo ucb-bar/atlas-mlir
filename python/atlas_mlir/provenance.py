@@ -31,25 +31,24 @@ def install_urls(requirements):
     return urls
 
 
-def _requirements(extra="capture"):
+def _requirements():
     """pyproject.toml is the one pin authority; an installed wheel carries it as Requires-Dist."""
     if (toolchain.PACKAGE / "build-record.json").is_file():
         requirements = metadata.requires("atlas-mlir") or []
         return [requirement for requirement in requirements
                 if ";" not in requirement or requirement.partition(";")[2].strip()
-                in (f'extra == "{extra}"', f"extra == '{extra}'")]
+                in ('extra == "oot"', "extra == 'oot'")]
     project = tomllib.loads((toolchain.SOURCE_ROOT / "pyproject.toml").read_text())["project"]
     extras = project["optional-dependencies"]
-    return [*project["dependencies"], *extras[extra]]
+    return [*project["dependencies"], *extras["oot"]]
 
 
 INSTALL_URLS = install_urls(_requirements())
 OOT_XDSL = "0.75.0"
-CAPTURE_XDSL = "0.68.0"
 OOT_EXPORTER = "eea3faeedf42bf48673a353e86424443fd7990f4"
 PINS = {
     **{name: re.search(r"[0-9a-f]{40}", url).group() for name, url in INSTALL_URLS.items()},
-    "atlas-torchao": "6400f1258dadc7c14ce623320062adda42cd826f",
+    "atlas-torchao": OOT_EXPORTER,
 }
 
 
@@ -60,17 +59,6 @@ def _git(path, *args):
                 ":(exclude,icase)*tstech16c*", ":(exclude,icase)*tstech16i*")
     return subprocess.check_output(["git", "--no-optional-locks", "-C", str(path), *args],
                                    text=True, stderr=subprocess.DEVNULL).strip()
-
-
-def _uses_oot():
-    try:
-        return metadata.version("xdsl") == OOT_XDSL
-    except metadata.PackageNotFoundError:
-        return False
-
-
-def _exporter_pin():
-    return OOT_EXPORTER if _uses_oot() else PINS["atlas-torchao"]
 
 
 def dependency_record(name, *, required=True):
@@ -86,9 +74,6 @@ def dependency_record(name, *, required=True):
         revision = direct.get("vcs_info", {}).get("commit_id")
         url = INSTALL_URLS.get(name)
         expected = PINS[name]
-        if name in INSTALL_URLS and _uses_oot():
-            url = install_urls(_requirements("oot"))[name]
-            expected = re.search(r"[0-9a-f]{40}", url).group()
         if name == "merlin" and direct.get("url") == url:
             archive_hash = direct.get("archive_info", {}).get("hashes", {}).get("sha256")
             if not archive_hash:
@@ -110,12 +95,10 @@ def dependency_record(name, *, required=True):
 
 
 def unique_plugins():
-    for group, name in (("merlin.native_target_compilers", "atlas"),
-                        ("m2m.quantization_adapters", "atlas_fp8")):
-        entries = [e for e in metadata.entry_points(group=group) if e.name == name]
-        if len(entries) != 1 or entries[0].dist.metadata["Name"] != "atlas-mlir":
-            raise toolchain.ToolchainError(f"expected one {group}:{name} owned by atlas-mlir; "
-                "remove the legacy atlas-mlir-native-support / atlas-m2m-adapter installations")
+    group = "m2m.quantization_adapters"
+    entries = [e for e in metadata.entry_points(group=group) if e.name == "atlas_fp8"]
+    if len(entries) != 1 or entries[0].dist.metadata["Name"] != "atlas-mlir":
+        raise toolchain.ToolchainError(f"expected one {group}:atlas_fp8 owned by atlas-mlir")
 
 
 def build_record():
@@ -144,12 +127,12 @@ def environment_record(*, capture=False) -> dict:
         names += ["m2m", "torch"]
     dependencies = {name: dependency_record(name) for name in names}
     xdsl = dependencies["xdsl"]["version"]
-    if xdsl not in (CAPTURE_XDSL, OOT_XDSL):
-        raise toolchain.ToolchainError(f"install the pinned xDSL {CAPTURE_XDSL} or {OOT_XDSL} compiler stack")
+    if xdsl != OOT_XDSL:
+        raise toolchain.ToolchainError(f"install the pinned xDSL {OOT_XDSL} compiler stack")
     record = {"atlas": build_record(), "dependencies": dependencies}
     if capture:
-        versions = ("2.10.0+cpu", "2.11.0+cpu") if xdsl == OOT_XDSL else ("2.11.0+cpu",)
+        versions = ("2.10.0+cpu", "2.11.0+cpu")
         if dependencies["torch"]["version"] not in versions:
             raise toolchain.ToolchainError(f"capture requires {' or '.join(versions)} from the PyTorch CPU index")
-        record["atlas-torchao"] = {"revision": _exporter_pin()}
+        record["atlas-torchao"] = {"revision": OOT_EXPORTER}
     return record

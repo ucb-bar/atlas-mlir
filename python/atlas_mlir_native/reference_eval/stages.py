@@ -4,9 +4,7 @@ Only selected route/placement and buffer identifiers are consumed. Route contrac
 are numerical, not emitted instruction sequences: source_layout preserves values,
 source_float_arithmetic rounds each source add to its result dtype, exact-float
 routes reproduce source RNE, and already-quantized readout uses MXU1/K32 with a
-BF16 readout before the source output cast. These are the contracts declared in
-Merlin's source_layout/source_float_arithmetic route providers and atlas-mlir's
-already_quantized.py and exact_float_application.py. No stage arithmetic is read
+BF16 readout before the source output cast. No stage arithmetic is read
 from compiled applications. Unsupported source decompositions fail closed.
 """
 from __future__ import annotations

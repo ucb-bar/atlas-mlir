@@ -388,15 +388,38 @@ def test_identity_operand_keeps_tuple_producer_and_result():
     assert _authored_operand_source(alias) == (alias, 0)
 
 
-def _authored_fixture(name):
-    fixtures = os.environ.get("ATLAS_AUTHORED_EXPORTS")
-    path = Path(fixtures) / name if fixtures else None
-    assert path is not None and path.is_dir(), f"authenticated {name} fixture is required in ATLAS_AUTHORED_EXPORTS"
+def _authored_fixture(tmp_path, *, split=False):
+    from atlas_mlir.torchao import activate
+    activate()
+    from scripts.tile_flow.export_module import export_module
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+
+    class Projection(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(32 if split else 64, 32)
+            if split:
+                self.other = torch.nn.Linear(32, 32)
+
+        def forward(self, x):
+            if split:
+                left, right = torch.split(x, 32, dim=-1)
+                return self.linear(left) + self.other(right)
+            return self.linear(x)
+
+    path = tmp_path / "source"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        samples = [(torch.randn(32, 64, dtype=torch.bfloat16),) for _ in range(2)]
+        result = export_module(lambda: Projection().bfloat16(), samples, samples,
+                               algo="atlas_v1_awq_tile_static", out_dir=path)
+        assert result["ok"]
+        make_bundle_manifest(path)
     return path
 
 
 def test_load_capture_without_quantizer_reference_sites(tmp_path):
-    root = capture_authored(_authored_fixture("k64"), tmp_path / "authored")
+    root = capture_authored(_authored_fixture(tmp_path), tmp_path / "authored")
     binding_path = root.parent / "source.json"
     binding = json.loads(binding_path.read_text())
     assert binding["schema"] == "atlas.authored_capture.v1"
@@ -409,7 +432,7 @@ def test_load_capture_without_quantizer_reference_sites(tmp_path):
 
 
 def test_typed_capture_refuses_rebound_weight(tmp_path):
-    root = capture_authored(_authored_fixture("k64"), tmp_path / "authored")
+    root = capture_authored(_authored_fixture(tmp_path), tmp_path / "authored")
     binding = json.loads((root.parent / "source.json").read_text())["adapter"]
     mixed = tmp_path / "mixed"
     linked = compile_mixed(root, mixed, design=load_design(Path(os.environ["MERLIN_OOT_DESIGN"])),
@@ -423,7 +446,7 @@ def test_typed_capture_refuses_rebound_weight(tmp_path):
 
 
 def test_mixed_compiler_binds_both_split_results(tmp_path):
-    root = capture_authored(_authored_fixture("resize-split"), tmp_path / "authored")
+    root = capture_authored(_authored_fixture(tmp_path, split=True), tmp_path / "authored")
     binding_path = root.parent / "source.json"
     binding = json.loads(binding_path.read_text())
     calls = binding["adapter"]["atlas"]["calls"]

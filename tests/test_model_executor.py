@@ -12,13 +12,6 @@ import torch
 from atlas_mlir_native.model_executor import ModelExecutor
 from atlas_mlir_native.mxu1_lane import mxu1_cap448_lane
 
-REQUIRED = ("MERLIN_OOT_DESIGN", "ATLAS_PENGUIN_ROOT", "ATLAS_MODEL_CHECKER_PYTHON")
-pytestmark = pytest.mark.skipif(
-    not all(os.environ.get(k) for k in REQUIRED),
-    reason="supply the Atlas design, penguin-perfmodel, and the checker's Python",
-)
-
-
 @pytest.fixture(scope="module")
 def executor(tmp_path_factory):
     runtime = ModelExecutor(os.environ["MERLIN_OOT_DESIGN"], tmp_path_factory.mktemp("images"))

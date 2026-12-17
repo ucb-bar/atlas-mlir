@@ -104,7 +104,7 @@ def match_gather(op, claim, source_results, constants):
 
 
 def gather_phase(tiles, plan, entry, *, parameter=None):
-    from .layout_device import virtual_transfers
+    from .layout_transport import virtual_transfers
     from .vpu_image import compile_virtual
 
     input_bytes, output_bytes, segment = plan

@@ -1089,6 +1089,8 @@ def _antialias(target, args, kwargs, rules):
     extents = options.get("output_size")
     if target.endswith(".vec"):
         scales = options.get("scale_factors")
+        if (extents is None) == (scales is None):
+            raise ValueError("antialias resize requires exactly one of output_size and scale_factors")
         if scales is None:
             scales = (None, None)
     else:

@@ -103,16 +103,11 @@ if(SKBUILD)
   install(DIRECTORY global-opt DESTINATION ${share} ${wheel}
     FILES_MATCHING PATTERN "*.json" PATTERN "*.py")
   install(DIRECTORY tools/ DESTINATION ${share}/tools ${wheel}
-    FILES_MATCHING PATTERN "*.py"
-    PATTERN "profile_partial_output_dma.py" EXCLUDE
-    PATTERN "profile_quantized_panels.py" EXCLUDE)
+    FILES_MATCHING PATTERN "*.py")
   install(FILES docs/selected-variant-inventory.json DESTINATION ${share}/docs ${wheel})
   install(DIRECTORY runtime/ DESTINATION ${share}/runtime ${wheel}
     FILES_MATCHING PATTERN "*.c" PATTERN "*.h" PATTERN "*.json"
     PATTERN "*.S" PATTERN "*.ld")
-  install(FILES examples/handoff/captured_attention_mlp/start.S
-    examples/handoff/captured_attention_mlp/link.ld
-    DESTINATION ${share}/examples/handoff/captured_attention_mlp ${wheel})
   install(FILES test/examples/captured_mlp32_linalg.mlir
     test/examples/captured_mlp32_arguments.json
     test/examples/captured_mlp32_weights.safetensors
@@ -156,39 +151,36 @@ if(NOT "${atlas_model_identity_result}" STREQUAL "0")
     "with an rtl-numerics release build.\n"
     "${atlas_model_identity_output}${atlas_model_identity_error}")
 endif()
-# Modules in test/merlin-frontend-api-tests.txt run on penguin-perfmodel or need no model, but they import the Merlin
-# frontend API that Merlin removed before every pinned revision. They are
-# registered, with the label merlin-frontend-api, only when ATLAS_MERLIN_FRONTEND_SRC names a Merlin src folder that
-# still has that API.
-set(ATLAS_MERLIN_FRONTEND_SRC "" CACHE PATH
-  "Merlin src folder with merlin.compiler.frontend.inputs, for the tests in test/merlin-frontend-api-tests.txt")
-file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-frontend-api-tests.txt atlas_merlin_api_tests REGEX "^test_")
-if("${ATLAS_MERLIN_FRONTEND_SRC}" STREQUAL "")
-  list(LENGTH atlas_merlin_api_tests atlas_merlin_api_count)
-  message(STATUS "Skipping ${atlas_merlin_api_count} test modules that need the removed Merlin frontend API "
-                 "(set ATLAS_MERLIN_FRONTEND_SRC to run them)")
-elseif(NOT EXISTS "${ATLAS_MERLIN_FRONTEND_SRC}/merlin/compiler/frontend/inputs.py")
-  message(FATAL_ERROR "ATLAS_MERLIN_FRONTEND_SRC=${ATLAS_MERLIN_FRONTEND_SRC} has no merlin/compiler/frontend/inputs.py.")
-endif()
-# One test per Python test module, run from test/ as discovery would, with the
-# native binding package importable. Modules with test functions or pytest
+# One test per Python test module, run from its suite directory, with the
+# compiler and adapter packages importable. Modules with test functions or pytest
 # fixtures use pytest; the rest are unittest suites.
-file(GLOB atlas_python_tests CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/test/test_*.py)
+file(GLOB atlas_python_tests CONFIGURE_DEPENDS
+  ${PROJECT_SOURCE_DIR}/test/test_*.py
+  ${PROJECT_SOURCE_DIR}/tests/test_*.py
+  ${PROJECT_SOURCE_DIR}/tests/oot/test_*.py
+  ${PROJECT_SOURCE_DIR}/python/atlas_mlir_native/elf_build/test_*.py
+  ${PROJECT_SOURCE_DIR}/adapter/tests/test_*.py)
 set(atlas_python_paths
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/python
+  PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/adapter
+  PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/test
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/tools
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/python/atlas_mlir/exactness
   "ATLAS_PENGUIN_ROOT=set:${ATLAS_PENGUIN_ROOT}")
-file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-application-api-tests.txt atlas_merlin_application_api_tests REGEX "^test_")
+add_test(NAME atlas-python-imports
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/check_python_imports.py)
+set_tests_properties(atlas-python-imports PROPERTIES
+  ENVIRONMENT_MODIFICATION "${atlas_python_paths}")
+
 foreach(test_file IN LISTS atlas_python_tests)
   get_filename_component(module ${test_file} NAME_WE)
-  if(module IN_LIST atlas_merlin_application_api_tests)
-    continue()
-  endif()
-  list(FIND atlas_merlin_api_tests ${module} atlas_merlin_api_index)
-  if(NOT atlas_merlin_api_index EQUAL -1 AND "${ATLAS_MERLIN_FRONTEND_SRC}" STREQUAL "")
-    continue()
+  get_filename_component(test_dir ${test_file} DIRECTORY)
+  set(test_name atlas-python-${module})
+  if(NOT test_dir STREQUAL "${PROJECT_SOURCE_DIR}/test")
+    file(RELATIVE_PATH suite "${PROJECT_SOURCE_DIR}" "${test_dir}")
+    string(REPLACE "/" "-" suite "${suite}")
+    set(test_name atlas-python-${suite}-${module})
   endif()
   file(STRINGS ${test_file} unittest_suite REGEX "unittest\\.TestCase")
   file(STRINGS ${test_file} pytest_suite REGEX "^def test_")
@@ -196,18 +188,13 @@ foreach(test_file IN LISTS atlas_python_tests)
   if(unittest_suite AND NOT pytest_suite AND NOT pytest_fixtures)
     set(runner unittest -v ${module})
   else()
-    set(runner pytest -v -p no:cacheprovider ${module}.py)
+    set(runner pytest -v -rs -p no:cacheprovider ${module}.py)
   endif()
-  add_test(NAME atlas-python-${module}
+  add_test(NAME ${test_name}
     COMMAND ${Python3_EXECUTABLE} -m ${runner}
-    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/test)
-  set_tests_properties(atlas-python-${module} PROPERTIES
+    WORKING_DIRECTORY ${test_dir})
+  set_tests_properties(${test_name} PROPERTIES
     ENVIRONMENT ATLAS_OOT_BIN_DIR=$<TARGET_FILE_DIR:atlas-opt>
     ENVIRONMENT_MODIFICATION
       "${atlas_python_paths}")
-  if(NOT atlas_merlin_api_index EQUAL -1)
-    set_tests_properties(atlas-python-${module} PROPERTIES LABELS merlin-frontend-api)
-    set_property(TEST atlas-python-${module} APPEND PROPERTY ENVIRONMENT_MODIFICATION
-      "PYTHONPATH=path_list_prepend:${ATLAS_MERLIN_FRONTEND_SRC}")
-  endif()
 endforeach()

@@ -1,10 +1,9 @@
 """Partial DMA padding reuses only surviving zero tensors and staging tails."""
-import os
 
 import pytest
 
-from atlas_mlir_native.binding import DRAM_BASE, NATIVE_CHECKS
-from test_exponent_restoration import compile_fixture
+from atlas_mlir_native.native_support import DRAM_BASE, NATIVE_CHECKS
+from atlas_test_fixtures.compile import compile_fixture
 from test_virtual_lowering import run
 
 S, SLOT = '!atlas.virtual_state', '!atlas.virtual_spill'
@@ -51,8 +50,6 @@ def source(fmt, boundary):
             + '\n'.join(body) + '\n}}\n')
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline',['mandatory','optimized'])
 @pytest.mark.parametrize('fmt,boundary',[(fmt,boundary) for fmt in ('fp8','bf16')
                                        for boundary in ('none','copy','branch')] + [('bf16','pack')])
@@ -136,8 +133,6 @@ def staging_source(formats,prefixes,barrier):
             + '\n'.join(body) + '\n}}\n')
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline',['mandatory','optimized'])
 @pytest.mark.parametrize('formats,prefixes,barrier',[
     ((fmt,)*3,prefixes,barrier) for fmt in ('fp8','bf16') for prefixes,barrier in (
@@ -168,7 +163,6 @@ def test_reused_staging_tail_reinitializes_after_shorter_writes_or_barriers(tmp_
     assert actual == expected
 
 
-@pytest.mark.skipif(not os.environ.get('ATLAS_OOT_BIN_DIR'),reason='select Atlas tools')
 @pytest.mark.parametrize('fmt',['fp8','bf16'])
 def test_reused_tail_proof_rejects_intervening_write_and_nonzero_prefill(fmt):
     from verification_support import constant, insert_after, line_index, records

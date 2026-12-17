@@ -18,15 +18,15 @@ block in a RISC-V object. A RISC-V CPU cannot run those words; a host loads them
 into Atlas and starts it ([host launch](docs/host-launch.md)).
 
 The repository also ships the `atlas-mlir` Python package (modules `atlas_mlir`
-and `atlas_mlir_native`), which plugs Atlas into Merlin's native compiler,
+and `atlas_mlir_native`), which implements the Merlin OOT compiler interface,
 and a small C runtime for the host side.
 
-`pyproject.toml` pins the model2MLIR capture dependency.
+`pyproject.toml` pins Merlin and model2MLIR in the `oot` extra.
 The [design page](docs/design.md) explains how a model reaches Atlas.
 
 ## Merlin OOT compiler
 
-The migration branch exposes a second entry through `merlin-oot.json`. The
+Merlin finds the compiler through `merlin-oot.json`. The
 current Merlin environment verifies a placed tile program and calls this
 repository's native compiler. The returned directory contains the functional
 tile SSA, virtual resources, timed instructions, LLVM dialect, executable
@@ -42,6 +42,17 @@ Use MLIR and LLVM from one installation (tested with LLVM/MLIR 24.0.0git,
 ```sh
 python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.10.0+cpu'
 python -m pip install -e '.[oot,test]'
+python -c 'from atlas_mlir.torchao import setup; setup()'
+export MERLIN_NATIVE_ROOT=/path/to/merlin
+export MERLIN_OOT_DESIGN="$MERLIN_NATIVE_ROOT/examples/designs/atlas/spec"
+export MERLIN_MLIR_INSTALL=/path/to/llvm-install
+export ATLAS_LLVM_BIN="$MERLIN_MLIR_INSTALL/bin"
+export MERLIN_EXT_CHIPYARD=/path/to/chipyard RISCV=/path/to/riscv-tools
+export ATLAS_BAREMETAL_IDE=/path/to/Baremetal-IDE
+export SPIKE=/path/to/spike-install/bin/spike
+export COMPOSED_MODEL_PYTHON="$(command -v python)"
+export ATEN_CPU_CAPABILITY=default
+export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 cmake -S . -B build -G Ninja \
   -DMLIR_DIR=/path/to/llvm-install/lib/cmake/mlir -DCMAKE_BUILD_TYPE=Release \
   -DPython3_EXECUTABLE="$(command -v python)" \
@@ -49,7 +60,7 @@ cmake -S . -B build -G Ninja \
 cmake --build build --parallel 2
 mkdir -p out/work
 export TMPDIR="$PWD/out/work"
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
 `atlas-opt`, `atlas-emit`, and CTest need the build compiler's C++ runtime.
@@ -58,25 +69,20 @@ from the system runtime; check with `build/bin/atlas-opt --version`.
 
 `ATLAS_PENGUIN_ROOT` must name a clean penguin-perfmodel checkout at `PENGUIN_PIN` in [`penguin_model.py`](python/atlas_mlir/exactness/penguin_model.py), with `target/release/npu-model-rs` built by `cargo build --release --features rtl-numerics`. Configure checks the checkout and binary using `Python3_EXECUTABLE`. Optional execution tests still require their explicit environment settings.
 
-The modules in `test/merlin-frontend-api-tests.txt` run on penguin-perfmodel or need no model but import the Merlin frontend API that the pinned Merlin no longer has, so CTest registers them only when `ATLAS_MERLIN_FRONTEND_SRC` names a Merlin `src` folder that has it, such as an export of Merlin 14449d5. The modules in `test/merlin-application-api-tests.txt` also need the application adapter port before CTest can register them.
+CTest imports every Python module under `python/` from this checkout and
+runs the compiler, authored deployment and adapter suites in `test/`, `tests/`,
+`tests/oot/` and `adapter/tests/` on the Merlin revision pinned by `oot`.
+Missing imports fail the check.
 
 CTest runs the portable tests with no hardware. Tests that run the RTL need
 `ATLAS_RTL_ROOT`, `ATLAS_ARC_MODEL`, `ATLAS_ARC_STATE`, `ATLAS_MODELIR_ROOT`, and `ATLAS_LLVM_BIN`; without them they
 skip. To run the Python tests against another build, set `ATLAS_OOT_BIN_DIR` to
 its `bin` directory.
 
-The full native suite also needs the selected Merlin source:
-
-```sh
-export MERLIN_NATIVE_ROOT=/path/to/merlin
-export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
-```
-
-Hardware and model-execution tests remain opt-in.
-
-The full native C export tests also need Clang with RISC-V target support, both
-on `PATH` and in `ATLAS_LLVM_BIN`. The native independence test uses
-`merlin-targetgen` beside the selected Python interpreter or on `PATH`.
+The host phase and chiprunner tests use an installed Spike with its headers.
+They need `riscv64-unknown-elf-gcc` under `$RISCV/bin` and riscv-tests
+(including its env submodule) under `$MERLIN_EXT_CHIPYARD/toolchains/riscv-tools/`.
+The [package workflow](.github/workflows/package.yml) sets up these inputs.
 
 `test/atlas_assembler.py` encodes assembly with penguin-perfmodel's ISA table (`ATLAS_PENGUIN_ROOT`). It is the only assembler the tests use.
 
@@ -92,15 +98,9 @@ build/bin/atlas-opt --convert-atlas-to-llvm-calls out/quick/mlp.atlas.mlir |
   build/bin/atlas-opt --finalize-atlas-llvm-calls -              # LLVM dialect
 ```
 
-For full end-to-end runs, see the [examples](examples/handoff/README.md): LLVM
-and ELF stages for small tiles, a captured attention + MLP block from Linalg
-to a device program and host ELF, and tiled matmuls launched from a host.
-
-For Baremetal-IDE, start with the [single-image layer examples](examples/handoff/resident_layers/README.md).
-They produce C/H, device binaries, constants and buffer metadata. The platform
-application supplies the driver, startup and linker script, then builds the
-host ELF. The attention export contains program/data declarations; the matrix
-products also provide callable C wrappers.
+The [handoff examples](examples/handoff/README.md) show the LLVM and ELF stages
+for individual tiles. For an application, start with an authenticated
+atlas-torchao export and [deploy it with atlascc](#deploy-and-run-an-authored-export).
 
 ## Read next
 
@@ -110,29 +110,22 @@ products also provide callable C wrappers.
 | [Compiler pipeline](docs/compiler-pipeline.md) | Virtual lowering, interpreter, physical program, DMA, LLVM handoff. |
 | [Register spilling](docs/register-spilling.md) | FP8/BF16 pressure recovery, VMEM slots, checks and current limits. |
 | [Design](docs/design.md) | How a model reaches Atlas, numerics, and optional schedules. |
-| [Native Merlin binding](docs/native-merlin-binding.md) | Compiling graphs through Merlin. |
 | [Host launch](docs/host-launch.md) | Host runtime, memory map, mailbox, board builds. |
 | [Hardware status](docs/hardware-status.md) | Which instructions have run on the RTL, and known RTL/model differences. |
 
 ## Limits
 
-This is not a general model compiler. It handles static 32×32 tiles and the
-graphs listed in the binding doc, with FP8/BF16 precision policies that change
-results relative to f32. Programs have run on a standalone Atlas core built
-from the pinned RTL, not on an integrated Shuttle + Atlas SoC or an FPGA.
+The compiler admits specific static shapes, layouts and numerical contracts.
+See [placement and numerics](docs/design.md) and [hardware status](docs/hardware-status.md)
+for the limits of model and hardware evidence.
 
 ## Tensor applications and C integration
 
-The [C integration guide](docs/baremetal-c-integration.md) covers the generated
-C/H pair, parameter capture, platform callbacks and Baremetal-IDE build boundary.
-The [instruction memory guide](docs/instruction-memory.md) describes final size
-checks, long branches and measured reduction unrolling. These paths preserve the
-selected numerical policies; software/model checks do not qualify an FPGA build.
+The [C integration guide](docs/baremetal-c-integration.md) describes the
+authored host handoff and the Baremetal-IDE link. The [instruction memory
+guide](docs/instruction-memory.md) covers final size checks and long branches.
 
 The [already-quantized intake guide](docs/already-quantized-intake.md) records byte-preserving code transport and the paired BF16 readout factor domain.
-
-The [design page](docs/design.md) lists the optional schedules, such as operand
-reuse and exponent page caching, none of which changes arithmetic.
 
 ## Deploy and run an authored export
 

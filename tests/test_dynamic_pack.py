@@ -4,17 +4,17 @@ import ctypes
 import shutil
 import subprocess
 
-import pytest
-
 from atlas_mlir_native.static_quantize import emit_pack
 
 
 def test_live_head_exponents_and_e4m3_bits(tmp_path):
-    torch = pytest.importorskip("torch")
-    reference = pytest.importorskip("reference.ref_numerics")
+    import torch
+    from atlas_mlir.torchao import activate
+
+    activate()
+    from reference import ref_numerics as reference
     cc = shutil.which("cc")
-    if cc is None:
-        pytest.skip("host C compiler is unavailable")
+    assert cc, "host C compiler is required"
     # Include separate all-zero, subnormal, Inf/NaN, and high-amplitude heads.
     values = torch.arange(65536, dtype=torch.int32).to(torch.int16).reshape(512, 8, 16)
     values = values.view(torch.bfloat16)

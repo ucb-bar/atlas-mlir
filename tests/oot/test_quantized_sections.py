@@ -5,8 +5,8 @@ import os
 import numpy as np
 import pytest
 
-torch = pytest.importorskip("torch")
-pytest.importorskip("torchao.float8.float8_utils")
+import torch
+import torchao.float8.float8_utils
 from atlas_mlir_native.mxu1_capture import QuantizePair, _restore, quantize_section, reference_tile
 from atlas_mlir_native.pack_lane import pack_bf16_lane
 
@@ -41,7 +41,6 @@ def test_seed_and_restore_never_fold_source_bias():
             _restore(initial, exponent)
 
 
-@pytest.mark.skipif(not os.environ.get("ATLAS_TORCHAO_ROOT"), reason="pinned Atlas exporter source required")
 def test_actual_export_quantizer_and_ir(tmp_path):
     x = np.arange(1024, dtype=np.float32).reshape(32, 32) / 23
     y = -x.T.copy() + 3
@@ -53,7 +52,6 @@ def test_actual_export_quantizer_and_ir(tmp_path):
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
-@pytest.mark.skipif(not os.environ.get("ATLAS_TORCHAO_ROOT"), reason="pinned Atlas exporter source required")
 def test_short_sum_selects_correct_exporter_variant():
     from atlas_mlir_native.mxu1_capture import IPT_FILE, IPT_SHA256, _exporter_module
     from atlas_mlir_native.mxu1_lane import mxu1_cap448_lane
@@ -67,7 +65,6 @@ def test_short_sum_selects_correct_exporter_variant():
     assert ipt.ipt_linear_bits(*inputs, variant="model47").item() == 0x3681
 
 
-@pytest.mark.skipif(not os.environ.get("MERLIN_OOT_DESIGN"), reason="selected Atlas design required")
 def test_only_bound_native_recipe_is_admitted():
     import json
     from pathlib import Path
@@ -84,8 +81,6 @@ def test_only_bound_native_recipe_is_admitted():
         assert admit_recipe(schemes, {**body, field: changed})
 
 
-@pytest.mark.skipif(not (os.environ.get("ATLAS_TORCHAO_ROOT") and os.environ.get("MERLIN_OOT_DESIGN")),
-                    reason="pinned Atlas exporter and selected design are required")
 @pytest.mark.parametrize("mapping", ["mxu0_matmul", "mxu1_matmul"])
 def test_complete_reduction_observes_parents_before_positive_zero_tail(tmp_path, mapping):
     from pathlib import Path

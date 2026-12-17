@@ -1,13 +1,15 @@
-"""Capture an authenticated export using the installed wheel."""
+"""Admit an authored FX export using the installed wheel."""
 from __future__ import annotations
 
-import hashlib
+import importlib.metadata as metadata
+import json
 import os
 from pathlib import Path
 import tempfile
 
 from atlas_mlir import toolchain
-from atlas_mlir.driver import capture
+from atlas_mlir.deploy_authored import AuthoredStages
+from atlas_mlir.provenance import unique_plugins
 
 
 def main():
@@ -36,48 +38,32 @@ def check_quantized(root):
     from atlas_mlir.torchao import activate
     activate()
     import torch
-    import algos
-    import quant_export
-    class Fixture(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.proj = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
-        def forward(self, value):
-            return self.proj(value)
-    model = Fixture().eval()
-    algo = algos.make('granularity:w=channel,a=token,rule=nc')
-    options = {'crosscheck': 'off', 'mxu': 'ipt', 'mxu_impl': 'torch'}
-    report = algos.quantize(model, 'ref_conv', [], options, algo=algo)
-    export = root / 'export'
-    quant_export.export(model, export, mode='ref_conv', report=report, algo=algo,
-                        algo_spec='granularity:w=channel,a=token,rule=nc', options=options, skip=[])
-    # Only this test's own in-memory model is pickled. The loader returns a live
-    # module, not an ExportedProgram. No conversion is allowed during capture.
-    model._atlas_export_dir = export
-    model.proj.weight = torch.nn.Parameter(
-        torch.empty((32, 32), dtype=torch.bfloat16, device="meta"), requires_grad=False)
-    torch.save(model.proj, root / 'fixture.pt')
-    loader = root / 'quantized.py'
-    loader.write_text('import torch\nfrom atlas_mlir_native.capture import normalize_capture, prepare_model\nfrom pathlib import Path\nfrom unittest.mock import patch\n'
-        'class Model(torch.nn.Module):\n'
-        '    def __init__(self, proj):\n'
-        '        super().__init__(); self.proj = proj\n'
-        '    def forward(self, value): return self.proj(value)\n'
-        'def get_model_and_inputs():\n'
-        '    for name in ("load_quantized.apply_export", "algos.base.weight_cast", "quant_modes.quantize"):\n'
-        '        patch(name, side_effect=AssertionError("weight conversion during capture")).start()\n'
-        '    model = Model(torch.load(Path(__file__).with_name("fixture.pt"), weights_only=False)).eval()\n'
-        '    model._atlas_export_dir = Path(__file__).with_name("export")\n'
-        '    return prepare_model(model, (torch.ones(32,32,dtype=torch.bfloat16),),\n'
-        '        model._atlas_export_dir / "manifest.json", model._atlas_export_dir / "policy.json",\n'
-        f'        expected_contract_sha256={hashlib.sha256((export / "manifest.json").read_bytes()).hexdigest()!r},\n'
-        f'        expected_policy_sha256={hashlib.sha256((export / "policy.json").read_bytes()).hexdigest()!r})\n')
-    hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in export.iterdir() if p.is_file()}
-    out = capture(loader, out=root / 'capture', dtype='bf16', contract=export / 'manifest.json',
-                  quant_policy=export / 'policy.json', expected_contract_sha256=hashes['manifest.json'],
-                  expected_policy_sha256=hashes['policy.json'])
-    assert (out / 'capture_receipt.json').is_file()
-    assert hashes == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in export.iterdir() if p.is_file()}
+    from scripts.tile_flow.export_module import export_module
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from atlas_m2m_adapter import atlas_fp8_adapter
+
+    unique_plugins()
+    entry, = metadata.entry_points(group="m2m.quantization_adapters", name="atlas_fp8")
+    assert entry.load() is atlas_fp8_adapter
+    assert not metadata.entry_points(group="merlin.native_target_compilers", name="atlas")
+
+    def build():
+        return torch.nn.Sequential(torch.nn.Linear(32, 32)).bfloat16()
+
+    torch.manual_seed(17)
+    samples = [(torch.randn(32, 32, dtype=torch.bfloat16),) for _ in range(2)]
+    export = root / "source"
+    result = export_module(build, samples, samples, algo="atlas_v1_awq_tile_static", out_dir=export)
+    assert result["ok"]
+    make_bundle_manifest(export)
+    source, bundle, _ = AuthoredStages(jtag=True).admit(export, root)
+    source.verify_unchanged()
+    binding = json.loads((root / "capture/source.json").read_text())
+    assert binding["source_files"] == source.inventory
+    assert binding["adapter"]["atlas"]["weight_conversion_performed"] is False
+    model = (bundle / "programs/forward/model.mlir").read_text()
+    assert "func.call" not in model
+    assert "atlas.quantize_act" in model and "atlas.qlinear" in model
 
 
 if __name__ == '__main__':

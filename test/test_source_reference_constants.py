@@ -117,7 +117,7 @@ class CompileTimeConstantTest(TestCase):
                      _node("ones", "aten.ones.default", [[4]], "float32", (4,)),
                      _node("y", "aten.add_.Tensor", [_ref("ones"), other], "float32", (4,)), _output("y")]
             with self.subTest(label), self.assertRaisesRegex(EvaluationError,
-                                                             "no authenticated arithmetic placement for source node y"):
+                                                             "computed value with fresh storage"):
                 evaluate(graph, {}, {"x": x}, _HOST, decisions=_decisions())
         graph = [_input("table", "CONSTANT_TENSOR", "float32", (4,)),
                  _node("fresh", "aten.lift_fresh_copy.default", [_ref("table")], "float32", (4,)),

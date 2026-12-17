@@ -1,11 +1,7 @@
-# FP8 numerical contract, first admission milestone
+# FP8 numerical contract
 
-Scope: the generic value/admission boundary in Merlin's refactor and an Atlas
-manifest/source-intake adapter, with nonzero tests. No new precision policy, model rule,
-weight conversion, compiler pipeline, deployment, or hardware qualification.
-The maintained generic contract is in `src/merlin/docs/reference/architecture.md`
-under “Scaled FP8 numerical admission”. This note binds its vocabulary to the
-read-only Atlas integration source `e41884b67055e68e110824f6813aab106c01806d`.
+The [authored deployment flow](deployment.md) preserves source weight
+bytes and binds numerical behavior to the selected operations and placement.
 
 ## Export representation and granularity
 
@@ -26,17 +22,12 @@ generic value check. It does not claim dynamic quantizer or biased compilation
 coverage. Unchanged authored weights and codes remain inputs, not newly encoded
 parameters. Export source metadata still requires uint8 code meaning, int32
 exponents, NT orientation, zero unfolded pop shift, output dtype and bias order.
-See `python/atlas_mlir_native/source_normalize.py`, `source_translation.py`
-and `already_quantized.py`. Manifest normalization retains a diagnostic selected
-numerical declaration; closed intake compares that declaration and checks every
-available immutable constant. Dynamic inputs retain explicit runtime validation
-obligations. The original source attributes and byte-bound digest remain separate.
-A selected model47 declaration does not prove equivalence to exporter/framework
-matmul arithmetic; diagnostic policy is required for this intake route.
+The [intake guide](already-quantized-intake.md) describes source binding and
+byte preservation.
 
 Exported codes are decoded in Merlin's `e4m3fn-zero-flush` decoding, which is
 atlas-torchao's: exponent field 0 and the codes 0x7f and 0xff are zero with the
-code's sign (`fp8_contract.EXPORT_ENCODING`). The name covers code decoding only;
+code's sign. The name covers code decoding only;
 the unpacker's flush and saturation after scaling are covered by the exponent bounds
 and the BF16-normal readout rule below. That meaning does not imply MXU admission:
 Atlas's selected cap448 route admits only `{0} ∪ [8,126] ∪ [136,254]`;
@@ -78,12 +69,11 @@ truncating alignment, 32-bit wrapping accumulation, short-sum normalization,
 ascending K32 steps, reset followed by BF16-seeded continuation, positive-zero
 inactive lanes, and BF16 RNE readout after **each instruction**. K64 therefore
 retains the K32 rounding boundary. Input decoding or nonzero admission tests
-alone do not verify that accumulator. See Atlas `binding.py`'s
-`MXU1_CAP448_POLICY`, `already_quantized.py` and the selected-model
-analysis. The model identity must remain in the admission declaration.
+alone do not verify that accumulator. See [the lane implementation](../python/atlas_mlir_native/mxu1_lane.py)
+and [the K32 domain test](../test/test_quantized_k32_domain.py).
 
 The following equations specify one output lane of the selected model47 route
-(`reference.py:mxu1_cap448_lane`, attributed there to unmodified npu_model
+(`mxu1_lane.py:mxu1_cap448_lane`, attributed there to unmodified npu_model
 `b97b2f5a97e432141c4ef8504bec396651d77a8f:configs/rtl_math.py:ipt_row`).
 They describe the selected contract. Round 4's separate scalar comparisons and
 device-region model executions are scoped below; no RTL simulation was run.
@@ -145,85 +135,3 @@ accumulator. The compiler checks known sums, and generated host C checks
 actual sums. The domain admits finite BF16 outputs including subnormals and
 signed zeros, with finite bias when present. At either signed maximum finite
 BF16 result, a same-sign bias of magnitude at least `2^119` is refused.
-
-## ReLU coordination
-
-The selected capture revision is model2MLIR `d4bcb8411d2fd572f482911f0f4600aae693f5a1`.
-The reviewed Merlin contract `fd0b9a6e527c37e98c819498d8076fe3ca45c747` is
-ported to the current frontend and semantic source owners.
-Its ordered BF16 `select(x < +0, +0, x)` preserves -0 and unordered NaN bit
-patterns. The sign-clamp RTL table maps negative zero and negative NaNs to +0.
-They differ even if finite positive/negative samples agree. Generic contract
-comparison refuses replacing one form with the other; no consumer-based zero
-elision proof is assumed. `maximum`/`maxnum` variants also require their own
-NaN and zero semantics; they cannot be inferred from the label “ReLU”. Current
-Atlas f32 precision/fused paths remain unqualified for unrestricted source
-zero/NaN preservation.
-
-## Replayable source bias separation (Round 3)
-
-The adapter now stores the versioned generic contraction record in
-`numerical.contraction`. This replaces `atlas.diagnostic_contraction_numerics`;
-old records must be regenerated from the unchanged authored source. Unknown or
-stale numerical fields are refused, and no old snapshot identity is reused.
-The record remains a diagnostic selected route, not source arithmetic equality.
-
-Generic `compiler/semantic/prequantized_bias.py` separates a BF16 column bias
-before indexing/constant preparation: a four-operand `.readout`, exact column
-`gather` `.bias`, then original-id `bf16_add` declaring
-`ieee754-bf16-add-rne-v1`. The readout retains accumulation, restoration and cast
-stages and removes only the final source bias stage. The splitter requires
-BF16 RNE, no fused activation and a unique final source bias stage when numerical
-metadata is present. f32 bias remains unsplit/unqualified. Constants are neither
-repacked nor changed. Legacy generic contractions without a numerical record
-can retain their structural contract; Atlas intake still requires its complete
-record and original metadata.
-
-The split receipt records original nodes and before/after digests. Verification
-restores and exactly replays the transformation; structural recognition alone
-is not origin authentication. Snapshot source inventory includes the new owner.
-Nonzero K32/K64 tests run generic preparation/replay then existing Atlas closed
-readout admission. They preserve code, signed exponent and bias bytes and reject
-stale biased metadata and altered RNE addition. These are graph/admission tests:
-no host emitter, MXU evaluation or application compilation was executed here.
-
-## Application family binding (Round 4)
-
-`compile_semantic_application` now admits fresh nonzero K32/K64 prepared sources
-with a replayable bias receipt, through the generic build owner. The selected
-sequence is an unbiased ordered MXU readout, exact column gather, original-id
-host BF16 RNE addition, then ordered BF16 select. Verification requires the exact
-saved preparation receipt and source identities; missing or changed receipts
-refuse. This is compilation and source replay, not instruction execution.
-
-The Atlas contraction lowering recipe carries the canonical generic
-`numerical.contraction` record in its guards. Changing accumulation, bias or
-activation refuses Merlin equality admission. BF16 and f32 output records differ
-at the cast/widen boundary. The `host.ordered-select` family of Merlin's host
-target is the only host ReLU route; it accepts all BF16 bit patterns and
-preserves -0 and NaN payloads with a byte predicate. A sign-clamp declaration
-has no route and is refused. It does not authorize device sign clamp.
-Host family recipes pin the host target's emitter sources, including the actual
-host_ops directory; Atlas recipes pin Atlas's sources and the host target's digest.
-
-The numerical tests execute emitted ordered-select C over all 65,536 BF16
-encodings and emitted host RNE addition on a nonzero tie-sensitive witness.
-The runtime guard harness injects independently evaluated MXU scalar readouts
-through callbacks, checks success and failure publication, and kills deliberate
-guard/status/publication mutations. Callback injection does not execute device
-instructions. Separate pinned original47 scalar comparisons authenticate imported
-model source bytes and compare every K32 partial for the two nonzero applications.
-Neither result establishes equivalence to unrestricted framework matmul, native
-instruction execution, RTL or hardware. Deployment/placement and policy generation
-remain their owning streams' later gates.
-
-Separate device-region instruction simulation now runs the actual emitted
-K32/K64 binaries on pinned npu_model b97b2f5 with numerics='rtl', matching the
-entire guarded arena on admitted nonzero inputs. The model DRAM window base is
-configured to match compiled addresses. This is a functional numerical model,
-not fresh RTL simulation or hardware. This run was measured on npu_model b97b2f5 and is NOT RUN on penguin-perfmodel. Executed activation mutations change the
-outputs. Individual exponent and restored-overflow refusals set status1 and may
-write device staging output. Atomic public publication is the host status guard's
-obligation; temporary device output has no unchanged-on-failure promise. The
-host callback tests and device-region simulations ran separately; no composed
-application/device or deployment qualification is inferred.

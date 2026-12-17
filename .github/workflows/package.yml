@@ -10,7 +10,8 @@ concurrency:
   group: package-${{ github.ref }}
   cancel-in-progress: true
 env:
-  MERLIN_REVISION: 99066dad4d1a70d3df28721e37f6b897a848bbd9
+  ATEN_CPU_CAPABILITY: default
+  MERLIN_REVISION: 65f35c86c0c90c8b6d13e92662dc88aad5f465e2
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -33,19 +34,16 @@ jobs:
           cargo build --release --locked --features rtl-numerics --manifest-path out/package-penguin/Cargo.toml
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          python-version: '3.12'
       - name: Read compiler pins from the package requirements
-        id: pins
         shell: bash
         run: |
-          python - <<'PYCODE' >> "$GITHUB_OUTPUT"
+          python - <<'PYCODE'
           import tomllib
           from pathlib import Path
           project = tomllib.loads(Path('pyproject.toml').read_text())['project']
-          m2m = next(r for r in project['optional-dependencies']['capture'] if r.startswith('m2m '))
-          print('m2m_requirement=' + m2m)
           import os
-          merlin = next(r for r in project['optional-dependencies']['capture'] if r.startswith('merlin['))
+          merlin = next(r for r in project['optional-dependencies']['oot'] if r.startswith('merlin '))
           assert os.environ['MERLIN_REVISION'] in merlin
           PYCODE
       - uses: actions/checkout@v4
@@ -53,10 +51,7 @@ jobs:
           repository: ucb-bar/merlin
           ref: ${{ env.MERLIN_REVISION }}
           path: out/package-merlin
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-      - name: Save numerical interpreter
+      - name: Save compiler interpreter
         shell: bash
         run: echo "MODEL_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
       - uses: mamba-org/setup-micromamba@v2
@@ -72,14 +67,46 @@ jobs:
           git rev-parse HEAD > SOURCE_REVISION
           python -m pip install build
           python -m build
+      - uses: actions/checkout@v4
+        with:
+          repository: riscv-software-src/riscv-tests
+          ref: 61d7d4863db26c864aeeb84c8381b614b762085e
+          path: out/runtime/toolchains/riscv-tools/riscv-tests
+          submodules: true
+      - uses: actions/checkout@v4
+        with:
+          repository: riscv-software-src/riscv-isa-sim
+          ref: 609dbe0b9994154833039209fa37151e7c05e9d4
+          path: out/spike
+      - uses: actions/checkout@v4
+        with:
+          repository: ucb-bar/Baremetal-IDE
+          ref: 076e2dbba16f1a0e1c252ca90e39d7a601cd3783
+          path: out/Baremetal-IDE
+      - name: Build Spike for the host phase execution test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y device-tree-compiler gcc-riscv64-unknown-elf
+          mkdir out/spike-build
+          cd out/spike-build
+          ../spike/configure --prefix="$GITHUB_WORKSPACE/out/spike-install" --without-boost --without-boost-asio --without-boost-regex
+          make -j2
+          make install
       - name: Build and test compiler with the penguin-perfmodel reference model
         run: |
-          "$MODEL_PYTHON" -m pip install dist/*.whl "xdsl==0.68.0" "merlin[semantic-search] @ https://github.com/ucb-bar/merlin/archive/$MERLIN_REVISION.zip" pytest tabulate
-          "$MODEL_PYTHON" -m pip install torch==2.11.0+cpu --index-url https://download.pytorch.org/whl/cpu
-          "$MODEL_PYTHON" -m pip install "${{ steps.pins.outputs.m2m_requirement }}"
+          "$MODEL_PYTHON" -m pip install "torch==2.10.0+cpu" --index-url https://download.pytorch.org/whl/cpu
+          "$MODEL_PYTHON" -m pip install "$(echo dist/*.whl)[oot,test]" tabulate
+          "$MODEL_PYTHON" -c 'from atlas_mlir.torchao import setup; setup()'
+          export MERLIN_NATIVE_ROOT="$GITHUB_WORKSPACE/out/package-merlin"
+          export MERLIN_OOT_DESIGN="$MERLIN_NATIVE_ROOT/examples/designs/atlas/spec"
+          export SPIKE="$GITHUB_WORKSPACE/out/spike-install/bin/spike"
+          export ATLAS_BAREMETAL_IDE="$GITHUB_WORKSPACE/out/Baremetal-IDE"
+          export COMPOSED_MODEL_PYTHON="$MODEL_PYTHON"
+          export MERLIN_EXT_CHIPYARD="$GITHUB_WORKSPACE/out/runtime" RISCV=/usr
+          export MERLIN_MLIR_INSTALL="$CONDA_PREFIX" ATLAS_LLVM_BIN="$CONDA_PREFIX/bin"
           cmake -S . -B build -G Ninja -DMLIR_DIR="$CONDA_PREFIX/lib/cmake/mlir" -DPython3_EXECUTABLE="$MODEL_PYTHON" -DATLAS_PENGUIN_ROOT="$GITHUB_WORKSPACE/out/package-penguin"
           cmake --build build --parallel 2
-          PYTHONPATH="$GITHUB_WORKSPACE/out/package-merlin/src:$GITHUB_WORKSPACE/out/package-merlin" ctest --test-dir build --output-on-failure --parallel 2 -E 'atlas-python-test_virtual_evaluator'
+          PYTHONPATH="$GITHUB_WORKSPACE/out/package-merlin/src:$GITHUB_WORKSPACE/out/package-merlin" ctest --test-dir build --output-on-failure --parallel 2 --no-tests=error
       - uses: actions/upload-artifact@v4
         with:
           name: atlas-mlir-linux-x86_64
@@ -97,15 +124,22 @@ jobs:
         with:
           name: atlas-mlir-linux-x86_64
           path: dist
-      - name: Install pinned CPU capture stack and exporter sources
+      - name: Install pinned compiler stack and exporter sources
         run: |
-          python -m venv "$RUNNER_TEMP/capture-env"
-          echo "$RUNNER_TEMP/capture-env/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/capture-env/bin/python" -m pip install "$(echo dist/*.whl)[capture]" --extra-index-url https://download.pytorch.org/whl/cpu
-          "$RUNNER_TEMP/capture-env/bin/python" -m pip check
-          "$RUNNER_TEMP/capture-env/bin/python" -m pip install pytest transformers==5.5.4
-          "$RUNNER_TEMP/capture-env/bin/python" -c 'from atlas_mlir.torchao import setup; setup()'
-      - name: Capture an authenticated quantized model outside the checkout
+          python -m venv "$RUNNER_TEMP/oot-env"
+          echo "$RUNNER_TEMP/oot-env/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/oot-env/bin/python" -m pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/oot-env/bin/python" -m pip install "$(echo dist/*.whl)[oot,test]"
+          "$RUNNER_TEMP/oot-env/bin/python" -m pip check
+          "$RUNNER_TEMP/oot-env/bin/python" -c 'from atlas_mlir.torchao import setup; setup()'
+      - uses: actions/checkout@v4
+        with:
+          repository: ucb-bar/merlin
+          ref: ${{ env.MERLIN_REVISION }}
+          path: out/package-merlin
+      - name: Admit an authored FX export outside the checkout
+        env:
+          MERLIN_OOT_DESIGN: ${{ github.workspace }}/out/package-merlin/examples/designs/atlas/spec
         run: |
           export TMPDIR="$RUNNER_TEMP/atlas-work"
           mkdir -p "$TMPDIR"
@@ -116,7 +150,7 @@ jobs:
         run: |
           export TMPDIR="$RUNNER_TEMP/atlas-work"
           mkdir -p "$TMPDIR"
-          python -c 'from atlas_mlir.torchao import activate; activate(); import pytest; raise SystemExit(pytest.main(["adapter/tests/test_adapter.py", "-q", "--basetemp", "out/pytest-adapter"]))'
+          python -m pytest adapter/tests/test_adapter.py -q --basetemp out/pytest-adapter
   numerical-evaluator:
     needs: build
     runs-on: ubuntu-24.04
@@ -124,7 +158,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
           name: atlas-mlir-linux-x86_64
@@ -139,8 +173,8 @@ jobs:
           path: out/package-penguin
       - name: Install the compiler and build the penguin-perfmodel reference model
         run: |
-          python -m pip install dist/*.whl "xdsl==0.68.0" "merlin[semantic-search] @ https://github.com/ucb-bar/merlin/archive/$MERLIN_REVISION.zip" pytest tabulate
-          python -m pip install torch==2.11.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "$(echo dist/*.whl)[oot]" pytest tabulate
           rustup toolchain install stable --profile minimal
           cargo build --release --locked --features rtl-numerics --manifest-path out/package-penguin/Cargo.toml
       - name: Check the reference model and its numerics with emitted programs

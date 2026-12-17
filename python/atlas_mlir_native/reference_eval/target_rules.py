@@ -1,10 +1,8 @@
 """Compiler-declared Atlas arithmetic routes, independent of emitted code.
 
 Already-quantized contractions use MXU1 for every K extent, with ascending
-K32 instructions and explicit BF16 seeded continuation (already_quantized.py,
-record():133 and _body():160-166 in consolidated 8b5e4a5). The tile compiler selects the unit from its explicit
-per-contraction policy (compile_atlas_linalg_tile.py,
-check_policy():361-371 and LinalgImporter:570-591 in consolidated 8b5e4a5), never from the source K extent.
+K32 instructions and explicit BF16 seeded continuation. The tile compiler
+selects the unit from the explicit per-contraction policy.
 """
 import operator
 

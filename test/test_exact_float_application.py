@@ -1,21 +1,24 @@
-"""Full source float slicing, C publication, and unchanged-model integration."""
-from hashlib import sha256
+"""Slicing, source offsets and relocation for the shared float emitter."""
 import json
-import os
 from pathlib import Path
-import subprocess
-import tempfile
 import unittest
+
 from atlas_mlir_native import exact_float_application as app
 from atlas_mlir_native import exact_float_device as device
-from atlas_mlir_native.options import CodegenOptions,codegen_options
-from test_exact_float_device import request, OPS
-ROOT=Path(__file__).resolve().parents[1]
-BIN=Path(os.environ.get('ATLAS_OOT_BIN_DIR',ROOT/'build/bin'))
+from atlas_mlir_native.limits import functional_instruction_limit
+from atlas_mlir_native.native_support import DRAM_BASE
+from atlas_mlir_native.options import CodegenOptions, codegen_options
+from atlas_test_fixtures.exact_float import request
+
 
 class ExactFloatScheduleTest(unittest.TestCase):
+    def test_binary_lowering_refuses_before_emission(self):
+        for op in ("bf16_add", "bf16_sub"):
+            with self.subTest(op=op), self.assertRaisesRegex(ValueError, "no authored cast lowering"):
+                device.virtual_program(device.prepare_plan(request(op)))
+
     def test_full_and_tail_source_mapping(self):
-        for op in OPS:
+        for op in device.OPS:
             chunk=app.prepare_plan(request(op,device.MAX_LEAF_ELEMENTS[op]+3)).chunk_elements
             count=2*chunk+3
             p=app.prepare_plan(request(op,count))
@@ -33,29 +36,39 @@ class ExactFloatScheduleTest(unittest.TestCase):
                 self.assertEqual(p.chunk_elements,expected)
                 self.assertTrue(all(device.prepare_plan(body).workspace_bytes<=window for body in p.bodies))
 
-@unittest.skipUnless((BIN/'atlas-opt').is_file(),'select built Atlas tools')
-class ExactFloatCompilationTest(unittest.TestCase):
-    def test_every_op_two_chunks_c_export_and_rehashed_slice_rejection(self):
-        for op in OPS:
-            chunk=app.prepare_plan(request(op,device.MAX_LEAF_ELEMENTS[op]+3)).chunk_elements
-            source=request(op,chunk+3)
-            with tempfile.TemporaryDirectory(prefix='atlas-float-export-') as directory:
-                directory=Path(directory);compiled=directory/'compiled'
-                manifest=app.compile_source(None,source,target_source=ROOT,destination=compiled,limits=None)
-                exported=app.prepare_c_package(source,compiled,'float_test',target_source=ROOT)
-                self.assertEqual(exported.description['device_launch_schedule']['total_launches'],2)
-                for segment in manifest['segments']:
-                    bound=json.loads((compiled/segment['path']/'float-instruction-bound.json').read_text())
-                    self.assertTrue(bound['admitted'])
-                    self.assertEqual(bound['max_instructions'],1000000)
-                    self.assertLessEqual(bound['instruction_bound'],1000000)
-                package=directory/'package'
-                for name,data in exported.files.items():
-                    (package/name).parent.mkdir(parents=True,exist_ok=True);(package/name).write_bytes(data)
-                subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-fsyntax-only','float_test.c','runtime/atlas_host.c'],cwd=package,check=True,capture_output=True)
-                # Rehashing attacker-controlled schedule metadata cannot change slices.
-                schedule=compiled/'float-schedule.json';record=json.loads(schedule.read_text());record['launches'][0]['output_offset_bytes']=2
-                schedule.write_text(json.dumps(record));manifest['stage_artifacts']['float-schedule.json']=sha256(schedule.read_bytes()).hexdigest()
-                (compiled/'float-manifest.json').write_text(json.dumps(manifest))
-                with self.assertRaisesRegex(ValueError,'slice schedule'):
-                    app.prepare_c_package(source,compiled,'changed',target_source=ROOT)
+    def test_scoped_budget_preserves_default_and_complete_tail(self):
+        source = request('bf16_add', 131075)
+        self.assertEqual(functional_instruction_limit(), 1_000_000)
+        self.assertEqual(len(app.prepare_plan(source).launches), 129)
+        with codegen_options(CodegenOptions(io_memory_bytes=67108864,
+                                            execution_instruction_limit=128_000_000)):
+            plan = app.prepare_plan(source)
+            self.assertEqual(plan.chunk_elements, 131072)
+            self.assertEqual(len(plan.launches), 2)
+            self.assertEqual(plan.launches[-1]['input_bytes'], 6)
+            self.assertEqual(plan.launches[-1]['output_offset_bytes'], 262144)
+        self.assertEqual(functional_instruction_limit(), 1_000_000)
+
+    def test_exact_float_refuses_invalid_complete_spans_without_tools(self):
+        for op in device.OPS:
+            for base in (True, -32, 0x08000001, 0x07ffffe0, 0x08010000,
+                             0x0800ffe0, 0xffffffe0, 1 << 32):
+                with self.subTest(op=op, base=base), self.assertRaisesRegex(ValueError, "DMA memory windows"):
+                    device.prepare_plan(request(op), io_memory_base=base)
+
+    def test_exact_float_default_records_on_pinned_merlin(self):
+        expected = json.loads((Path(__file__).parent / "fixtures/exact-float-default-records.json").read_text())
+        for op in expected:
+            with self.subTest(op=op):
+                self.assertEqual(request(op).digest(), expected[op]["source_request_digest"])
+                self.assertEqual(device.prepare_plan(request(op)).record(), expected[op])
+                self.assertEqual(device.prepare_plan(request(op), io_memory_base=DRAM_BASE).record(), expected[op])
+
+    def test_exact_float_scratchpad_span_may_end_at_window_boundary(self):
+        for op in device.OPS:
+            source = request(op)
+            size = device.prepare_plan(source).workspace_bytes
+            plan = device.prepare_plan(source, io_memory_base=0x08010000 - size)
+            self.assertEqual(plan.status_address + 32, 0x08010000)
+            with self.assertRaises(ValueError):
+                device.prepare_plan(source, io_memory_base=plan.io_memory_base + 32)

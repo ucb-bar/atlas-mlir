@@ -108,6 +108,17 @@ def test_authored_quantizer_keeps_host_route_when_image_bound_fails(target, monk
     adapter.image_selection = ImageSelection(design, binaries)
     assert adapter.target(op, op.name) == "host"
     assert len(failed) == reject_at
+
+    # An internal proof failure must propagate without retries or host fallback.
+    def broken_proof(*args, **kwargs):
+        failed.append(args)
+        raise RuntimeError("analyzer failed")
+
+    monkeypatch.setattr(device_image, "prove_instruction_budget", broken_proof)
+    adapter.image_selection = ImageSelection(design, binaries)
+    with pytest.raises(RuntimeError, match="analyzer failed"):
+        adapter.target(op, op.name)
+    assert len(failed) == reject_at + 1
     phase = _quantize_phase("test_pack", op, list(op.results))
     assert "outputs[0]" in phase and "outputs[1]" in phase
 
@@ -392,3 +403,64 @@ int main(void) {{
             baseline = codes.copy()
         else:
             assert np.flatnonzero(codes != baseline).tolist() == ([] if case == "outside" else [32])
+
+
+def test_quantizer_relocation_checks_full_dma_frame(target):
+    from dataclasses import replace
+
+    design, geometry, binaries = target
+    ddr = ImageSelection(design, binaries)
+    onchip = ImageSelection(design, binaries, onchip=True)
+    original = QuantizerImage(2048, -8, geometry.input_base)
+    moved = replace(original, base=onchip.memory.base)
+    image = bytes(4)
+    ddr._check_frame(image, original.ports())
+    onchip._check_frame(image, moved.ports())
+    delta = moved.base - original.base
+    for before, after in zip(original.ports(), moved.ports(), strict=True):
+        assert list(after) == [dict(port, address=port["address"] + delta) for port in before]
+    for base in (True, 0, -32, moved.base + 1, moved.base - 32, 0xffffffe0, 1 << 32):
+        with pytest.raises(ValueError, match="DMA span"):
+            onchip._check_frame(image, replace(moved, base=base).ports())
+    inputs, (codes, exponents) = moved.ports()
+    last = dict(exponents, address=onchip.memory.end - 32)
+    onchip._check_frame(image, (inputs, (codes, last)))
+    with pytest.raises(ValueError, match="DMA span"):
+        onchip._check_frame(image, (inputs, (codes, dict(last, bytes=64))))
+
+
+@pytest.mark.parametrize("name", ["static", "ref_head"])
+def test_emitted_quantizer_matches_frozen_vectors(target, tmp_path, name):
+    case = json.loads((Path(__file__).parents[1] / "test/examples/vector_quantize_oracle.json").read_text())[name]
+    directed = [0, 0x8000, 1, 127, 128, 0x3f88, 0x3f98, 0x3ff8, 0x7f7f, 0xff7f, 0x7f80, 0xff80, 0x7fc1, 0xffff]
+    words = np.resize(np.array(directed, "<u2"), (1, case["count"]))
+    plan = QuantizerImage(words.size, -127 if name == "static" else None, target[1].input_base)
+    image, ports = compile_image(plan, *target, tmp_path / "image")
+    codes, exponents, run = replay(plan, image, ports, words, tmp_path)
+    assert codes.tobytes().hex() == case["codes"]
+    assert exponents.tobytes().hex() == case["exponents"]
+    assert sum(event["bytes"] for event in run.dma if event["op"] == "load") == plan.traffic()["load_bytes"]
+
+
+@pytest.mark.parametrize("exceptional", [False, True])
+def test_dynamic_groups_preserve_peak_exponent_and_padding(target, quantize, tmp_path, exceptional):
+    words = np.full((4, 2048), 0x3f80, "<u2")
+    if exceptional:
+        words[:, ::2] = 0x7f80
+    words[0, 1], words[1, -1], words[2, 1023] = 0xc200, 0x4400, 0x4080
+    plan = QuantizerImage(words.size, None, target[1].input_base, 4, "last2")
+    image, ports = compile_image(plan, *target, tmp_path / "image")
+    codes, exponents, run = replay(plan, image, ports, words, tmp_path)
+    assert exponents.tolist() == [-3, 1, -6, -8]
+    expected, scales = quantize(torch.from_numpy(words[:, :, None]).view(torch.bfloat16),
+                                "dynamic", "head", "ref", None, "uint8")
+    np.testing.assert_array_equal(codes, expected.numpy()[:, :, 0])
+    np.testing.assert_array_equal(exponents[:, None, None], scales.numpy())
+    assert run.dram[1][4 * plan.groups:] == bytes(32 - 4 * plan.groups)
+    reads = [event for event in run.dma if event["op"] == "load"]
+    # A nonfinite peak still triggers a third pass over the whole multi-tile group.
+    passes = 3 if exceptional else 2
+    assert sum(e["bytes"] for e in reads) == passes * words.nbytes + 128
+    for index in range(plan.groups):
+        start = plan.base + index * words.strides[0]
+        assert sum(e["bytes"] for e in reads if start <= e["addr"] < start + words.strides[0]) == passes * words.strides[0]

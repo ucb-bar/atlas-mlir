@@ -8,53 +8,6 @@ from fractions import Fraction
 
 from .exp_lane import EXP2_LUT_Q1_16
 
-SUB_NONNAN_ATTRS = (
-    ("input_domain", "bf16-lhs-finite-or-neginf-rhs-finite-or-posinf-v1"),
-    ("numeric_semantics", "selected-f32-rne-bf16-chop-nonnan-v1"),
-)
-EXP_NONPOSITIVE_ATTRS = (
-    ("input_domain", "bf16-finite-minus128-zero-or-neginf-v1"),
-    ("numeric_semantics", "selected-rtl-bf16-exp-q9p12-lut-rne-gradual-underflow-v1"),
-)
-MUL_FINITE_ATTRS = (
-    ("input_domain", "bf16-finite-including-subnormal-and-signed-zero-v1"),
-    ("numeric_semantics", "bf16-product-rne-gradual-underflow-overflow-inf-v1"),
-)
-
-ROW_SUM_NONNEGATIVE_ATTRS = (
-    ("input_domain", "bf16-nonnegative-zero-through-one-including-subnormal-v1"),
-    ("numeric_semantics", "selected-rtl-bf16-row-sum-fp32-rne-tree-bf16-rne-gradual-v1"),
-)
-ADD_NONNEGATIVE_ATTRS = (
-    ("input_domain", "bf16-nonnegative-finite-fp32-rne-finite-sum-v1"),
-    ("numeric_semantics", "selected-f32-rne-bf16-chop-gradual-v1"),
-)
-
-
-def build_bf16_primitive_request(op, *, target_identity=None):
-    """Construct one exact-profile representative for native snapshot gating.
-
-    This is a target primitive request, not a replacement for source capture.
-    Callers retain the composite's source proof and operand-domain obligations.
-    """
-    from .binding import (TARGET_IDENTITY, BF16_BINARY_ATTRS, BF16_UNARY_ATTRS,
-                          BF16_ROW_REDUCTION_ATTRS, _row_reduce_maps)
-    from merlin.compiler.semantic.model import KernelRequest, SemanticNode, TensorType, pointwise_identity_maps
-
-    attributes = {**BF16_BINARY_ATTRS, **BF16_UNARY_ATTRS, **BF16_ROW_REDUCTION_ATTRS}
-    if op not in attributes:
-        raise ValueError("unknown BF16 primitive profile")
-    arity = 2 if op in BF16_BINARY_ATTRS else 1
-    dtype = TensorType((32, 32), "bf16", "raw-bit-pattern")
-    attrs = attributes[op]
-    inputs = tuple(SemanticNode(f"in{i}", "input", (), dtype, attrs=(attrs[0],), effect="input")
-                   for i in range(arity))
-    result = SemanticNode("result", op, tuple(node.id for node in inputs), dtype, attrs=attrs,
-                          index_maps=_row_reduce_maps() if op in BF16_ROW_REDUCTION_ATTRS else pointwise_identity_maps(2, arity))
-    return KernelRequest((*inputs, result), (result.id,), ("external",),
-                         tuple((node.id, "external") for node in inputs),
-                         TARGET_IDENTITY if target_identity is None else target_identity, lowering_policy="diagnostic")
-
 
 def _pow2(exponent):
     return Fraction(1 << exponent) if exponent >= 0 else Fraction(1, 1 << -exponent)
