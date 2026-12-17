@@ -12,6 +12,11 @@ from atlas_test_fixtures.exact_float import request
 
 
 class ExactFloatScheduleTest(unittest.TestCase):
+    def test_binary_lowering_refuses_before_emission(self):
+        for op in ("bf16_add", "bf16_sub"):
+            with self.subTest(op=op), self.assertRaisesRegex(ValueError, "no authored cast lowering"):
+                device.virtual_program(device.prepare_plan(request(op)))
+
     def test_full_and_tail_source_mapping(self):
         for op in device.OPS:
             chunk=app.prepare_plan(request(op,device.MAX_LEAF_ELEMENTS[op]+3)).chunk_elements

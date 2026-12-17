@@ -1,7 +1,6 @@
 from dataclasses import replace
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -126,13 +125,14 @@ def test_tile_extrema_handoff_keeps_the_signed_exponent_and_clamps_pack(rtl):
 
 
 @pytest.mark.parametrize("width", [256, 2048])
-def test_diagnostic_quantizer_uses_shared_extrema(rtl, tmp_path, width):
+def test_authored_quantizer_uses_shared_extrema(rtl, tmp_path, width):
     from merlin.contracts import load_design
 
     from atlas_mlir.toolchain import bin_dir
     from atlas_mlir_native.tile_abi import TileABI
-    from atlas_mlir_native.virtual_quantizer import program
-    from atlas_mlir_native.vpu_image import compile_virtual
+    from atlas_mlir_native.authored_quantize import QuantizerImage
+    from atlas_mlir_native.dynamic_body import program
+    from atlas_mlir_native.vpu_image import compile_virtual, handoff_masks
 
     design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
     binaries = bin_dir()
@@ -142,17 +142,17 @@ def test_diagnostic_quantizer_uses_shared_extrema(rtl, tmp_path, width):
     words[1, :2] = (0x7FC5, 0xFF80)
     words[1, -1] = 0x4080
     base = geometry.input_base
-    codes, exponents = base + words.nbytes, base + words.nbytes + words.size
-    plan = SimpleNamespace(width=2, count=words.size, group_elements=width, io_memory_base=base,
-                           code_address=codes, exponent_address=exponents, exponent_bytes=32,
-                           input_bytes=words.nbytes, workspace_bytes=words.nbytes + words.size + 32,
-                           attrs={"mode": "dynamic", "reduce": "head", "rule": "ref"})
-    source = program(plan)
+    plan = QuantizerImage(words.size, None, base, 2, "last2")
+    (_, *masks), (codes, exponents) = plan.ports()
+    source = program(plan, QUANTIZE_ROW)
     assert source.count('kind = "lw"') == 1
     image, _, _ = compile_virtual(source, design, geometry, binaries, tmp_path / "image")
     model, _ = device.penguin()
-    result = model.run_program(image, interlocked=True, scratch=tmp_path, dram=[(base, words.tobytes())],
-                               dump_dram=[(codes, words.size), (exponents, 32)])
+    dram = [(base, words.tobytes())]
+    dram.extend((port["address"], np.asarray(mask, "<u2").tobytes())
+                for port, mask in zip(masks, handoff_masks(), strict=True))
+    result = model.run_program(image, interlocked=True, scratch=tmp_path, dram=dram,
+                               dump_dram=[(codes["address"], words.size), (exponents["address"], 32)])
     assert result.halt == "ecall", (result.stop, result.error)
     expected, powers = placed_device.evaluate_sequence(rtl, QUANTIZE_ROW, (words,), guarded=False)
     np.testing.assert_array_equal(np.frombuffer(result.dram[0], dtype="u1").reshape(words.shape), expected)

@@ -103,16 +103,11 @@ if(SKBUILD)
   install(DIRECTORY global-opt DESTINATION ${share} ${wheel}
     FILES_MATCHING PATTERN "*.json" PATTERN "*.py")
   install(DIRECTORY tools/ DESTINATION ${share}/tools ${wheel}
-    FILES_MATCHING PATTERN "*.py"
-    PATTERN "profile_partial_output_dma.py" EXCLUDE
-    PATTERN "profile_quantized_panels.py" EXCLUDE)
+    FILES_MATCHING PATTERN "*.py")
   install(FILES docs/selected-variant-inventory.json DESTINATION ${share}/docs ${wheel})
   install(DIRECTORY runtime/ DESTINATION ${share}/runtime ${wheel}
     FILES_MATCHING PATTERN "*.c" PATTERN "*.h" PATTERN "*.json"
     PATTERN "*.S" PATTERN "*.ld")
-  install(FILES examples/handoff/captured_attention_mlp/start.S
-    examples/handoff/captured_attention_mlp/link.ld
-    DESTINATION ${share}/examples/handoff/captured_attention_mlp ${wheel})
   install(FILES test/examples/captured_mlp32_linalg.mlir
     test/examples/captured_mlp32_arguments.json
     test/examples/captured_mlp32_weights.safetensors

@@ -20,7 +20,7 @@ PASSES = [
     "verify-atlas-machine-stream", "verify-atlas-timing", "verify-atlas-generated-schedule",
 ]
 PROGRAMS = [
-    ROOT / "examples/handoff/captured_attention_mlp/00-atlas-virtual-ssa.mlir",
+    ROOT / "test/fixtures/attention/00-atlas-virtual-ssa.mlir",
     ROOT / "test/examples/virtual_attention_tile.mlir",
     ROOT / "test/examples/virtual_fp8_mlp_16_tiles.mlir",
     ROOT / "test/examples/virtual_dma_mxu.mlir",

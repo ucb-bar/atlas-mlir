@@ -3,10 +3,8 @@
 An Atlas program runs as a reset-entry instruction stream. A bare-metal RV64
 host (Shuttle, in the EE290 SoC) copies the program words into Atlas IMEM,
 places inputs in DRAM, writes the start CSR, and polls the status CSR until
-Atlas halts on ECALL. Atlas reads and writes DRAM through its own DMA. In the
-example host ELF, a runner talks to the host through a mailbox in host memory,
-the generated graph wrapper converts f32 memrefs to device tiles, and
-`runtime/atlas_host.c` drives Atlas over MMIO.
+Atlas halts on ECALL. Atlas reads and writes DRAM through its own DMA.
+The host uses `runtime/atlas_host.c` to drive Atlas over MMIO.
 
 For authored contractions, the host fills the same declared DMA input window
 with compact BF16 scale and bias slices. The contraction image loads and
@@ -16,10 +14,8 @@ deployments, the DMA input window is the system-memory aperture in banks 3–5.
 | Piece | Role |
 | --- | --- |
 | [`runtime/atlas_host.h`](../runtime/atlas_host.h) | Load, start, poll, and wait for one Atlas program. |
-| [`runtime/atlas_graph_memref.h`](../runtime/atlas_graph_memref.h) | Convert MLIR f32 memrefs to device tiles, launch, and read results back. |
 | `atlas-boot-pack`, `atlas-host-embed` ([`tools/`](../tools/atlas_boot_pack.py)) | Package a checked program as a capsule; turn a capsule into a C header. |
 | [`tools/atlas_graph_platform.py`](../tools/atlas_graph_platform.py) | Check a compiled graph and host ELF against an SoC memory map. |
-| [`examples/handoff/captured_attention_mlp/`](../examples/handoff/captured_attention_mlp/README.md) | `host_graph_mailbox.c`, `start.S`, `link.ld`, `build_graph_mailbox.sh`. |
 
 ## Memory map
 
@@ -37,7 +33,6 @@ records them. Its `bitstream_identity` is `null`: no FPGA build has been bound.
 | Status CSR | CSR + `0x08` | Bit 0 = halted. Bits 2:1 = halt reason (`0` none, `2` ECALL). |
 | Execution control CSR | CSR + `0x18` | Write `1` to start. Clears the halt reason. |
 | Atlas DMA buffers | Fixed per program, below 4 GiB | From the compiled execution plan or capsule layout. Examples use a 1 MiB window at `0x90000000`. |
-| Host ELF (example) | `0x80000000`, 256 MiB | From `link.ld`; 16 KiB stack after `.bss`. The mailbox lives in `.bss`. |
 
 ## C API
 
@@ -84,58 +79,6 @@ returns. A C fence is not a cache flush.
 
 The example hosts call this hook when built with `-DATLAS_PLATFORM_CACHE_SYNC=1`.
 
-## Graph mailbox
-
-`build_c_package.sh` stops at `source_f32_softmax_unqualified` when it compiles the
-two-output graph with the example's diagnostic policy, so the mailbox build, which
-needs that compiled graph, does not complete yet.
-
-`host_graph_mailbox.c` initializes the host and graph binding once, then waits
-for requests in a static `atlas_graph_mailbox` (64-byte aligned). Each graph
-invocation converts the f32 inputs, ensures the matching program is resident, stages inputs
-and constants, starts Atlas, waits for ECALL, then reads and decodes outputs.
-The build writes the mailbox address and offsets to `host/handoff-status.json`.
-All fields are little-endian.
-
-| Offset | Size | Field | Written by |
-| --- | --- | --- | --- |
-| 0 | 4 | `request_id` | runner |
-| 4 | 4 | `response_id` | host |
-| 8 | 4 | `status` | host |
-| 12 | 4 | reserved | |
-| 16 | 4 | `guard_before` = `0x76a31c5b` | host at startup |
-| 20 | 6 × 4096 | inputs: six 32×32 f32 tiles, row-major | runner |
-| 24596 | N × 4096 | outputs: N 32×32 f32 tiles, row-major (1 ≤ N ≤ 16) | host |
-| 24596 + 4096·N | 4 | `guard_after` = `0x76a31c5b` | host at startup |
-
-The mailbox is `24600 + 4096·N` bytes. For the two-output attention + MLP graph
-that is 32,792 bytes with `guard_after` at 32,788. For the captured graph, the
-first five inputs are weights and the sixth is the token tile. Every request
-stages all six, so new weights need no recompile.
-
-Protocol:
-
-1. Start the ELF. Startup clears the mailbox. Wait until `guard_before` reads
-   `0x76a31c5b` and `status` is 0.
-2. Write all six input tiles, then a new nonzero `request_id` that differs from
-   the current `response_id`.
-3. The host sets `status = 0xffffffff`, runs the graph, writes `status`, then
-   copies `request_id` into `response_id`.
-4. When `response_id == request_id`, read `status` and the outputs. Do not
-   change inputs before then.
-
-| `status` | Meaning |
-| --- | --- |
-| `0x00000000` | Success; both guards intact. |
-| `0xffffffff` | Request in progress. |
-| `0x0001SSRR` | Tile failure: `SS` = `atlas_model_tile_status`, `RR` = `atlas_host_result`. Host stops at WFI. |
-| `0x0002000R` | `atlas_host_init` failed with result `R`. Host stops. |
-| `0x00030000` | Graph binding setup failed. Host stops. |
-| `0x00040000` | A guard word changed during the request. |
-
-The host spins on the mailbox; there is no interrupt. A reused request ID is
-ignored and leaves the old outputs in place.
-
 ## Reset entry and boot capsule
 
 An Atlas program has no calling convention. It starts at IMEM word 0, must set
@@ -151,7 +94,7 @@ map):
 ```sh
 build/bin/atlas-boot-pack \
   --source out/run/compiled/atlas-machine.mlir --atlas-emit build/bin/atlas-emit \
-  --layout examples/handoff/captured_attention_mlp/layout.json \
+  --layout test/fixtures/attention/layout.json \
   --import-manifest out/run/compiled/import-manifest.json --out out/run/capsule
 build/bin/atlas-host-embed --capsule out/run/capsule \
   --host-map runtime/selected-host-map.json --out out/run/host/atlas_program.h
@@ -187,9 +130,7 @@ bound map and a cache hook; they always need `ATLAS_MAX_POLLS`. For a board:
 4. Write a linker script for the board's host memory. Host segments must not
    overlap IMEM, the CSRs, or any Atlas DMA buffer.
 5. Pick `MAX_POLLS` (a positive integer, at most 9 digits) from a measurement.
-6. Run `build_graph_mailbox.sh ... --platform HOST_MAP SOC_MEMMAP CACHE_SYNC_C
-   LINKER_SCRIPT MAX_POLLS` (see the
-   [example README](../examples/handoff/captured_attention_mlp/README.md)).
+6. Check the platform map and the final linked ELF.
 
 `atlas_graph_platform.py` runs before and after the link. It checks the map
 names a bitstream and the compiled RTL revision, the memmap hash, start CSR

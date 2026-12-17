@@ -4,7 +4,9 @@ Reviewed `handwritten-implementation` at `22de8eb` (after PRs #29 and #30), on
 branch `review/code-quality`. Scope: `lib/` and `include/` (15k lines of C++),
 `tools/` and `python/` (12k lines of Python), `runtime/`, and the test and
 build setup. Each finding below was checked against the code; line numbers
-refer to `22de8eb`.
+refer to `22de8eb`. The native binding and its pipeline switches described
+below have since been retired. See [the compiler pipeline](compiler-pipeline.md)
+for the current pass order.
 
 Severity:
 
@@ -41,8 +43,6 @@ The order of passes from virtual IR to machine code is spelled out by hand in fo
 
 | Where | Boundary→DMA | MXU spill | Schedule | Spill | Notes |
 |---|---|---|---|---|---|
-| `python/atlas_mlir_native/binding.py:151-165` "mandatory" | no | no | no | yes | **the default** |
-| `python/atlas_mlir_native/binding.py:156-163` "optimized" | yes | yes | yes | yes | only with `--native-pipeline optimized` |
 | `tools/compile_atlas_linalg_tile.py:811-816` | yes | no | yes | yes | |
 | `tools/lower_atlas_program.py:40-63` | **no** | opt-in | yes | opt-in (`--spill`) | stage-preserving driver |
 | `tools/export_llvm_handoff.py:73` | no | no | no | no | |

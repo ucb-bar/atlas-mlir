@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_looped_mnk import ROOT
+ROOT = Path(__file__).resolve().parents[1]
 
 from atlas_mlir_native.c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from atlas_mlir_native.shared_dispatch_c import CHECKS, REGION_TYPES, shape

@@ -1,9 +1,6 @@
 """Saved export intake for authored deployment."""
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 
 def admit_input_dtype(dtype):
     """Admit one fixture input in its own declared dtype; capture never casts it."""
@@ -49,32 +46,3 @@ def load_saved_program(bundle):
     program._atlas_export_prefix = wrapper_prefix(
         bundle.metadata['fx_manifest'].get('native_fp8', {}).get('sites', []), bundle.metadata['policy']['sites'])
     return program, tuple(args)
-
-
-def host_math_contract(out):
-    """Build the RV64 host-math archive and declare it as the target unary-math library."""
-    from merlin.runtime import host_math_supplier as host_math
-    from merlin.runtime.host_math_supplier.build import build
-    from merlin.compiler.lower.c.unary_math import OPERATIONS
-    from .deploy import digest
-
-    build('rv64', out, host_math.POLICY_PATH)
-    functions = sorted({function for _, function in OPERATIONS.values()})
-    return dict(schema='merlin.compiled_unary_math.v1', policy='selected-host-math-rne-finite-v1',
-                isa='rv64gc', abi='lp64d', effects='enabled-fpu-rne-unobserved-flags-and-errno-v1',
-                operations=sorted(OPERATIONS), linkage=dict(
-                    schema='merlin.host_linkage_contract.v1', supplier='selected_math_archive',
-                    archive_sha256=digest(out / 'rv64' / 'libmerlin-host-math.a'),
-                    symbols=sorted(['merlin_host_check_fp_env', *map(host_math.symbol, functions)])))
-
-
-def check_board_capacity(weights, io_bytes):
-    """Early lower bound before the compile: every captured weight and the fixture's inputs and outputs are resident
-    together in the declared DDR. The linked ELF decides the complete fit."""
-    from atlas_mlir_native.soc import SOC
-    capacity = SOC.memory_region('ddr').capacity_bytes
-    with Path(weights).open('rb') as stream:
-        header = json.loads(stream.read(int.from_bytes(stream.read(8), 'little')))
-    resident = sum(row['data_offsets'][1] - row['data_offsets'][0] for name, row in header.items() if name != '__metadata__')
-    if resident + io_bytes > capacity:
-        raise ValueError(f'DDR_CAPACITY_EXCEEDED: {resident + io_bytes} bytes > {capacity} bytes')

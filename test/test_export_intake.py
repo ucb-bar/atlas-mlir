@@ -1,5 +1,4 @@
 """Deployment intake binds the export wrapper prefix and admits inputs by declared dtype."""
-from unittest.mock import patch
 
 import pytest
 
@@ -53,24 +52,3 @@ def test_fixture_dtype_is_admitted(dtype):
 def test_float8_input_refuses_before_capture(dtype):
     with pytest.raises(ValueError, match="float8 fixture input conversion is unqualified"):
         admit_input_dtype(dtype)
-
-
-def test_board_capacity_bound_counts_every_captured_weight_and_the_fixture_io(tmp_path):
-    import json
-    from dataclasses import replace
-    from atlas_mlir.export_intake import check_board_capacity
-    from atlas_mlir_native import soc
-
-    capacity = soc.SOC.memory_region('ddr').capacity_bytes
-    header = json.dumps({'__metadata__': {}, 'a': dict(dtype='U8', shape=[2], data_offsets=[0, capacity // 2]),
-                         'b': dict(dtype='U8', shape=[2], data_offsets=[capacity // 2, capacity - 64])}).encode()
-    weights = tmp_path / 'weights.safetensors'
-    weights.write_bytes(len(header).to_bytes(8, 'little') + header)
-    check_board_capacity(weights, 64)
-    with pytest.raises(ValueError, match=f'DDR_CAPACITY_EXCEEDED: {capacity + 1} bytes > {capacity} bytes'):
-        check_board_capacity(weights, 65)
-    # The bound is the declared DDR region, not a copied constant.
-    smaller = replace(soc.SOC, memory_regions=tuple(replace(region, capacity_bytes=capacity // 2)
-                      if region.id == 'ddr' else region for region in soc.SOC.memory_regions))
-    with patch.object(soc, 'SOC', smaller), pytest.raises(ValueError, match='DDR_CAPACITY_EXCEEDED'):
-        check_board_capacity(weights, 64)

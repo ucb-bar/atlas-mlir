@@ -84,7 +84,7 @@ def program(plan, row, *, phase=None):
         if phase == "maximum":
             result = maximum
         else:
-            result, clamped = exponent(b, maximum, "ref")
+            result, clamped = exponent(b, maximum)
             scale = b.binary("add", clamped, b.constant(127))
         state = b.op("virtual_slot_store", [state, exponent_slot, result, index], [STATE, SLOT, "i32", "i32"],
                      [STATE], 'kind = "sw", byte_offset = 0 : i32')

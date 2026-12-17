@@ -74,6 +74,24 @@ def bf16_fraction(word):
 
 
 class QuantizedK32DomainTest(unittest.TestCase):
+    def test_cap448_zero_ties_and_seed_domain(self):
+        zero = (0,) * 32
+        self.assertEqual(mxu1_cap448_lane(zero, zero), 0)
+        # A sum that cancels below eight bits is normalized to the exact sum.
+        self.assertEqual(mxu1_cap448_lane((0x7e, 0xfe, 0x08) + zero[3:],
+                                         (0x7e, 0x7e, 0x30) + zero[3:]), 0x3c00)
+        self.assertEqual(mxu1_cap448_lane((0x7e,)*32, (0x38,)*32), 0x4660)  # 14336
+        self.assertEqual(mxu1_cap448_lane(zero, zero, 0x3f81), 0x3f81)
+        a = (0x18,) + zero[1:]
+        self.assertEqual(mxu1_cap448_lane(a, a, 0x3f80), 0x3f80)
+        self.assertEqual(mxu1_cap448_lane(a, a, 0x3f81), 0x3f82)
+        for bad in (1, 0x80, 0x7f, 0xff):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                mxu1_cap448_lane((bad,) + zero[1:], zero)
+        for seed in (0x8000, 1, 0x7f80, 0x7fc0):
+            with self.subTest(seed=seed), self.assertRaises(ValueError):
+                mxu1_cap448_lane(zero, zero, seed)
+
     def test_product_grid_uses_only_admitted_normal_codes_and_positive_zero(self):
         for code in ADMITTED_CODES:
             mxu1_cap448_lane([code] * 32, [0] * 32)

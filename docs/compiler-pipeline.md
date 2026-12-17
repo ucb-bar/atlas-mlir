@@ -13,8 +13,7 @@ Hardware facts refer to the pinned RTL (`ucb-bar/atlas-npu`
 
 `atlas-opt --atlas-compile` runs steps 1 to 5 as one registered pipeline, with
 every verifier; each step is also registered on its own
-(`--atlas-compile-verify`, `-schedule`, `-spill`, `-lower`, `-time`). The native binding's optimized pipeline and the captured Linalg
-build both use it, and `--atlas-compile --dump-pass-pipeline` prints its exact
+(`--atlas-compile-verify`, `-schedule`, `-spill`, `-lower`, `-time`). The captured Linalg build uses it, and `--atlas-compile --dump-pass-pipeline` prints its exact
 passes. It takes one function with explicit `atlas.input_dram_base` and
 `atlas.output_dram_base`.
 
@@ -112,7 +111,7 @@ IMEM capacity and any smaller requested code budget after spills, waits, delays
 and branch relaxation; see [instruction memory](instruction-memory.md). Other inputs:
 `virtual_attention_tile_transposed_key.mlir` (Kᵀ on the XLU),
 `virtual_softmax_tile.mlir`, and the
-[captured attention and MLP example](../examples/handoff/captured_attention_mlp/README.md).
+[attention fixture](../test/fixtures/attention/00-atlas-virtual-ssa.mlir).
 
 Build as in the [README](../README.md#build). Tests need
 [`requirements-virtual-evaluator.txt`](../tools/requirements-virtual-evaluator.txt)
