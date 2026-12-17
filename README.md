@@ -22,6 +22,111 @@ and `atlas_mlir_native`), which implements the Merlin OOT compiler interface,
 and a small C runtime for the host side.
 
 `pyproject.toml` pins Merlin and model2MLIR in the `oot` extra.
+The [design page](docs/design.md) explains how a model reaches Atlas.
+
+## Merlin OOT compiler
+
+Merlin finds the compiler through `merlin-oot.json`. The
+current Merlin environment verifies a placed tile program and calls this
+repository's native compiler. The returned directory contains the functional
+tile SSA, virtual resources, timed instructions, LLVM dialect, executable
+device stream and its DRAM ABI. Build, replay and contract details are in the
+[Merlin OOT guide](docs/merlin-oot.md).
+
+## Build
+
+Use MLIR and LLVM from one installation (tested with LLVM/MLIR 24.0.0git,
+`eec153d7cb0fd334d6e1f71d66bbfa3619333809`). The build also needs CMake, Ninja
+(or `-G "Unix Makefiles"` in place of `-G Ninja`), and a C/C++ compiler.
+
+```sh
+python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.10.0+cpu'
+python -m pip install -e '.[oot,test]'
+python -c 'from atlas_mlir.torchao import setup; setup()'
+export MERLIN_NATIVE_ROOT=/path/to/merlin
+export MERLIN_OOT_DESIGN="$MERLIN_NATIVE_ROOT/examples/designs/atlas/spec"
+export MERLIN_MLIR_INSTALL=/path/to/llvm-install
+export ATLAS_LLVM_BIN="$MERLIN_MLIR_INSTALL/bin"
+export MERLIN_EXT_CHIPYARD=/path/to/chipyard RISCV=/path/to/riscv-tools
+export ATLAS_BAREMETAL_IDE=/path/to/Baremetal-IDE
+export SPIKE=/path/to/spike-install/bin/spike
+export COMPOSED_MODEL_PYTHON="$(command -v python)"
+export ATEN_CPU_CAPABILITY=default
+export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+cmake -S . -B build -G Ninja \
+  -DMLIR_DIR=/path/to/llvm-install/lib/cmake/mlir -DCMAKE_BUILD_TYPE=Release \
+  -DPython3_EXECUTABLE="$(command -v python)" \
+  -DATLAS_PENGUIN_ROOT=/path/to/penguin-perfmodel
+cmake --build build --parallel 2
+mkdir -p out/work
+export TMPDIR="$PWD/out/work"
+ctest --test-dir build --output-on-failure --no-tests=error
+```
+
+`atlas-opt`, `atlas-emit`, and CTest need the build compiler's C++ runtime.
+Set `LD_LIBRARY_PATH=/path/to/compiler/lib:$LD_LIBRARY_PATH` when it differs
+from the system runtime; check with `build/bin/atlas-opt --version`.
+
+`ATLAS_PENGUIN_ROOT` must name a clean penguin-perfmodel checkout at `PENGUIN_PIN` in [`penguin_model.py`](python/atlas_mlir/exactness/penguin_model.py), with `target/release/npu-model-rs` built by `cargo build --release --features rtl-numerics`. Configure checks the checkout and binary using `Python3_EXECUTABLE`. Optional execution tests still require their explicit environment settings.
+
+CTest imports every Python module under `python/` from this checkout and
+runs the compiler, authored deployment and adapter suites in `test/`, `tests/`,
+`tests/oot/` and `adapter/tests/` on the Merlin revision pinned by `oot`.
+Missing imports fail the check.
+
+CTest runs the portable tests with no hardware. Tests that run the RTL need
+`ATLAS_RTL_ROOT`, `ATLAS_ARC_MODEL`, `ATLAS_ARC_STATE`, `ATLAS_MODELIR_ROOT`, and `ATLAS_LLVM_BIN`; without them they
+skip. To run the Python tests against another build, set `ATLAS_OOT_BIN_DIR` to
+its `bin` directory.
+
+The host phase and chiprunner tests use an installed Spike with its headers.
+They need `riscv64-unknown-elf-gcc` under `$RISCV/bin` and riscv-tests
+(including its env submodule) under `$MERLIN_EXT_CHIPYARD/toolchains/riscv-tools/`.
+The [package workflow](.github/workflows/package.yml) sets up these inputs.
+
+`test/atlas_assembler.py` encodes assembly with penguin-perfmodel's ISA table (`ATLAS_PENGUIN_ROOT`). It is the only assembler the tests use.
+
+## Quick start
+
+```sh
+mkdir -p out/quick
+build/bin/atlas-opt --lower-atlas-virtual-to-machine --insert-atlas-dma-waits \
+  --insert-atlas-delays test/examples/virtual_fp8_two_layer_mlp.mlir > out/quick/mlp.atlas.mlir
+build/bin/atlas-emit out/quick/mlp.atlas.mlir                  # hex words
+build/bin/atlas-emit --program-json out/quick/mlp.atlas.mlir   # words with decoded fields
+build/bin/atlas-opt --convert-atlas-to-llvm-calls out/quick/mlp.atlas.mlir |
+  build/bin/atlas-opt --finalize-atlas-llvm-calls -              # LLVM dialect
+```
+
+The [handoff examples](examples/handoff/README.md) show the LLVM and ELF stages
+for individual tiles. For an application, start with an authenticated
+atlas-torchao export and [deploy it with atlascc](#deploy-and-run-an-authored-export).
+
+## Read next
+
+| Doc | Covers |
+| --- | --- |
+| [Dialect reference](docs/dialect-reference.md) | Operations, verifiers, passes, tools, adding a pass. |
+| [Compiler pipeline](docs/compiler-pipeline.md) | Virtual lowering, interpreter, physical program, DMA, LLVM handoff. |
+| [Register spilling](docs/register-spilling.md) | FP8/BF16 pressure recovery, VMEM slots, checks and current limits. |
+| [Design](docs/design.md) | How a model reaches Atlas, numerics, and optional schedules. |
+| [Host launch](docs/host-launch.md) | Host runtime, memory map, mailbox, board builds. |
+| [Hardware status](docs/hardware-status.md) | Which instructions have run on the RTL, and known RTL/model differences. |
+
+## Limits
+
+The compiler admits specific static shapes, layouts and numerical contracts.
+See [placement and numerics](docs/design.md) and [hardware status](docs/hardware-status.md)
+for the limits of model and hardware evidence.
+
+## Tensor applications and C integration
+
+The [C integration guide](docs/baremetal-c-integration.md) describes the
+authored host handoff and the Baremetal-IDE link. The [instruction memory
+guide](docs/instruction-memory.md) covers final size checks and long branches.
+
+The [already-quantized intake guide](docs/already-quantized-intake.md) records byte-preserving code transport and the paired BF16 readout factor domain.
+
 ## Deploy and run an authored export
 
 Use the [atlascc CLI](https://github.com/ucb-bar/atlascc) with the configured

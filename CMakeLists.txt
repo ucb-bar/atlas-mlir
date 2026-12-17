@@ -151,20 +151,6 @@ if(NOT "${atlas_model_identity_result}" STREQUAL "0")
     "with an rtl-numerics release build.\n"
     "${atlas_model_identity_output}${atlas_model_identity_error}")
 endif()
-# Modules in test/merlin-frontend-api-tests.txt run on penguin-perfmodel or need no model, but they import the Merlin
-# frontend API that Merlin removed before every pinned revision. They are
-# registered, with the label merlin-frontend-api, only when ATLAS_MERLIN_FRONTEND_SRC names a Merlin src folder that
-# still has that API.
-set(ATLAS_MERLIN_FRONTEND_SRC "" CACHE PATH
-  "Merlin src folder with merlin.compiler.frontend.inputs, for the tests in test/merlin-frontend-api-tests.txt")
-file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-frontend-api-tests.txt atlas_merlin_api_tests REGEX "^test_")
-if("${ATLAS_MERLIN_FRONTEND_SRC}" STREQUAL "")
-  list(LENGTH atlas_merlin_api_tests atlas_merlin_api_count)
-  message(STATUS "Skipping ${atlas_merlin_api_count} test modules that need the removed Merlin frontend API "
-                 "(set ATLAS_MERLIN_FRONTEND_SRC to run them)")
-elseif(NOT EXISTS "${ATLAS_MERLIN_FRONTEND_SRC}/merlin/compiler/frontend/inputs.py")
-  message(FATAL_ERROR "ATLAS_MERLIN_FRONTEND_SRC=${ATLAS_MERLIN_FRONTEND_SRC} has no merlin/compiler/frontend/inputs.py.")
-endif()
 # One test per Python test module, run from its suite directory, with the
 # compiler and adapter packages importable. Modules with test functions or pytest
 # fixtures use pytest; the rest are unittest suites.
@@ -182,7 +168,11 @@ set(atlas_python_paths
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/tools
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/python/atlas_mlir/exactness
   "ATLAS_PENGUIN_ROOT=set:${ATLAS_PENGUIN_ROOT}")
-file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-application-api-tests.txt atlas_merlin_application_api_tests REGEX "^test_")
+add_test(NAME atlas-python-imports
+  COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/test/check_python_imports.py)
+set_tests_properties(atlas-python-imports PROPERTIES
+  ENVIRONMENT_MODIFICATION "${atlas_python_paths}")
+
 foreach(test_file IN LISTS atlas_python_tests)
   get_filename_component(module ${test_file} NAME_WE)
   get_filename_component(test_dir ${test_file} DIRECTORY)
@@ -191,13 +181,6 @@ foreach(test_file IN LISTS atlas_python_tests)
     file(RELATIVE_PATH suite "${PROJECT_SOURCE_DIR}" "${test_dir}")
     string(REPLACE "/" "-" suite "${suite}")
     set(test_name atlas-python-${suite}-${module})
-  endif()
-  if(module IN_LIST atlas_merlin_application_api_tests)
-    continue()
-  endif()
-  list(FIND atlas_merlin_api_tests ${module} atlas_merlin_api_index)
-  if(NOT atlas_merlin_api_index EQUAL -1 AND "${ATLAS_MERLIN_FRONTEND_SRC}" STREQUAL "")
-    continue()
   endif()
   file(STRINGS ${test_file} unittest_suite REGEX "unittest\\.TestCase")
   file(STRINGS ${test_file} pytest_suite REGEX "^def test_")
@@ -214,9 +197,4 @@ foreach(test_file IN LISTS atlas_python_tests)
     ENVIRONMENT ATLAS_OOT_BIN_DIR=$<TARGET_FILE_DIR:atlas-opt>
     ENVIRONMENT_MODIFICATION
       "${atlas_python_paths}")
-  if(NOT atlas_merlin_api_index EQUAL -1)
-    set_tests_properties(${test_name} PROPERTIES LABELS merlin-frontend-api)
-    set_property(TEST ${test_name} APPEND PROPERTY ENVIRONMENT_MODIFICATION
-      "PYTHONPATH=path_list_prepend:${ATLAS_MERLIN_FRONTEND_SRC}")
-  endif()
 endforeach()
