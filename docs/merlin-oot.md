@@ -60,7 +60,7 @@ change its design digest while leaving the hardware contract unchanged.
 | --- | --- |
 | `merlin-oot.json` | Merlin discovers the target, accepted forms and mappings, compiler entry point, and lowering stages. |
 | `global-opt/` | Merlin reads the shared pass order, fusion policy and numerical admission schemes. |
-| `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered pure `atlas_tile.mxu0_matmul` and `atlas_tile.mxu1_matmul` operations and verifiers. |
+| `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered functional matrix, BF16 ReLU and fixed-scale FP8 pack operations and verifiers. |
 | `conversion/input_to_tile/` | The input pass rewrites actual dispatches to the registered operation with the same SSA operands and results. |
 | `conversion/tile_to_isa/` | The first pass binds function arguments and returns to DRAM slots. It creates virtual MXU, load, seed, readout and store operations. The established Atlas pipeline allocates resources, emits instructions, inserts waits and verifies timing. |
 | `dialect/isa/` | The Atlas dialect defines the final machine IR. `atlas-emit` encodes it directly. |
@@ -82,6 +82,19 @@ exercises both opportunities in the native dialect.
 build/bin/atlas-opt examples/handoff/merlin_tile/continuation.mlir \
   --lower-atlas-tile-to-virtual --reuse-atlas-immutable-weights \
   --atlas-compile-unscheduled | build/bin/atlas-emit -
+```
+
+The [two-layer tile example](../examples/handoff/merlin_tile/two_layer_mlp.mlir)
+uses MXU0, BF16 ReLU, fixed-scale FP8 pack, and MXU1. Each operation retains
+its numerical type. The native lowerer uses one image for the full tile graph
+and publishes every returned BF16 tile. The example starts at the Atlas
+functional dialect. The Merlin manifest entry below admits its pinned matrix
+contracts, while mixed source quantization and placement require their own
+contract bindings.
+
+```sh
+build/bin/atlas-opt examples/handoff/merlin_tile/two_layer_mlp.mlir \
+  --lower-atlas-tile-to-virtual --atlas-compile | build/bin/atlas-emit -
 ```
 
 For a Merlin-placed program, invoke the manifest's compile command with the

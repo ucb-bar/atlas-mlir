@@ -49,6 +49,29 @@ class AtlasTileTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("error", result.stderr)
 
+    def test_two_matrix_engines_share_typed_vector_results(self):
+        source = EXAMPLE.with_name("two_layer_mlp.mlir").read_text()
+        virtual = self.opt(source, "--lower-atlas-tile-to-virtual").stdout
+        self.assertEqual(virtual.count('"atlas.virtual_input_fp8"'), 3)
+        self.assertEqual(virtual.count('"atlas.virtual_mxu_reset"'), 2)
+        self.assertEqual(virtual.count('"atlas.virtual_vpu_unary"'), 1)
+        self.assertEqual(virtual.count('"atlas.virtual_pack_fp8"'), 1)
+        self.assertEqual(virtual.count('"atlas.virtual_output_bf16"'), 1)
+        self.opt(virtual, "--atlas-compile")
+
+        exposed = source.replace(") -> tensor<32x32xbf16> {",
+                                 ") -> (tensor<32x32xbf16>, tensor<32x32xbf16>) {")
+        exposed = exposed.replace("return %result : tensor<32x32xbf16>",
+                                  "return %result, %relu : tensor<32x32xbf16>, tensor<32x32xbf16>")
+        virtual = self.opt(exposed, "--lower-atlas-tile-to-virtual").stdout
+        self.assertEqual(virtual.count('"atlas.virtual_output_bf16"'), 2)
+        self.opt(virtual, "--atlas-compile")
+
+        outside_byte = source.replace("127 : i32", "256 : i32")
+        refused = self.opt(outside_byte, "--lower-atlas-tile-to-virtual", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("scale_code", refused.stderr)
+
     @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
     def test_manifest_entry_preserves_abi_and_refuses_contract_changes(self):
         from merlin.compiler.interface.tiles import contract_digest, tile_program

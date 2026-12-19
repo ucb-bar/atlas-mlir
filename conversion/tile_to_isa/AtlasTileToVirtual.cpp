@@ -100,7 +100,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     }
     SmallVector<Operation *> tiles;
     for (Operation &operation : source.front().without_terminator()) {
-      if (!isa<MXU0MatmulOp, MXU1MatmulOp>(operation)) {
+      if (!isa<MXU0MatmulOp, MXU1MatmulOp, ReluOp, PackFP8Op>(operation)) {
         operation.emitError("unexpected operation in physical tile graph");
         return signalPassFailure();
       }
@@ -154,7 +154,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     b.setInsertionPointToStart(lowered.addEntryBlock());
     Value state = VirtualStartOp::create(b, loc, token).getNext();
     llvm::DenseMap<Value, Value> results;
-    SmallVector<Value> weights, partials;
+    SmallVector<Value> weights(tiles.size()), partials(tiles.size());
     // Load arguments at their actual uses. Repeated read-only weight requests
     // carry the same ABI index for the native immutable-weight reuse pass.
     auto valueOf = [&](Value v) -> Value {
@@ -172,10 +172,22 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       return results.lookup(v);
     };
     for (auto [index, tile] : llvm::enumerate(tiles)) {
+      loc = tile->getLoc();
+      if (auto relu = dyn_cast<ReluOp>(tile)) {
+        auto lowered = VirtualVPUUnaryOp::create(b, loc, bf16, valueOf(relu.getInput()),
+                                                  b.getStringAttr("relu"));
+        results[relu.getResult()] = lowered.getDst();
+        continue;
+      }
+      if (auto pack = dyn_cast<PackFP8Op>(tile)) {
+        auto lowered = VirtualPackFP8Op::create(b, loc, fp8, valueOf(pack.getInput()),
+                                                 pack.getScaleCodeAttr());
+        results[pack.getResult()] = lowered.getResult();
+        continue;
+      }
       unsigned unit = isa<MXU0MatmulOp>(tile) ? 0 : 1;
       auto wType = VirtualMXUWeightType::get(b.getContext(), unit);
       auto aType = VirtualMXUAccType::get(b.getContext(), unit);
-      loc = tile->getLoc();
       Value activation = valueOf(tile->getOperand(0));
       Value weight;
       if (auto previous = weightProducer.find(index); previous != weightProducer.end()) {
@@ -186,7 +198,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         state = load.getNext();
         weight = load.getWeight();
       }
-      weights.push_back(weight);
+      weights[index] = weight;
       Value acc;
       if (tile->getNumOperands() == 3) {
         if (auto retained = partialProducer.find(index); retained != partialProducer.end()) {
@@ -206,7 +218,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         state = reset.getNext();
         acc = reset.getAcc();
       }
-      partials.push_back(acc);
+      partials[index] = acc;
       if (!retainedPartials.contains(index)) {
         auto read = VirtualMXUReadoutBF16Op::create(b, loc, token, bf16, state, acc);
         state = read.getNext();
