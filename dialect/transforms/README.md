@@ -7,4 +7,5 @@ IR before encoding. The driver records their execution order
 in `compile.json`.
 
 The immutable-weight reuse pass is implemented in `lib/AtlasImmutableWeightReuse.cpp`.
-Merlin performs upstream fusion and dispatch selection using `global-opt/plan.json`.
+Merlin runs the shared passes in `global-opt/pipeline.json` and applies the
+fusion and placement policy in `global-opt/fusion/policy.json`.
