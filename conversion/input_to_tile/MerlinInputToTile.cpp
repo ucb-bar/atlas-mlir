@@ -13,9 +13,9 @@ namespace {
 // Contract identities cover arithmetic, the bound ISA and the memory layout.
 // Merlin separately checks that every incoming tile matches its selected design.
 constexpr llvm::StringLiteral mxu0Contract =
-    "0131af0757f817ce60b3a402d142d23e5a0ce4db5f2ac44599e221c433f6a999";
+    "3dcc5b2c8f595f04f14862ac0189f6869b2e1da249d4fc2923c65245f956948b";
 constexpr llvm::StringLiteral mxu1Contract =
-    "410585c4ace4b8b7c457d7e03355a46a38d9a2b69390e4c7932a318c79fe6cd2";
+    "0b3c2d0146e2d0949599ff0e55bc6413c0570b521d74fe429f34af0c81f71624";
 constexpr llvm::StringLiteral mxu1PreviousContract =
     "66ff436c64dfdf7f218ecee308a595c3c6ef2c62c3a82ed1202dc0e00b93f155";
 
