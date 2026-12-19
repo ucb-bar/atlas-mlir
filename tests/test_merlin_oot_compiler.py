@@ -53,8 +53,7 @@ class AtlasTileTests(unittest.TestCase):
     def test_manifest_entry_preserves_abi_and_refuses_contract_changes(self):
         from merlin.compiler.interface.tiles import contract_digest, tile_program
         from merlin.contracts import load_design
-        from merlin.oot.grading.probe import _check_record
-        from merlin.oot.repository.composition import resolve
+        from merlin.oot.grading.probe import compile as compile_oot
         from merlin.oot.repository import hooks, manifest
 
         design_path = Path(os.environ["MERLIN_OOT_DESIGN"]).resolve()
@@ -70,12 +69,13 @@ class AtlasTileTests(unittest.TestCase):
             context.write_text(json.dumps(cfg))
             out = temporary / "build"
             command = [sys.executable, ROOT / "tools/compile.py", source, "--context", context, "--out"]
-            subprocess.run([*command, out], check=True)
-            self.assertFalse(_check_record(resolve(ROOT), out))
+            record = compile_oot(ROOT, source, out, context=context, design=design_path)
+            self.assertEqual([stage["level"] for stage in record["stages"]], ["tile", "isa"])
+            self.assertEqual(record["device_image"]["format"], "raw-le32")
+            self.assertFalse((out / "llvm.mlir").exists())
             abi = json.loads((out / "abi.json").read_text())
             self.assertEqual([r["bytes"] for r in abi["inputs"]], [1024, 1024, 2048])
             self.assertEqual(abi["outputs"][0]["address"], 0x90001800)
-            record = json.loads((out / "compile.json").read_text())
             self.assertEqual(record["device_image"]["instruction_counts"]["VMATMUL_ACC_MXU1"], 1)
             self.assertEqual(sum(record["device_image"]["instruction_counts"].values()),
                              record["device_image"]["word_count"])

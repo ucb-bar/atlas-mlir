@@ -63,7 +63,7 @@ change its design digest while leaving the hardware contract unchanged.
 | `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered pure `atlas_tile.mxu0_matmul` and `atlas_tile.mxu1_matmul` operations and verifiers. |
 | `conversion/input_to_tile/` | The input pass rewrites actual dispatches to the registered operation with the same SSA operands and results. |
 | `conversion/tile_to_isa/` | The first pass binds function arguments and returns to DRAM slots. It creates virtual MXU, load, seed, readout and store operations. The established Atlas pipeline allocates resources, emits instructions, inserts waits and verifies timing. |
-| `dialect/isa/`, `conversion/isa_to_llvm/` | The Atlas dialect and LLVM lowering point to their canonical sources in `include/Atlas/` and `lib/`. |
+| `dialect/isa/` | The Atlas dialect defines the final machine IR. `atlas-emit` encodes it directly. |
 | `tests/test_merlin_oot_compiler.py` | Exercises the native dialect verifier, checked manifest entry, memory map and allocation-sensitive fusions. |
 | `runtime/device-image.json` | Declares the Atlas Arc adapter for Merlin's typed calls into `program.bin`. |
 
@@ -93,7 +93,7 @@ python tools/compile.py interface.mlir --context context.json --out compiled
 ```
 
 `compiled/input.mlir` is the program used for this compile.
-`tile.mlir`, `virtual.mlir`, `optimized.mlir`, `machine.mlir` and `llvm.mlir`
+`tile.mlir`, `virtual.mlir`, `optimized.mlir` and `machine.mlir`
 show the successive stages. `program.bin` is the emitted sequence of
 little-endian 32-bit device words. `abi.json` gives the address, size,
 order and layout of each argument and result. FP8 arguments are row-major

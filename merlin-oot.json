@@ -4,6 +4,7 @@
   "kind": "compiler",
   "flavor": "cpp",
   "input": "merlin.placed",
+  "output": "device_image",
   "accepts": ["dispatch_tile"],
   "tile_mappings": ["mxu0_matmul", "mxu1_matmul"],
   "dialects": [
@@ -12,8 +13,7 @@
   ],
   "conversions": [
     {"from": "input", "to": "tile", "path": "conversion/input_to_tile", "pass": "convert-merlin-input-to-atlas-tile"},
-    {"from": "tile", "to": "isa", "path": "conversion/tile_to_isa", "pass": "atlas-compile-unscheduled"},
-    {"from": "isa", "to": "llvm", "path": "conversion/isa_to_llvm", "pass": "convert-atlas-to-llvm"}
+    {"from": "tile", "to": "isa", "path": "conversion/tile_to_isa", "pass": "atlas-compile"}
   ],
   "target_pipeline": "dialect/transforms/pipeline.json",
   "compiler": {
