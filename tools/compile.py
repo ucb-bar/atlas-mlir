@@ -113,14 +113,14 @@ def lower_placed_tiles(text, mapping):
     return print_generic(module)
 
 
-def checked_image(design, words, products, *, mapping, residency):
+def check_image(design, image, products, *, mapping, residency):
     modes = design.isa["instructions"]
     disallowed = forbidden(design)
     counts = Counter()
-    image = bytearray()
+    if len(image) % 4:
+        raise ValueError("native image has a partial instruction word")
     mxu0_weights, mxu0_resets = {}, []
-    for pc, encoded in enumerate(words):
-        word = int(encoded, 16)
+    for pc, (word,) in enumerate(struct.iter_unpack("<I", image)):
         name, operands = isa.decode(modes, word)
         if name in disallowed:
             raise ValueError(disallowed[name].why())
@@ -135,7 +135,6 @@ def checked_image(design, words, products, *, mapping, residency):
                     raise ValueError(f"word {pc}: MXU0 product has no established physical weight slot")
                 mxu0_resets.append((pc, slot, mxu0_weights[slot]))
         counts[name] += 1
-        image.extend(struct.pack("<I", word))
     for name, required in products.items():
         if counts[name] != required:
             raise ValueError(f"placed graph requires {required} occurrences of {name}, emitted {counts[name]}")
@@ -157,7 +156,7 @@ def checked_image(design, words, products, *, mapping, residency):
             previous_pushes.add(push)
     else:
         acknowledged = [row for row in residency if row["kind"] == "retain_rounded_partial"]
-    return bytes(image), dict(sorted(counts.items())), acknowledged
+    return dict(sorted(counts.items())), acknowledged
 
 
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
@@ -201,17 +200,17 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         machine_passes = [p.name for p in policy.passes if p.after == "isa"]
         conversion = next(step.pass_name for step in policy.manifest.conversions if step.source == "tile")
         lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes])
-        words = subprocess.check_output([emit, "machine.mlir"], cwd=work, text=True).splitlines()
-        image, counts, acknowledged = checked_image(design, words, products, mapping=mapping, residency=residency)
+        image = subprocess.check_output([emit, "--raw-le32", "machine.mlir"], cwd=work)
         if not image:
             raise ValueError("native emitter returned no instructions")
+        counts, acknowledged = check_image(design, image, products, mapping=mapping, residency=residency)
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
         dma = check_binary(image)
         if dma["status"] != "PASS":
             raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
         publication = publish_image(work, text.encode(), context, design.name, code=image, abi=abi,
-                                    metadata={"mapping": mapping, "format": "raw-le32", "word_count": len(words)})
+                                    metadata={"mapping": mapping, "format": "raw-le32", "word_count": len(image) // 4})
         publication["device_image"]["instruction_counts"] = counts
         record = {
             "schema": "merlin.oot.compile", **publication, "passes": passes, "knobs": policy.knob_values(),

@@ -94,7 +94,8 @@ contract bindings.
 
 ```sh
 build/bin/atlas-opt examples/handoff/merlin_tile/two_layer_mlp.mlir \
-  --lower-atlas-tile-to-virtual --atlas-compile | build/bin/atlas-emit -
+  --lower-atlas-tile-to-virtual --atlas-compile | \
+  build/bin/atlas-emit --raw-le32 - > program.bin
 ```
 
 For a Merlin-placed program, invoke the manifest's compile command with the
@@ -107,7 +108,7 @@ python tools/compile.py interface.mlir --context context.json --out compiled
 
 `compiled/input.mlir` is the program used for this compile.
 `tile.mlir`, `virtual.mlir`, `optimized.mlir` and `machine.mlir`
-show the successive stages. `program.bin` is the emitted sequence of
+show the successive stages. `atlas-emit --raw-le32` writes `program.bin` as a sequence of
 little-endian 32-bit device words. `abi.json` gives the address, size,
 order and layout of each argument and result. FP8 arguments are row-major
 A[M,K] and W[N,K]. BF16 tensors place each 16-column half in its own

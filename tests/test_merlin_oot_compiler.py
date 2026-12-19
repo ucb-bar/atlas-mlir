@@ -57,7 +57,12 @@ class AtlasTileTests(unittest.TestCase):
         self.assertEqual(virtual.count('"atlas.virtual_vpu_unary"'), 1)
         self.assertEqual(virtual.count('"atlas.virtual_pack_fp8"'), 1)
         self.assertEqual(virtual.count('"atlas.virtual_output_bf16"'), 1)
-        self.opt(virtual, "--atlas-compile")
+        machine = self.opt(virtual, "--atlas-compile").stdout
+        command = [BIN / "atlas-emit", "-"]
+        machine_bytes = machine.encode("utf-8")
+        hex_words = subprocess.check_output(command, input=machine_bytes).splitlines()
+        binary = subprocess.check_output([*command, "--raw-le32"], input=machine_bytes)
+        self.assertEqual(binary, b"".join(int(word, 16).to_bytes(4, "little") for word in hex_words))
 
         exposed = source.replace(") -> tensor<32x32xbf16> {",
                                  ") -> (tensor<32x32xbf16>, tensor<32x32xbf16>) {")
@@ -125,9 +130,10 @@ class AtlasTileTests(unittest.TestCase):
             fake_emit.write_text(
                 f"#!{sys.executable}\n"
                 "import subprocess, sys\n"
-                "if sys.argv[1] != '--tile-abi':\n"
+                "if sys.argv[1] == '--raw-le32':\n"
                 "    for channel in range(8):\n"
-                "        print(f'{0x0093827b | (channel << 12):08x}', flush=True)\n"
+                "        sys.stdout.buffer.write((0x0093827b | (channel << 12)).to_bytes(4, 'little'))\n"
+                "    sys.stdout.buffer.flush()\n"
                 f"sys.exit(subprocess.call([{str(BIN / 'atlas-emit')!r}, *sys.argv[1:]]))\n"
             )
             fake_emit.chmod(0o755)

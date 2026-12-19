@@ -19,6 +19,10 @@
 using namespace mlir;
 using namespace mlir::atlas;
 
+static constexpr llvm::StringLiteral usage =
+    "usage: atlas-emit --tile-abi | [--allow-untimed] "
+    "[--raw-le32|--map-json|--program-json] <flat-mlir-module>\n";
+
 static void recordTimingAssumptions(ModuleOp module, llvm::json::Object &root) {
   if (Attribute contract = module->getAttr("atlas.dram_contract")) {
     std::string rendered;
@@ -53,21 +57,23 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && (llvm::StringRef(argv[1]) == "--help" ||
                     llvm::StringRef(argv[1]) == "-h")) {
-    llvm::outs() << "usage: atlas-emit --tile-abi | [--allow-untimed] [--map-json|--program-json] <flat-mlir-module>\n";
+    llvm::outs() << usage;
     return 0;
   }
-  bool mapJson = false, programJson = false, allowUntimed = false, invalid = false;
+  bool mapJson = false, programJson = false, raw = false, allowUntimed = false,
+       invalid = false;
   const char *input = nullptr;
   for (int i = 1; i < argc; ++i) {
     StringRef arg(argv[i]);
     if (arg == "--map-json") mapJson = true;
     else if (arg == "--program-json") programJson = true;
+    else if (arg == "--raw-le32") raw = true;
     else if (arg == "--allow-untimed") allowUntimed = true;
     else if (arg.starts_with("--") || input) invalid = true;
     else input = argv[i];
   }
-  if (invalid || !input || (mapJson && programJson)) {
-    llvm::errs() << "usage: atlas-emit --tile-abi | [--allow-untimed] [--map-json|--program-json] <flat-mlir-module>\n";
+  if (invalid || !input || static_cast<unsigned>(mapJson) + programJson + raw > 1) {
+    llvm::errs() << usage;
     return 2;
   }
   DialectRegistry registry;
@@ -79,6 +85,14 @@ int main(int argc, char **argv) {
   llvm::SmallVector<uint32_t> words;
   if (failed(verifyAtlasTimingState(*module, !allowUntimed))) return 1;
   if (failed(verifyAtlasArtifact(*module, mapJson || programJson, words))) return 1;
+  if (raw) {
+    for (uint32_t word : words) {
+      char bytes[] = {static_cast<char>(word), static_cast<char>(word >> 8),
+                      static_cast<char>(word >> 16), static_cast<char>(word >> 24)};
+      llvm::outs().write(bytes, sizeof(bytes));
+    }
+    return 0;
+  }
   // An untimed stream may still lack its delay slots.
   bool slots = atlasHasDelaySlots(*module);
   if (programJson) {
