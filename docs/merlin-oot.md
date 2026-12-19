@@ -169,3 +169,30 @@ probe runs on the deployment's Spike simulator, selected through `SPIKE`
 or `PATH`, using Spike's bare-metal exit protocol without a proxy kernel.
 The deployment records the actual archive digests for subsequent link and
 manifest checks.
+
+### Checked SCF and MemRef DMA
+
+The static transfer entry consumes stock `--lower-affine` output. Merlin
+verifies source and destination ranges, aliasing, order and tag ownership.
+This backend allocates private VMEM, binds disjoint caller DDR addresses and
+assigns each live tag a DMA channel. The native emitter writes `program.bin`.
+The backend independently decodes the bytes, checks the launch window and
+joins the decoded transfers to the ISA and CIRCT effect binding.
+
+Run this from the Atlas compiler root with the Merlin environment installed.
+Set `MERLIN_OOT_DESIGN` to the Atlas spec directory and `MERLIN_ATLAS_FACTS`
+to the corresponding CIRCT facts directory.
+
+```sh
+merlin schedule dma examples/handoff/memref_dma/two_slots.mlir \
+  --external-buffers-disjoint --out out/memref-dma-checked
+python tools/compile_memref_dma.py out/memref-dma-checked/dma.mlir \
+  --design "$MERLIN_OOT_DESIGN" --facts "$MERLIN_ATLAS_FACTS" \
+  --commands "$MERLIN_OOT_DESIGN/../cca.json" \
+  --bind 0=0x90000000 1=0x90002000 --out out/memref-dma-image
+```
+
+The caller retains the DDR ranges until the image completes. This entry
+handles bounded, identity-layout transfers with whole Atlas DMA beats.
+Programs that interleave scalar payload reads or writes go through their
+regular compiler path.
