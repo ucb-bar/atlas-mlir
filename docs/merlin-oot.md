@@ -194,5 +194,10 @@ python tools/compile_memref_dma.py out/memref-dma-checked/dma.mlir \
 
 The caller retains the DDR ranges until the image completes. This entry
 handles bounded, identity-layout transfers with whole Atlas DMA beats.
-Programs that interleave scalar payload reads or writes go through their
-regular compiler path.
+It also lowers wrapping i32 addition and subtraction between aligned
+scalar VMEM loads and stores. The decoder checks their registers,
+constant values and addresses alongside the DMA releases and waits.
+
+`scalar_update.mlir` adds to selected lanes in each loaded panel before
+copying it out. Run the same commands with that input. Add `--overlap` to
+compare with a second DMA load in flight while the first panel is processed.

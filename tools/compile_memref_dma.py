@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit a verified Atlas image from static upstream SCF and MemRef transfer IR."""
+"""Emit a verified Atlas image from bounded SCF and MemRef DMA with i32 arithmetic."""
 
 import argparse
 from argparse import ArgumentTypeError
@@ -39,6 +39,19 @@ def check_events(receipt, decoded, design, binding, machine):
                 registers[fields["dst"]] = fields["immediate"] << 12
             case "atlas.alu_imm" if fields["kind"] == "addi":
                 registers[fields["dst"]] = (registers[fields["src"]] + fields["immediate"]) & 0xffffffff
+            case "atlas.alu_reg" if fields["kind"] in ("add", "sub"):
+                dst, lhs, rhs = (fields[key] for key in ("dst", "lhs", "rhs"))
+                actual.append({"op": fields["kind"], "dst": dst, "lhs": lhs, "rhs": rhs,
+                               "known_lhs": registers.get(lhs), "known_rhs": registers.get(rhs)})
+                registers.pop(dst, None)
+            case "atlas.scalar_load" if fields["kind"] == "lw":
+                address = registers[fields["base"]] + fields["offset"]
+                actual.append({"op": "scalar_load", "vmem_byte": address, "dst": fields["dst"]})
+                registers.pop(fields["dst"], None)
+            case "atlas.scalar_store" if fields["kind"] == "sw":
+                address = registers[fields["base"]] + fields["offset"]
+                actual.append({"op": "scalar_store", "vmem_byte": address, "src": fields["src"],
+                               "known_src": registers.get(fields["src"])})
             case "atlas.dma_config" if registers[fields["base_reg"]] == 0:
                 pass
             case "atlas.dma":
@@ -77,7 +90,7 @@ def check_events(receipt, decoded, design, binding, machine):
             case _:
                 raise ValueError(f"Atlas DMA image contains unexpected decoded operation {op}")
     if actual != receipt["events"]:
-        raise ValueError("decoded Atlas DMA events differ from the checked transfer order or physical ranges")
+        raise ValueError("decoded Atlas effects differ from the verified scalar and DMA sequence")
     return intervals
 
 

@@ -81,21 +81,52 @@ class AtlasMemRefDMA(unittest.TestCase):
         self.assertEqual(proof["peak_pending"], 1)
         self.assertEqual(checked.read_bytes(), optimized.read_bytes())
 
+    def test_scalar_compute_refuses_flags_and_direct_ddr_access(self):
+        text = (EXAMPLE / "scalar_update.mlir").read_text()
+        cases = (
+            ("overflow", text.replace("%value, %bias : i32", "%value, %bias overflow<nsw> : i32"),
+             "wrapping i32"),
+            ("ddr", text.replace("%tiles[0, %i] : memref<2x256xi32, 1>\n        %adjusted",
+                                 "%source[%i] : memref<1024xi32>\n        %adjusted"), "private VMEM"),
+        )
+        for name, payload, reason in cases:
+            with self.subTest(name=name):
+                source = self.work / f"{name}.mlir"
+                source.write_text(payload)
+                result, image = self.compile(self.prepare(source), name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(image.exists())
+
     @unittest.skipUnless(PENGUIN, "set MERLIN_PENGUIN_PERFMODEL to the Atlas RTL-numerics executable")
     def test_both_orders_preserve_full_guarded_dram(self):
+        for name, addend in (("one_outstanding", 0), ("scalar_update", 23)):
+            with self.subTest(name=name):
+                self.check_both_orders(name, addend)
+
+    def check_both_orders(self, example, addend):
         guard = 32
         payload = 4096
         cycles = []
         for name, overlap in (("serial", False), ("automatic", True)):
-            checked = self.prepare(EXAMPLE / "one_outstanding.mlir", overlap=overlap)
+            checked = self.prepare(EXAMPLE / f"{example}.mlir", overlap=overlap)
             proof = json.loads((checked.parent / "dma-proof.json").read_text())
             self.assertEqual(proof["peak_pending"], 1 + int(overlap))
-            result, image = self.compile(checked, name)
+            result, image = self.compile(checked, f"{example}-{name}")
             self.assertEqual(result.returncode, 0, result.stderr)
+            compiled = json.loads((image / "dma.json").read_text())
+            self.assertEqual(compiled["scalar_loads"], 32 if addend else 0)
+            self.assertEqual(compiled["scalar_stores"], 32 if addend else 0)
             for seed in (73, 401):
                 initial = Random(seed).randbytes(OUTPUT_OFFSET + payload + 2 * guard)
                 expected = bytearray(initial)
                 expected[OUTPUT_OFFSET + guard:OUTPUT_OFFSET + guard + payload] = initial[guard:guard + payload]
+                if addend:
+                    for panel in range(4):
+                        for lane in range(8):
+                            start = OUTPUT_OFFSET + guard + 1024 * panel + 4 * lane
+                            value = int.from_bytes(expected[start:start + 4], "little")
+                            expected[start:start + 4] = ((value + addend) & 0xffffffff).to_bytes(4, "little")
                 (image / "initial.bin").write_bytes(initial)
                 subprocess.run([PENGUIN, "program.bin", "--seed", str(seed), "--max-cycles", "50000",
                                 "--dram", f"initial.bin@{DRAM - guard:#x}",

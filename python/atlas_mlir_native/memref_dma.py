@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from math import prod
 
-from merlin.compiler.schedule.dma import verify
+from merlin.compiler.schedule.dma import Scalar, execution_plan
 
 from .soc import SOC
 
@@ -42,27 +42,81 @@ class _Machine:
                       immediate=lower)
         self.values[register] = value
 
+    def scalar(self, operation, local, registers, last_uses, index):
+        """Bind dynamic i32 values to temporary scalar registers."""
+        op, result, operands = operation.operation, operation.result, operation.operands
+        source = tuple(registers[value] for value in operands)
+        for value in set(operands):
+            if last_uses[value] == index:
+                del registers[value]
+                del last_uses[value]
+        if result is not None:
+            destination = next((reg for reg in range(5, 32) if reg not in registers.values()), None)
+            if destination is None:
+                raise ValueError("Atlas DMA scalar region exceeds the temporary register budget")
+            registers[result] = destination
+            if result in last_uses:
+                raise ValueError("Atlas DMA scalar execution has a redefined live value")
+        span = operation.span
+        address = None
+        if span is not None:
+            if span.buffer not in local:
+                raise ValueError("Atlas DMA scalar memory requires private VMEM")
+            address = local[span.buffer].base + span.first_byte
+            self.constant(4, address)
+        if op == "constant":
+            constant = operation.literal & 0xffffffff
+            self.constant(destination, constant)
+            return None
+        if op == "load":
+            self.values.pop(destination, None)
+            self.emit("scalar_load", kind="lw", dst=destination, base=4, offset=0)
+            return {"op": "scalar_load", "vmem_byte": address, "dst": destination}
+        if op == "store":
+            self.emit("scalar_store", kind="sw", src=source[0], base=4, offset=0)
+            return {"op": "scalar_store", "vmem_byte": address, "src": source[0],
+                    "known_src": self.values.get(source[0])}
+        lhs, rhs = source
+        known = {"known_lhs": self.values.get(lhs), "known_rhs": self.values.get(rhs)}
+        self.values.pop(destination, None)
+        self.emit("alu_reg", kind=op, dst=destination, lhs=lhs, rhs=rhs)
+        return {"op": op, "dst": destination, "lhs": lhs, "rhs": rhs, **known}
+
     def finish(self):
         self.emit("trap", kind="ecall")
         return "\n".join((*self.lines, "}", ""))
 
 
+def _definitions(steps):
+    """Associate each dynamic definition with its last use in the checked stream."""
+    pending = {}
+    lifetimes = {}
+    for index in range(len(steps) - 1, -1, -1):
+        step = steps[index]
+        if not isinstance(step, Scalar):
+            continue
+        if step.result is not None:
+            lifetimes[index] = pending.pop(step.result, index)
+        for value in step.operands:
+            pending.setdefault(value, index)
+    if pending:
+        raise ValueError("Atlas DMA scalar operands require a preceding dynamic definition")
+    return lifetimes
+
 def lower(module, design, *, dram_bindings, launch_window):
     """Allocate private VMEM and lower each verified tag to a physical channel.
 
-    This entry serves transfer-only schedule regions. A caller owns the
-    provided, pairwise disjoint DRAM bindings for the duration of the image.
-    Numeric payload computation stays in normal compiler paths.
+    A caller owns the provided, pairwise disjoint DRAM bindings for the
+    duration of the image. Bounded i32 arithmetic uses the scalar VMEM path.
     """
     if design.name != "atlas":
         raise ValueError("Atlas DMA lowering requires the selected Atlas design")
-    proof = verify(module, external_buffers_disjoint=True)
+    execution = execution_plan(module, external_buffers_disjoint=True)
+    proof = execution.proof
     if not proof["events"]:
         raise ValueError("Atlas DMA requires at least one executed transfer")
     if proof["peak_pending"] > launch_window:
         raise ValueError("Atlas DMA schedule exceeds the native command ring window")
-    if proof["scalar_loads"] or proof["scalar_stores"]:
-        raise ValueError("Atlas MemRef DMA lowering requires a transfer-only region")
     config = design.software["configuration"]
     memory = design.memory("vmem")
     word = memory["address_unit"]["bytes"]
@@ -105,7 +159,21 @@ def lower(module, design, *, dram_bindings, launch_window):
     machine = _Machine()
     machine.emit("dma_config", channel=0, base_reg=0)
     events, channels = [], {}
-    for event in proof["events"]:
+    steps = execution.steps
+    lifetimes = _definitions(steps)
+    registers = {}
+    last_uses = {}
+    for index, event in enumerate(steps):
+        if isinstance(event, Scalar):
+            effect = machine.scalar(event, local, registers, last_uses, index)
+            if effect is not None:
+                events.append(effect)
+            if event.result is not None:
+                if lifetimes[index] == index:
+                    del registers[event.result]
+                else:
+                    last_uses[event.result] = lifetimes[index]
+            continue
         tag = (event["tag"]["buffer"], event["tag"]["first_byte"])
         if event["op"] == "wait":
             channel = channels.pop(tag)
@@ -140,6 +208,7 @@ def lower(module, design, *, dram_bindings, launch_window):
     return machine.finish(), {
         "schema": "atlas.memref_dma.v1", "design_sha256": design.sha256,
         "source_sha256": proof["generic_mlir_sha256"], "peak_pending": proof["peak_pending"],
+        "scalar_loads": proof["scalar_loads"], "scalar_stores": proof["scalar_stores"],
         "events": events, "bindings": {key: {"base": value.base, "size": value.size}
                                      for key, value in dram.items()},
     }
