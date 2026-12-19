@@ -745,6 +745,18 @@ Footprint mlir::atlas::timing::footprintOf(const Instr &in,
     b.vmem(addr, bytes, load, 0, 0, true);
     if (addr && (*addr % 32 != 0))
       b.f.error = "DMA VMEM address must be 32-byte aligned";
+    // The modeled launch takes the local VMEM port one cycle after
+    // issue. Completion ownership above separately protects the data
+    // until the wait. A disjoint VLOAD/VSTORE can still contend for
+    // this port when the two byte ranges are in the same bank.
+    if (addr && bytes && *addr + *bytes <= kAtlasVmemBytes) {
+      int first = *addr / kVmemBankBytes;
+      int last = (*addr + *bytes - 1) / kVmemBankBytes;
+      for (int bank = first; bank <= last; ++bank)
+        b.hold(Unit::VmemBank, bank, 1, 1);
+    } else {
+      b.bankHold(std::nullopt, 1, 1);
+    }
     b.f.dmaCycles = dmaTransferCycles(bytes ? *bytes : kAtlasRegisterBytes, !load);
     break;
   }

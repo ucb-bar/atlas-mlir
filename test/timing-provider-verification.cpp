@@ -228,6 +228,29 @@ void testRetainedProvider(MLIRContext &context) {
   check(failed(verifyAtlasTiming(*module, p)), "retained custom policy rejects incomplete supplied coverage");
 }
 
+void testDmaLaunchBankConflict() {
+  Instr load{findOp("vload"), 1, 1};
+  Instr dma{findOp("dma.load.ch0"), 2, 4, 3};
+  RegValues regs = unknownRegs();
+  regs[1] = 0;
+  regs[2] = 1024 / 4;
+  regs[3] = 1024;
+  auto vector = footprintOf(load, regs);
+  auto transfer = footprintOf(dma, regs);
+  check(vector.error.empty() && transfer.error.empty(), "test footprints are legal");
+  EdgeKind kind;
+  check(!conflictsAtCompletion(transfer, vector, kind), "byte ranges are disjoint");
+  ReservationTable table;
+  table.reserve(load, vector, 0);
+  check(!table.conflict(dma, transfer, 1).empty(),
+        "DMA launch cannot use a bank occupied by a disjoint vector read");
+  regs[2] = kVmemBankBytes / 4;
+  check(table.conflict(dma, footprintOf(dma, regs), 1).empty(),
+        "another bank can launch without delaying the vector read");
+  check(table.conflict(dma, transfer, vector.doneAge + 1).empty(),
+        "the bank can be reused after the vector read");
+}
+
 const char *kStrict = "synthetic-strict-spacing-policy";
 
 // The model's rules with every positive pair distance lengthened by four.
@@ -349,6 +372,7 @@ void atlas_test::runTimingProvider(MLIRContext &context) {
   testMissingCoverage(context);
   testBoundedScope(context);
   testRetainedProvider(context);
+  testDmaLaunchBankConflict();
   testRegistry(context);
   testVerificationContext(context);
 }
