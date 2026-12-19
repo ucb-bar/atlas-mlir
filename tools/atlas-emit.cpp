@@ -222,6 +222,8 @@ int main(int argc, char **argv) {
           {"effect_scope", "conservative_physical_state_read_write"},
           {"availability", "unknown"},
       };
+      if (auto location = dyn_cast<NameLoc>(op.getLoc()))
+        entry["source_name"] = location.getName().str();
       if (auto delay = dyn_cast<DelayOp>(op)) {
         entry["explicit_stall_cycles"] = static_cast<int64_t>(delay.getCycles());
       }

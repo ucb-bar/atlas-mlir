@@ -5,10 +5,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin")).resolve()
@@ -89,6 +92,54 @@ class AtlasTileTests(unittest.TestCase):
         refused = self.opt(outside_byte, "--lower-atlas-tile-to-virtual", check=False)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("scale_code", refused.stderr)
+
+    @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    def test_pack_scales_are_checked_at_their_source_sites(self):
+        from merlin.contracts import isa, load_design
+
+        source = """module {
+  func.func @two_scales(%a: tensor<32x32xf8E4M3FN>, %b: tensor<32x32xf8E4M3FN>)
+      -> (tensor<32x32xf8E4M3FN>, tensor<32x32xf8E4M3FN>) {
+    %bf = "atlas_tile.mxu0_matmul"(%a, %b)
+      : (tensor<32x32xf8E4M3FN>, tensor<32x32xf8E4M3FN>) -> tensor<32x32xbf16>
+    %left = "atlas_tile.pack_fp8"(%bf) {scale_code = 127 : i32}
+      : (tensor<32x32xbf16>) -> tensor<32x32xf8E4M3FN> loc("left")
+    %right = "atlas_tile.pack_fp8"(%bf) {scale_code = 128 : i32}
+      : (tensor<32x32xbf16>) -> tensor<32x32xf8E4M3FN> loc("right")
+    return %left, %right : tensor<32x32xf8E4M3FN>, tensor<32x32xf8E4M3FN>
+  }
+}"""
+        virtual = self.opt(source, "--lower-atlas-tile-to-virtual", "--mlir-print-debuginfo").stdout
+        machine = self.opt(virtual, "--atlas-compile", "--mlir-print-debuginfo").stdout.encode()
+        image = subprocess.check_output([BIN / "atlas-emit", "--raw-le32", "-"], input=machine)
+        word_map = json.loads(subprocess.check_output([BIN / "atlas-emit", "--map-json", "-"], input=machine))
+        with patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
+            compiler = runpy.run_path(str(ROOT / "tools/compile.py"))
+        sites = compiler["pack_sites"](word_map, image)
+        design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+        check = compiler["check_image"]
+        scales = {"left": 127, "right": 128}
+        options = dict(mappings=(), residency=(), pack_scales=scales, sites=sites)
+        _, _, packs = check(design, image, {"VFP8PACK": 2}, **options)
+        self.assertEqual({key: row["scale_code"] for key, row in packs.items()}, scales)
+
+        words = [word for (word,) in struct.iter_unpack("<I", image)]
+        instructions = design.isa["instructions"]
+        reaching_scale = {}
+        setters = {}
+        for index, word in enumerate(words):
+            name, args = isa.decode(instructions, word)
+            if name == "SELI":
+                reaching_scale[args["scale_register"]] = (index, args)
+            elif name == "VFP8PACK":
+                setters[sites[index]] = reaching_scale[args["scale_register"]]
+        for source, (index, args) in setters.items():
+            words[index] = isa.encode(instructions, "SELI", {**args, "scale_bits": 255 - scales[source]})
+        swapped = b"".join(struct.pack("<I", word) for word in words)
+        with self.assertRaisesRegex(ValueError, "native word map differs from emitted word"):
+            compiler["pack_sites"](word_map, swapped)
+        with self.assertRaisesRegex(ValueError, "VFP8PACK scale differs from verified source"):
+            check(design, swapped, {"VFP8PACK": 2}, **options)
 
     @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
     def test_manifest_entry_preserves_abi_and_refuses_contract_changes(self):
