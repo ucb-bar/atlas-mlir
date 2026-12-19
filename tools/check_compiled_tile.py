@@ -75,8 +75,8 @@ def _frame(abi, inputs, output_buffers):
                 raise ValueError(f"{group}[{index}] differs from its compiled byte extent or device slot")
             slots.append(address)
             layout = slot["dtype"], slot["layout"], len(data)
-            if group == "inputs" and layout == ("fp8_e4m3fn", "row_major", 1024):
-                preloads.append((address, data))
+            if layout == ("fp8_e4m3fn", "row_major", 1024):
+                (preloads if group == "inputs" else outputs).append((address, data))
             elif layout == ("bf16", "bf16_column_halves", 2048):
                 physical = pack_bf16_pair_halves(data)
                 if group == "outputs":
@@ -90,7 +90,7 @@ def _frame(abi, inputs, output_buffers):
     if len(set(slots)) != len(slots) or base // (1 << 20) != (end + 31) // (1 << 20):
         raise ValueError("compiled slots overlap or cross the Arc DRAM aperture")
     guards = [(address + len(data), bytes([0x5a]) * (2048 - len(data)))
-              for address, data in preloads if len(data) < 2048]
+              for address, data in (*preloads, *outputs) if len(data) < 2048]
     guards.append((end, bytes([0x5a]) * 32))
     return preloads, outputs, guards
 
@@ -147,6 +147,10 @@ def _execute(mappings, raw, abi, inputs, output_buffers, *, modelir, model, stat
 
 def _mappings(record):
     return tuple(record["mappings"]) if "mappings" in record else (record["mapping"],)
+
+
+def _logical_output(slot, data):
+    return unpack_bf16_pair_halves(data) if slot["dtype"] == "bf16" else data
 
 
 def _check_operands(mappings, abi, inputs):
@@ -217,8 +221,9 @@ def bind_image(
             raise ValueError("Atlas Penguin model differs from its executable pin")
     native_bin = Path(native_bin or os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
     mappings = _mappings(image.record)
-    geometry = TileABI.selected(design, native_bin, mapping=mappings[0])
-    if any(TileABI.selected(design, native_bin, mapping=mapping) != geometry for mapping in mappings[1:]):
+    matrix = tuple(mapping for mapping in mappings if mapping in design.software["mappings"])
+    geometry = TileABI.selected(design, native_bin, **({"mapping": matrix[0]} if matrix else {}))
+    if any(TileABI.selected(design, native_bin, mapping=mapping) != geometry for mapping in matrix[1:]):
         raise ValueError("Atlas image mappings disagree on their native tile ABI")
     encoding = image.record["device_image"]
     word_count = encoding["word_count"]
@@ -235,6 +240,10 @@ def bind_image(
     check_signature(image.abi, signature, geometry, mappings)
     outputs = [bytes([0xa5]) * slot["bytes"] for slot in image.abi["outputs"]]
 
+    def logical(values):
+        return [_logical_output(slot, value)
+                for value, slot in zip(values, image.abi["outputs"], strict=True)]
+
     def invoke(arguments, context):
         if penguin is not None:
             _check_operands(mappings, image.abi, arguments)
@@ -242,14 +251,14 @@ def bind_image(
             if callable(context):
                 context(timing | {"engine": "penguin", "executable_sha256": penguin_sha256,
                                   "image_sha256": image.record["device_image"]["sha256"]})
-            return [unpack_bf16_pair_halves(value) for value in values]
+            return logical(values)
         _, values, preserved, completed = _execute(
             mappings, image.code, image.abi, arguments, outputs,
             modelir=modelir, model=model, state=state, max_cycles=max_cycles,
         )
         if not preserved or not completed:
             raise ValueError("Atlas image failed to complete or changed an input or guard")
-        return [unpack_bf16_pair_halves(value) for value in values]
+        return logical(values)
 
     return invoke
 
@@ -262,11 +271,12 @@ def check_signature(abi, signature, geometry, mappings):
         for slot, tensor in zip(abi[group], types, strict=True):
             if not isinstance(tensor, TensorType) or not isinstance(tensor.encoding, NoneAttr):
                 raise ValueError("Atlas device ABI expects ordinary ranked tensors")
-            if group == "inputs" and slot["dtype"] == "fp8_e4m3fn":
+            if slot["dtype"] == "fp8_e4m3fn":
                 expected = ("f8E4M3FN", (geometry.tile_m, geometry.tile_k), geometry.register_bytes, "row_major")
             else:
                 expected = ("bf16", (geometry.tile_m, geometry.tile_n), geometry.result_bytes, "bf16_column_halves")
-                if slot["dtype"] != "bf16" or (group == "inputs" and "mxu1_matmul" not in mappings):
+                if (slot["dtype"] != "bf16" or group == "inputs"
+                        and not set(mappings).intersection(("mxu1_matmul", "relu", "pack_fp8"))):
                     raise ValueError(f"unsupported Atlas buffer type for {mappings}: {slot['dtype']}")
             actual = (str(tensor.element_type), tensor.get_shape(), slot["bytes"], slot["layout"])
             if actual != expected:
@@ -299,12 +309,16 @@ def check(compiled, inputs, goldens, out, *, modelir=None, model=None, state=Non
     out.mkdir(parents=True, exist_ok=True)
     rows = []
     for index, (physical, expected) in enumerate(zip(outputs, goldens, strict=True)):
-        logical = unpack_bf16_pair_halves(physical)
+        slot = abi["outputs"][index]
+        logical = _logical_output(slot, physical)
         (out / f"result-{index}.physical.bin").write_bytes(physical)
         path = out / f"result-{index}.bin"
         path.write_bytes(logical)
-        mismatches = [i // 2 for i in range(0, len(expected), 2) if logical[i:i + 2] != expected[i:i + 2]]
-        rows.append({"result": path.name, "bf16_words": len(expected) // 2, "mismatches": len(mismatches),
+        width = 2 if slot["dtype"] == "bf16" else 1
+        units = "bf16_words" if width == 2 else "fp8_codes"
+        mismatches = [i // width for i in range(0, len(expected), width)
+                      if logical[i:i + width] != expected[i:i + width]]
+        rows.append({"result": path.name, units: len(expected) // width, "mismatches": len(mismatches),
                      "first_mismatches": mismatches[:8], "sha256": _sha(logical), "golden_sha256": _sha(expected)})
     receipt = {"schema": "atlas.oot.arc_verification.v1", "passed": completed and preserved and not any(
         row["mismatches"] for row in rows), "compile_sha256": _sha(record_bytes), "image_sha256": _sha(raw),
@@ -321,7 +335,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiled", type=Path)
     parser.add_argument("--argument", action="append", type=Path, required=True, help="raw ABI-ordered input buffer")
-    parser.add_argument("--golden", action="append", type=Path, required=True, help="row-major BF16 host golden")
+    parser.add_argument("--golden", action="append", type=Path, required=True, help="row-major host golden")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--modelir", type=Path, default=os.environ.get("ATLAS_MODELIR_ROOT"))
     parser.add_argument("--arc-model", type=Path, default=os.environ.get("ATLAS_ARC_MODEL"))

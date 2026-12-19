@@ -201,3 +201,18 @@ constant values and addresses alongside the DMA releases and waits.
 `scalar_update.mlir` adds to selected lanes in each loaded panel before
 copying it out. Run the same commands with that input. Add `--overlap` to
 compare with a second DMA load in flight while the first panel is processed.
+
+### Capture a connected matrix and vector image
+
+`atlas_mlir_native.vector_capture` defines the BF16 sign-clearing ReLU and
+fixed-scale E4M3 pack used by Atlas. Give its `decompositions()` to
+`m2m.api.convert` when capturing these operators. Both lower to
+`linalg.generic` with integer lane arithmetic. Merlin compares the operation
+body and tensor layout against a declared mapping before creating a placed
+call. The Atlas pass accepts mixed MXU and VPU calls in one image.
+
+For each image, the compiler compares decoded instruction counts with the
+verified calls and checks the E8M0 bytes consumed by the selected pack
+instructions. Intermediate tiles used only within the image stay in virtual
+registers until allocation. Returned BF16 values use the column-half ABI.
+Returned FP8 values use the row-major ABI.

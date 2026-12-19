@@ -28,9 +28,9 @@ The [design page](docs/design.md) explains how a model reaches Atlas.
 
 The migration branch exposes a second entry through `merlin-oot.json`. The
 current Merlin environment verifies a placed tile program and calls this
-repository's native compiler. The returned directory contains the functional
-tile SSA, virtual resources, timed instructions, LLVM dialect, executable
-device stream and its DRAM ABI. Build, replay and contract details are in the
+repository's native compiler. The returned directory contains functional
+tile SSA, virtual resources, timed instructions, `program.bin` and its DRAM
+ABI. Build, replay and contract details are in the
 [Merlin OOT guide](docs/merlin-oot.md).
 
 ## Build

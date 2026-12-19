@@ -20,7 +20,7 @@ from merlin.contracts import isa, load_design
 from merlin.contracts.forbidden import forbidden
 from merlin.oot.repository import hooks, manifest
 from merlin.runtime.device_image import publish_image
-from xdsl.dialects.builtin import UnitAttr
+from xdsl.dialects.builtin import IntegerAttr, UnitAttr, i32
 from xdsl.rewriter import Rewriter
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,17 +44,19 @@ def checked_input(source: Path, context: dict):
     from merlin.compiler.placement import outlined
 
     placed = outlined.UNITS in module.attributes
+    vectors = []
     if placed:
         outlined.verify(module, [design])
         dispatches = outlined.dispatches(module)
-        if any(getattr(row.attributes.get("kind"), "data", None) != "tile" for row in dispatches):
-            raise ValueError("Atlas device images require a tile computation at every placed call")
-        tiles = [(row.call, row.attributes) for row in dispatches]
+        if any(not (row.is_tile or row.is_elementwise) for row in dispatches):
+            raise ValueError("Atlas native images require verified tile or unary calls")
+        tiles = [(row.call, row.attributes) for row in dispatches if row.is_tile]
+        vectors = [row for row in dispatches if row.is_elementwise]
     else:
         verify(module, [design])
         tiles = [(op, op.attributes) for op in module.walk() if op_name(op) == "merlin_iface.tile"]
-    if not tiles:
-        raise ValueError("input has no placed tile contractions")
+    if not tiles and not vectors:
+        raise ValueError("input has no placed tile computations")
     policy = hooks.load(ROOT, manifest.load(ROOT))
     if policy.problems:
         raise ValueError(str(policy.problems))
@@ -83,7 +85,16 @@ def checked_input(source: Path, context: dict):
                   "consumer": row.data["consumer"].value.data} for row in requests] if requests is not None else []
     if len(mappings) > 1 and residency:
         raise ValueError("mixed Atlas matrix images require materialized residency boundaries")
+    if vectors and residency:
+        raise ValueError("Atlas vector images require verified materialized tile-reuse boundaries")
     expected = Counter()
+    vector_bindings = design.software.get("elementwise_mappings", {})
+    pack_scales = []
+    for vector in vectors:
+        expected[vector_bindings[vector.mapping]["instruction"]["id"]] += 1
+        operation = vector.elementwise()
+        if operation.scale_code is not None:
+            pack_scales.append(operation.scale_code)
     for mapping_id, dispatched in by_mapping.items():
         mapping = design.software["mappings"][mapping_id]
         roles = {stage["role"]: stage["instruction"] for stage in mapping["stages"]}
@@ -96,18 +107,32 @@ def checked_input(source: Path, context: dict):
             selected = {row["producer"] for row in residency if row["kind"] == "retain_rounded_partial"}
             expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile, _ in dispatched) - len(selected)
             expected[roles["readout"]] = len(dispatched) - len(selected)
-    return text, design, policy, mappings, expected, residency, placed
+    identity = tuple(dict.fromkeys((*mappings, *(vector.mapping for vector in vectors))))
+    return text, design, policy, mappings, identity, expected, residency, placed, pack_scales
 
 
 def lower_placed_tiles(text, mappings):
     from merlin.compiler.frontend.ir import entry_function
     from merlin.compiler.placement import outlined
+    from merlin.compiler.schedule import program
 
     module = parse(text)
     dispatches = outlined.dispatches(module)
     entry = entry_function(module)
     if list(entry.body.block.ops) != [*(row.call for row in dispatches), entry.body.block.last_op]:
         raise ValueError("a device image requires one straight-line region of placed Atlas tiles")
+    connected = None
+    if any(row.is_elementwise for row in dispatches) and len(dispatches) > 1:
+        schedule = program.build(module)
+        try:
+            selection = program.group(schedule, range(len(dispatches)))
+        except ValueError:
+            # An image can contain independent calls with their own materialized boundaries.
+            pass
+        else:
+            connected = program.group_ports(schedule, selection) | {
+                "dispatches": list(selection.indices), "schedule_sha256": schedule.sha256,
+            }
     module.attributes.pop(outlined.UNITS)
     if (requests := module.attributes.pop(outlined.REUSE, None)) is not None:
         module.attributes["atlas.tile_reuse"] = requests
@@ -117,24 +142,39 @@ def lower_placed_tiles(text, mappings):
     for dispatch in dispatches:
         op = dispatch.call
         operation = context.get_op(f"atlas_tile.{dispatch.mapping}")
-        Rewriter.replace_op(op, operation.create(operands=op.operands, result_types=op.result_types))
+        attrs = {}
+        if dispatch.is_elementwise:
+            unary = dispatch.elementwise()
+            if unary.scale_code is not None:
+                attrs["scale_code"] = IntegerAttr(unary.scale_code, i32)
+        Rewriter.replace_op(op, operation.create(operands=op.operands, result_types=op.result_types, attributes=attrs))
         Rewriter.erase_op(dispatch.function)
-    return print_generic(module)
+    return print_generic(module), connected
 
 
-def check_image(design, image, products, *, mappings, residency):
+def check_image(design, image, products, *, mappings, residency, pack_scales=()):
     modes = design.isa["instructions"]
     disallowed = forbidden(design)
     counts = Counter()
     if len(image) % 4:
         raise ValueError("native image has a partial instruction word")
     mxu0_weights, mxu0_resets = {}, []
+    scales = {}
+    packed = []
     for pc, (word,) in enumerate(struct.iter_unpack("<I", image)):
         name, operands = isa.decode(modes, word)
         if name in disallowed:
             raise ValueError(disallowed[name].why())
         if isa.encode(modes, name, operands) != word:
             raise ValueError(f"native word {word:08x} differs from the declared encoding of {name}")
+        if name == "SELI":
+            scales[operands["scale_register"]] = operands["scale_bits"]
+        elif name == "SELD":
+            scales.pop(operands["scale_register"], None)
+        elif name.startswith("CSR"):
+            scales.clear()
+        elif name == "VFP8PACK":
+            packed.append(scales.get(operands["scale_register"]))
         if "mxu0_matmul" in mappings:
             if name == "VMATPUSH_W_MXU0":
                 mxu0_weights[operands["weight_slot"]] = pc
@@ -147,6 +187,8 @@ def check_image(design, image, products, *, mappings, residency):
     for name, required in products.items():
         if counts[name] != required:
             raise ValueError(f"placed graph requires {required} occurrences of {name}, emitted {counts[name]}")
+    if pack_scales and Counter(pack_scales) != Counter(packed):
+        raise ValueError("native VFP8PACK scale registers differ from the verified numeric code")
     acknowledged = []
     if "mxu0_matmul" in mappings:
         selected = {row["consumer"]: row for row in residency}
@@ -170,8 +212,8 @@ def check_image(design, image, products, *, mappings, residency):
 
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
-    text, design, policy, mappings, products, residency, placed = checked_input(source, context)
-    geometry = TileABI.selected(design, binaries, mapping=mappings[0])
+    text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales = checked_input(source, context)
+    geometry = TileABI.selected(design, binaries, **({"mapping": mappings[0]} if mappings else {}))
     if any(TileABI.selected(design, binaries, mapping=mapping) != geometry for mapping in mappings[1:]):
         raise ValueError("Atlas mappings disagree on their native tile ABI")
     if context.get("atlas_placement") == "onchip":
@@ -194,8 +236,10 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
                             src, "-o", dest], cwd=work, check=True)
             passes.extend(name.partition("=")[0] for name in names)
 
+        group = None
         if placed:
-            (work / "tile.mlir").write_text(lower_placed_tiles(text, mappings))
+            tile_ir, group = lower_placed_tiles(text, mappings)
+            (work / "tile.mlir").write_text(tile_ir)
             passes.append("convert-merlin-input-to-atlas-tile")
         else:
             lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
@@ -214,13 +258,15 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         image = subprocess.check_output([emit, "--raw-le32", "machine.mlir"], cwd=work)
         if not image:
             raise ValueError("native emitter returned no instructions")
-        counts, acknowledged = check_image(design, image, products, mappings=mappings, residency=residency)
+        counts, acknowledged = check_image(design, image, products, mappings=mappings, residency=residency,
+                                           pack_scales=pack_scales)
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
         dma = check_binary(image)
         if dma["status"] != "PASS":
             raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
-        identity = {"mapping": mappings[0]} if len(mappings) == 1 else {"mappings": list(mappings)}
+        identity = ({"mapping": image_mappings[0]} if len(image_mappings) == 1
+                    else {"mappings": list(image_mappings)})
         publication = publish_image(work, text.encode(), context, design.name, code=image, abi=abi,
                                     metadata={**identity, "format": "raw-le32", "word_count": len(image) // 4})
         publication["device_image"]["instruction_counts"] = counts
@@ -231,6 +277,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             "physical_partial_residency": [row for row in acknowledged if row["kind"] == "retain_rounded_partial"],
             "stages": [{"level": "tile", "ir": "tile.mlir"}, {"level": "isa", "ir": "machine.mlir"}],
         }
+        if group is not None:
+            record["connected_image"] = group
         (work / "compile.json").write_text(json.dumps(record, indent=2) + "\n")
         work.replace(out)
 

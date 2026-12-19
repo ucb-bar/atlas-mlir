@@ -3,6 +3,7 @@
 #include "Atlas/AtlasBoundaryABI.h"
 #include "Atlas/AtlasOps.h"
 #include "AtlasTile/AtlasTile.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/DenseSet.h"
@@ -82,7 +83,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
                               llvm::cl::desc("Start of the selected device window")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<AtlasDialect>();
+    registry.insert<AtlasDialect, arith::ArithDialect>();
   }
   void runOnOperation() override {
     ModuleOp module = getOperation();
@@ -95,7 +96,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     if (!llvm::hasSingleElement(source.getBody()) ||
         !isa<func::ReturnOp>(source.front().getTerminator()) ||
         source.getNumResults() == 0) {
-      source.emitError("expected a single tile block with returned BF16 results");
+      source.emitError("expected a single tile block with returned results");
       return signalPassFailure();
     }
     SmallVector<Operation *> tiles, contractions;
@@ -134,11 +135,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       inputs.push_back(abiSlot(i, abi.inputAddress(i), isTile(arg.getType(), true)));
     }
     for (auto [i, type] : llvm::enumerate(source.getResultTypes())) {
-      if (!isTile(type, true)) {
-        source.emitError("expected BF16 result tiles");
+      if (!isTile(type, true) && !isTile(type, false)) {
+        source.emitError("expected BF16 or FP8 result tiles");
         return signalPassFailure();
       }
-      outputs.push_back(abiSlot(i, abi.outputAddress(i), true));
+      outputs.push_back(abiSlot(i, abi.outputAddress(i), isTile(type, true)));
     }
     std::string name = source.getName().str();
     Location loc = source.getLoc();
@@ -230,7 +231,13 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     }
     for (auto [i, operand] : llvm::enumerate(ret.getOperands())) {
       auto value = valueOf(operand);
-      state = VirtualOutputBF16Op::create(b, loc, token, state, value, i).getNext();
+      if (isTile(operand.getType(), true)) {
+        state = VirtualOutputBF16Op::create(b, loc, token, state, value, i).getNext();
+      } else {
+        auto address = arith::ConstantIntOp::create(b, loc, int64_t(abi.outputAddress(i)), 32);
+        auto bytes = arith::ConstantIntOp::create(b, loc, kAtlasRegisterBytes, 32);
+        state = VirtualDMAStoreFP8Op::create(b, loc, token, state, value, address, bytes).getNext();
+      }
     }
     func::ReturnOp::create(b, loc, ValueRange(state));
     source.erase();
