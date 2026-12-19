@@ -27,9 +27,10 @@ class AtlasMemRefDMA(unittest.TestCase):
         self.addCleanup(helper.cleanup)
         self.work = Path(helper.name)
 
-    def prepare(self, path):
-        checked = self.work / (path.stem + "-checked")
-        subprocess.run([sys.executable, "-m", "merlin.cli", "schedule", "dma", path, "--host",
+    def prepare(self, path, *, overlap=False):
+        checked = self.work / (path.stem + ("-overlap" if overlap else "-checked"))
+        options = ["--overlap"] if overlap else []
+        subprocess.run([sys.executable, "-m", "merlin.cli", "schedule", "dma", path, "--host", *options,
                         "--external-buffers-disjoint", "--out", checked],
                        check=True, capture_output=True, text=True)
         return checked / "dma.mlir"
@@ -67,13 +68,29 @@ class AtlasMemRefDMA(unittest.TestCase):
             self.prepare(source)
         self.assertIn("conflicts with an outstanding DMA transfer", error.exception.stderr)
 
+    def test_conflicting_load_and_store_keep_the_original_order(self):
+        text = (EXAMPLE / "one_outstanding.mlir").read_text()
+        # The first store now changes the caller bytes read by the next load.
+        text = text.replace("%output[%step * 512]", "%source[%step * 512 + 256]")
+        source = self.work / "write_before_read.mlir"
+        source.write_text(text)
+        checked = self.prepare(source)
+        optimized = self.prepare(source, overlap=True)
+        proof = json.loads((optimized.parent / "dma-proof.json").read_text())
+        self.assertEqual(proof["optimization"]["status"], "unchanged")
+        self.assertEqual(proof["peak_pending"], 1)
+        self.assertEqual(checked.read_bytes(), optimized.read_bytes())
+
     @unittest.skipUnless(PENGUIN, "set MERLIN_PENGUIN_PERFMODEL to the Atlas RTL-numerics executable")
     def test_both_orders_preserve_full_guarded_dram(self):
         guard = 32
         payload = 4096
         cycles = []
-        for name in ("one_outstanding", "two_slots"):
-            result, image = self.compile(self.prepare(EXAMPLE / (name + ".mlir")), name)
+        for name, overlap in (("serial", False), ("automatic", True)):
+            checked = self.prepare(EXAMPLE / "one_outstanding.mlir", overlap=overlap)
+            proof = json.loads((checked.parent / "dma-proof.json").read_text())
+            self.assertEqual(proof["peak_pending"], 1 + int(overlap))
+            result, image = self.compile(checked, name)
             self.assertEqual(result.returncode, 0, result.stderr)
             for seed in (73, 401):
                 initial = Random(seed).randbytes(OUTPUT_OFFSET + payload + 2 * guard)
