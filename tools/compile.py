@@ -203,7 +203,6 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         machine_passes = [p.name for p in policy.passes if p.after == "isa"]
         conversion = next(step.pass_name for step in policy.manifest.conversions if step.source == "tile")
         lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes])
-        lower("machine.mlir", "llvm.mlir", ["convert-atlas-to-llvm"])
         words = subprocess.check_output([emit, "machine.mlir"], cwd=work, text=True).splitlines()
         image, counts, acknowledged = checked_image(design, words, products, mapping=mapping, residency=residency)
         if not image:
@@ -220,9 +219,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             "selected_weight_residency": [row["id"] for row in residency if row["kind"] == "retain_weight"],
             "physical_weight_residency": [row for row in acknowledged if row["kind"] == "retain_weight"],
             "physical_partial_residency": [row for row in acknowledged if row["kind"] == "retain_rounded_partial"],
-            "stages": [{"level": "tile", "ir": "tile.mlir"}, {"level": "isa", "ir": "machine.mlir"},
-                       {"level": "llvm", "ir": "llvm.mlir"}],
+            "stages": [{"level": "tile", "ir": "tile.mlir"}, {"level": "isa", "ir": "machine.mlir"}],
             "device_image": {"path": "program.bin", "abi": "abi.json", "word_count": len(words),
+                             "format": "raw-le32",
                              "sha256": hashlib.sha256(image).hexdigest(),
                              "abi_sha256": hashlib.sha256(abi_path.read_bytes()).hexdigest(),
                              "isa_sha256": isa_digest(design), "instruction_counts": counts},

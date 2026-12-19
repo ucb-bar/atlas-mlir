@@ -211,7 +211,10 @@ def bind_image(
     native_bin = Path(native_bin or os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
     mapping = image.record["mapping"]
     geometry = TileABI.selected(design, native_bin, mapping=mapping)
-    word_count = image.record["device_image"]["word_count"]
+    encoding = image.record["device_image"]
+    word_count = encoding["word_count"]
+    if encoding.get("format", "raw-le32") != "raw-le32":
+        raise ValueError("Atlas requires a raw-le32 device image")
     if (image.abi.get("schema") != "atlas.oot.tile-abi.v1" or max_cycles < 1
             or len(image.code) != 4 * word_count or len(image.code) > geometry.imem_bytes):
         raise ValueError("invalid Atlas device image or ABI")
@@ -271,6 +274,8 @@ def check(compiled, inputs, goldens, out, *, modelir=None, model=None, state=Non
     image = record["device_image"]
     if (image.get("path"), image.get("abi")) != ("program.bin", "abi.json"):
         raise ValueError("expected the Atlas program.bin and abi.json device image")
+    if image.get("format", "raw-le32") != "raw-le32":
+        raise ValueError("Atlas requires a raw-le32 device image")
     raw, abi_bytes = ((compiled / name).read_bytes() for name in (image["path"], image["abi"]))
     if (_sha(raw) != image.get("sha256") or _sha(abi_bytes) != image.get("abi_sha256")
             or not raw or len(raw) % 4 or len(raw) // 4 != image.get("word_count")):

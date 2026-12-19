@@ -21,6 +21,8 @@ def check(image, arguments, goldens, destination, *, runner, runner_sha256, inte
     runner = Path(runner).resolve(strict=True)
     if sha256_file(runner) != runner_sha256:
         raise ValueError("Penguin runner differs from the selected build pin")
+    if image.record["device_image"].get("format", "raw-le32") != "raw-le32":
+        raise ValueError("Atlas requires a raw-le32 device image")
     metadata = image.abi.get("geometry", {})
     capacity = design.software["configuration"]["imem_bytes"] if design is not None else metadata.get("imem_bytes", 0)
     if (len(image.code) % 4 or len(image.code) > capacity
