@@ -15,7 +15,7 @@ import tempfile
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
-from merlin.compiler.interface.tiles import REUSE, contract_digest
+from merlin.compiler.interface.tiles import PINS, REUSE, contract_digest, recipe_members
 from merlin.contracts import isa, load_design
 from merlin.contracts.forbidden import forbidden
 from merlin.oot.repository import hooks, manifest
@@ -60,38 +60,46 @@ def checked_input(source: Path, context: dict):
         raise ValueError(str(policy.problems))
     if context.get("knobs", {}) != policy.knob_values():
         raise ValueError("unsupported OOT knob selection")
-    mappings = {attrs["mapping"].data for _, attrs in tiles}
-    if len(mappings) != 1 or not mappings.issubset(policy.manifest.tile_mappings):
-        raise ValueError("a native image requires a single admitted Atlas tile mapping")
-    mapping_id, = mappings
+    by_mapping = {}
+    for tile, attrs in tiles:
+        by_mapping.setdefault(attrs["mapping"].data, []).append((tile, attrs))
+    mappings = tuple(by_mapping)
+    if set(mappings) - set(policy.manifest.tile_mappings) or len(mappings) > 1 and not placed:
+        raise ValueError("a native image requires admitted Atlas tile mappings in placed MLIR")
     recipe = context.get("quantization")
-    if mapping_id == "mxu0_matmul" and not recipe:
-        raise ValueError("MXU0 requires the admitted raw finite FP8 recipe")
+    if ("mxu0_matmul" in mappings or len(mappings) > 1) and not recipe:
+        raise ValueError("MXU0 and mixed Atlas mappings require their admitted numerical recipes")
     if recipe:
         body = recipe.get("recipe", recipe)
-        pins = ("design_sha256", "contract_sha256", "mapping")
-        if any(body.get(pin) != attrs[pin].data for _, attrs in tiles for pin in pins):
+        pins = PINS[1:]
+        authorized = [tuple(row.get(pin) for pin in pins) for row in recipe_members(body)]
+        if any(tuple(attrs[pin].data for pin in pins) not in authorized for _, attrs in tiles):
             raise ValueError("quantization recipe and tile program select different contracts")
     errors = hooks.admit_recipe(policy.schemes, recipe)
     if errors:
         raise ValueError("; ".join(errors))
-    mapping = design.software["mappings"][mapping_id]
-    roles = {stage["role"]: stage["instruction"] for stage in mapping["stages"]}
-    expected = Counter({roles["first_product"]: 0, roles["next_product"]: 0})
-    expected.update(roles["next_product" if len(tile.operands) == 3 else "first_product"] for tile, _ in tiles)
     requests = module.attributes.get(outlined.REUSE if placed else REUSE)
     residency = [{"id": row.data["id"].data, "kind": row.data["kind"].data, "producer": row.data["producer"].value.data,
                   "consumer": row.data["consumer"].value.data} for row in requests] if requests is not None else []
-    if mapping_id == "mxu0_matmul":
-        expected[roles["load_weights"]] = len(tiles) - len(residency)
-    elif tiles[0][1]["contract_sha256"].data == contract_digest(design, mapping_id):
-        selected = {row["producer"] for row in residency if row["kind"] == "retain_rounded_partial"}
-        expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile, _ in tiles) - len(selected)
-        expected[roles["readout"]] = len(tiles) - len(selected)
-    return text, design, policy, mapping_id, expected, residency, placed
+    if len(mappings) > 1 and residency:
+        raise ValueError("mixed Atlas matrix images require materialized residency boundaries")
+    expected = Counter()
+    for mapping_id, dispatched in by_mapping.items():
+        mapping = design.software["mappings"][mapping_id]
+        roles = {stage["role"]: stage["instruction"] for stage in mapping["stages"]}
+        expected.update({roles["first_product"]: 0, roles["next_product"]: 0})
+        expected.update(roles["next_product" if len(tile.operands) == 3 else "first_product"]
+                        for tile, _ in dispatched)
+        if mapping_id == "mxu0_matmul":
+            expected[roles["load_weights"]] = len(dispatched) - len(residency)
+        elif dispatched[0][1]["contract_sha256"].data == contract_digest(design, mapping_id):
+            selected = {row["producer"] for row in residency if row["kind"] == "retain_rounded_partial"}
+            expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile, _ in dispatched) - len(selected)
+            expected[roles["readout"]] = len(dispatched) - len(selected)
+    return text, design, policy, mappings, expected, residency, placed
 
 
-def lower_placed_tiles(text, mapping):
+def lower_placed_tiles(text, mappings):
     from merlin.compiler.frontend.ir import entry_function
     from merlin.compiler.placement import outlined
 
@@ -103,17 +111,18 @@ def lower_placed_tiles(text, mapping):
     module.attributes.pop(outlined.UNITS)
     if (requests := module.attributes.pop(outlined.REUSE, None)) is not None:
         module.attributes["atlas.tile_reuse"] = requests
-    if mapping == "mxu1_matmul":
+    if "mxu1_matmul" in mappings:
         module.attributes["atlas.explicit_partial_residency"] = UnitAttr()
-    operation = ir_context().get_op(f"atlas_tile.{mapping}")
+    context = ir_context()
     for dispatch in dispatches:
         op = dispatch.call
+        operation = context.get_op(f"atlas_tile.{dispatch.mapping}")
         Rewriter.replace_op(op, operation.create(operands=op.operands, result_types=op.result_types))
         Rewriter.erase_op(dispatch.function)
     return print_generic(module)
 
 
-def check_image(design, image, products, *, mapping, residency):
+def check_image(design, image, products, *, mappings, residency):
     modes = design.isa["instructions"]
     disallowed = forbidden(design)
     counts = Counter()
@@ -126,7 +135,7 @@ def check_image(design, image, products, *, mapping, residency):
             raise ValueError(disallowed[name].why())
         if isa.encode(modes, name, operands) != word:
             raise ValueError(f"native word {word:08x} differs from the declared encoding of {name}")
-        if mapping == "mxu0_matmul":
+        if "mxu0_matmul" in mappings:
             if name == "VMATPUSH_W_MXU0":
                 mxu0_weights[operands["weight_slot"]] = pc
             elif name == "VMATMUL_MXU0":
@@ -139,7 +148,7 @@ def check_image(design, image, products, *, mapping, residency):
         if counts[name] != required:
             raise ValueError(f"placed graph requires {required} occurrences of {name}, emitted {counts[name]}")
     acknowledged = []
-    if mapping == "mxu0_matmul":
+    if "mxu0_matmul" in mappings:
         selected = {row["consumer"]: row for row in residency}
         previous_pushes = set()
         for index, (pc, slot, push) in enumerate(mxu0_resets):
@@ -161,8 +170,10 @@ def check_image(design, image, products, *, mapping, residency):
 
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
-    text, design, policy, mapping, products, residency, placed = checked_input(source, context)
-    geometry = TileABI.selected(design, binaries, mapping=mapping)
+    text, design, policy, mappings, products, residency, placed = checked_input(source, context)
+    geometry = TileABI.selected(design, binaries, mapping=mappings[0])
+    if any(TileABI.selected(design, binaries, mapping=mapping) != geometry for mapping in mappings[1:]):
+        raise ValueError("Atlas mappings disagree on their native tile ABI")
     if context.get("atlas_placement") == "onchip":
         geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
@@ -184,7 +195,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             passes.extend(name.partition("=")[0] for name in names)
 
         if placed:
-            (work / "tile.mlir").write_text(lower_placed_tiles(text, mapping))
+            (work / "tile.mlir").write_text(lower_placed_tiles(text, mappings))
             passes.append("convert-merlin-input-to-atlas-tile")
         else:
             lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
@@ -203,14 +214,15 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         image = subprocess.check_output([emit, "--raw-le32", "machine.mlir"], cwd=work)
         if not image:
             raise ValueError("native emitter returned no instructions")
-        counts, acknowledged = check_image(design, image, products, mapping=mapping, residency=residency)
+        counts, acknowledged = check_image(design, image, products, mappings=mappings, residency=residency)
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
         dma = check_binary(image)
         if dma["status"] != "PASS":
             raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
+        identity = {"mapping": mappings[0]} if len(mappings) == 1 else {"mappings": list(mappings)}
         publication = publish_image(work, text.encode(), context, design.name, code=image, abi=abi,
-                                    metadata={"mapping": mapping, "format": "raw-le32", "word_count": len(image) // 4})
+                                    metadata={**identity, "format": "raw-le32", "word_count": len(image) // 4})
         publication["device_image"]["instruction_counts"] = counts
         record = {
             "schema": "merlin.oot.compile", **publication, "passes": passes, "knobs": policy.knob_values(),

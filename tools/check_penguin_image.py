@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from check_compiled_tile import _frame, check_signature
+from check_compiled_tile import _check_operands, _frame, _mappings, check_signature
 from merlin.common.digest import sha256_bytes, sha256_file, write_pretty_json
 from merlin.oot.grading.image_panel import load_panel, result_record
 from merlin.runtime.device_image import DeviceImage
@@ -29,15 +29,17 @@ def check(image, arguments, goldens, destination, *, runner, runner_sha256, inte
             or metadata.get("imem_bytes") != capacity
             or image.record["device_image"].get("word_count") != len(image.code) // 4):
         raise ValueError("Atlas image exceeds its instruction memory contract")
+    mappings = _mappings(image.record)
     if signature is not None:
         from atlas_mlir_native.tile_abi import TileABI
 
         geometry = TileABI(**metadata)
-        if (geometry.tile_m, geometry.tile_n, geometry.tile_k) != tuple(
-            design.software["mappings"][image.record["mapping"]]["tile"]
-        ):
+        if any((geometry.tile_m, geometry.tile_n, geometry.tile_k) != tuple(
+            design.software["mappings"][mapping]["tile"]
+        ) for mapping in mappings):
             raise ValueError("Atlas image geometry differs from the selected mapping")
-        check_signature(image.abi, signature, geometry, image.record["mapping"])
+        check_signature(image.abi, signature, geometry, mappings)
+    _check_operands(mappings, image.abi, arguments)
     preloads, poisoned, guards = _frame(image.abi, arguments, [bytes(b ^ 255 for b in data) for data in goldens])
     _, outputs, _ = _frame(image.abi, arguments, goldens)
     base = min(address for address, _ in [*preloads, *poisoned, *guards])

@@ -130,10 +130,10 @@ def _run_arc(modelir, model, state, words, memory, max_cycles):
         sys.path.remove(str(modelir))
 
 
-def _execute(mapping, raw, abi, inputs, output_buffers, *, modelir, model, state, max_cycles):
+def _execute(mappings, raw, abi, inputs, output_buffers, *, modelir, model, state, max_cycles):
     if not raw or len(raw) % 4 or len(raw) > abi["geometry"]["imem_bytes"]:
         raise ValueError("invalid instruction stream length for the compiled instruction memory")
-    _check_operands(mapping, inputs)
+    _check_operands(mappings, abi, inputs)
     init, outputs, guards = _frame(abi, inputs, output_buffers)
     words = struct.unpack(f"<{len(raw) // 4}I", raw)
     # The Arc harness temporarily changes the process working directory and CosimCore class.
@@ -145,8 +145,15 @@ def _execute(mapping, raw, abi, inputs, output_buffers, *, modelir, model, state
     return result, physical, preserved, completed
 
 
-def _check_operands(mapping, inputs):
-    if mapping == "mxu0_matmul" and any((code & 0x78) == 0x78 for operand in inputs for code in operand):
+def _mappings(record):
+    return tuple(record["mappings"]) if "mappings" in record else (record["mapping"],)
+
+
+def _check_operands(mappings, abi, inputs):
+    if "mxu0_matmul" in mappings and any(
+        (code & 0x78) == 0x78 for slot, operand in zip(abi["inputs"], inputs, strict=True)
+        if slot["dtype"] == "fp8_e4m3fn" for code in operand
+    ):
         raise ValueError("FP8 exponent 15 is outside the pinned MXU0 operand domain")
 
 
@@ -209,8 +216,10 @@ def bind_image(
         if not penguin.is_file() or _executable_digest(penguin) != penguin_sha256:
             raise ValueError("Atlas Penguin model differs from its executable pin")
     native_bin = Path(native_bin or os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
-    mapping = image.record["mapping"]
-    geometry = TileABI.selected(design, native_bin, mapping=mapping)
+    mappings = _mappings(image.record)
+    geometry = TileABI.selected(design, native_bin, mapping=mappings[0])
+    if any(TileABI.selected(design, native_bin, mapping=mapping) != geometry for mapping in mappings[1:]):
+        raise ValueError("Atlas image mappings disagree on their native tile ABI")
     encoding = image.record["device_image"]
     word_count = encoding["word_count"]
     if encoding.get("format", "raw-le32") != "raw-le32":
@@ -223,19 +232,19 @@ def bind_image(
     for name in fields:
         if image.abi["geometry"][name] != getattr(geometry, name):
             raise ValueError(f"Atlas ABI geometry differs from the spec: {name}")
-    check_signature(image.abi, signature, geometry, mapping)
+    check_signature(image.abi, signature, geometry, mappings)
     outputs = [bytes([0xa5]) * slot["bytes"] for slot in image.abi["outputs"]]
 
     def invoke(arguments, context):
         if penguin is not None:
-            _check_operands(mapping, arguments)
+            _check_operands(mappings, image.abi, arguments)
             values, timing = _execute_penguin(penguin, image.code, image.abi, arguments, outputs, max_cycles, timeout)
             if callable(context):
                 context(timing | {"engine": "penguin", "executable_sha256": penguin_sha256,
                                   "image_sha256": image.record["device_image"]["sha256"]})
             return [unpack_bf16_pair_halves(value) for value in values]
         _, values, preserved, completed = _execute(
-            mapping, image.code, image.abi, arguments, outputs,
+            mappings, image.code, image.abi, arguments, outputs,
             modelir=modelir, model=model, state=state, max_cycles=max_cycles,
         )
         if not preserved or not completed:
@@ -245,7 +254,7 @@ def bind_image(
     return invoke
 
 
-def check_signature(abi, signature, geometry, mapping):
+def check_signature(abi, signature, geometry, mappings):
     """Compare the declared MLIR tensor boundaries with the physical Atlas ABI."""
     from xdsl.dialects.builtin import NoneAttr, TensorType
 
@@ -257,8 +266,8 @@ def check_signature(abi, signature, geometry, mapping):
                 expected = ("f8E4M3FN", (geometry.tile_m, geometry.tile_k), geometry.register_bytes, "row_major")
             else:
                 expected = ("bf16", (geometry.tile_m, geometry.tile_n), geometry.result_bytes, "bf16_column_halves")
-                if slot["dtype"] != "bf16" or (group == "inputs" and mapping != "mxu1_matmul"):
-                    raise ValueError(f"unsupported Atlas buffer type for {mapping}: {slot['dtype']}")
+                if slot["dtype"] != "bf16" or (group == "inputs" and "mxu1_matmul" not in mappings):
+                    raise ValueError(f"unsupported Atlas buffer type for {mappings}: {slot['dtype']}")
             actual = (str(tensor.element_type), tensor.get_shape(), slot["bytes"], slot["layout"])
             if actual != expected:
                 raise ValueError(f"Atlas {group} tensor and image layout disagree: {actual}")
@@ -284,7 +293,7 @@ def check(compiled, inputs, goldens, out, *, modelir=None, model=None, state=Non
     # The checker poisons destinations with bytes that differ from the expected output.
     poison = [bytes(value ^ 255 for value in expected) for expected in goldens]
     result, outputs, preserved, completed = _execute(
-        record.get("mapping"), raw, abi, inputs, poison,
+        _mappings(record), raw, abi, inputs, poison,
         modelir=modelir, model=model, state=state, max_cycles=max_cycles,
     )
     out.mkdir(parents=True, exist_ok=True)
