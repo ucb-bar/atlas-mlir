@@ -67,6 +67,19 @@ class AtlasTileTests(unittest.TestCase):
         self.assertEqual(virtual.count('"atlas.virtual_output_bf16"'), 2)
         self.opt(virtual, "--atlas-compile")
 
+        repeated = source.replace(
+            "module {", 'module attributes {atlas.tile_reuse = [{kind = "retain_weight", '
+                        'producer = 1 : i64, consumer = 2 : i64, mapping = "mxu0_matmul", '
+                        'unit = "atlas"}]} {')
+        repeated = repeated.replace('"atlas_tile.mxu1_matmul"', '"atlas_tile.mxu0_matmul"')
+        repeated = repeated.replace(
+            "return %result", '%last = "atlas_tile.mxu0_matmul"(%codes, %w1) '
+            ": (tensor<32x32xf8E4M3FN>, tensor<32x32xf8E4M3FN>) -> tensor<32x32xbf16>\n"
+            "    return %last")
+        virtual = self.opt(repeated, "--lower-atlas-tile-to-virtual").stdout
+        self.assertEqual(virtual.count('"atlas.virtual_mxu_reset"'), 3)
+        self.assertEqual(virtual.count('"atlas.virtual_mxu_load_weight"'), 2)
+
         outside_byte = source.replace("127 : i32", "256 : i32")
         refused = self.opt(outside_byte, "--lower-atlas-tile-to-virtual", check=False)
         self.assertNotEqual(refused.returncode, 0)
