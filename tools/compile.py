@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from dataclasses import asdict, replace
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,8 +18,8 @@ from merlin.compiler.interface import verify
 from merlin.compiler.interface.tiles import REUSE, contract_digest
 from merlin.contracts import isa, load_design
 from merlin.contracts.forbidden import forbidden
-from merlin.contracts.machine import isa_digest
 from merlin.oot.repository import hooks, manifest
+from merlin.runtime.device_image import publish_image
 from xdsl.dialects.builtin import UnitAttr
 from xdsl.rewriter import Rewriter
 
@@ -158,7 +157,7 @@ def checked_image(design, words, products, *, mapping, residency):
             previous_pushes.add(push)
     else:
         acknowledged = [row for row in residency if row["kind"] == "retain_rounded_partial"]
-    return image, dict(sorted(counts.items())), acknowledged
+    return bytes(image), dict(sorted(counts.items())), acknowledged
 
 
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
@@ -198,7 +197,6 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         abi["geometry"] = asdict(geometry)
-        abi_path.write_text(json.dumps(abi, indent=2) + "\n")
         lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes if p.after == "tile"])
         machine_passes = [p.name for p in policy.passes if p.after == "isa"]
         conversion = next(step.pass_name for step in policy.manifest.conversions if step.source == "tile")
@@ -212,19 +210,15 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         dma = check_binary(image)
         if dma["status"] != "PASS":
             raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
-        (work / "program.bin").write_bytes(image)
+        publication = publish_image(work, text.encode(), context, design.name, code=image, abi=abi,
+                                    metadata={"mapping": mapping, "format": "raw-le32", "word_count": len(words)})
+        publication["device_image"]["instruction_counts"] = counts
         record = {
-            "schema": "merlin.oot.compile", "input_sha256": hashlib.sha256(text.encode()).hexdigest(),
-            "design_sha256": design.sha256, "mapping": mapping, "passes": passes, "knobs": policy.knob_values(),
+            "schema": "merlin.oot.compile", **publication, "passes": passes, "knobs": policy.knob_values(),
             "selected_weight_residency": [row["id"] for row in residency if row["kind"] == "retain_weight"],
             "physical_weight_residency": [row for row in acknowledged if row["kind"] == "retain_weight"],
             "physical_partial_residency": [row for row in acknowledged if row["kind"] == "retain_rounded_partial"],
             "stages": [{"level": "tile", "ir": "tile.mlir"}, {"level": "isa", "ir": "machine.mlir"}],
-            "device_image": {"path": "program.bin", "abi": "abi.json", "word_count": len(words),
-                             "format": "raw-le32",
-                             "sha256": hashlib.sha256(image).hexdigest(),
-                             "abi_sha256": hashlib.sha256(abi_path.read_bytes()).hexdigest(),
-                             "isa_sha256": isa_digest(design), "instruction_counts": counts},
         }
         (work / "compile.json").write_text(json.dumps(record, indent=2) + "\n")
         work.replace(out)
