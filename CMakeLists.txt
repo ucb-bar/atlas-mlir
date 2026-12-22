@@ -110,9 +110,6 @@ if(SKBUILD)
   install(DIRECTORY runtime/ DESTINATION ${share}/runtime ${wheel}
     FILES_MATCHING PATTERN "*.c" PATTERN "*.h" PATTERN "*.json"
     PATTERN "*.S" PATTERN "*.ld")
-  install(FILES examples/handoff/captured_attention_mlp/start.S
-    examples/handoff/captured_attention_mlp/link.ld
-    DESTINATION ${share}/examples/handoff/captured_attention_mlp ${wheel})
   install(FILES test/examples/captured_mlp32_linalg.mlir
     test/examples/captured_mlp32_arguments.json
     test/examples/captured_mlp32_weights.safetensors

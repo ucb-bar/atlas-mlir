@@ -81,17 +81,17 @@ class CapturedAttentionMLPImportTest(unittest.TestCase):
                 "program_sha256": hashlib.sha256(struct.pack(f"<{len(words)}I", *words)).hexdigest()
             }
             report["selected_rtl_revision"] = json.loads(
-                (ROOT / "examples/handoff/captured_attention_mlp/layout.json").read_text()
+                (ROOT / "test/fixtures/attention/layout.json").read_text()
             )["selected_rtl_revision"]
             manifest_path = root / "import-manifest.json"
             manifest_path.write_text(json.dumps(report))
-            layout_path = ROOT / "examples/handoff/captured_attention_mlp/layout.json"
+            layout_path = ROOT / "test/fixtures/attention/layout.json"
             with self.assertRaisesRegex(ValueError, "captured output 1 escapes"):
                 pack_direct(machine_path, BIN / "atlas-emit", layout_path,
                             root / "too_small", manifest_path)
             self.assertFalse((root / "too_small").exists())
 
-            two_output_layout = (ROOT / "examples/handoff/captured_attention_mlp"
+            two_output_layout = (ROOT / "test/fixtures/attention"
                                  / "two-output-layout.json")
             capsule = pack_direct(machine_path, BIN / "atlas-emit", two_output_layout,
                                   root / "capsule", manifest_path)

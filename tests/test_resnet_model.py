@@ -55,7 +55,7 @@ def test_normalization_checks_math_before_calling_native_host():
 
     image, channels = TensorType(f32, [1, 3, 4, 4]), TensorType(f32, [3])
     block = Block(arg_types=[image] + [channels] * 4)
-    result = decompose_batch_norm_inference(list(block.args), {"val": SimpleNamespace(shape=(1,3,4,4))}, "norm")
+    result = decompose_batch_norm_inference(list(block.args), {"val": SimpleNamespace(shape=(1,3,4,4)), "_fx_ssa_args": dict(enumerate(block.args))}, "norm")
     x, gain, bias, mean, var = block.args
     assert normalization(result.ops)[:5] == [x, mean, var, gain, bias]
     # Keep every provenance tag and operator name; corrupt the edge var + eps.

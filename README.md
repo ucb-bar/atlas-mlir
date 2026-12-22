@@ -48,7 +48,7 @@ cmake -S . -B build -G Ninja \
 cmake --build build --parallel 2
 mkdir -p out/work
 export TMPDIR="$PWD/out/work"
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
 `atlas-opt`, `atlas-emit`, and CTest need the build compiler's C++ runtime.
@@ -115,15 +115,9 @@ build/bin/atlas-opt --convert-atlas-to-llvm-calls out/quick/mlp.atlas.mlir |
   build/bin/atlas-opt --finalize-atlas-llvm-calls -              # LLVM dialect
 ```
 
-For full end-to-end runs, see the [examples](examples/handoff/README.md): LLVM
-and ELF stages for small tiles, a captured attention + MLP block from Linalg
-to a device program and host ELF, and tiled matmuls launched from a host.
-
-For Baremetal-IDE, start with the [single-image layer examples](examples/handoff/resident_layers/README.md).
-They produce C/H, device binaries, constants and buffer metadata. The platform
-application supplies the driver, startup and linker script, then builds the
-host ELF. The attention export contains program/data declarations; the matrix
-products also provide callable C wrappers.
+The [handoff examples](examples/handoff/README.md) show the LLVM and ELF stages
+for individual tiles. For an application, start with an authenticated
+atlas-torchao export and [deploy it with atlascc](#deploy-and-run-an-authored-export).
 
 ## Read next
 
@@ -133,29 +127,22 @@ products also provide callable C wrappers.
 | [Compiler pipeline](docs/compiler-pipeline.md) | Virtual lowering, interpreter, physical program, DMA, LLVM handoff. |
 | [Register spilling](docs/register-spilling.md) | FP8/BF16 pressure recovery, VMEM slots, checks and current limits. |
 | [Design](docs/design.md) | How a model reaches Atlas, numerics, and optional schedules. |
-| [Native Merlin binding](docs/native-merlin-binding.md) | Compiling graphs through Merlin. |
 | [Host launch](docs/host-launch.md) | Host runtime, memory map, mailbox, board builds. |
 | [Hardware status](docs/hardware-status.md) | Which instructions have run on the RTL, and known RTL/model differences. |
 
 ## Limits
 
-This is not a general model compiler. It handles static 32×32 tiles and the
-graphs listed in the binding doc, with FP8/BF16 precision policies that change
-results relative to f32. Programs have run on a standalone Atlas core built
-from the pinned RTL, not on an integrated Shuttle + Atlas SoC or an FPGA.
+The compiler admits specific static shapes, layouts and numerical contracts.
+See [placement and numerics](docs/design.md) and [hardware status](docs/hardware-status.md)
+for the limits of model and hardware evidence.
 
 ## Tensor applications and C integration
 
-The [C integration guide](docs/baremetal-c-integration.md) covers the generated
-C/H pair, parameter capture, platform callbacks and Baremetal-IDE build boundary.
-The [instruction memory guide](docs/instruction-memory.md) describes final size
-checks, long branches and measured reduction unrolling. These paths preserve the
-selected numerical policies; software/model checks do not qualify an FPGA build.
+The [C integration guide](docs/baremetal-c-integration.md) describes the
+authored host handoff and the Baremetal-IDE link. The [instruction memory
+guide](docs/instruction-memory.md) covers final size checks and long branches.
 
 The [already-quantized intake guide](docs/already-quantized-intake.md) records byte-preserving code transport and the paired BF16 readout factor domain.
-
-The [design page](docs/design.md) lists the optional schedules, such as operand
-reuse and exponent page caching, none of which changes arithmetic.
 
 ## Deploy and run an authored export
 

@@ -1,4 +1,4 @@
-"""Source layout operations in the independent reference keep their bits wherever the plan places them.
+"""Source layout operations in the independent reference keep their bits.
 
 torch is the oracle here only for the expected bits; the evaluator under test never imports it.
 """
@@ -11,7 +11,6 @@ import torch
 
 from atlas_mlir_native.reference_eval import EvaluationError, evaluate, host
 from atlas_mlir_native.reference_eval.evaluator import Tensor
-from atlas_mlir_native.reference_eval.decisions import SelectedDecisions
 
 
 def _value(node, index=0):
@@ -32,17 +31,8 @@ def _output(name):
     return {"id": "out", "op": "output", "target": "output", "args": [_value(name)], "kwargs": {}, "results": []}
 
 
-def _layout_only(placement):
-    """Selected decisions whose only row for node e is a layout in a region with the given placement."""
-    decisions = SelectedDecisions.__new__(SelectedDecisions)
-    decisions._by_node = {"e": [{"id": "r0", "implementation": "source_layout", "placement": placement}]}
-    decisions._bindings = {}
-    decisions.record = {"applied": {}}
-    return decisions
-
-
 class SourceExpandAsTest(TestCase):
-    def check(self, x, other, placement):
+    def check(self, x, other):
         dtype = {torch.bfloat16: "bfloat16", torch.float32: "float32", torch.int64: "int64"}[x.dtype]
         expected = torch.ops.aten.expand_as.default(x, other)
         graph = [_input("x", dtype, x.shape), _input("y", "float32", other.shape),
@@ -50,31 +40,28 @@ class SourceExpandAsTest(TestCase):
         bits = (lambda t: t.view(torch.int16).numpy().view(np.uint16)) if x.dtype == torch.bfloat16 else (
             (lambda t: t.view(torch.int32).numpy().view(np.uint32)) if x.dtype == torch.float32 else (lambda t: t.numpy()))
         self.assertTrue(np.all(bits(x) != 0))
-        result = evaluate(graph, {}, {"x": bits(x), "y": other.view(torch.int32).numpy().view(np.uint32)}, {},
-                          decisions=_layout_only(placement))
+        result = evaluate(graph, {}, {"x": bits(x), "y": other.view(torch.int32).numpy().view(np.uint32)}, {})
         self.assertEqual(result.outputs.dtype, {"bfloat16": "bf16", "float32": "f32", "int64": "i64"}[dtype])
         np.testing.assert_array_equal(result.outputs.raw, bits(expected.contiguous()))
 
-    def test_broadcast_placed_on_device_or_host_keeps_source_bits(self):
+    def test_broadcast_keeps_source_bits(self):
         g = torch.Generator().manual_seed(3)
         other = torch.randn(2, 5, 3, generator=g)
-        for placement in ("accelerator", "host"):
-            for x in (torch.randn(1, 1, 3, generator=g).add(4).to(torch.bfloat16),
-                      torch.randn(5, 1, generator=g).add(4),
-                      torch.tensor([[7], [-9], [11], [13], [-2]], dtype=torch.int64)):
-                with self.subTest(placement=placement, dtype=x.dtype, shape=tuple(x.shape)):
-                    self.check(x, other, placement)
+        for x in (torch.randn(1, 1, 3, generator=g).add(4).to(torch.bfloat16),
+                  torch.randn(5, 1, generator=g).add(4),
+                  torch.tensor([[7], [-9], [11], [13], [-2]], dtype=torch.int64)):
+            with self.subTest(dtype=x.dtype, shape=tuple(x.shape)):
+                self.check(x, other)
 
     def test_refuses_shape_that_does_not_broadcast(self):
         graph = [_input("x", "bfloat16", (2, 4)), _input("y", "float32", (3, 4)),
                  _call("e", "aten.expand_as.default", [_value("x"), _value("y")], "bfloat16", (3, 4)), _output("e")]
         with self.assertRaises(EvaluationError):
-            evaluate(graph, {}, {"x": np.full((2, 4), 0x3f80, np.uint16), "y": np.ones((3, 4), np.uint32)}, {},
-                     decisions=_layout_only("accelerator"))
+            evaluate(graph, {}, {"x": np.full((2, 4), 0x3f80, np.uint16), "y": np.ones((3, 4), np.uint32)}, {})
 
 
 class SourceSplitTest(TestCase):
-    def test_chunks_placed_on_device_or_host_keep_source_bits(self):
+    def test_chunks_keep_source_bits(self):
         x = torch.randn(1, 4, 2, 10, generator=torch.Generator().manual_seed(4)).add(5)
         chunks = torch.ops.aten.split.Tensor(x, 4, -1)
         self.assertEqual([c.shape[-1] for c in chunks], [4, 4, 2])
@@ -106,11 +93,9 @@ class SourceSplitTest(TestCase):
                       "args": [[_value(f"g{i}") for i in range(len(chunks))]]})
         torch_int, numpy_uint = (torch.int16, np.uint16) if bf16 else (torch.int32, np.uint32)
         bits = lambda t: t.contiguous().view(torch_int).numpy().view(numpy_uint)
-        for placement in ("accelerator", "host"):
-            with self.subTest(placement=placement):
-                result = evaluate(graph, {}, {"x": bits(x)}, {}, decisions=_layout_only(placement))
-                for value, chunk in zip(result.outputs, chunks, strict=True):
-                    np.testing.assert_array_equal(value.raw, bits(chunk))
+        result = evaluate(graph, {}, {"x": bits(x)}, {})
+        for value, chunk in zip(result.outputs, chunks, strict=True):
+            np.testing.assert_array_equal(value.raw, bits(chunk))
 
 
 class SourceSequenceLayoutTest(TestCase):
@@ -189,7 +174,7 @@ def test_signed_i32_argmax_returns_first_tie(keepdims):
     np.testing.assert_array_equal(result.outputs.raw, np.array([0, 1], dtype=np.int64).reshape(shape))
 
 
-def test_integer_index_has_layout_only_placement():
+def test_integer_index_keeps_source_bits():
     values = np.array([[[0x8000, 0x7fc1], [0x3f80, 0x4000]]], dtype=np.uint16)
     rows = np.array([1, 0], dtype=np.int64)
     prefixes = np.array([0, 0], dtype=np.int64)
@@ -197,10 +182,10 @@ def test_integer_index_has_layout_only_placement():
     graph = [_input("x", "bfloat16", values.shape), _input("prefix", "int64", prefixes.shape),
              _input("row", "int64", rows.shape), index, _output("e")]
     inputs = {"x": values, "prefix": prefixes, "row": rows}
-    result = evaluate(graph, {}, inputs, {}, decisions=_layout_only("host"))
+    result = evaluate(graph, {}, inputs, {})
     np.testing.assert_array_equal(result.outputs.raw, values[prefixes, rows])
     with pytest.raises(EvaluationError, match="outside the source dimension"):
-        evaluate(graph, {}, {**inputs, "row": np.array([2, 0], dtype=np.int64)}, {}, decisions=_layout_only("host"))
+        evaluate(graph, {}, {**inputs, "row": np.array([2, 0], dtype=np.int64)}, {})
 
 
 if __name__ == "__main__":

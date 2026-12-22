@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import unittest
 
-from atlas_mlir_native.restoration_budget import _block_path_words, instruction_bound
+from atlas_test_fixtures.restoration_budget import _block_path_words, instruction_bound
 
 
 ROOT = Path(__file__).resolve().parents[1]

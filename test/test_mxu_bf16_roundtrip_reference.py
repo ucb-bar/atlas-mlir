@@ -14,7 +14,7 @@ class BF16AccumulatorRoundTripReferenceTest(unittest.TestCase):
         from npu_model.configs import isa_definition as isa
         from npu_model.configs.hardware.default import DefaultHardwareConfig
         from npu_model.hardware.arch_state import ArchState
-        from test_mxu1_cap448 import authenticate_model
+        from model_runtime import authenticate_model
 
         root = Path(os.environ["NPU_MODEL_ROOT"])
         torch.set_num_threads(1)

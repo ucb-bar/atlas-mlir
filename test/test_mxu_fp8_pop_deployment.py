@@ -1,5 +1,4 @@
 """MXU FP8 pop checks at authenticated final-image and packaging boundaries."""
-import hashlib
 import json
 from pathlib import Path
 import struct
@@ -43,50 +42,5 @@ class DeviceErrataTests(unittest.TestCase):
                 with self.assertRaisesRegex(Refusal, 'can emit NaN near the saturation limit'):
                     packaging.package(fixture.context)
                 self.assertFalse((fixture.out / 'kit').exists())
-        finally:
-            fixture.doCleanups()
-
-    def test_staged_package_rechecks_stale_elf_before_publication(self):
-        from test_deployment_staged import StagedDeployTests, elf
-        fixture = StagedDeployTests()
-        fixture.setUp()
-        try:
-            from atlas_mlir import deployment_gate
-            deployment_gate.bind_staged(fixture.context)
-            path = fixture.out / 'step.elf'
-            path.write_bytes(elf())
-            (fixture.out / 'steps/region_000').mkdir(parents=True)
-            (fixture.out / 'steps/region_000/link.json').write_text('{}')
-            fixture.context.update(gate=fixture.exact(), steps={'region_000': dict(elf=path,
-                record=dict(sha256=hashlib.sha256(path.read_bytes()).hexdigest(), clock_hz=100000000, entry=0x08000000))})
-            with patch.object(d, '_elf_record', side_effect=Refusal('can emit NaN near the saturation limit')):
-                with self.assertRaisesRegex(Refusal, 'can emit NaN near the saturation limit'):
-                    packaging.package_staged(fixture.context)
-                self.assertFalse((fixture.out / 'kit').exists())
-        finally:
-            fixture.doCleanups()
-
-    def test_staged_application_images_refuse_even_without_linked_elf(self):
-        from test_deployment_staged import StagedDeployTests
-        from atlas_mlir import deployment_gate
-        fixture = StagedDeployTests()
-        fixture.setUp()
-        try:
-            deployment_gate.bind_staged(fixture.context)
-            gate = fixture.exact()
-            bundle = fixture.context['bundle']
-            manifest_path = bundle / 'manifest.json'
-            manifest = json.loads(manifest_path.read_text())
-            program, plan = bundle / 'unsafe.bin', bundle / 'plan.json'
-            program.write_bytes(struct.pack('<I', 0x0e000077))
-            plan.write_text('{}')
-            manifest['composed']['regions'][0]['images'] = [dict(program='unsafe.bin', plan='plan.json')]
-            manifest_path.write_text(json.dumps(manifest))
-            for path in (program, plan, manifest_path):
-                gate.hashes[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
-            fixture.context.update(gate=gate, steps={'region_000': dict(blocked='host fit')})
-            with self.assertRaisesRegex(Refusal, 'can emit NaN near the saturation limit'):
-                packaging.package_staged(fixture.context)
-            self.assertFalse((fixture.out / 'kit').exists())
         finally:
             fixture.doCleanups()

@@ -28,11 +28,9 @@ def _digest(path):
 
 
 def _source_files(root, suffix):
-    restricted = ("hammer", "vlsi", "tstech16c", "tstech16i")
-    for directory, subdirs, files in os.walk(root):
-        subdirs[:] = [name for name in subdirs if not any(word in name.lower() for word in restricted)]
+    for directory, _, files in os.walk(root):
         for name in files:
-            if name.endswith(suffix) and not any(word in name.lower() for word in restricted):
+            if name.endswith(suffix):
                 path = Path(directory) / name
                 if not path.is_symlink():
                     yield path

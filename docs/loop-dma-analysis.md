@@ -52,11 +52,11 @@ not remove PACK's numerical or layout obligations.
 
 ## Performance comparison
 
-Baseline: prototype `ccca5b4`, with the metadata-ID validation expressed using
-an explicit integer bound so it builds with the workspace's LLVM. The loop
-refactor uses the same compiler pipeline and inputs. Fresh one-output and
-two-output builds through `build_fixture.sh` emit byte-identical `program.bin`
-files before and after the change.
+The comparison used prototype `ccca5b4` with an explicit integer bound for
+metadata-ID validation to support the workspace LLVM. The loop refactor used
+the same compiler pipeline and inputs. Before its retirement, `build_fixture.sh`
+produced byte-identical `program.bin` files on both revisions for the one-output
+and two-output cases.
 
 | Captured AttentionMLP | PACK-specific cycles | General-loop cycles | DMA busy, both |
 |---|---:|---:|---:|

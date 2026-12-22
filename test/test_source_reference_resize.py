@@ -27,8 +27,16 @@ def test_f32_antialias_resize_replays_pinned_cpu_bits(overload):
     resize["source_cpu_capability"] = capability
 
     resize["args"][3] = [0.5, 0.5] if overload == "vec" else 0.5
-    with pytest.raises(EvaluationError, match="no explicit scales"):
-        evaluate(graph, {}, inputs, rules)
+    op = getattr(torch.ops.aten._upsample_bilinear2d_aa, overload)
+    if overload == "vec":
+        message = "exactly one of output_size and scale_factors"
+        with pytest.raises(RuntimeError, match=message):
+            op(source, *resize["args"][1:])
+        with pytest.raises(EvaluationError, match=message):
+            evaluate(graph, {}, inputs, rules)
+        resize["args"][1] = None
+    expected = op(source, *resize["args"][1:])
+    np.testing.assert_array_equal(evaluate(graph, {}, inputs, rules).outputs.raw, expected.numpy().view(np.uint32))
 
     resize["args"][1:4] = [[4, 12], False, None]
     with pytest.raises(EvaluationError, match="unchanged or factor-two"):

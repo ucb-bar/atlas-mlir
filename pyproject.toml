@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "atlas-mlir"
 version = "0.2.0"
-description = "Atlas NPU compiler: PyTorch model to Atlas program and host ELF, and the Merlin native binding"
+description = "Atlas NPU compiler: PyTorch model to Atlas program and host ELF"
 readme = "README.md"
 license = {file = "LICENSE"}
 # Merlin uses Python 3.12 syntax. The numerical model runs separately on 3.14.
@@ -17,9 +17,9 @@ dependencies = [
 
 [project.optional-dependencies]
 oot = [
-  "xdsl==0.72.0",
-  "merlin @ https://github.com/ucb-bar/merlin/archive/fb6ddf93c82be2bd84bc43905380268184c80fb7.zip",
-  "m2m @ git+https://github.com/ucb-bar/model2MLIR.git@2893209d5ec6f24633faf8b16ca1a0d4a2ffe9a3",
+  "xdsl==0.80.0",
+  "merlin @ https://github.com/ucb-bar/merlin/archive/40d974445fc58a4268729a68b64911760206c431.zip",
+  "m2m @ git+https://github.com/ucb-bar/model2MLIR.git@91bca35ec4ad8c62874b184141eeaca502c32f32",
   "ml_dtypes>=0.5",
   "z3-solver==4.16.0.0",
 ]
@@ -36,9 +36,6 @@ capture = [
 [project.scripts]
 atlas-opt = "atlas_mlir.toolchain:atlas_opt"
 atlas-emit = "atlas_mlir.toolchain:atlas_emit"
-
-[project.entry-points."merlin.native_target_compilers"]
-atlas = "atlas_mlir_native.binding:AtlasNativeBinding"
 
 [project.entry-points."m2m.quantization_adapters"]
 atlas_fp8 = "atlas_m2m_adapter:atlas_fp8_adapter"

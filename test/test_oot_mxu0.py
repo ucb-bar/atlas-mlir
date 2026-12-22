@@ -100,5 +100,5 @@ def test_native_oot_requires_a_matching_recipe(tmp_path, pair):
     data = json.loads(context.read_text())
     data["quantization"] = None
     context.write_text(json.dumps(data))
-    with pytest.raises(RuntimeError, match="requires the admitted raw finite FP8 recipe"):
+    with pytest.raises(RuntimeError, match="require their admitted numerical recipes"):
         compile(ROOT, separate, tmp_path / "native", context=context)

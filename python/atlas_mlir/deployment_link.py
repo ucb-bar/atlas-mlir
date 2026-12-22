@@ -481,8 +481,6 @@ def objects(context, *, directory='objects'):
         if contract.get('archive_sha256') not in candidates:
             raise Refusal('declared host math archive is not supplied: ' + str(contract.get('archive_sha256')))
         host_archives[candidates[contract['archive_sha256']]] = contract['archive_sha256']
-    from merlin.runtime.phase_object import phase_stack_usage
-
     math = context.get('authored_host_math')
     math_flags = []
     admitted = () if 'authored_host_math' in context else ('expf',)
@@ -513,6 +511,8 @@ def objects(context, *, directory='objects'):
     phase_libraries = set()
     phase_entries = set()
     for row in interface.get('host_phases', []):
+        from merlin.runtime.phase_object import phase_stack_usage
+
         entry, member = row['entry'], row['rv64']
         if not re.fullmatch(r'atlas_phase_[0-9]+', entry) or member != f'{entry}.rv64.o':
             raise Refusal('invalid merlin.c host phase member')
@@ -673,59 +673,6 @@ target_link_options(atlas_deployment PRIVATE "-T''' + str(generated / 'chip.ld')
     context['objects'] = {**record, 'root': root, 'generated': generated,
                           'build': build, 'receipt': receipt}
     return context['objects']
-
-
-def _nm():
-    nm = shutil.which('riscv64-unknown-elf-nm')
-    if nm is None:
-        raise Refusal('RISC-V nm must be available on PATH to measure the host memory budget')
-    return nm
-
-
-def measure_host(context, arguments):
-    """Measure the host that a board DDR deployment places first, and return the compile that binds it.
-
-    The measuring compile takes the whole declared DDR as its window, with the host after the window data. Merlin
-    measures that host's code, runtime, and stack from the sizing link and derives the DDR budget with the host moved
-    to the DDR base; the bound compile places its window in that budget's free range (a resident arena, when selected,
-    takes the end of it), and its final link is measured again before linking ships.
-    """
-    from atlas_mlir_native.memory_budget import hosted_ddr_budget, window_record
-    out = context['out']
-    record = objects(context)
-    deployment = json.loads(safe_path(out / 'compiled/application/deployment.json').read_text())
-    try:
-        budget = hosted_ddr_budget(record['root'] / 'sizing.elf', deployment['host_allocation']['address'],
-                                   nm_tool=_nm(), timeout_s=60)
-    except ValueError as error:
-        raise Refusal(f"measured host does not fit the declared DDR: {error}") from error
-    measured = out / 'measure'
-    measured.mkdir()
-    for name in ('compiled', 'objects'):
-        (out / name).rename(measured / name)
-    del context['objects']
-    (measured / 'budget.json').write_text(json.dumps(window_record(budget), indent=2) + '\n')
-    (measured / 'host.json').write_text(json.dumps(dict(host_linked=record['host_linked'],
-        reserved_bytes=budget.free_ranges[0][0] - budget.region.base, window_base=budget.free_ranges[0][0]),
-        indent=2) + '\n')
-    arguments = [str(value) for value in arguments]
-    if '--memory-budget' in arguments:
-        raise Refusal('the board host is measured once')
-    return [*arguments, '--memory-budget', str(measured / 'budget.json')]
-
-
-def final_budget_check(elf, deployment):
-    """A board ELF's window and resident arena lie in the free range of Merlin's budget of that ELF's linked host."""
-    from atlas_mlir_native.memory_budget import final_ddr_budget
-    try:
-        budget = final_ddr_budget(elf, nm_tool=_nm(), timeout_s=60)
-    except ValueError as error:
-        raise Refusal(f'final link has no DDR budget: {error}') from error
-    window, arena = deployment['window'], deployment.get('resident')
-    start, end = window['address'], (arena['address'] + arena['bytes']) if arena else window['address'] + window['bytes']
-    if not any(base <= start and end <= limit for base, limit in budget.free_ranges):
-        raise Refusal('final link host overlaps the device window placed from the measured budget')
-    return dict(free_ranges=[list(row) for row in budget.free_ranges], window=[start, end])
 
 
 def _elf_symbols(raw):
@@ -965,33 +912,6 @@ def generated_stack(objects, readelf):
     return dict(generated_stack_bytes=bound.get(worst, 0), generated_worst_path=show(path),
                 indirect_targets=sorted(show(taken)) + sorted(library_taken), library_callees=sorted(external | library_taken),
                 library_stack='generated frames only; library and platform frames are measured, not bounded')
-
-
-def measure_onchip(context, arguments):
-    """Link an on-chip plan's host once, and return the compile that stages it when it exceeds the declared host memory.
-
-    Returns None for a plan that is staged already, whose steps each size their own host, and for a host that fits,
-    whose measured objects then serve the objects stage.
-    """
-    if staged(context):
-        return None
-    out = context['out']
-    record = objects(context)
-    deployment = json.loads(safe_path(out / 'compiled/application/deployment.json').read_text())
-    host, usable = record['host_linked']['bytes'], deployment['host_allocation']['usable_bytes']
-    if host <= usable:
-        return None
-    arguments = [str(value) for value in arguments]
-    if '--measured-host-bytes' in arguments:
-        raise Refusal('the on-chip host is measured once')
-    measured = out / 'measure'
-    measured.mkdir()
-    for name in ('compiled', 'objects'):
-        (out / name).rename(measured / name)
-    del context['objects']
-    (measured / 'host.json').write_text(json.dumps(dict(host_linked=record['host_linked'], usable_bytes=usable),
-                                                   indent=2) + '\n')
-    return [*arguments, '--measured-host-bytes', str(host)]
 
 
 def _sizing_link(build, link_command, root, env, *, relocating=False):
@@ -1306,7 +1226,7 @@ def _link(context, objects, receipt):
     if record['host_reservations']['__stack_end'] != objects['host_linked']['__stack_end']:
         raise Refusal('final link placement differs from the measured sizing link')
     if context['transport'] != 'jtag':
-        # A board ELF is measured again: its linked host must leave the window Merlin's budget placed.
+        # The linked host and the complete fixed device window must both fit DDR.
         if deployment.get('placement') == 'oot_fixed_window':
             from atlas_mlir_native.soc import deployment_ddr
 
@@ -1318,7 +1238,7 @@ def _link(context, objects, receipt):
                 raise Refusal('linked host overlaps the OOT device window or exceeds DDR')
             record['memory_budget'] = dict(free_ranges=[[free, ddr.end]], window=[start, end])
         else:
-            record['memory_budget'] = final_budget_check(elf, deployment)
+            raise Refusal('board link requires oot_fixed_window placement')
     record['gate_receipt_sha256'] = digest(gate.receipt)
     record['object_receipt_sha256'] = digest(objects['receipt'])
     (context['out'] / receipt).write_text(json.dumps(record, indent=2) + '\n')
@@ -1342,30 +1262,6 @@ def host_fit(objects, deployment, window):
     return dict(host_linked_bytes=required, usable_bytes=host['usable_bytes'])
 
 
-def staged(context):
-    """The compiled application is a staged plan of step packages (bench host holds every tensor)."""
-    path = context['out'] / 'compiled' / 'application' / 'deployment.json'
-    return path.is_file() and json.loads(safe_path(path).read_text()).get('mode') == 'bench_staged'
-
-
-def step_binding(step, settings):
-    """Bind one step package for its ELF: the packaging clock and zero bytes in every input range.
-
-    The composed runner writes each step's inputs and weights before every start, so the
-    window image carries zeros there; outputs keep the binder's poison.
-    """
-    from atlas_mlir_native.deployment_platform import bind_deployment_payloads
-    deployment = json.loads(safe_path(step / 'deployment.json').read_text())
-    if deployment.get('schema') != 'merlin.onchip_deployment.v1' or deployment.get('paging'):
-        raise Refusal('only complete nonpaged onchip step deployments are supported')
-    if deployment.get('parameters'):
-        raise Refusal('a step deployment declares no parameter blob; staged weights are step inputs')
-    payloads = {row['path']: bytes(row['bytes']) for row in deployment['inputs']}
-    platform = dict(deployment, provider=dict(deployment['provider'], sys_clk_freq_hz=settings['clock_hz']))
-    generated = bind_deployment_payloads(platform, payloads)
-    return dict(deployment=deployment, platform_deployment=platform, payloads=payloads, generated=generated)
-
-
 MAX_STEP_WORKERS = 32
 
 
@@ -1382,70 +1278,3 @@ def _parallel(function, items):
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=step_workers()) as pool:
         return dict(zip(items, pool.map(function, items)))
-
-
-def step_objects(context):
-    """Measured objects for every step package, each checked against its own host window.
-
-    A package that does not fit is recorded as blocked with its reason; it keeps its
-    generated step application and gets no ELF.
-    """
-    application = context['out'] / 'compiled' / 'application'
-    plan = json.loads(safe_path(application / 'deployment.json').read_text())
-    packages = list(dict.fromkeys(step['package'] for step in plan['steps']))
-    (context['out'] / 'steps').mkdir(exist_ok=False)
-
-    def prepare(package):
-        work = context['out'] / 'steps' / package
-        work.mkdir()
-        step = dict(out=work, transport=context['transport'], settings=context['settings'],
-                    application=application / 'steps' / package, host_archives=context.get('host_archives', ()),
-                    binding=step_binding(application / 'steps' / package, context['settings']))
-        measured = objects(step)
-        try:
-            fit = host_fit(measured, step['binding']['deployment'], step['binding']['generated']['handoff/window.bin'])
-        except Refusal as error:
-            (work / 'refusal.txt').write_text(str(error) + '\n')
-            return dict(blocked=str(error))
-        # The bound handoff and deployment that the link checks its payloads against.
-        bound = work / 'binding'
-        for name, data in step['binding']['generated'].items():
-            (bound / name).parent.mkdir(parents=True, exist_ok=True)
-            write_artifact(bound / name, data)
-        (bound / 'application').mkdir()
-        (bound / 'application' / 'deployment.json').write_bytes(safe_path(step['application'] / 'deployment.json').read_bytes())
-        return dict(objects=measured, bundle=bound, fit=fit)
-    steps = _parallel(prepare, packages)
-    context['steps'] = steps
-    context['blocked'] = {package: row['blocked'] for package, row in steps.items() if 'blocked' in row}
-    hashes = {}
-    for row in steps.values():
-        hashes.update(row.get('objects', {}).get('hashes', {}))
-    context['objects'] = dict(hashes=hashes, measurements=[], staged=True)
-    return context['objects']
-
-
-def link_steps(context):
-    """Link every unblocked step package after checking the composed gate at each boundary."""
-    gate = context.get('gate')
-    if gate is None:
-        raise Refusal('bound EXACT gate is required before ELF linking')
-    gate.verify()
-    linked = [package for package, row in context['steps'].items() if 'objects' in row]
-    record = json.loads(safe_path(gate.receipt).read_text())
-    roots = {str(gate.receipt), record.get('bundle_inventory')}
-
-    def one(package):
-        row = context['steps'][package]
-        # The same gate, re-verified at this step's boundary over its receipt and this step's objects only.
-        view = type(gate)(receipt=gate.receipt, hashes={path: gate.hashes[path] for path in gate.hashes
-                                                        if path in row['objects']['hashes'] or path in roots})
-        step = dict(out=context['out'] / 'steps' / package, transport=context['transport'], settings=context['settings'],
-                    gate=view, objects=row['objects'], bundle=row['bundle'])
-        elf = link(step)
-        return dict(elf=elf, record=step['elf_record'])
-    for package, result in _parallel(one, linked).items():
-        context['steps'][package].update(result)
-    gate.verify()
-    return {package: context['steps'][package]['elf'] for package in linked}
-

@@ -10,7 +10,7 @@ concurrency:
   group: package-${{ github.ref }}
   cancel-in-progress: true
 env:
-  MERLIN_REVISION: 99066dad4d1a70d3df28721e37f6b897a848bbd9
+  MERLIN_REVISION: 40d974445fc58a4268729a68b64911760206c431
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -28,17 +28,14 @@ jobs:
         with:
           python-version: '3.14'
       - name: Read compiler pins from the package requirements
-        id: pins
         shell: bash
         run: |
-          python - <<'PYCODE' >> "$GITHUB_OUTPUT"
+          python - <<'PYCODE'
           import tomllib
           from pathlib import Path
           project = tomllib.loads(Path('pyproject.toml').read_text())['project']
-          m2m = next(r for r in project['optional-dependencies']['capture'] if r.startswith('m2m '))
-          print('m2m_requirement=' + m2m)
           import os
-          merlin = next(r for r in project['optional-dependencies']['capture'] if r.startswith('merlin['))
+          merlin = next(r for r in project['optional-dependencies']['oot'] if r.startswith('merlin '))
           assert os.environ['MERLIN_REVISION'] in merlin
           PYCODE
       - uses: actions/checkout@v4
@@ -65,12 +62,30 @@ jobs:
           git rev-parse HEAD > SOURCE_REVISION
           python -m pip install build
           python -m build
+      - uses: actions/checkout@v4
+        with:
+          repository: riscv-software-src/riscv-isa-sim
+          ref: 609dbe0b9994154833039209fa37151e7c05e9d4
+          path: out/spike
+      - name: Install RISC-V GCC and build Spike for the deployment tests
+        run: |
+          micromamba create -y -p "$GITHUB_WORKSPACE/out/riscv" -c ucb-bar -c conda-forge riscv-tools=1.0.6
+          echo "$GITHUB_WORKSPACE/out/riscv/riscv-tools/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y device-tree-compiler libfl2
+          mkdir out/spike-build
+          cd out/spike-build
+          ../spike/configure --prefix="$GITHUB_WORKSPACE/out/spike-install" --without-boost --without-boost-asio --without-boost-regex
+          make -j2
+          make install
+          rm -rf "$GITHUB_WORKSPACE/out/spike-build"
       - name: Build and test compiler with the updated numerical model
         run: |
-          "$MODEL_PYTHON" -m pip install dist/*.whl "xdsl==0.68.0" "merlin[semantic-search] @ https://github.com/ucb-bar/merlin/archive/$MERLIN_REVISION.zip" pytest tabulate
-          "$MODEL_PYTHON" -m pip install torch==2.11.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          "$MODEL_PYTHON" -m pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          "$MODEL_PYTHON" -m pip install "$(echo dist/*.whl)[oot]" pytest tabulate
           "$MODEL_PYTHON" -m pip install --no-deps --editable 'git+https://github.com/ucb-ee194-tapeout/npu_model@b97b2f5a97e432141c4ef8504bec396651d77a8f#egg=npu-model'
-          "$MODEL_PYTHON" -m pip install "${{ steps.pins.outputs.m2m_requirement }}"
+          export COMPOSED_MODEL_PYTHON="$MODEL_PYTHON" SPIKE="$GITHUB_WORKSPACE/out/spike-install/bin/spike"
+          export ATLAS_MERLIN_SPEC="$GITHUB_WORKSPACE/out/package-merlin/examples/designs/atlas/spec"
           cmake -S . -B build -G Ninja -DMLIR_DIR="$CONDA_PREFIX/lib/cmake/mlir" -DPython3_EXECUTABLE="$MODEL_PYTHON" -DATLAS_NPU_MODEL_ROOT="$GITHUB_WORKSPACE/out/package-model"
           cmake --build build --parallel 2
           PYTHONPATH="$GITHUB_WORKSPACE/out/package-merlin/src:$GITHUB_WORKSPACE/out/package-merlin" ctest --test-dir build --output-on-failure --parallel 2 -E 'atlas-python-test_virtual_evaluator'
@@ -95,11 +110,12 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/capture-env"
           echo "$RUNNER_TEMP/capture-env/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/capture-env/bin/python" -m pip install "$(echo dist/*.whl)[capture]" --extra-index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/capture-env/bin/python" -m pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/capture-env/bin/python" -m pip install "$(echo dist/*.whl)[oot]"
           "$RUNNER_TEMP/capture-env/bin/python" -m pip check
           "$RUNNER_TEMP/capture-env/bin/python" -m pip install pytest transformers==5.5.4
           "$RUNNER_TEMP/capture-env/bin/python" -c 'from atlas_mlir.torchao import setup; setup()'
-      - name: Capture an authenticated quantized model outside the checkout
+      - name: Compile with the installed wheel outside the checkout
         run: |
           export TMPDIR="$RUNNER_TEMP/atlas-work"
           mkdir -p "$TMPDIR"
@@ -109,7 +125,7 @@ jobs:
       - name: Check raw export preservation and adapter rejection cases
         run: |
           export TMPDIR="$RUNNER_TEMP/atlas-work"
-          mkdir -p "$TMPDIR"
+          mkdir -p "$TMPDIR" out
           python -c 'from atlas_mlir.torchao import activate; activate(); import pytest; raise SystemExit(pytest.main(["adapter/tests/test_adapter.py", "-q", "--basetemp", "out/pytest-adapter"]))'
   numerical-evaluator:
     needs: build
@@ -125,8 +141,8 @@ jobs:
           path: dist
       - name: Install pinned CPU numerical model
         run: |
-          python -m pip install dist/*.whl "xdsl==0.68.0" "merlin[semantic-search] @ https://github.com/ucb-bar/merlin/archive/$MERLIN_REVISION.zip" pytest tabulate
-          python -m pip install torch==2.11.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "$(echo dist/*.whl)[oot]" pytest tabulate
           python -m pip install --no-deps --editable 'git+https://github.com/ucb-ee194-tapeout/npu_model@b97b2f5a97e432141c4ef8504bec396651d77a8f#egg=npu-model'
       - name: Requalify the CPU model with emitted programs
         env:

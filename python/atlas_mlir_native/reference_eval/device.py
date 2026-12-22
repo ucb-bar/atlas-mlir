@@ -494,10 +494,6 @@ def _contraction(a, ax, b, bx, unit):
     exponent = ax + np.swapaxes(bx, -1, -2)
     if exponent.shape != shape:
         raise ValueError("contraction exponents differ from the broadcast result shape")
-    from .evaluator import _AUDIT
-    if _AUDIT.get() is not None:
-        # A coverage audit checks every argument, rule, and shape, then stands in for the MXU arithmetic.
-        return _AUDIT.get().contraction(shape)
     accumulator = matmul_codes(a, np.swapaxes(b, -1, -2), unit=unit)
     return readout_bf16(accumulator, exponent)
 

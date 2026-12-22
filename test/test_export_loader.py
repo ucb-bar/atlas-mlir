@@ -94,6 +94,14 @@ def test_changed_inventory_member_refuses(saved, name):
         load_export(saved)
 
 
+@pytest.mark.parametrize("invalid", [None, "", "0" * 63, "G" * 64])
+@pytest.mark.parametrize("member", ["model.pt2", "policy.json"])
+def test_invalid_digest_refuses_before_loading_graph(saved, invalid, member):
+    rewrite_fx(saved, lambda fx: fx["files"][member].update(sha256=invalid))
+    with pytest.raises(ExportLoadError, match="invalid inventory digest/length"):
+        load_export(saved)
+
+
 def test_incomplete_graph_inventory_refuses(saved):
     rewrite_fx(saved, lambda x: x["files"].pop("model.pt2"))
     with pytest.raises(ExportLoadError, match="omits model.pt2"):

@@ -7,10 +7,8 @@ import pytest
 from atlas_mlir import toolchain
 
 
-def test_installed_smoke_compiles_before_capture():
+def test_installed_smoke_refuses_a_failed_compile():
     smoke = runpy.run_path(str(Path(__file__).parents[1] / 'ci/smoke_wheel.py'))
-    namespace = smoke['main'].__globals__
-    namespace['check_quantized'] = lambda root: None
     def run(command, step):
         if '--atlas-compile' in command:
             raise toolchain.ToolFailure('compilation failed')
@@ -20,8 +18,6 @@ def test_installed_smoke_compiles_before_capture():
          patch.object(toolchain, 'run', side_effect=run), \
          patch.dict('os.environ', {}, clear=True), \
          pytest.raises(toolchain.ToolFailure, match='compilation failed'):
-        # Capture already records provenance in its worker.
-        namespace['environment_record'] = lambda **options: None
         smoke['main']()
 
 

@@ -1,5 +1,6 @@
 """Adapter checks exercise evidence validation, without arithmetic claims."""
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 import hashlib
 import json
@@ -21,6 +22,11 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def export():
+    """An authenticated export without inputs."""
+    return SimpleNamespace(inventory={}, fixtures=[SimpleNamespace(inputs=[])], verify_unchanged=lambda: None)
+
+
 class GateAdapterTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -28,24 +34,22 @@ class GateAdapterTest(unittest.TestCase):
         self.out = Path(self.temporary.name)
         self.reference = self.out / 'reference'
         self.reference.mkdir()
-        capture = self.out / 'capture/capture_receipt.json'
-        write(capture, {})
-        application = self.out / 'compiled/application/manifest.json'
-        write(application, {})
+        binding = self.out / 'source.json'
+        write(binding, {})
         write(self.out / 'target-rules.json', {})
         self.values = np.array([1, 2], dtype=np.uint16)
         np.savez(self.reference / 'expected.npz', output_0=self.values)
         self.record = dict(target_rules_sha256=sha(self.out / 'target-rules.json'), status='EXPECTED', ordinary_framework_kernels_called=False,
             compiler_arithmetic_or_emitted_program_inputs=False,
             expected_sha256=sha(self.reference / 'expected.npz'),
-            authentication={'receipt_sha256': sha(capture)},
-            compiler_decision_inputs={'identities': {str(application): sha(application)}},
+            mode='source_export', inventory={}, export_capture_binding_sha256=sha(binding),
             outputs={'output_0': {'shape': [2], 'dtype': 'uint16', 'nonzero': 2}})
         write(self.reference / 'reference.json', self.record)
         self.row = dict(index=0, id='value', role='public_output', address=4096,
                         bytes=4, type={'shape': [2], 'dtype': 'bf16'})
         self.deployment = dict(outputs=[self.row], hash_ranges=[self.row])
-        self.context = dict(out=self.out, reference=self.reference)
+        self.context = dict(out=self.out, reference=self.reference, authored_export=export(),
+                            authored_capture_binding=binding, authored_hashes={str(binding): sha(binding)})
 
     def test_reference_preserves_every_raw_word(self):
         _, rows = _reference(self.context, self.deployment)
@@ -53,7 +57,8 @@ class GateAdapterTest(unittest.TestCase):
 
     def test_reference_refuses_identity_or_storage_drift(self):
         for field, value in [('status', 'REFUSED'), ('ordinary_framework_kernels_called', True),
-                             ('expected_sha256', 'wrong')]:
+                             ('expected_sha256', 'wrong'), ('mode', 'source_capture'), ('inventory', {'graph': {}}),
+                             ('export_capture_binding_sha256', 'wrong')]:
             with self.subTest(field=field):
                 write(self.reference / 'reference.json', dict(self.record, **{field: value}))
                 with self.assertRaises(Refusal):
@@ -62,27 +67,6 @@ class GateAdapterTest(unittest.TestCase):
         self.deployment['outputs'][0]['type']['dtype'] = 'f32'
         with self.assertRaisesRegex(Refusal, 'type or size'):
             _reference(self.context, self.deployment)
-
-    def test_reference_consumers_refuse_an_audit_record_even_with_a_valid_archive(self):
-        """An audit reports COVERED or GAPS and writes no archive; neither status stands in for EXPECTED."""
-        from subprocess import CompletedProcess
-        from atlas_mlir import deployment_stages
-        for status in ('COVERED', 'GAPS'):
-            with self.subTest(consumer='gate', status=status), self.assertRaisesRegex(Refusal, 'authentication missing'):
-                write(self.reference / 'reference.json', dict(self.record, status=status))
-                _reference(self.context, self.deployment)
-            destination = self.out / ('stage-' + status)
-
-            def fabricated(command, **kwargs):
-                destination.mkdir()
-                np.savez(destination / 'expected.npz', output_0=self.values)
-                write(destination / 'reference.json', dict(self.record, status=status,
-                                                           expected_sha256=sha(destination / 'expected.npz')))
-                return CompletedProcess(command, 0)
-            with self.subTest(consumer='stage', status=status), \
-                    patch.object(deployment_stages.subprocess, 'run', side_effect=fabricated), \
-                    self.assertRaisesRegex(Refusal, 'identity or nonzero coverage missing'):
-                deployment_stages._evaluate(self.out, destination, self.out / ('stage-' + status + '.log'))
 
     def test_reference_refuses_missing_output(self):
         self.deployment['outputs'].append(dict(self.row, index=1))
@@ -178,13 +162,12 @@ class ReadOnlyStateBindingTest(unittest.TestCase):
         payload = self.application / self.payload_path
         payload.parent.mkdir(parents=True)
         payload.write_bytes(self.raw)
-        write(self.out / 'capture/capture_receipt.json', {})
         self.row = dict(role='persistent_state_input', state_mode='read_only', initialization='captured',
                         id='weight', state='weight', index=1, source_input_index=1,
                         path=self.payload_path, bytes=len(self.raw), sha256=sha(payload))
         self.deployment = dict(schema='merlin.onchip_deployment.v1', inputs=[],
                                state_inputs=[self.row], provider=dict(sys_clk_freq_hz=100_000_000), parameters=None)
-        self.context = dict(out=self.out, settings=dict(clock_hz=100_000_000))
+        self.context = dict(out=self.out, settings=dict(clock_hz=100_000_000), authored_export=export())
         self.publish()
 
     def publish(self, *, include_state=True):
@@ -195,9 +178,7 @@ class ReadOnlyStateBindingTest(unittest.TestCase):
 
     def bind(self):
         from atlas_mlir.deployment_gate import prepare_binding
-        with patch('atlas_mlir_native.reference_eval.source_io.capture_sources', return_value=(self.out, (), None)), \
-                patch('atlas_mlir_native.reference_eval.source_io.capture_inputs', return_value={}), \
-                patch('atlas_mlir_native.deployment_platform.bind_deployment_payloads', return_value={}) as binder:
+        with patch('atlas_mlir_native.deployment_platform.bind_deployment_payloads', return_value={}) as binder:
             prepared = prepare_binding(self.context)
         self.assertEqual(binder.call_args.args[1], {self.payload_path: self.raw})
         return prepared
@@ -246,9 +227,8 @@ class SignOffsetTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             bundle = Path(name)
             row = dict(index=0, address=0x80000010, bytes=8, type=dict(dtype='bf16', shape=[4]))
-            (bundle / 'manifest.json').write_text(json.dumps(dict(deployment=dict(
-                window=dict(address=0x80000000), inputs=[row]))))
+            deployment = dict(window=dict(address=0x80000000), inputs=[row])
             (bundle / 'window.bin').write_bytes(b'\x01' * 16 + b'\0\0\0\0\x7a\x3e\0\0')
-            self.assertEqual(_sign_offset(bundle), 5)
+            self.assertEqual(_sign_offset(bundle, deployment, row), 5)
             (bundle / 'window.bin').write_bytes(b'\x01' * 16 + b'\0' * 8)
-            self.assertIsNone(_sign_offset(bundle))
+            self.assertIsNone(_sign_offset(bundle, deployment, row))
