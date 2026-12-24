@@ -50,8 +50,14 @@ int main(int argc, char **argv) {
         {"register_count", kAtlasTensorRegisters}, {"slot_bytes", kAtlasBF16TileBytes},
         {"word_bytes", wordBytes}, {"vmem_bytes", kAtlasVmemBytes},
         {"imem_bytes", kAtlasIMEMCapacityBytes},
+        {"frame_bytes", kAtlasFrameBytes}, {"frame_guard_bytes", kAtlasFrameGuardBytes},
         {"input_window_bytes", placement.inputWindowWords * wordBytes},
-        {"output_window_bytes", placement.outputWindowWords * wordBytes}};
+        {"pack_input_window_bytes",
+         (placement.packWord - placement.inputWord) * wordBytes},
+        {"output_window_bytes", placement.outputWindowWords * wordBytes},
+        {"spill_window_bytes", placement.spillWindowWords * wordBytes},
+        {"loop_spill_window_bytes", placement.loopSpillWindowWords * wordBytes},
+        {"fp8_register_count", kFP8Registers}};
     llvm::outs() << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(limits)));
     return 0;
   }

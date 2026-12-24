@@ -70,9 +70,11 @@ LogicalResult checkAtlasStream(
 // inputs can supply immutable DRAM words through completed DMA loads and LW;
 // such proofs retain named invocation assumptions. The provider rules are kept.
 // Only the built-in provider admits interval widening; others fail at the bound.
+// It bounds the states of a block, for time and memory. A loop of half lines has four for each tile in each round, 90,112 in
+// the largest one known, with 64 tiles and 352 rounds. tools/compile.py keeps a loop above the bound at whole tiles.
 LogicalResult checkAtlasDMACFG(
     const AtlasStream &stream, const timing::TimingProvider &provider,
-    size_t maxDisjuncts = 65536);
+    size_t maxDisjuncts = 262144);
 // Checks actual issue spacing, reservations and drained CFG boundaries without
 // consulting a scheduler graph or implicitly using any model timing policy.
 LogicalResult verifyAtlasTimedStream(

@@ -20,10 +20,12 @@ def AtlasTile_MXU0MatmulOp : AtlasTile_Op<"mxu0_matmul", [Pure]> {
   let summary = "One K32 MXU0 contraction of A[M,K] with W[N,K]";
   let description = [{
     Raw finite FP8 operands and a BF16 result rounded after each sequential
-    reduction step. This binding resets the accumulator for each contraction.
+    reduction step. The optional BF16 partial seeds the accumulator for a
+    continuation tile; otherwise the accumulator starts from positive zero.
   }];
   let arguments = (ins AtlasTileTensor<F8E4M3FN>:$activation,
-                       AtlasTileTensor<F8E4M3FN>:$weight);
+                       AtlasTileTensor<F8E4M3FN>:$weight,
+                       Optional<AtlasTileTensor<BF16>>:$partial);
   let results = (outs AtlasTileTensor<BF16>:$result);
 }
 
@@ -37,6 +39,39 @@ def AtlasTile_MXU1MatmulOp : AtlasTile_Op<"mxu1_matmul", [Pure]> {
   let arguments = (ins AtlasTileTensor<F8E4M3FN>:$activation,
                        AtlasTileTensor<F8E4M3FN>:$weight,
                        Optional<AtlasTileTensor<BF16>>:$partial);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
+
+def AtlasTile_SplatOp : AtlasTile_Op<"splat", [Pure]> {
+  let arguments = (ins ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<65535>]>:$bits);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
+
+def AtlasTile_BinaryOp : AtlasTile_Op<"binary", [Pure]> {
+  let arguments = (ins AtlasTileTensor<BF16>:$lhs, AtlasTileTensor<BF16>:$rhs, StrAttr:$kind);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
+
+def AtlasTile_UnaryOp : AtlasTile_Op<"unary", [Pure]> {
+  let arguments = (ins AtlasTileTensor<BF16>:$input, StrAttr:$kind);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
+
+def AtlasTile_ReduceOp : AtlasTile_Op<"reduce", [Pure]> {
+  let summary = "Fill each row with its BF16 reduction";
+  let arguments = (ins AtlasTileTensor<BF16>:$input, StrAttr:$kind);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
+
+def AtlasTile_BF16Row : RankedTensorOf<[BF16], [
+    CPred<[{::llvm::cast<::mlir::RankedTensorType>($_self).getShape() ==
+            ::llvm::ArrayRef<int64_t>({::mlir::atlas::kAtlasTileSide}) &&
+            !::llvm::cast<::mlir::RankedTensorType>($_self).getEncoding()}]>]>;
+
+def AtlasTile_BiasOp : AtlasTile_Op<"bias", [Pure]> {
+  let summary = "Add a broadcast row or tile with truncating BF16 VADD";
+  let arguments = (ins AtlasTileTensor<BF16>:$input,
+                       AnyTypeOf<[AtlasTile_BF16Row, AtlasTileTensor<BF16>]>:$bias);
   let results = (outs AtlasTileTensor<BF16>:$result);
 }
 
@@ -55,6 +90,14 @@ def AtlasTile_PackFP8Op : AtlasTile_Op<"pack_fp8", [Pure]> {
     FP8 tile layout expected by the matrix engines.}];
   let arguments = (ins AtlasTileTensor<BF16>:$input,
                        ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<255>]>:$scale_code);
+  let results = (outs AtlasTileTensor<F8E4M3FN>:$result);
+}
+
+def AtlasTile_TransposeOp : AtlasTile_Op<"transpose", [Pure]> {
+  let summary = "Transpose the E4M3FN codes of a tile on the XLU";
+  let description = [{Element (j, i) of the result is element (i, j) of the
+    input. No code changes.}];
+  let arguments = (ins AtlasTileTensor<F8E4M3FN>:$input);
   let results = (outs AtlasTileTensor<F8E4M3FN>:$result);
 }
 #endif

@@ -11,9 +11,11 @@ import sys
 if __package__:
     from .check_program_decode import _mask, _operands
     from .check_variant_inventory import INVENTORY
+    from .transfer_calls import written_out
 else:
     from check_program_decode import _mask, _operands
     from check_variant_inventory import INVENTORY
+    from transfer_calls import written_out
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HOST_MAP = ROOT / "runtime/selected-host-map.json"
@@ -29,6 +31,14 @@ def launch_window() -> int:
 
 
 def check_words(words: list[int], window: int, inventory: dict) -> dict:
+    """Follow the launches and waits of a program on every path. The routine of a call is followed at each of its calls."""
+    try:
+        code, (words, origin) = words, written_out(words)
+    except ValueError as error:
+        word, _, reason = str(error).removeprefix("word ").partition(": ")
+        return dict(status="REFUSED", word=int(word), reason=f"{reason}; the order rule cannot be followed")
+    places = [*origin, len(origin) and origin[-1] + 1]
+    returns = {at for at, pc in enumerate(origin) if code[pc] & 0x707F == 0x67}
     patterns = [(row, *_mask(row["rtl_bitpat"])) for row in inventory["variants"]]
     decoded: dict[int, tuple[str, dict]] = {}
 
@@ -52,7 +62,7 @@ def check_words(words: list[int], window: int, inventory: dict) -> dict:
         return state
 
     def refused(pc, why):
-        return dict(status="REFUSED", word=pc, reason=why)
+        return dict(status="REFUSED", word=places[pc], reason=why)
 
     def step(pc, state):
         operation, fields = at(pc)
@@ -60,7 +70,7 @@ def check_words(words: list[int], window: int, inventory: dict) -> dict:
             if len(state) == window:
                 old = state[0]
                 return (f"DMA launch on channel {fields['channel']} may issue while the launch {window} "
-                        f"earlier (word {old[0]}, channel {old[1]}) is not known complete; add its DMA.WAIT first")
+                        f"earlier (word {places[old[0]]}, channel {old[1]}) is not known complete; add its DMA.WAIT first")
             return state + ((pc, fields["channel"], False),)
         if operation == "atlas.dma_wait":
             live = [i for i, entry in enumerate(state) if entry[1] == fields["channel"] and not entry[2]]
@@ -83,11 +93,12 @@ def check_words(words: list[int], window: int, inventory: dict) -> dict:
         if operation == "atlas.trap":
             if state:
                 word, channel, _ = state[0]
-                return refused(pc, f"program ends while the DMA launch at word {word} (channel {channel}) is not "
+                return refused(pc, f"program ends while the DMA launch at word {places[word]} (channel {channel}) is not "
                                "known complete, so a later program could reuse its ring slot")
             continue
-        if operation == "atlas.jump" and fields["kind"] == "jalr":
-            return refused(pc, "JALR target is unknown; the order rule cannot be followed")
+        if pc in returns and state:
+            return refused(pc, f"a routine returns while the DMA launch at word {places[state[0][0]]} (channel {state[0][1]}) is "
+                               "not known complete")
         after = step(pc, state)
         if isinstance(after, str):
             return refused(pc, after)

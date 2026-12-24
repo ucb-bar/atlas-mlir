@@ -152,7 +152,7 @@ LogicalResult mlir::atlas::verifyAtlasOutputInitialization(Operation *operation,
     for (Operation &op : body) {
       if (!remaining--) return op.emitOpError("output initialization proof exceeded its scalar work limit");
       atlasProofRecord(AtlasProofKind::SourceInitialization);
-      bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op);
+      bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp>(op);
       bool store = isa<VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op);
       if (load || store) {
         require(op.getOperand(load ? 1 : 2));
@@ -174,7 +174,7 @@ LogicalResult mlir::atlas::verifyAtlasOutputInitialization(Operation *operation,
     auto &selected = proofOperations[&body];
     for (Operation &op : body)
       if (op.hasTrait<OpTrait::IsTerminator>() ||
-          isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op,
+          isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp,
               VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op) ||
           llvm::any_of(op.getResults(), [&](Value value) { return needed.contains(value); }))
         selected.push_back(&op);
@@ -277,9 +277,9 @@ LogicalResult mlir::atlas::verifyAtlasOutputInitialization(Operation *operation,
           }
           values[cmp.getResult()] = result;
         }
-      } else if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op,
+      } else if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp,
                      VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) {
-        bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op);
+        bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp>(op);
         auto address = get(op.getOperand(load ? 1 : 2));
         auto bytes = get(op.getOperand(load ? 2 : 3));
         if (!address || !bytes || !*bytes || uint64_t(*address) + *bytes > (1ULL << 32))

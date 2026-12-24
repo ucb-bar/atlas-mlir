@@ -231,6 +231,20 @@ class VirtualLoweringTest(unittest.TestCase):
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("timing resource conflict: VMEM bank 0 busy", rejected.stderr)
 
+    def test_operands_read_in_the_same_cycle_come_from_two_banks(self) -> None:
+        # The tiles are live together, so %t0 and %t16 would take m0 and m32, which share a bank.
+        output = '"atlas.virtual_output_bf16"(%io20, %t0)'
+        source = virtual_pressure(20)
+        self.assertEqual(source.count(f'    %io21 = {output}'), 1)
+        machine = lower(source.replace(
+            f'    %io21 = {output}',
+            '    %sum = "atlas.virtual_vpu_binary"(%t0, %t16) {kind = "add"} : '
+            '(!atlas.virtual_bf16, !atlas.virtual_bf16) -> !atlas.virtual_bf16\n'
+            f'    %io21 = {output.replace("%t0", "%sum")}'))
+        row, = (line for line in machine.splitlines() if '"atlas.vpu_binary"' in line)
+        lhs, rhs = (int(re.search(rf'{name} = (\d+) : i32', row)[1]) for name in ('lhs', 'rhs'))
+        self.assertNotEqual(lhs % 32, rhs % 32)
+
     def test_scalar_control_argument_has_explicit_register_abi(self) -> None:
         source = (EXAMPLES / "virtual_bf16_dynamic_branch_program.mlir").read_text()
         machine = lower(source)

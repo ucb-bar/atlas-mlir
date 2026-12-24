@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Check that Atlas producers reach their issue floors before dependent instructions."""
+"""Check the issue floors of Atlas instructions, and that no two of them need one port of a register bank in one cycle.
+
+A VPU instruction with two operands needs both slots of the unit. Whether two others find a free slot and lane box is not
+checked here. The native timing check does that.
+"""
 
 from __future__ import annotations
 
@@ -9,9 +13,11 @@ from types import SimpleNamespace
 if __package__:
     from .atlas_issue_rules_table import read_table
     from .check_program_decode import _operands, redirect_slot, redirect_target
+    from .transfer_calls import _JAL, written_out
 else:
     from atlas_issue_rules_table import read_table
     from check_program_decode import _operands, redirect_slot, redirect_target
+    from transfer_calls import _JAL, written_out
 
 _CONTROL = {"BEQ", "BNE", "BLT", "BGE", "BLTU", "BGEU", "JAL", "JALR"}
 _HALTS = {"ECALL", "EBREAK"}
@@ -19,7 +25,7 @@ _HALTS = {"ECALL", "EBREAK"}
 _NO_FLOOR = _CONTROL | _HALTS | {
     "ADD", "SUB", "SLL", "SLT", "SLTU", "XOR", "SRL", "SRA", "OR", "AND",
     "ADDI", "SLTI", "SLTIU", "XORI", "ORI", "ANDI", "SLLI", "SRLI", "SRAI", "LUI", "AUIPC",
-    "CSRRW", "CSRRS", "CSRRC", "CSRRWI", "CSRRSI", "CSRRCI", "SELI", "DELAY", "FENCE",
+    "CSRRW", "CSRRS", "CSRRC", "CSRRWI", "CSRRSI", "CSRRCI", "SELI", "DELAY", "FENCE", "CALL",
     "DMA_LOAD_ANY", "DMA_STORE_ANY", "DMA_CONFIG_ANY", "DMA_WAIT_ANY",
 }
 _SCALAR_STORES = {"SB": 1, "SH": 2, "SW": 4}
@@ -30,7 +36,6 @@ _MXU0_PUSHES = {"VMATPUSH_AFP8_MXU0", "VMATPUSH_ABF16_MXU0", "VMATPUSH_W_MXU0"}
 _COL_REDUCTIONS = ("VREDSUM_BF16", "VREDMAX_BF16", "VREDMIN_BF16")
 _VPU_TWO_PORT = {"VADD_BF16", "VSUB_BF16", "VMUL_BF16", "VMAX_BF16", "VMIN_BF16", "VREDSUM_ROW_BF16",
                  "VREDMAX_ROW_BF16", "VREDMIN_ROW_BF16"}
-_PATH_USERS = {name: _VPU_TWO_PORT | {name} for name in _COL_REDUCTIONS}
 
 
 def floors(table, design):
@@ -38,10 +43,10 @@ def floors(table, design):
     cfg = design.software["configuration"]
     if table["geometry"] != {"line_bytes": cfg["vmem_line_bytes"], "bank_bytes": cfg["vmem_bank_bytes"]}:
         raise ValueError("Atlas issue table and design disagree on VMEM")
-    _, _, load_latency, load_path, load_bank = table["kVloadTiming"]
-    _, _, store_release, store_path, store_bank = table["kVstoreTiming"]
-    _, _, transpose_release, transpose, xlu_path = table["kXluTiming"]
-    _, scalar_access, _, scalar_load, _, _ = table["kScalarLsuTiming"]
+    _, load_write, load_latency, load_path, load_bank = table["kVloadTiming"]
+    store_read, _, store_release, store_path, store_bank = table["kVstoreTiming"]
+    transpose_read, transpose_write, transpose_release, transpose, xlu_path = table["kXluTiming"]
+    _, scalar_access, _, scalar_load, _, (load_writeback, _) = table["kScalarLsuTiming"]
     rules = {}
 
     def pair(producers, users, resource, distance):
@@ -49,6 +54,9 @@ def floors(table, design):
             rules.setdefault(name, []).append((users, resource, distance))
 
     uses = dict.fromkeys(_SCALAR_LOADS, scalar_load)
+    # Each pass over an operand: the ages of row 0 of its first and second register, and the cycles from row to row.
+    reads = {"VSTORE": [(store_read, 0, 1)], "VTRPOSE_XLU": [(transpose_read, 0, 1)]}
+    vpu, writes = set(), {"VLOAD": [(load_write, 0, 1)], "VTRPOSE_XLU": [(transpose_write, 0, 1)]}
     uses.update(VLOAD=load_latency, VSTORE=store_bank[1] + 1, VTRPOSE_XLU=transpose)
     for family, names in {
         "Elementwise": ("VADD_BF16", "VSUB_BF16", "VMUL_BF16", "VMIN_BF16", "VMAX_BF16", "VMOV",
@@ -58,9 +66,18 @@ def floors(table, design):
         "RowMinMax": ("VREDMIN_ROW_BF16", "VREDMAX_ROW_BF16"), "ColReduce": _COL_REDUCTIONS,
         "LoadImmPair": ("VLI_ALL", "VLI_ROW"), "LoadImmSingle": ("VLI_COL", "VLI_ONE"),
     }.items():
-        _, _, release, result = table[f"kVpu{family}Timing"]
+        sources, results, release, result = table[f"kVpu{family}Timing"]
         uses.update(dict.fromkeys(names, result))
+        vpu.update(names)
+        reads.update(dict.fromkeys(names, [sources]))
+        writes.update(dict.fromkeys(names, [results]))
         pair(names, None, "source_mreg", release + 1)
+        # A lane with two operands waits for both slots and holds them until its last write (VectorFSM.scala:223-237).
+        for name in names:
+            pair({name}, vpu if name in _VPU_TWO_PORT else _VPU_TWO_PORT, None, result - 1)
+    first, second, step = table["kVpuColReduceTiming"][0]
+    interval = table["kVpuColReducePassInterval"]
+    reads.update(dict.fromkeys(_COL_REDUCTIONS, [(first, second, step), (first + interval, second + interval, step)]))
     banks = {"VLOAD": load_bank[1], "VSTORE": store_bank[1]}
     paths = {"VLOAD": load_path[1] + 1, "VSTORE": store_path[1] + 1, "VTRPOSE_XLU": xlu_path[1] + 1,
              **{name: uses[name] - 1 for name in _COL_REDUCTIONS}}
@@ -73,6 +90,8 @@ def floors(table, design):
                                               ("MUL", "MUL_ACC", "POP_BF16", "POP_FP8", "PUSH_ABF16", "PUSH_AFP8", "PUSH_W"))
         products, pushes, pops = {mat, acc}, {bf, fp, weight}, {pop, pop8}
         uses.update(dict.fromkeys(pops, popped))
+        reads.update(dict.fromkeys(products | pushes, [(table["kMxuSourceReadAge"], table["kMxuSourceReadAge"], 1)]))
+        writes.update(dict.fromkeys(pops, [(table["kMxuPopResultAge"], table["kMxuPopResultAge"], 1)]))
         uses.update(dict.fromkeys({bf, fp}, push_age + 1))
         pair(products, products | pops, "accumulator", row0)
         # A product writes from row0 - 1 through row0 + tile - 2, inclusive.
@@ -97,9 +116,10 @@ def floors(table, design):
             pair({acc}, pops, "accumulator", read[1] + 1)
             pair({fp, bf}, products | {fp}, "accumulator", table["kMxu1AccumulatorUseAfterPush"])
     drain = {name: max(rule[2] for rule in entries) for name, entries in rules.items()}
-    return SimpleNamespace(uses=uses, banks=banks, paths=paths, pairs=rules, drain=drain,
-                           completion=completion, weight_port=weight_port, mreg_banks=cfg["mreg_banks"],
-                           scalar_store=scalar_access + 1, store_bank_age=store_bank[0] - 1)
+    return SimpleNamespace(uses=uses, ports={"read": reads, "write": writes}, vpu=vpu, tile=cfg["tile"], banks=banks,
+                           paths=paths, pairs=rules, drain=drain, completion=completion, weight_port=weight_port,
+                           mreg_banks=cfg["mreg_banks"], scalar_store=scalar_access + 1, load_writeback=load_writeback,
+                           store_bank_age=store_bank[0] - 1)
 
 
 def _signed12(value):
@@ -129,6 +149,7 @@ def branch_targets(words, image):
         else:
             offset = _operands("atlas.branch", word, {})["offset_bytes"]
         try:
+            # A call of a transfer routine has a DELAY there. Only `written_out` admits it, and `check_floors` calls that first.
             if words[redirect_slot(pc, len(words))][0] in _CONTROL | _HALTS | {"DELAY"}:
                 raise ValueError("illegal redirect delay slot")
             targets[pc] = redirect_target(pc, len(words), offset)
@@ -223,13 +244,17 @@ def _vmem_ranges(design, words, block=None):
     return ranges
 
 
-def _mxu_pair_floor(rules, rows, name, operands, reader, reader_operands):
+def _mxu_pair_floor(timing, rows, name, operands, reader, reader_operands):
     floor = 0
-    for users, resource, minimum in rules:
+    for users, resource, minimum in timing.pairs[name]:
         if users is not None and reader not in users:
             continue
         if resource == "source_mreg":
             if reader == "VLOAD":
+                # A load may follow the reads row by row. ScalarCore.scala:160 looks only at writers, so nothing holds it back.
+                (_, _, written, _), = _passes(timing, rows, reader, reader_operands)
+                floor = max([floor] + [age - written + 1 for port, register, age, _ in _passes(timing, rows, name, operands)
+                                       if port == "read" and register == reader_operands["destination"]])
                 continue
             overlap = _registers(rows[name], operands, "read") & _registers(rows[reader], reader_operands, "write")
             if not any(file == "mreg" for file, _ in overlap):
@@ -245,6 +270,31 @@ def _mxu0_weight_floor(timing, words, issues, start, reader_operands):
                     for at in range(start))
     same_bank = words[start][1]["source"] % timing.mreg_banks == reader_operands["activation"] % timing.mreg_banks
     return timing.weight_port if port_busy or same_bank else timing.uses["VMATPUSH_W_MXU0"]
+
+
+def _passes(timing, rows, name, operands):
+    """Yield (port, register, cycle after issue of row 0, cycles from row to row) for each pass over a tensor register."""
+    for port, users in timing.ports.items():
+        for *ages, step in users.get(name, ()):
+            for spec in rows[name].get("register_operands", ()):
+                if spec["register_file"] == "mreg" and spec["access"] in (port, "read_write"):
+                    for register, age in zip(range(operands[spec["field"]], 64), ages[:spec["span"]]):
+                        yield port, register, age, step
+
+
+def _bank_slots(timing, rows, name, operands):
+    """Return ((port, register bank), cycle after issue, row) for each row that an instruction reads or writes.
+
+    The VPU reads one row for both of its slots (VectorEngineTop.scala:94-120), so its reads name their row. Every other
+    access has the port alone. In the cycle in which the word of a scalar load arrives, the RTL takes no SELI and no other
+    write of a scalar register (ScalarCore.scala:454-473). Both write in their issue cycle.
+    """
+    load = name in _SCALAR_LOADS
+    scalar = load or name == "SELI" or any(file == "scalar_register" for file, _ in _registers(rows[name], operands, "write"))
+    return [((port, register % timing.mreg_banks), age + step * row,
+             (register, row) if port == "read" and name in timing.vpu else None)
+            for port, register, age, step in _passes(timing, rows, name, operands) for row in range(timing.tile)] + [
+        (("write", "scalar"), timing.load_writeback if load else 0, None)] * scalar
 
 
 def _check_block(timing, design, rows, words, offset, require_drain, completion_edge, halt_fallthrough=False):
@@ -269,6 +319,38 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
         # delay imm holds the next word for imm cycles after its own (atlas-npu ScalarCore.scala:320-329).
         issues.append(issues[-1] + (operands["cycles"] + 1 if name == "DELAY" else 1))
     end = len(words) - bool(words and words[-1][0] in _HALTS)
+    # A bank of registers reads one row and writes one row in a cycle. The RTL drops a second access, and only assertions of
+    # the simulation see it (MregFile.scala:200-245). A DMA wait may end in any cycle, so what follows it can meet each
+    # access that is still ahead. This also covers a call of a transfer routine, which waits before it returns.
+    taken, last, held = {}, {}, {}
+    for at, (name, operands) in enumerate(words[:end]):
+        if name == "DMA_WAIT_ANY":
+            held = dict(last)
+        slots, blockers = _bank_slots(timing, rows, name, operands), {}
+        for port, age, row in slots:
+            cycle = issues[at] + age
+            start, other = taken.setdefault((port, cycle), (at, row))
+            if (start, other) != (at, row) and (row is None or row != other):
+                blockers.setdefault(start, 0)
+            until, start = held.get(port, (-1, 0))
+            if cycle <= until:
+                blockers[start] = max(blockers.get(start, 0), until - cycle + 1)
+        for port, age, _ in slots:
+            last[port] = max(last.get(port, (-1, 0)), (issues[at] + age, at))
+        for start, wait in sorted(blockers.items()):
+            record = dict(word=offset + start, producer=words[start][0], reader_word=offset + at, reader=name)
+            if start == at:
+                violations.append(record | dict(reason="one instruction needs a port of a register bank twice in one cycle"))
+                continue
+            distance = issues[at] - issues[start]
+            if wait:
+                record["reason"] = "a DMA wait may end in any cycle, and both need one port of the registers"
+            busy = {(port, age): row for port, age, row in _bank_slots(timing, rows, *words[start])}
+            floor = distance + wait
+            while any((port, floor + age) in busy and (row is None or row != busy[port, floor + age])
+                      for port, age, row in slots):
+                floor += 1
+            violations.append(record | dict(distance=distance, floor=floor))
     ranges = _vmem_ranges(design, words, offset)
     bank_bytes = design.software["configuration"]["vmem_bank_bytes"]
     for start, (name, operands) in enumerate(words):
@@ -278,13 +360,12 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
                 raise ValueError(f"word {offset + start}: no issue floor for {name}")
             continue
         if name in timing.pairs:
-            rules = timing.pairs[name]
             for at in range(start + 1, end):
                 distance = issues[at] - issues[start]
                 if distance >= timing.drain[name]:
                     break
                 reader, reader_operands = words[at]
-                floor = _mxu_pair_floor(rules, rows, name, operands, reader, reader_operands)
+                floor = _mxu_pair_floor(timing, rows, name, operands, reader, reader_operands)
                 if distance < floor:
                     violations.append(dict(word=offset + start, producer=name, reader_word=offset + at, reader=reader,
                                            distance=distance, floor=floor))
@@ -313,7 +394,7 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
                 distance = issues[at] - issues[start]
                 if distance >= floor:
                     break
-                if words[at][0] in _PATH_USERS.get(name, {name}):
+                if words[at][0] == name:
                     violations.append(dict(word=offset + start, producer=name, reader_word=offset + at,
                                            reader=words[at][0], distance=distance, floor=floor))
                     break
@@ -387,19 +468,33 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
 
 
 def check_floors(design, image, table=None):
-    """Return reader and block-end floor violations."""
+    """Return reader and block-end floor violations. A call of a transfer routine takes at least one pass through it."""
     timing = floors(read_table() if table is None else read_table(table), design)
+    if len(image) % 4:
+        raise ValueError("image length is not a whole number of words")
+    code = [word for word, in struct.iter_unpack("<I", image)]
+    flat, origin = written_out(code, once=True)
+    image = struct.pack(f"<{len(flat)}I", *flat)
     words = decode_image(design, image)
     rows = {row["id"]: row for row in design.isa["instructions"]}
+    # A call became a NOP there, but its JAL writes the link register.
+    rows["CALL"] = rows["JAL"]
+    for at, pc in enumerate(origin):
+        if code[pc] & 0x7F == _JAL and words[at][0] != "JAL":
+            words[at] = "CALL", {"rd": code[pc] >> 7 & 31}
     if not any(name in _CONTROL for name, _ in words):
         halt = next((at for at, (name, _) in enumerate(words) if name in _HALTS), len(words))
         falls_off_end = halt == len(words)
-        return _check_block(timing, design, rows, words[:halt + 1], 0, require_drain=falls_off_end,
-                            completion_edge=falls_off_end)
-    return [record for start, end, completion_edge in _blocks(words, image)
-            for record in _check_block(
-                timing, design, rows, words[start:end], start, require_drain=True, completion_edge=completion_edge,
-                halt_fallthrough=end < len(words) and words[end][0] in _HALTS)]
+        found = _check_block(timing, design, rows, words[:halt + 1], 0, require_drain=falls_off_end,
+                             completion_edge=falls_off_end)
+    else:
+        found = [record for start, end, completion_edge in _blocks(words, image)
+                 for record in _check_block(
+                     timing, design, rows, words[start:end], start, require_drain=True, completion_edge=completion_edge,
+                     halt_fallthrough=end < len(words) and words[end][0] in _HALTS)]
+    places = [*origin, len(origin) and origin[-1] + 1]
+    return [{key: places[value] if key in ("word", "reader_word", "block_end") else "JAL" if value == "CALL" else value
+             for key, value in record.items()} for record in found]
 
 
 def require_floors(design, image, name="the image"):

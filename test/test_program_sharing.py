@@ -6,6 +6,7 @@ import subprocess
 
 import pytest
 
+import penguin_model
 
 TOOLS = Path(os.environ.get('ATLAS_OOT_BIN_DIR', 'build/bin'))
 NATIVE = bool(os.environ.get('ATLAS_OOT_BIN_DIR'))
@@ -152,33 +153,24 @@ def test_every_incoming_address_is_checked_including_unaligned_interior():
         assert 'bounded DMA address' in refused.stderr
 
 
-def execute(tmp_path, program, initial, trial):
+def execute(program, initial):
     binary = b''.join(row['word_u32'].to_bytes(4,'little') for row in program['instructions'])
-    (tmp_path/'program.bin').write_bytes(binary)
-    (tmp_path/'config.json').write_text(json.dumps(dict(numerics='rtl',compute='cpu',
-        pack_layout='register_rows',dram_base=0x90000000,dram_size=len(initial))))
-    (tmp_path/'initial.bin').write_bytes(initial)
-    out = tmp_path/f'state{trial}'
-    result = subprocess.run([os.environ['ATLAS_RUST_NPU_MODEL'],str(tmp_path/'program.bin'),
-        '--config',str(tmp_path/'config.json'),'--load',f'{0x90000000}:{tmp_path/"initial.bin"}',
-        '--dump-state',str(out)],capture_output=True,check=True)
-    report = json.loads(result.stdout)
-    assert report['completed'] and report['halt_reason'] == 'ecall'
-    return b''.join((out/f'dram_{address:016x}.bin').read_bytes()
-                   for address in range(0x90000000,0x90000000+len(initial),4096))
+    run, memory = penguin_model.run_at(binary, 0x90000000, initial, max_cycles=1000000, interlocked=True)
+    assert run.halted and run.halt == 'ecall', (run.stop, run.halt, run.error)
+    return memory
 
 
-@pytest.mark.skipif(not NATIVE or not os.environ.get('ATLAS_RUST_NPU_MODEL'),
-                    reason='select Atlas tools and Rust')
+@pytest.mark.skipif(not NATIVE or not os.environ.get('ATLAS_PENGUIN_ROOT'),
+                    reason='select Atlas tools and penguin-perfmodel')
 @pytest.mark.parametrize('pipeline', ['--atlas-compile-unscheduled',
                                      '--atlas-compile=enhanced-virtual-scheduling=true'])
-def test_shared_copies_run_once_with_distinct_inputs_and_guarded_outputs(tmp_path, pipeline):
+def test_shared_copies_run_once_with_distinct_inputs_and_guarded_outputs(pipeline):
     _, _, program = compile_program(copy_stages(), True, pipeline)
     for trial in range(3):
         initial = bytes((i*17+trial*23+i//256)%256 for i in range(32768))
         expected = bytearray(initial)
         expected[16384:16384+6144] = initial[:6144]
-        actual = execute(tmp_path, program, initial, trial)
+        actual = execute(program, initial)
         assert actual == expected
 
 

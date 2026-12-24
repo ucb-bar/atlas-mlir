@@ -81,7 +81,7 @@ change its design digest while leaving the hardware contract unchanged.
 | --- | --- |
 | `merlin-oot.json` | Merlin discovers the target, accepted forms and mappings, compiler entry point, and lowering stages. |
 | `global-opt/` | Merlin reads the shared pass order, fusion policy and numerical admission schemes. |
-| `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered functional matrix, BF16 ReLU and fixed-scale FP8 pack operations and verifiers. |
+| `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered functional matrix, bias, ReLU, and fixed-scale FP8 pack operations and verifiers. |
 | `conversion/input_to_tile/` | The input pass rewrites actual dispatches to the registered operation with the same SSA operands and results. |
 | `conversion/tile_to_isa/` | The first pass binds function arguments and returns to DRAM slots. It creates virtual MXU, load, seed, readout and store operations. The established Atlas pipeline allocates resources, emits instructions, inserts waits and verifies timing. |
 | `dialect/isa/` | The Atlas dialect defines the final machine IR. `atlas-emit` encodes it directly. |
@@ -91,8 +91,8 @@ change its design digest while leaving the hardware contract unchanged.
 The adapter checks the call signature against `abi.json` and derives the register geometry and buffer widths from the selected spec and native encoder. It accepts live tensor bytes and returns logical BF16 output bytes after the device completes. The numerical checker uses the same launch and readback path and compares those bytes with an independent golden.
 
 A single-use BF16 readout fed into a same-unit accumulator reload can retain its
-accumulator. Current Merlin-bound MXU1 programs request this edge explicitly in
-`merlin_iface.tile_reuse`. Both arms pass through the same allocation and machine
+accumulator. A placed Merlin program requests this edge explicitly in
+`merlin.tile_reuse`, which the driver passes on as `atlas.tile_reuse`. Both arms pass through the same allocation and machine
 verification. The compile receipt checks the expected counts of physical
 accumulator readouts and reloads. A separately returned intermediate keeps its
 readout. An immutable FP8 weight requested twice can share a load after native
@@ -127,11 +127,30 @@ whole compile succeeds.
 python tools/compile.py interface.mlir --context context.json --out compiled
 ```
 
-`compiled/input.mlir` is the program used for this compile.
-`tile.mlir`, `virtual.mlir`, `optimized.mlir` and `machine.mlir`
-show the successive stages. `atlas-emit --raw-le32` writes `program.bin` as a sequence of
-little-endian 32-bit device words. `abi.json` gives the address, size,
-order and layout of each argument and result. FP8 arguments are row-major
+`compiled/input.mlir` is the program used for this compile. `tile.mlir`, `virtual.mlir`, `optimized.mlir` and
+`machine.mlir` show the successive stages. `atlas-emit --raw-le32` writes `program.bin` as a sequence of
+little-endian 32-bit device words. For a product loop that loads its streamed tiles into VMEM slots, the pass
+`load-atlas-lines` replaces the run of these loads by a loop of 32-byte loads, four DRAM lines at a time, and
+compares the two. If the loop streams more than 64 MiB, the native conversion refuses the loads into slots,
+the run has another form, or the image does not fit the instruction memory, the loop loads each tile where it
+uses it, and `loop_fallback` in `compile.json` says why. A loop that differs from its run or from a replay of
+its tiles, or that a check refuses, stops the compile. A deploy then plans smaller images only if a size limit
+or a result that no run can check is the reason. The model charges each short load, so the modeled cycles of
+such an image rise. If they pass the limit of 100,000,000 for an image, the compile fails and does not fall
+back.
+
+The driver then replaces the DMA commands of 1 KiB or more, also in a loop, by calls of a routine that moves
+the block line by line (see [instruction memory](instruction-memory.md#capacity-and-control-flow)).
+`transfer_calls` in `compile.json` gives the number of calls, the first words of the routines, and the number of
+words before. `machine.mlir` and the word map of `atlas-emit --map-json` stand for the words before this step. An
+image that keeps its commands has `transfer_calls_kept` with the reason, for example the instruction memory, and a
+deploy prints it. A build stops if strict Penguin refuses the words before or after this step, or if the results
+differ. An image whose tiles stay on the chip has neither. `abi.json` gives the address, size,
+order and layout of each argument and result. For an MXU0 image, `mxu0_operands` lists the
+declared operand domain with the inputs and in-image packs that MXU0 multiplies. The checkers
+refuse NaN codes and out-of-range exponents in those inputs only, and the compile refuses a pack
+whose codes can leave the domain. The checkers refuse an MXU0 image whose ABI has no
+`mxu0_operands`, so recompile MXU0 images built before it was added. FP8 arguments are row-major
 A[M,K] and W[N,K]. BF16 tensors place each 16-column half in its own
 1024-byte register image. `compile.json` records the pass order, input and
 image digests, and the number of words. Before publication the driver decodes

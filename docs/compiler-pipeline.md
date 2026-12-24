@@ -200,6 +200,13 @@ the pair. The compiler saves the high half in VMEM and restores it after
 the low reduction for `VADD.BF16`. This preserves finite and infinite bias
 values. NaN biases are outside this guarantee.
 
+The address of a row is that of its boundary slot, or the operand `dram_byte`.
+The rounds of a product loop that differ only in the ports they read share one
+ending, and each round passes the addresses that differ, of its bias rows and of
+its lowest bias tile, to that ending. Where nothing else reads its BF16 result,
+a chain can end with a `pack_fp8`, whose exponent is fixed at compile time. The
+loop then stores only the codes.
+
 ## DMA in virtual IR
 
 Virtual DMA is atomic: a load returns its tile and a store is done when it

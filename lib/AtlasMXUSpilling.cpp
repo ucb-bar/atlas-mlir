@@ -285,8 +285,7 @@ struct SpillAtlasMXUStatePass
     unsigned spills = 0;
     for (auto function : module.getOps<func::FuncOp>())
       if (failed(spillAtlasMXUState(function, maxSpills, spills)) ||
-          failed(placeAtlasSpillSlots(function,
-              VirtualAllocationPlan().fixed().spillWindowWords)))
+          failed(placeAtlasSpillSlots(function, atlasSpillFrameWords(function))))
         return signalPassFailure();
     if (failed(verifyAtlasVirtualModule(module)))
       return signalPassFailure();

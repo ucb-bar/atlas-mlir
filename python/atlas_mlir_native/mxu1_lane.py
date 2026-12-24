@@ -1,9 +1,12 @@
 """Verification arithmetic for the Atlas model47 MXU1 integer product tree."""
 
+import numpy as np
+
+
 def mxu1_cap448_lane(lhs: tuple[int, ...], rhs: tuple[int, ...], seed: int = 0) -> int:
     """E4M3 anchor arithmetic of the functional model, including its BF16 partial.
 
-    Attributed to unmodified npu_model b97b2f5 configs/rtl_math.py ipt_row,
+    Attributed to penguin-perfmodel rtl-math/src/mxu.rs inner_product_dot,
     including its RTL normalization of short sums. This is a verification
     oracle, never an executable compiler or runtime fallback. Each 32-K
     contraction rounds to BF16; the seed participates in anchor selection.
@@ -53,3 +56,44 @@ def mxu1_cap448_lane(lhs: tuple[int, ...], rhs: tuple[int, ...], seed: int = 0) 
     exponent = lead + anchor - 31 + 127
     return (0 if exponent <= 0 else (sign << 15) | 0x7f7f if exponent >= 255
             else (sign << 15) | (exponent << 7) | (sig & 127))
+
+
+def mxu1_cap448_tile(lhs, rhs, seeds):
+    """Every lane of one tile, equal bit for bit to ``mxu1_cap448_lane(lhs[m], rhs[n], seeds[m][n])``.
+
+    Captures compute their golden words with this form. The tests hold it to the scalar lane, which nothing else calls.
+    """
+    lhs, rhs, seeds = (np.asarray(value).astype(np.int64) for value in (lhs, rhs, seeds))
+    if lhs.ndim != 2 or rhs.ndim != 2 or lhs.shape[1] != 32 or rhs.shape[1] != 32:
+        raise ValueError("MXU1 cap448 lane needs 32 FP8 pairs")
+    pe, pm = seeds >> 7 & 255, seeds & 127
+    if seeds.shape != (len(lhs), len(rhs)) or np.any((seeds != 0) & ((pe < 1) | (pe > 254) | (seeds >> 16 != 0))):
+        raise ValueError("MXU1 seed requires finite normal BF16 or positive zero")
+    for codes in (lhs, rhs):
+        field = codes >> 3 & 15
+        if np.any((codes != 0) & ((field == 0) | (field == 15) & (codes & 7 == 7) | (codes >> 8 != 0))):
+            raise ValueError("MXU1 cap448 input is outside positive-zero/finite-normal domain")
+    a, b = lhs[:, None, :], rhs[None, :, :]
+    live = (a != 0) & (b != 0)
+    significand = (8 | a & 7) * (8 | b & 7)
+    carry = significand >> 7
+    exponent = np.where(live, (a >> 3 & 15) + (b >> 3 & 15) - 14 + carry, -1024)
+    anchor = np.maximum(exponent.max(axis=2), np.where(seeds & 32767, pe - 127, -1024)) + 7
+    # A shift past 63 bits leaves zero, as the unbounded shift of the scalar lane does.
+    aligned = (significand << 1 - carry << 24) >> np.minimum(anchor[:, :, None] - exponent, 63)
+    total = np.where(live, np.where((a ^ b) >> 7, -aligned, aligned), 0).sum(axis=2)
+    shift, sig = anchor - (pe - 127) - 24, np.where(pe, 128, 0) | pm
+    magnitude = np.where(shift >= 0, sig >> np.clip(shift, 0, 63), sig << np.clip(-shift, 0, 31) & 0xffffffff)
+    magnitude = np.where((shift >= 32) | (shift < -31), 0, magnitude)
+    total = total + np.where(seeds & 32768, -magnitude, magnitude)
+    total = (total + (1 << 31) & 0xffffffff) - (1 << 31)
+    magnitude = np.abs(total)
+    lead = np.frexp(magnitude.astype(np.float64))[1].astype(np.int64) - 1
+    shift = np.maximum(0, lead - 7)
+    sig, remainder, half = magnitude >> shift, magnitude & (1 << shift) - 1, 1 << np.maximum(shift, 1) - 1
+    sig = sig << np.clip(7 - lead, 0, 7)
+    sig = sig + ((shift > 0) & ((remainder > half) | (remainder == half) & (sig & 1 == 1)))
+    lead, sig = lead + (sig >= 256), np.where(sig >= 256, sig >> 1, sig)
+    exponent = lead + anchor - 31 + 127
+    word = (total < 0) << 15 | np.where(exponent >= 255, 0x7f7f, exponent << 7 | sig & 127)
+    return np.where((total == 0) | (exponent <= 0), 0, word).astype(np.uint16)

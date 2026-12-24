@@ -17,6 +17,9 @@ struct AtlasCompileOptions : PassPipelineOptions<AtlasCompileOptions> {
   Option<bool> enhancedVirtualScheduling{
       *this, "enhanced-virtual-scheduling", llvm::cl::init(false),
       llvm::cl::desc("Enable register-aware scheduling and address sinking")};
+  Option<bool> mxuPackRelayout{
+      *this, "mxu-pack-relayout", llvm::cl::init(true),
+      llvm::cl::desc("Use an MXU FP8 pop for PACK layout conversion when available")};
   Option<bool> guardedPack{
       *this, "guarded-pack", llvm::cl::desc("Convert proven-finite PACK through MXU"),
       llvm::cl::init(false)};

@@ -50,12 +50,12 @@ struct MerlinInputToTile : PassWrapper<MerlinInputToTile, OperationPass<ModuleOp
         op.emitError("unimplemented Atlas arithmetic or hardware binding contract");
         return signalPassFailure();
       }
-      if (mxu1 && contract.getValue() == mxu1Contract)
+      if (mxu0 || contract.getValue() == mxu1Contract)
         module->setAttr("atlas.explicit_partial_residency", UnitAttr::get(module.getContext()));
       if (op.getName().getStringRef() != "merlin_iface.tile" || !unit ||
-          unit.getValue() != "atlas" || (op.getNumOperands() != 2 && (!mxu1 || op.getNumOperands() != 3)) ||
+          unit.getValue() != "atlas" || (op.getNumOperands() != 2 && op.getNumOperands() != 3) ||
           op.getNumResults() != 1 || op.getNumRegions() || op.getNumSuccessors()) {
-        op.emitError("expected two FP8 operands and a BF16 result (MXU1 also accepts a BF16 partial)");
+        op.emitError("expected two FP8 operands, an optional BF16 partial, and a BF16 result");
         return signalPassFailure();
       }
       OpBuilder builder(&op);

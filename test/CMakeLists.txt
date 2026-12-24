@@ -104,6 +104,7 @@ add_llvm_executable(atlas-verification-test
   cfg-contract-verification.cpp
   dma-allocation-verification.cpp
   dma-helper-verification.cpp
+  line-loads-verification.cpp
   mxu-allocation-verification.cpp
   mxu-contract-verification.cpp
   pack-loop-verification.cpp
@@ -119,7 +120,7 @@ target_link_libraries(atlas-verification-test PRIVATE
   MLIRAtlas MLIRParser MLIRPass MLIRIR MLIRArithDialect MLIRControlFlowDialect
   MLIRFuncDialect)
 mlir_check_all_link_libraries(atlas-verification-test)
-foreach(suite buffer-contract cfg-contract dma-allocation dma-helper mxu-allocation mxu-contract
+foreach(suite buffer-contract cfg-contract dma-allocation dma-helper line-loads mxu-allocation mxu-contract
     pack-loop source-memory-contract tile-contract timing-provider timing-graph)
   add_test(NAME atlas-${suite} COMMAND atlas-verification-test ${suite})
 endforeach()

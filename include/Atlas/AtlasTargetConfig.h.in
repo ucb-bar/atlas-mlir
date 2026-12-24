@@ -4,5 +4,8 @@ namespace mlir::atlas {
 // Selected source configuration, also consumed by the host runtime tools.
 constexpr unsigned kAtlasIMEMCapacityBytes = @ATLAS_IMEM_BYTES@;
 constexpr unsigned kAtlasDMACommandSlots = @ATLAS_DMA_COMMAND_SLOTS@;
+// The DRAM keeps so many lines open, and a transfer of half a line leaves the other half for the next one.
+constexpr unsigned kAtlasDRAMLineBytes = @ATLAS_DRAM_LINE_BYTES@;
+constexpr unsigned kAtlasDRAMLinesInFlight = @ATLAS_DRAM_LINES_IN_FLIGHT@;
 }
 #endif

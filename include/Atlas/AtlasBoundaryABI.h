@@ -10,7 +10,7 @@ namespace mlir::atlas {
 
 // A virtual function's DRAM boundary: input tile slots from
 // atlas.input_dram_base and output slots from atlas.output_dram_base, each
-// slot one BF16 tile; an FP8 input fills the first half of its slot. Each
+// slot one BF16 tile. FP8 tiles and BF16 rows fill only their prefix. Each
 // window spans at least one slot, and through the highest index a boundary
 // tile uses.
 struct AtlasBoundaryABI {

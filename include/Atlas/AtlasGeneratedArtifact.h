@@ -43,6 +43,10 @@ constexpr llvm::StringLiteral kAtlasTagCFGBranch = "atlas.virtual_cfg_branch";
 constexpr llvm::StringLiteral kAtlasTagCFGSource = "atlas.virtual_cfg_source";
 constexpr llvm::StringLiteral kAtlasTagCFGOperation = "atlas.virtual_cfg_operation";
 constexpr llvm::StringLiteral kAtlasTagCFGHelper = "atlas.virtual_cfg_helper";
+// The words of a load into a slot. They keep their order, and no other transfer is in flight beside them.
+constexpr llvm::StringLiteral kAtlasTagDMASlotLoad = "atlas.dma_slot_load";
+// Why load-atlas-lines left such a run as it was.
+constexpr llvm::StringLiteral kAtlasLineLoadsKept = "atlas.line_loads_kept";
 constexpr llvm::StringLiteral kAtlasTagScalarResult = "atlas.virtual_scalar_result";
 constexpr llvm::StringLiteral kAtlasTagTensorResult = "atlas.virtual_tensor_result";
 constexpr llvm::StringLiteral kAtlasTagScalarArgument = "atlas.virtual_scalar_argument";
@@ -63,6 +67,8 @@ enum class AtlasArtifactKind { HandWritten, Generated };
 FailureOr<AtlasArtifactKind> classifyAtlasGeneratedArtifact(ModuleOp module);
 // Fails unless the module classifies as a generated artifact.
 LogicalResult requireAtlasGeneratedArtifact(ModuleOp module);
+// Makes a plain stream of a checked artifact that a later step changes: no marker, contract or tag stays.
+void dropAtlasGeneratedContracts(ModuleOp module);
 
 } // namespace mlir::atlas
 

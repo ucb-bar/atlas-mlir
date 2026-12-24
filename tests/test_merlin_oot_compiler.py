@@ -27,6 +27,8 @@ class AtlasTileTests(unittest.TestCase):
     def test_shared_weight_and_ordered_continuation(self):
         virtual = self.opt(EXAMPLE.read_text(), "--lower-atlas-tile-to-virtual").stdout
         self.assertEqual(virtual.count('"atlas.virtual_input_fp8"'), 4)
+        shared = self.opt(EXAMPLE.read_text(), "--lower-atlas-tile-to-virtual=share-inputs=true").stdout
+        self.assertEqual(shared.count('"atlas.virtual_input_fp8"'), 3)
         self.assertEqual(virtual.count('"atlas.virtual_mxu_accumulate"'), 1)
         optimized = self.opt(virtual, "--reuse-atlas-immutable-weights").stdout
         self.assertEqual(optimized.count('"atlas.virtual_input_fp8"'), 3)
@@ -93,8 +95,96 @@ class AtlasTileTests(unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("scale_code", refused.stderr)
 
+    def test_bias_broadcast_checks_both_halves_without_scalar_copies(self):
+        source = """module {
+  func.func @bias(%a: tensor<32x32xbf16>, %b: tensor<32xbf16>) -> tensor<32x32xbf16> {
+    %out = "atlas_tile.bias"(%a, %b) : (tensor<32x32xbf16>, tensor<32xbf16>) -> tensor<32x32xbf16>
+    return %out : tensor<32x32xbf16>
+  }
+}"""
+        machine = self.opt(source, "--lower-atlas-tile-to-virtual", "--atlas-compile").stdout
+        self.assertNotIn('"atlas.scalar_store"', machine)
+        self.assertEqual(machine.count('kind = "col_max"'), 2)
+        for field, changed, reason in (
+            ('immediate = 65408', 'immediate = 65535', "BF16 row padding"),
+            ('kind = "col_max"', 'kind = "col_min"', "BF16 row broadcast"),
+            ('immediate = -2016', 'immediate = -2048', "DRAM"),
+        ):
+            with self.subTest(field=field):
+                wrong = machine.replace(field, changed, 1)
+                self.assertNotEqual(machine, wrong)
+                refused = subprocess.run([BIN / "atlas-emit", "-"], input=wrong, text=True, capture_output=True)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(reason, refused.stderr)
+
     @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
-    def test_pack_scales_are_checked_at_their_source_sites(self):
+    def test_spilled_immediate_needs_both_original_halves(self):
+        from merlin.contracts import isa, load_design
+
+        design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+        with patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
+            check = runpy.run_path(str(ROOT / "tools/compile.py"))["check_image"]
+
+        def word(name, **args):
+            return struct.pack("<I", isa.encode(design.isa["instructions"], name, args))
+
+        def verify(*middle):
+            image = b"".join((
+                word("VLI_ALL", destination=2, immediate=16128),
+                word("VSTORE", source=2, rs1=0, immediate=0),
+                word("VSTORE", source=3, rs1=0, immediate=8),
+                *middle,
+                word("VLOAD", destination=4, rs1=0, immediate=0),
+                word("VLOAD", destination=5, rs1=0, immediate=8),
+                word("VMUL_BF16", destination=6, lhs=0, rhs=4),
+            ))
+            return check(design, image, {"VLI_ALL": 1}, mappings=(), residency=(),
+                         binary_sites={"scale": ("VMUL_BF16", 1, 16128)}, sites={0: "scale", 5 + len(middle): "scale"})
+
+        self.assertEqual(verify()[3]["scale"]["load_word"], 0)
+        for overwrite in (word("VSTORE", source=2, rs1=0, immediate=8),
+                          word("VSTORE", source=6, rs1=0, immediate=0),
+                          word("SW", rs1=0, rs2=1, immediate_high=0, immediate_low=4),
+                          word("DMA_LOAD_ANY", local_address_register=1, channel=0, host_address_register=2,
+                               size_register=3)):
+            with self.subTest(overwrite=overwrite), self.assertRaisesRegex(ValueError, "no matching immediate"):
+                verify(overwrite)
+
+    @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    def test_the_scale_that_a_dense_pack_loads_is_checked(self):
+        from merlin.contracts import isa, load_design
+
+        types = "tensor<32x32xbf16>", "tensor<32x32xf8E4M3FN>"
+        packs = "".join(f'    %{name} = "atlas_tile.pack_fp8"(%{name}x) {{scale_code = {scale} : i32, dense_rows}} : '
+                        f'({types[0]}) -> {types[1]} loc("{name}")\n' for name, scale in (("a", 121), ("b", 128)))
+        source = (f"module {{\n  func.func @dense(%ax: {types[0]}, %bx: {types[0]}) -> ({types[1]}, {types[1]}) {{\n"
+                  f"{packs}    return %a, %b : {types[1]}, {types[1]}\n  }}\n}}")
+        machine = self.opt(source, "--lower-atlas-tile-to-virtual", "--atlas-compile=mxu-pack-relayout=false",
+                           "--mlir-print-debuginfo").stdout.encode()
+        image = subprocess.check_output([BIN / "atlas-emit", "--raw-le32", "-"], input=machine)
+        word_map = json.loads(subprocess.check_output([BIN / "atlas-emit", "--map-json", "-"], input=machine))
+        with patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
+            compiler = runpy.run_path(str(ROOT / "tools/compile.py"))
+        design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+        options = dict(mappings=(), residency=(), sites=compiler["vector_sites"](word_map, image))
+
+        def check(image, **scales):
+            return compiler["check_image"](design, image, {"VFP8PACK": 2}, pack_scales=scales, **options)[2]
+
+        self.assertEqual({key: row["scale_code"] for key, row in check(image, a=121, b=128).items()}, dict(a=121, b=128))
+        with self.assertRaisesRegex(ValueError, "scale differs from verified source"):
+            check(image, a=121, b=127)
+        # Without its load a pack would take the scale of the pack before it.
+        words = [word for (word,) in struct.iter_unpack("<I", image)]
+        modes = design.isa["instructions"]
+        names = [isa.decode(modes, word)[0] for word in words]
+        self.assertEqual((names.count("SELI"), names.count("SW")), (2, 0))
+        words[names.index("SELI", names.index("SELI") + 1)] = isa.encode(modes, "ADDI", {"rd": 0, "rs1": 0, "immediate": 0})
+        with self.assertRaisesRegex(ValueError, "scale differs from verified source"):
+            check(struct.pack(f"<{len(words)}I", *words), a=121, b=128)
+
+    @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    def test_pack_scales_and_immediates_are_checked_at_their_source_sites(self):
         from merlin.contracts import isa, load_design
 
         source = """module {
@@ -102,29 +192,57 @@ class AtlasTileTests(unittest.TestCase):
       -> (tensor<32x32xf8E4M3FN>, tensor<32x32xf8E4M3FN>) {
     %bf = "atlas_tile.mxu0_matmul"(%a, %b)
       : (tensor<32x32xf8E4M3FN>, tensor<32x32xf8E4M3FN>) -> tensor<32x32xbf16>
-    %left = "atlas_tile.pack_fp8"(%bf) {scale_code = 127 : i32}
+    %a1_factor = "atlas_tile.splat"() {bits = 16128 : i32} : () -> tensor<32x32xbf16> loc("a1")
+    %a1 = "atlas_tile.binary"(%bf, %a1_factor) {kind = "mul"}
+      : (tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16> loc("a1")
+    %a2_factor = "atlas_tile.splat"() {bits = 16000 : i32} : () -> tensor<32x32xbf16> loc("a2")
+    %a2 = "atlas_tile.binary"(%bf, %a2_factor) {kind = "mul"}
+      : (tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16> loc("a2")
+    %left = "atlas_tile.pack_fp8"(%a1) {scale_code = 127 : i32}
       : (tensor<32x32xbf16>) -> tensor<32x32xf8E4M3FN> loc("left")
-    %right = "atlas_tile.pack_fp8"(%bf) {scale_code = 128 : i32}
+    %right = "atlas_tile.pack_fp8"(%a2) {scale_code = 128 : i32}
       : (tensor<32x32xbf16>) -> tensor<32x32xf8E4M3FN> loc("right")
     return %left, %right : tensor<32x32xf8E4M3FN>, tensor<32x32xf8E4M3FN>
   }
 }"""
         virtual = self.opt(source, "--lower-atlas-tile-to-virtual", "--mlir-print-debuginfo").stdout
-        machine = self.opt(virtual, "--atlas-compile", "--mlir-print-debuginfo").stdout.encode()
+        machine = self.opt(virtual, "--atlas-compile=mxu-pack-relayout=false", "--mlir-print-debuginfo").stdout.encode()
         image = subprocess.check_output([BIN / "atlas-emit", "--raw-le32", "-"], input=machine)
         word_map = json.loads(subprocess.check_output([BIN / "atlas-emit", "--map-json", "-"], input=machine))
         with patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
             compiler = runpy.run_path(str(ROOT / "tools/compile.py"))
-        sites = compiler["pack_sites"](word_map, image)
+        sites = compiler["vector_sites"](word_map, image)
         design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
         check = compiler["check_image"]
         scales = {"left": 127, "right": 128}
-        options = dict(mappings=(), residency=(), pack_scales=scales, sites=sites)
-        _, _, packs = check(design, image, {"VFP8PACK": 2}, **options)
+        immediates = {"a1": 16128, "a2": 16000}
+        binary_sites = {k: ("VMUL_BF16", 1, v) for k, v in immediates.items()}
+        options = dict(mappings=(), residency=(), pack_scales=scales, binary_sites=binary_sites, sites=sites)
+        _, _, packs, factors = check(design, image, {"VFP8PACK": 2, "VLI_ALL": 2, "VMUL_BF16": 2}, **options)
+        self.assertEqual({key: row["immediate_bits"] for key, row in factors.items()}, immediates)
         self.assertEqual({key: row["scale_code"] for key, row in packs.items()}, scales)
+        wrong = {**binary_sites, "a1": ("VMUL_BF16", 0, immediates["a1"])}
+        with self.assertRaisesRegex(ValueError, "no matching immediate"):
+            check(design, image, {}, **{**options, "binary_sites": wrong})
 
         words = [word for (word,) in struct.iter_unpack("<I", image)]
         instructions = design.isa["instructions"]
+        altered = words.copy()
+        for key, other in (("a1", "a2"), ("a2", "a1")):
+            index = factors[key]["load_word"]
+            name, args = isa.decode(instructions, words[index])
+            altered[index] = isa.encode(instructions, name, {**args, "immediate": immediates[other]})
+        with self.assertRaisesRegex(ValueError, "VLI_ALL immediate differs from verified source"):
+            check(design, struct.pack(f"<{len(altered)}I", *altered), {}, **options)
+
+        altered = words.copy()
+        index = factors["a1"]["word"]
+        name, args = isa.decode(instructions, words[index])
+        _, other = isa.decode(instructions, words[factors["a2"]["word"]])
+        altered[index] = isa.encode(instructions, name, {**args, "rhs": other["rhs"]})
+        with self.assertRaisesRegex(ValueError, "VMUL_BF16 has no matching immediate"):
+            check(design, struct.pack(f"<{len(altered)}I", *altered), {}, **options)
+
         reaching_scale = {}
         setters = {}
         for index, word in enumerate(words):
@@ -137,7 +255,7 @@ class AtlasTileTests(unittest.TestCase):
             words[index] = isa.encode(instructions, "SELI", {**args, "scale_bits": 255 - scales[source]})
         swapped = b"".join(struct.pack("<I", word) for word in words)
         with self.assertRaisesRegex(ValueError, "native word map differs from emitted word"):
-            compiler["pack_sites"](word_map, swapped)
+            compiler["vector_sites"](word_map, swapped)
         with self.assertRaisesRegex(ValueError, "VFP8PACK scale differs from verified source"):
             check(design, swapped, {"VFP8PACK": 2}, **options)
 

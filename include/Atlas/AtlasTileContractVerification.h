@@ -15,6 +15,14 @@ AtlasTileExpansion atlasTileExpansion(llvm::StringRef sourceOp);
 AtlasTileExpansion atlasTileExpansion(Operation *op);
 constexpr int32_t kMailboxPreludeCommands = 2;
 
+// Tile command indices for a BF16 row. Each DMA replaces just the first
+// 16 lanes of the padded register. The high result survives in scratch.
+struct BF16RowCommands {
+  static constexpr unsigned PadBits = 0xff80; // BF16 negative infinity
+  enum : unsigned { Pad, HighDMA, HighWait, HighLoad, SaveHigh,
+                    LowDMA, LowWait, LowLoad, RestoreHigh, Count };
+};
+
 // Source-derived partial loads whose allocator-owned staging suffix remains
 // zero from an earlier load in the same block. Final buffer verification still
 // checks every surviving word origin in the emitted stream.

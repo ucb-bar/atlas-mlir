@@ -26,6 +26,8 @@ add_definitions(${ATLAS_LLVM_DEFINITIONS})
 file(READ "${PROJECT_SOURCE_DIR}/runtime/selected-host-map.json" ATLAS_HOST_MAP)
 string(JSON ATLAS_IMEM_BYTES GET "${ATLAS_HOST_MAP}" imem_capacity_bytes)
 string(JSON ATLAS_DMA_COMMAND_SLOTS GET "${ATLAS_HOST_MAP}" dma_command_slots)
+string(JSON ATLAS_DRAM_LINE_BYTES GET "${ATLAS_HOST_MAP}" dram_line_bytes)
+string(JSON ATLAS_DRAM_LINES_IN_FLIGHT GET "${ATLAS_HOST_MAP}" dram_lines_in_flight)
 configure_file(include/Atlas/AtlasTargetConfig.h.in
   include/Atlas/AtlasTargetConfig.h @ONLY)
 add_subdirectory(include)

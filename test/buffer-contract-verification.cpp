@@ -99,6 +99,27 @@ void records(MLIRContext &context) {
   check(failed(buildAtlasBufferContract(function, with(cfg, "operations", Builder(&context).getArrayAttr(operations)), tiles)) && diagnosed("buffer contract cannot derive tile readers and PACK endpoints"), "PACK endpoints must be its raw VSTORE then its relayout VLOAD");
 }
 
+// A register-only PACK keeps no buffer record. Its conversion must still see the source's scale code.
+void staticRawPack(MLIRContext &context) {
+  std::string text = sourceText.str();
+  text.replace(text.find("virtual_pack_fp8"), 16, "virtual_static_raw_pack_fp8");
+  auto load = [](Operation &op) { auto l = dyn_cast<ScalarLoadOp>(op); return l && l.getKind() == "seli"; };
+  auto conversion = [](Operation &op) { return isa<VPUPackOp>(op); };
+  struct Case { StringRef name; std::function<void(ModuleOp)> corrupt; };
+  const std::vector<Case> cases = {
+      {"a static raw PACK holds its source scale", nullptr},
+      {"another static scale is refused", [&](ModuleOp m) { set(find(m, load), "offset", 126); }},
+      {"another scale register is refused", [&](ModuleOp m) { set(find(m, load), "dst", fixed().scaleReg + 1); }},
+      {"a scale loaded after the conversion is refused", [&](ModuleOp m) { moveBefore(find(m, conversion), find(m, load)); }},
+  };
+  for (const Case &c : cases) {
+    auto module = runPipeline(context, text, "lower-atlas-virtual-to-machine,insert-atlas-dma-waits");
+    if (!module) { check(false, c.name); continue; }
+    if (c.corrupt) c.corrupt(*module);
+    check(c.corrupt ? rejects(*module, "buffer contract: register-only PACK conversion scale differs") : accepts(*module), c.name, diagnostics);
+  }
+}
+
 void pack(MLIRContext &context) {
   const FixedResourcePlacement &f = fixed();
   auto limit = [&](Operation &op) { auto a = dyn_cast<ALUImmOp>(op); return a && helper(op) && a.getDst() == f.packRowsReg; };
@@ -367,5 +388,5 @@ void emptyStream(MLIRContext &context) {
 } // namespace
 
 void atlas_test::runBufferContract(MLIRContext &context) {
-  records(context); pack(context); countedInitializations(context); joins(context); strayStores(context); readback(context); emptyStream(context);
+  records(context); staticRawPack(context); pack(context); countedInitializations(context); joins(context); strayStores(context); readback(context); emptyStream(context);
 }

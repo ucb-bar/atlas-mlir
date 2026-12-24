@@ -60,6 +60,7 @@ ATLAS_MACHINE_EFFECTS(VirtualMXUReadoutBF16Op)
 ATLAS_MACHINE_EFFECTS(VirtualMXUReadoutFP8Op)
 ATLAS_MACHINE_EFFECTS(VirtualDMALoadFP8Op)
 ATLAS_MACHINE_EFFECTS(VirtualDMALoadBF16Op)
+ATLAS_MACHINE_EFFECTS(VirtualDMALoadSlotOp)
 ATLAS_MACHINE_EFFECTS(VirtualDMAStoreFP8Op)
 ATLAS_MACHINE_EFFECTS(VirtualDMAStoreBF16Op)
 ATLAS_MACHINE_EFFECTS(VirtualDMAStoreBF16SliceOp)
@@ -104,6 +105,11 @@ LogicalResult VirtualReloadFP8Op::verify() { return verifyAtlasSpillOperation(*t
 void VirtualInputBF16Op::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
+  effects.emplace_back(MemoryEffects::Read::get());
+}
+
+void VirtualInputBF16RowOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
   effects.emplace_back(MemoryEffects::Read::get());
 }
 
@@ -246,12 +252,30 @@ static LogicalResult verifyVirtualDMATransfer(Operation *op, Value dramByte,
   return success();
 }
 
+LogicalResult VirtualInputBF16RowOp::verify() {
+  if (!getDramByte())
+    return success();
+  auto address = provenI32AddressSpan(getDramByte(), getOperation());
+  if (!address || address->first % 32 || address->last % 32 ||
+      !atlasDMAMemorySpan(address->first, uint64_t(address->last) - address->first + kAtlasBF16RowBytes))
+    return emitOpError("row address must be a proven 32-byte-aligned selected-memory address");
+  return success();
+}
+
 LogicalResult VirtualDMALoadFP8Op::verify() {
   return verifyVirtualDMATransfer(getOperation(), getDramByte(), getSizeBytes(), kAtlasRegisterBytes);
 }
 
 LogicalResult VirtualDMALoadBF16Op::verify() {
   return verifyVirtualDMATransfer(getOperation(), getDramByte(), getSizeBytes(), kAtlasBF16TileBytes);
+}
+
+LogicalResult VirtualDMALoadSlotOp::verify() {
+  auto slot = getSlot().getDefiningOp<VirtualSlotOp>();
+  if (!slot || slot->getParentOp() != getOperation()->getParentOp() || slot.getKind() != "fp8" ||
+      provenI32(getSizeBytes()) != uint32_t(kAtlasRegisterBytes))
+    return emitOpError("needs a whole FP8 tile and an FP8 slot in the same function");
+  return verifyVirtualDMATransfer(getOperation(), getDramByte(), getSizeBytes(), kAtlasRegisterBytes);
 }
 
 LogicalResult VirtualDMAStoreFP8Op::verify() {
@@ -335,6 +359,11 @@ LogicalResult VirtualMXUAccumulateOp::verify() {
 }
 
 LogicalResult VirtualPackFP8Op::verify() {
+  return inRange(getOperation(), "scale_code",
+                 getScaleCodeAttr().getValue().getSExtValue(), 0, 255);
+}
+
+LogicalResult VirtualStaticRawPackFP8Op::verify() {
   return inRange(getOperation(), "scale_code",
                  getScaleCodeAttr().getValue().getSExtValue(), 0, 255);
 }

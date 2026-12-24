@@ -45,8 +45,9 @@ even-based pair in `0..62`; an FP8 tile uses one register in `0..63`. Each MXU
 | `vpu_splat` | `bits` `0..65535` → BF16 | Same raw bits everywhere; lowers to `atlas.vli` mode `all` |
 | `xlu_transpose` | FP8 → FP8 | Element `(j, i)` is source `(i, j)` |
 | `mxu_matmul` | FP8, FP8, `unit` → BF16 | One reset contraction; the unit affects the result |
-| `pack_fp8` | BF16, `scale_code` → FP8 | Row-major FP8 tile; codes `122..128`; the late relayout pass uses a free MXU accumulator, otherwise lowering interleaves through VMEM |
-| `pack_roundtrip_bf16` | BF16, `scale_code` → BF16 | Pure VPU PACK quantization followed by unit-scale UNPACK; codes `122..128`; restores logical positions for canonical MXU conversion |
+| `pack_fp8` | BF16, `scale_code` → FP8 | Row-major FP8 tile; codes `0..255`; the late relayout pass uses a free MXU accumulator, otherwise lowering interleaves through VMEM |
+| `static_raw_pack_fp8` | BF16, `scale_code` → FP8 | Pure VPU PACK with a scale from SELI; codes `0..255`; keeps the raw byte order, so dense BF16 rows become the rows of an MXU operand |
+| `pack_roundtrip_bf16` | BF16, `scale_code` → BF16 | Pure VPU PACK quantization followed by unit-scale UNPACK; codes `0..255`; restores logical positions for canonical MXU conversion |
 | `dma_load_fp8/bf16` | state, addr, len → state, tile | Atomic DRAM load |
 | `dma_store_fp8/bf16` | state, tile, addr, len → state | Atomic DRAM store |
 | `mxu_load_weight` | state, FP8, `unit` → state, weight | Replace the unit's current weight |

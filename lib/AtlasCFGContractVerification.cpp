@@ -287,10 +287,13 @@ FailureOr<DictionaryAttr> mlir::atlas::buildAtlasCFGContract(
         SmallVector<NamedAttribute> record{field("id",i(operations.lookup(&op))),field("block",i(id)),field("name",b.getStringAttr(op.getName().getStringRef())),field("operands",b.getDenseI32ArrayAttr(operands)),field("results",b.getDenseI32ArrayAttr(results)),field("tile_commands",b.getDenseI32ArrayAttr(tileCommands)),field("mxu_commands",b.getDenseI32ArrayAttr(mxuCommands))};
         if (auto roundtrip = dyn_cast<VirtualPackRoundTripBF16Op>(op))
           record.push_back(field("scale_code", roundtrip.getScaleCodeAttr()));
+        if (auto pack = dyn_cast<VirtualStaticRawPackFP8Op>(op))
+          record.push_back(field("scale_code", pack.getScaleCodeAttr()));
         if (auto store = dyn_cast<VirtualDMAStoreBF16SliceOp>(op))
           record.push_back(field("tile_byte_offset", store.getTileByteOffsetAttr()));
-        if (isAtlasSlotAccess(&op)) {
-          auto slot = atlasAccessedSlot(&op).getDefiningOp<VirtualSlotOp>();
+        auto direct = dyn_cast<VirtualDMALoadSlotOp>(op);
+        if (direct || isAtlasSlotAccess(&op)) {
+          auto slot = (direct ? direct.getSlot() : atlasAccessedSlot(&op)).getDefiningOp<VirtualSlotOp>();
           record.push_back(field("slot_word", slot.getSlotWordAttr()));
           record.push_back(field("slot_words", slot.getWordsAttr()));
           record.push_back(field("slot_kind", slot.getKindAttr()));
@@ -417,10 +420,12 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
     auto d = dyn_cast<DictionaryAttr>(raw); if (!d) return bad();
     StringRef sourceName = contractString(d,"name");
     unsigned fields = sourceName == "atlas.virtual_pack_roundtrip_bf16" ||
+                              sourceName == "atlas.virtual_static_raw_pack_fp8" ||
                               sourceName == "atlas.virtual_dma_store_bf16_slice" ? 8 :
         sourceName == "atlas.virtual_slot_copy" ? 11 :
         sourceName == "atlas.virtual_slot_load" || sourceName == "atlas.virtual_slot_store" ? 12 :
-        sourceName == "atlas.virtual_save" || sourceName == "atlas.virtual_restore" ? 10 : 7;
+        sourceName == "atlas.virtual_save" || sourceName == "atlas.virtual_restore" ||
+                              sourceName == "atlas.virtual_dma_load_slot" ? 10 : 7;
     if (d.size() != fields) return bad();
     auto id = contractI32(d,"id"), owner = contractI32(d,"block");
     if (!id || !expectedOperations.count(*id) || !owner || *owner < 0 || *owner >= int32_t(blocks.size()) || contractString(d,"name").empty() || !d.getAs<DenseI32ArrayAttr>("operands") || !d.getAs<DenseI32ArrayAttr>("results") || !d.getAs<DenseI32ArrayAttr>("tile_commands") || !d.getAs<DenseI32ArrayAttr>("mxu_commands") || !sourceOperations.emplace(*id,d).second) return bad();
@@ -539,16 +544,18 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
   if (seenOperations != expectedOperations || seenEdges.size() != edges.size()) return module.emitOpError("CFG contract requires exactly one issued operation and edge site for every source record");
   for (auto &b : blocks) if (starts[b.id] == ops.size() || (b.condition >= 0 && !seenBranches.count(b.id))) return module.emitOpError("CFG contract missing source block or branch site");
   for (auto &v : values) if (!(v.reg == 0 && v.def == "arith.constant") && (v.def != "argument" || v.block == 0) && !seenResults.count(v.id)) return module.emitOpError("CFG contract missing source result site");
-  // This register-only helper has no buffer-contract record. Verify its exact expansion here, independently of
+  // These register-only helpers have no buffer-contract record. Verify their exact expansion here, independently of
   // instruction tags claiming a result; the buffer contract checks conversion-time scale values in its ERF walk.
   for (auto [id, record] : sourceOperations) {
     atlasProofRecord(AtlasProofKind::CFG);
-    if (contractString(record,"name") != "atlas.virtual_pack_roundtrip_bf16") continue;
+    StringRef name = contractString(record,"name");
+    bool raw = name == "atlas.virtual_static_raw_pack_fp8";
+    if (!raw && name != "atlas.virtual_pack_roundtrip_bf16") continue;
     auto operands = contractI32Array(record,"operands"), results = contractI32Array(record,"results");
     auto scale = contractI32(record,"scale_code");
     if (!scale || *scale < 0 || *scale > 255 || operands.size() != 1 || results.size() != 1
-        || values[operands[0]].type != "bf16" || values[results[0]].type != "bf16"
-        || values[results[0]].def != "atlas.virtual_pack_roundtrip_bf16" || values[results[0]].operands != operands
+        || values[operands[0]].type != "bf16" || values[results[0]].type != (raw ? "fp8" : "bf16")
+        || values[results[0]].def != name || values[results[0]].operands != operands
         || !contractI32Array(record,"tile_commands").empty() || !contractI32Array(record,"mxu_commands").empty())
         return bad();
     SmallVector<Operation *> issued;
@@ -556,6 +563,17 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
       atlasProofRecord(AtlasProofKind::CFG);
       if (contractTag(op,kAtlasTagCFGSource) == id && !isa<DelayOp>(op)
           && !isNop(op)) issued.push_back(op);
+    }
+    if (raw) {
+      auto load = issued.size() == 2 ? dyn_cast<ScalarLoadOp>(issued[0]) : ScalarLoadOp{};
+      auto pack = load ? dyn_cast<VPUPackOp>(issued[1]) : VPUPackOp{};
+      unsigned scaleReg = VirtualAllocationPlan().fixed().scaleReg;
+      if (!pack || load.getKind() != "seli" || load.getDst() != scaleReg || load.getBase() != 0
+          || load.getOffset() != *scale || pack.getDirection() != "bf16_to_fp8" || pack.getScaleReg() != scaleReg
+          || pack.getSrc() != unsigned(values[operands[0]].reg) || pack.getDst() != unsigned(values[results[0]].reg)
+          || contractTag(pack,kAtlasTagTensorResult) != results[0] || contractTag(pack,kAtlasTagCFGOperation) != id)
+        return module.emitOpError("CFG contract static raw PACK fields differ from source conversion");
+      continue;
     }
     if (issued.size() != 4)
       return module.emitOpError("CFG contract PACK roundtrip requires two scale loads and two conversions");
@@ -704,7 +722,50 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
         }
         if (auto matmul = dyn_cast<MXUMatmulOp>(op))
           if (operands.empty() || !tensorRead(matmul.getSrc(),operands[0])) return error("MXU multiply read lost its source tensor origin");
-        if (auto store = dyn_cast<VStoreOp>(op)) {
+        if (name == "atlas.virtual_input_bf16_row") {
+          auto commands = contractI32Array(record, "tile_commands");
+          using Row = BF16RowCommands;
+          if (commands.size() != Row::Count || results.size() != 1) return error("invalid BF16 row expansion");
+          const auto &v = values[results[0]];
+          auto command = contractTag(op, kAtlasTagTileCommand);
+          unsigned tmp = VirtualAllocationPlan().fixed().tensorTemporary;
+          if (v.type != "bf16" || v.def != name || unsigned(v.reg) >= tmp) return error("invalid BF16 row result");
+          // Keep intermediate origins distinct from complete SSA values and unknown (-1).
+          auto partial = [&](unsigned i) { return -2 - commands[i]; };
+          if (auto dma = dyn_cast<DMAOp>(op)) {
+            // A row at a given address comes from that value. The tile contract checks the constant of any other row.
+            auto tiles = module->getAttrOfType<ArrayAttr>(kAtlasTileContract);
+            auto tile = command && tiles ? dyn_cast<DictionaryAttr>(tiles[*command]) : DictionaryAttr();
+            if (!tile || bool(tile.get("dram_span_bytes")) != !operands.empty() ||
+                (!operands.empty() && !same(before.x[dma.getDram()], binary("add", origin(operands[0]),
+                    literal(command == commands[Row::HighDMA] ? kAtlasBF16RowBytes / 2 : 0)))))
+              return error("BF16 row address differs from its source scalar origin");
+          } else if (auto fill = dyn_cast<VLIOp>(op)) {
+            if (fill.getDst() != tmp || fill.getMode() != "all" || fill.getImmediate() != Row::PadBits)
+              return error("BF16 row padding differs");
+            s.tensor[tmp] = s.tensor[tmp + 1] = partial(Row::Pad);
+          } else if (auto store = dyn_cast<VStoreOp>(op)) {
+            auto expected = command == commands[Row::Pad] ? Row::Pad : Row::SaveHigh;
+            if (before.tensor[store.getSrc()] != partial(expected))
+              return error("BF16 row store lost its source");
+          } else if (auto load = dyn_cast<VLoadOp>(op)) {
+            if (command == commands[Row::RestoreHigh]) {
+              if (contractTag(op, kAtlasTagTensorResult) != v.id) return error("missing BF16 row result");
+            } else {
+              if (load.getDst() != tmp || (command != commands[Row::HighLoad] && command != commands[Row::LowLoad]))
+                return error("BF16 half-row load differs");
+              s.tensor[tmp] = partial(command == commands[Row::HighLoad] ? Row::HighLoad : Row::LowLoad);
+            }
+          } else if (auto reduce = dyn_cast<VPUReduceOp>(op)) {
+            bool high = before.tensor[tmp] == partial(Row::HighLoad);
+            if (reduce.getKind() != "col_max" || reduce.getSrc() != tmp ||
+                reduce.getDst() != unsigned(v.reg) || before.tensor[tmp + 1] != partial(Row::Pad) ||
+                (!high && before.tensor[tmp] != partial(Row::LowLoad)))
+              return error("BF16 row broadcast fields or origins differ");
+            if (high) s.tensor[v.reg + 1] = partial(Row::SaveHigh);
+            else s.tensor[v.reg] = v.id;
+          }
+        } else if (auto store = dyn_cast<VStoreOp>(op)) {
           int32_t expected = -1;
           if (name == "atlas.virtual_pack_fp8" && !results.empty()) expected = results[0];
           else if (!operands.empty()) expected = operands[0];
@@ -811,6 +872,9 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
           auto results = contractI32Array(sourceOperations[*source],"results");
           if (contractString(sourceOperations[*source],"name") == "atlas.virtual_slot_copy")
             return success();
+          if (contractString(sourceOperations[*source],"name") == "atlas.virtual_input_bf16_row" &&
+              !op->hasAttr(kAtlasTagTensorResult))
+            return success();
           if (results.size() != 1) return error("tensor load has no unique source result");
           auto &v = values[results[0]];
           if (load.getDst() < unsigned(v.reg) || load.getDst() >= unsigned(v.reg + (v.type == "bf16" ? 2 : 1)))
@@ -872,10 +936,11 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
           if (!vli || vli.getDst() != unsigned(v.reg) ||
               vli.getMode() != "all" || vli.getImmediate() != v.constant)
             return error("tensor splat fields differ");
-        } else if (v.def == "atlas.virtual_raw_pack_fp8") {
+        } else if (v.def == "atlas.virtual_raw_pack_fp8" || v.def == "atlas.virtual_static_raw_pack_fp8") {
           auto pack = dyn_cast<VPUPackOp>(op);
           if (!pack || pack.getDst() != unsigned(v.reg) || pack.getDirection() != "bf16_to_fp8" ||
-              v.operands.size() != 2 || !tensorRead(pack.getSrc(),v.operands[0]))
+              v.operands.size() != (v.def == "atlas.virtual_raw_pack_fp8" ? 2u : 1u) ||
+              !tensorRead(pack.getSrc(),v.operands[0]))
             return error("raw PACK tensor fields or source differ");
         } else if (v.def == "atlas.virtual_pack_roundtrip_bf16") {
           auto unpack = dyn_cast<VPUPackOp>(op);

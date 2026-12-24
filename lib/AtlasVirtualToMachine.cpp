@@ -16,6 +16,7 @@
 #include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasAddressAnalysis.h"
 #include "Atlas/AtlasSpilling.h"
+#include "Atlas/AtlasTiming.h"
 #include "Atlas/AtlasVirtualVerification.h"
 #include "Atlas/AtlasWorkBudget.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -169,6 +170,8 @@ public:
             planned[n]->setAttr(kAtlasTagCFGSource, i32(cfgOperations.lookup(&op)));
             if (isa<VirtualPackFP8Op>(op))
               planned[n]->setAttr(kAtlasTagCFGHelper, str("pack"));
+            if (isa<VirtualDMALoadSlotOp>(op))
+              planned[n]->setAttr(kAtlasTagDMASlotLoad, attrs.getUnitAttr());
           }
           planned.back()->setAttr(kAtlasTagCFGOperation, i32(cfgOperations.lookup(&op)));
           for (Value result : op.getResults()) {
@@ -211,7 +214,7 @@ public:
       for (Operation &op : block) {
         for (Value result : op.getResults())
           recordPlacement(result);
-        if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) {
+        if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp, VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) {
           Value transfer = op.getResult(0);
           dmaAssignments.push_back({transfer, allocation.dma(transfer)});
         }
@@ -250,6 +253,8 @@ public:
     (*emitted)->setAttr("atlas.output_dram_base", builder.getI64IntegerAttr(abi.outputBase));
     if (auto bytes = function->getAttr("atlas.output_dram_bytes"))
       (*emitted)->setAttr("atlas.output_dram_bytes", bytes);
+    if (auto loop = function->getAttr(kAtlasProductLoop))
+      (*emitted)->setAttr(kAtlasProductLoop, loop);
     (*emitted)->setAttr("atlas.scalar_arg_regs", builder.getDenseI32ArrayAttr(allocation.scalarArguments()));
     if (controlBase)
       (*emitted)->setAttr("atlas.control_dram_base", builder.getI64IntegerAttr(*controlBase));
@@ -341,7 +346,7 @@ private:
     SmallVector<VirtualDMAAssignment> assignments;
     for (Block &block : function.getBody())
       for (Operation &op : block)
-        if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op,
+        if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp,
                 VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) {
           Value transfer = op.getResult(0);
           assignments.push_back({transfer, allocation.dma(transfer)});
@@ -551,6 +556,16 @@ private:
     scalarLiterals[dst] = value;
   }
 
+  // The offset of a VLOAD or VSTORE at VMEM word `word` from `base`. It counts 32 words and reaches a whole bank, so a
+  // base in the bank of `word` stays. Another one moves to the start of that bank, which takes one LUI.
+  int32_t vectorOffset(unsigned base, uint32_t word, Location loc) {
+    constexpr uint32_t kVmemBankWords = timing::kVmemBankBytes / 4;
+    std::optional<uint32_t> known = scalarLiterals[base];
+    if (!known || (*known ^ word) / kVmemBankWords || (*known - word) % 32)
+      materializeScalar(base, word / kVmemBankWords * kVmemBankWords, loc);
+    return (int32_t(word) - int32_t(*scalarLiterals[base])) / 32;
+  }
+
   void stageScalarArguments(Location loc) {
     // The first 1-KiB VMEM window is a temporary mailbox. Tensor input DMA
     // may reuse it only after every asynchronous scalar LW has completed.
@@ -645,6 +660,34 @@ private:
     emit<VLoadOp>(loc, dst, /*base=*/fixed().inputBaseReg, /*offset=*/0, "raw");
   }
 
+  void inputRow(unsigned dst, unsigned index, Value at, Location loc) {
+    uint32_t word = fixed().inputWord + index * kAtlasBF16TileWords;
+    unsigned base = fixed().inputBaseReg, dram = fixed().inputDramReg;
+    unsigned tmp = fixed().tensorTemporary;
+    constexpr unsigned bytes = kAtlasBF16RowBytes / 2;
+    // Column max broadcasts the first 16 lanes over 63 rows of negative infinity.
+    emit<VLIOp>(loc, "all", tmp, BF16RowCommands::PadBits);
+    materializeScalar(base, word, loc);
+    emit<VStoreOp>(loc, tmp, base, 0, "raw");
+    materializeScalar(fixed().halfSizeReg, bytes, loc);
+    for (unsigned half : {1u, 0u}) {
+      materializeScalar(base, word, loc);
+      if (at)
+        emit<ALUImmOp>(loc, "addi", dram, scalar(at), half * bytes);
+      else
+        materializeScalar(dram, abi.inputAddress(index) + half * bytes, loc);
+      emit<DMAOp>(loc, "load", fixed().loadChannel, base, dram, fixed().halfSizeReg);
+      emit<DMAWaitOp>(loc, fixed().loadChannel);
+      emit<VLoadOp>(loc, tmp, base, 0, "raw");
+      emit<VPUReduceOp>(loc, "col_max", dst, tmp);
+      // Save the high half before the second reduction overwrites it.
+      if (half)
+        emit<VStoreOp>(loc, dst + 1, base, vectorOffset(base, word + kAtlasRegisterWords, loc), "raw");
+    }
+    materializeScalar(fixed().halfSizeReg, kAtlasRegisterBytes, loc);
+    emit<VLoadOp>(loc, dst + 1, base, vectorOffset(base, word + kAtlasRegisterWords, loc), "raw");
+  }
+
   void outputHalf(unsigned src, uint64_t index, unsigned half, Location loc) {
     uint32_t scratchWord = static_cast<uint32_t>(
         fixed().outputWord + index * kAtlasBF16TileWords + half * kAtlasRegisterWords);
@@ -679,27 +722,17 @@ private:
     if (!src && bytes < tileBytes && !retainedZeros) {
       if (!zeroTemporary)
         emit<VLIOp>(loc, "all", fixed().tensorTemporary, 0);
-      for (unsigned half = 0; half < placement.halves; ++half) {
-        materializeScalar(placement.stagingReg,
-                          placement.stagingWord + half * kAtlasRegisterWords, loc);
-        emit<VStoreOp>(loc, fixed().tensorTemporary + half,
-                       placement.stagingReg, 0, "raw");
-      }
-      materializeScalar(placement.stagingReg, placement.stagingWord, loc);
+      for (unsigned half = 0; half < placement.halves; ++half)
+        emit<VStoreOp>(loc, fixed().tensorTemporary + half, placement.stagingReg,
+                       vectorOffset(placement.stagingReg, placement.stagingWord + half * kAtlasRegisterWords, loc), "raw");
     }
     if (src) {
       // DMA observes only this prefix; the remaining register half need not
       // be copied into private staging for a short store.
       unsigned storeHalves = (bytes + kAtlasRegisterBytes - 1) / kAtlasRegisterBytes;
-      for (unsigned half = 0; half < storeHalves; ++half) {
-        if (half)
-          materializeScalar(placement.stagingReg,
-                            placement.stagingWord + half * kAtlasRegisterWords, loc);
+      for (unsigned half = 0; half < storeHalves; ++half)
         emit<VStoreOp>(loc, /*src=*/*src + half, /*base=*/placement.stagingReg,
-            /*offset=*/0, "raw");
-      }
-      if (storeHalves > 1)
-        materializeScalar(placement.stagingReg, placement.stagingWord, loc);
+            vectorOffset(placement.stagingReg, placement.stagingWord + half * kAtlasRegisterWords, loc), "raw");
     }
     emit<DMAOp>(loc, src ? "store" : "load", /*channel=*/placement.channel,
                 /*reg=*/placement.stagingReg, /*dram=*/placement.dramReg,
@@ -741,10 +774,10 @@ private:
     // VLOAD, as every scratch register is set where it is read.
     const DMATransferPlacement &placement = *load.placement;
     for (unsigned half = 0; half < placement.halves; ++half) {
-      materializeScalar(placement.stagingReg, placement.stagingWord + half * kAtlasRegisterWords, loc);
+      int32_t offset = vectorOffset(placement.stagingReg, placement.stagingWord + half * kAtlasRegisterWords, loc);
       // Its tile command was reserved at the launch.
       record(VLoadOp::create(emitter, loc, stateType(), state, load.dst + half,
-                             placement.stagingReg, /*offset=*/0, "raw"),
+                             placement.stagingReg, offset, "raw"),
              load.firstVLoad + half);
     }
     for (size_t n = first; n < planned.size(); ++n)
@@ -783,9 +816,8 @@ private:
     // expects 32 logical rows of 32 FP8 lanes. Stage the raw packed result
     // in the free upper half of input VMEM and interleave its two 512-byte
     // halves through a bounded 32-row scalar loop.
-    materializeScalar(fixed().outputBaseReg, fixed().packWord, loc);
     emit<VStoreOp>(loc, /*src=*/fp8(pack.getResult()), /*base=*/fixed().outputBaseReg,
-        /*offset=*/0, "raw");
+        vectorOffset(fixed().outputBaseReg, fixed().packWord, loc), "raw");
     materializeScalar(fixed().packSourceRegs[0], fixed().packWord * 4, loc);
     materializeScalar(fixed().packSourceRegs[1], fixed().packWord * 4 + kAtlasRegisterBytes / 2, loc);
     materializeScalar(fixed().packDestinationReg, fixed().packRelayoutWord * 4, loc);
@@ -827,16 +859,16 @@ private:
     redirect(emit<BranchOp>(loc, "blt", /*lhs=*/fixed().packRowReg,
                             /*rhs=*/fixed().packRowsReg, /*offset_bytes=*/0),
              loop);
-    materializeScalar(fixed().inputBaseReg, fixed().packRelayoutWord, loc);
     emit<VLoadOp>(loc, /*dst=*/fp8(pack.getResult()), /*base=*/fixed().inputBaseReg,
-        /*offset=*/0, "raw");
+        vectorOffset(fixed().inputBaseReg, fixed().packRelayoutWord, loc), "raw");
     return success();
   }
 
   LogicalResult lowerOperation(Operation &op) {
     Location loc = op.getLoc();
     if (auto pack = dyn_cast<VirtualRawPackFP8Op>(op)) {
-      materializeScalar(fixed().outputBaseReg, fixed().packWord * 4, loc);
+      // The CFG contract requires this address load for each pack.
+      materializeScalar(fixed().outputBaseReg, fixed().packWord * 4, loc, /*forceIssue=*/true);
       emit<ScalarStoreOp>(loc, "sw", scalar(pack.getScale()), fixed().outputBaseReg, 0);
       tagTileCommand();
       emit<ScalarLoadOp>(loc, "seld", fixed().scaleReg, fixed().outputBaseReg, 0);
@@ -920,18 +952,18 @@ private:
       unsigned reg = copy ? (scalarValue ? fixed().scalarTemporary : fixed().tensorTemporary) :
           scalarValue ? scalar(value) : isa<VirtualBF16Type>(value.getType()) ? tile(value) : fp8(value);
       auto access = [&](bool write, uint32_t word) {
-        materializeScalar(fixed().dmaBaseReg, scalarValue ? word * 4 : word, loc);
         unsigned base = fixed().dmaBaseReg;
         if (scalarValue) {
+          materializeScalar(base, word * 4, loc);
           if (write)
             emit<ScalarStoreOp>(loc, "sw", /*src=*/reg, base, /*offset=*/0);
           else
             emit<ScalarLoadOp>(loc, "lw", /*dst=*/reg, base, /*offset=*/0);
           tagTileCommand();
         } else if (write) {
-          emit<VStoreOp>(loc, /*src=*/reg, base, /*offset=*/0, "raw");
+          emit<VStoreOp>(loc, /*src=*/reg, base, vectorOffset(base, word, loc), "raw");
         } else {
-          emit<VLoadOp>(loc, /*dst=*/reg, base, /*offset=*/0, "raw");
+          emit<VLoadOp>(loc, /*dst=*/reg, base, vectorOffset(base, word, loc), "raw");
         }
       };
       for (unsigned half = 0; half < (scalarValue ? 1 : source.getWords() / kAtlasRegisterWords); ++half) {
@@ -953,14 +985,18 @@ private:
       Value value = atlasSpillTile(&op);
       unsigned reg = isa<VirtualBF16Type>(value.getType()) ? tile(value) : fp8(value);
       for (unsigned half = 0; half < halves; ++half) {
-        materializeScalar(fixed().dmaBaseReg, word + half * kAtlasRegisterWords, loc);
+        unsigned base = fixed().dmaBaseReg;
+        int32_t offset = vectorOffset(base, word + half * kAtlasRegisterWords, loc);
         if (store)
-          emit<VStoreOp>(loc, /*src=*/reg + half, /*base=*/fixed().dmaBaseReg,
-              /*offset=*/0, "raw");
+          emit<VStoreOp>(loc, /*src=*/reg + half, base, offset, "raw");
         else
-          emit<VLoadOp>(loc, /*dst=*/reg + half, /*base=*/fixed().dmaBaseReg,
-              /*offset=*/0, "raw");
+          emit<VLoadOp>(loc, /*dst=*/reg + half, base, offset, "raw");
       }
+      return success();
+    }
+    if (auto load = dyn_cast<VirtualDMALoadSlotOp>(op)) {
+      launchDMA(op.getResult(0), load.getDramByte(), load.getSizeBytes(), std::nullopt, loc);
+      ++nextTileCommand; // its DMA.WAIT, which insert-atlas-dma-waits issues
       return success();
     }
     if (auto load = dyn_cast<VirtualDMALoadFP8Op>(op)) {
@@ -977,6 +1013,10 @@ private:
       launchDMA(op.getResult(0), store->dram->get(), store->size->get(),
                 source + store->tileByteOffset / kAtlasRegisterBytes, loc);
       ++nextTileCommand; // its DMA.WAIT, which insert-atlas-dma-waits issues
+      return success();
+    }
+    if (auto row = dyn_cast<VirtualInputBF16RowOp>(op)) {
+      inputRow(tile(row.getValue()), row.getIndex(), row.getDramByte(), loc);
       return success();
     }
     if (auto input = dyn_cast<VirtualInputBF16Op>(op)) {
@@ -1056,6 +1096,11 @@ private:
     }
     if (auto pack = dyn_cast<VirtualPackFP8Op>(op))
       return lowerPack(pack);
+    if (auto pack = dyn_cast<VirtualStaticRawPackFP8Op>(op)) {
+      emit<ScalarLoadOp>(loc, "seli", fixed().scaleReg, 0, pack.getScaleCode());
+      emit<VPUPackOp>(loc, "bf16_to_fp8", fp8(pack.getResult()), tile(pack.getSrc()), fixed().scaleReg);
+      return success();
+    }
     if (auto roundtrip = dyn_cast<VirtualPackRoundTripBF16Op>(op)) {
       // PACK establishes the exact quantized alphabet before UNPACK restores
       // the original physical BF16 half rows at unit scale.

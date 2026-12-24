@@ -11,7 +11,6 @@ namespace {
 constexpr StringLiteral state = "!atlas.virtual_state";
 constexpr StringLiteral clobber = "DMA helper write clobbers live scalar value";
 constexpr StringLiteral halfSize = "persistent DMA half-size helper is not preserved";
-using Policy = DMAAwaitBasePolicy;
 using P = DMATransferPlacement;
 
 // One atomic DMA between boundary I/O, inside a "loop", before a "join", or on one arm of a "diamond". A load's
@@ -126,16 +125,15 @@ FixedResourcePlacement fixedPlacement() {
 }
 
 void expectAssignments(Fixture &fixture, StringRef name, ArrayRef<VirtualDMAAssignment> assignments, bool valid,
-                       ArrayRef<StringRef> fragments = {}, Policy policy = Policy::Preserved,
+                       ArrayRef<StringRef> fragments = {},
                        const FixedResourcePlacement &fixed = fixedPlacement()) {
   expectVerified(name, valid, fragments,
-                 [&] { return verifyAtlasRegisterAllocation(fixture.function, fixture.registers, fixed, {}, assignments, policy); });
+                 [&] { return verifyAtlasRegisterAllocation(fixture.function, fixture.registers, fixed, {}, assignments); });
 }
 
-void expect(Fixture &fixture, StringRef name, P placement, bool valid, ArrayRef<StringRef> fragments = {},
-            Policy policy = Policy::Preserved) {
+void expect(Fixture &fixture, StringRef name, P placement, bool valid, ArrayRef<StringRef> fragments = {}) {
   VirtualDMAAssignment dma{fixture.dma.transfer, placement};
-  expectAssignments(fixture, name, dma, valid, fragments, policy);
+  expectAssignments(fixture, name, dma, valid, fragments);
 }
 
 void launchTests(MLIRContext &context, bool bf16, bool store) {
@@ -178,17 +176,15 @@ void stagingLoadTests(MLIRContext &context, bool bf16, bool store) {
   if (!live || !dead)
     return;
   std::string keep = "x" + std::to_string(live.reg(live.keep));
-  for (auto policy : {Policy::Preserved, Policy::Rematerialized}) {
-    auto changed = live.dma.placement;
-    changed.stagingReg = live.reg(live.keep);
-    SmallVector<StringRef> fragments;
-    if (!store)
-      fragments = {clobber, "staging VLOAD materialization", keep};
-    expect(live, "staging VLOAD write meets a live scalar", changed, store, fragments, policy);
-    changed = dead.dma.placement;
-    changed.stagingReg = dead.reg(dead.keep);
-    expect(dead, "staging VLOAD write may reuse a dead scalar", changed, true, {}, policy);
-  }
+  auto changed = live.dma.placement;
+  changed.stagingReg = live.reg(live.keep);
+  SmallVector<StringRef> fragments;
+  if (!store)
+    fragments = {clobber, "staging VLOAD materialization", keep};
+  expect(live, "staging VLOAD write meets a live scalar", changed, store, fragments);
+  changed = dead.dma.placement;
+  changed.stagingReg = dead.reg(dead.keep);
+  expect(dead, "staging VLOAD write may reuse a dead scalar", changed, true);
 }
 
 // A DMA-only address or size is an immediate: each launch builds it in its command register, so it claims no register
@@ -296,12 +292,12 @@ void packHelperTests(MLIRContext &context) {
   auto fixed = fixedPlacement();
   fixed.scaleReg = 3; fixed.outputWord = 65536; fixed.packWord = 32768; fixed.packRelayoutWord = 33024;
   fixed.packSourceRegs = {10, 11}; fixed.packDestinationReg = 12; fixed.packRowReg = 13; fixed.packRowsReg = 14; fixed.packTemporaryRegs = {16, 17};
-  expectAssignments(f, "pack preserves unrelated persistent half-size helper", f.transfers, true, {}, Policy::Preserved, fixed);
+  expectAssignments(f, "pack preserves unrelated persistent half-size helper", f.transfers, true, {}, fixed);
   fixed.packRowsReg = fixed.halfSizeReg;
-  expectAssignments(f, "pack row-count write destroys later boundary half-size", f.transfers, false, {halfSize}, Policy::Preserved, fixed);
+  expectAssignments(f, "pack row-count write destroys later boundary half-size", f.transfers, false, {halfSize}, fixed);
   fixed.packRowsReg = 14;
   fixed.packTemporaryRegs[0] = fixed.halfSizeReg;
-  expectAssignments(f, "pack temporary makes later boundary half-size unknown", f.transfers, false, {halfSize}, Policy::Preserved, fixed);
+  expectAssignments(f, "pack temporary makes later boundary half-size unknown", f.transfers, false, {halfSize}, fixed);
 }
 
 constexpr StringLiteral scalarSwap = R"mlir(
@@ -333,10 +329,10 @@ void scalarCopyHelperTests(MLIRContext &context) {
         for (unsigned i = 1; i < 4; ++i)
           f.registers.push_back({block.getArgument(i), 11 + i});
     auto fixed = fixedPlacement();
-    expectAssignments(f, "scalar edge-copy baseline preserves half-size", f.transfers, true, {}, Policy::Preserved, fixed);
+    expectAssignments(f, "scalar edge-copy baseline preserves half-size", f.transfers, true, {}, fixed);
     fixed.halfSizeReg = fixed.scalarTemporary;
     expectAssignments(f, cycle ? "swap cycle clobbers aliased half-size helper" : "noncyclic edge avoids scalar temporary write", f.transfers,
-                      !cycle, cycle ? ArrayRef<StringRef>(halfSize) : ArrayRef<StringRef>(), Policy::Preserved, fixed);
+                      !cycle, cycle ? ArrayRef<StringRef>(halfSize) : ArrayRef<StringRef>(), fixed);
   }
 }
 

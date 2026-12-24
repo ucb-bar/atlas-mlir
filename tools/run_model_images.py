@@ -82,9 +82,11 @@ def launch(raw, ports, values, address, result_bytes):
                                     dump_dram=dumps["dram"], dump_vmem=dumps["vmem"], interlocked=True)
     if not run.halted or run.halt != "ecall":
         raise ValueError(f"unexpected halt: stop={run.stop} halt={run.halt} error={run.error}")
-    # Straight line: every word retires once and the final word is the ECALL (penguin-perfmodel does not count the
-    # halting ECALL as retired, and reports the PC after it, in words).
-    if run.instructions != len(raw) // 4 - 1 or run.pc != len(raw) // 4:
+    # Straight line: every word retires once up to the ECALL (penguin-perfmodel does not count the halting ECALL as
+    # retired, and reports the PC after it, in words). Behind it stand only the routines of calls, whose words come on top.
+    end = [raw[at:at + 4] for at in range(0, len(raw), 4)].index((0x73).to_bytes(4, "little"))
+    called = len(raw) // 4 > end + 1
+    if run.pc != end + 1 or (run.instructions <= end if called else run.instructions != end):
         raise ValueError("straight-line image changed its control flow")
     read = {"dram": list(run.dram), "vmem": list(run.vmem)}
     for kind, rows in preload.items():

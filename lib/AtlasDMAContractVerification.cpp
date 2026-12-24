@@ -92,7 +92,7 @@ FailureOr<ArrayAttr> mlir::atlas::buildAtlasDMAContract(
   SmallVector<Record> records;
   for (const VirtualDMAAssignment &assignment : assignments) {
     Operation *source = assignment.transfer.getDefiningOp();
-    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(source);
+    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp>(source);
     bool bf16 = isa<VirtualDMALoadBF16Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(source);
     // Proven from source SSA only, never planned commands; additions wrap in RV32.
     auto transfer = virtualDMATransfer(source);

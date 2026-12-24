@@ -64,3 +64,14 @@ LogicalResult mlir::atlas::requireAtlasGeneratedArtifact(ModuleOp module) {
     return module.emitOpError("expected an Atlas virtual-to-machine artifact");
   return success();
 }
+
+void mlir::atlas::dropAtlasGeneratedContracts(ModuleOp module) {
+  module->removeAttr(kAtlasGeneratedMarker);
+  for (StringRef name : kContracts)
+    module->removeAttr(name);
+  for (Operation &op : module.getBody()->getOperations()) {
+    for (StringRef tag : kTags)
+      op.removeAttr(tag);
+    op.removeAttr(kAtlasTagDMASlotLoad);
+  }
+}

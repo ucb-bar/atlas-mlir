@@ -25,6 +25,17 @@ def Atlas_VirtualInputBF16Op :
   let hasVerifier = 1;
 }
 
+def Atlas_VirtualInputBF16RowOp :
+    Atlas_Op<"virtual_input_bf16_row",
+             [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "Read one external BF16 row, at dram_byte or in boundary slot index, and broadcast it across a tile";
+  let arguments = (ins Atlas_VirtualStateType:$state,
+                       ConfinedAttr<I32Attr, [IntMinValue<0>]>:$index,
+                       Optional<I32>:$dram_byte);
+  let hasVerifier = 1;
+  let results = (outs Atlas_VirtualStateType:$next, Atlas_VirtualBF16Type:$value);
+}
+
 def Atlas_VirtualInputFP8Op :
     Atlas_Op<"virtual_input_fp8",
              [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
@@ -55,6 +66,15 @@ def Atlas_VirtualDMALoadBF16Op : Atlas_VirtualDMAOp<"virtual_dma_load_bf16"> {
   let arguments = (ins Atlas_VirtualStateType:$state, I32:$dram_byte,
                        I32:$size_bytes);
   let results = (outs Atlas_VirtualStateType:$next, Atlas_VirtualBF16Type:$value);
+}
+
+// Loads one FP8 tile straight into its VMEM slot, for a later restore. Loads of this kind that follow each other stay
+// together, with no other transfer in flight, so that load-atlas-lines can load them line by line.
+def Atlas_VirtualDMALoadSlotOp : Atlas_VirtualDMAOp<"virtual_dma_load_slot"> {
+  let summary = "Load an FP8 tile from DRAM into a VMEM slot";
+  let arguments = (ins Atlas_VirtualStateType:$state, I32:$dram_byte,
+                       I32:$size_bytes, Atlas_VirtualSpillType:$slot);
+  let results = (outs Atlas_VirtualStateType:$next);
 }
 
 def Atlas_VirtualDMAStoreFP8Op : Atlas_VirtualDMAOp<"virtual_dma_store_fp8"> {
@@ -271,6 +291,15 @@ def Atlas_VirtualRawPackFP8Op : Atlas_Op<"virtual_raw_pack_fp8",
   let summary = "PACK a BF16 tile with a runtime scale and raw byte order";
   let arguments = (ins Atlas_VirtualBF16Type:$src, I32:$scale);
   let results = (outs Atlas_VirtualFP8Type:$result);
+}
+
+// The same conversion with a scale known at compile time, which SELI loads
+// without scratch memory.
+def Atlas_VirtualStaticRawPackFP8Op : Atlas_Op<"virtual_static_raw_pack_fp8", [Pure]> {
+  let summary = "PACK a BF16 tile with a static scale and raw byte order";
+  let arguments = (ins Atlas_VirtualBF16Type:$src, I32Attr:$scale_code);
+  let results = (outs Atlas_VirtualFP8Type:$result);
+  let hasVerifier = 1;
 }
 
 def Atlas_VirtualVPUUnaryOp : Atlas_Op<"virtual_vpu_unary", [Pure]> {

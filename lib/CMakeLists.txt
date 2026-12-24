@@ -21,6 +21,7 @@ add_mlir_dialect_library(MLIRAtlas
   AtlasDelayInsertion.cpp
   AtlasDMAWaitInsertion.cpp
   AtlasScheduling.cpp
+  AtlasLineLoads.cpp
   AtlasPipeline.cpp
   AtlasVirtualVerification.cpp
   AtlasBoundaryABI.cpp

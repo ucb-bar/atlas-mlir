@@ -7,10 +7,11 @@ import unittest
 
 from test_dialect import EMIT, OPT
 from test_virtual_lowering import run
-from verification_support import UNTIMED, assert_boundaries, rewrite_line
+from verification_support import UNTIMED, assert_boundaries, insert_after, line_index, moved, rewrite_line
 
 PACK = '"atlas.virtual_pack_fp8"'
 ROUNDTRIP = '"atlas.virtual_pack_roundtrip_bf16"'
+STATIC_RAW = '"atlas.virtual_static_raw_pack_fp8"'
 COPY = '"atlas.virtual_mxu_load_acc_bf16"'
 POP = '"atlas.virtual_mxu_readout_fp8"'
 LATE = "--lower-atlas-pack-relayout"
@@ -74,6 +75,56 @@ class PackRoundTripTests(unittest.TestCase):
                 self.assertIn('src = 62 : i32', packs[1])
                 self.assertNotIn('"atlas.scalar_store"', machine)
                 assert_boundaries(self, machine)
+
+    def test_static_raw_pack_loads_each_scale_without_memory(self) -> None:
+        for scale in range(256):
+            with self.subTest(scale=scale):
+                machine = self.checked(source(scale).replace(PACK, STATIC_RAW), "--atlas-compile")
+                self.assertEqual(machine.count('"atlas.vpu_pack"'), 1)
+                self.assertRegex(machine, f'kind = "seli", offset = {scale} : i32')
+                self.assertNotIn('"atlas.scalar_store"', machine)
+                assert_boundaries(self, machine)
+        for scale in (-1, 256):
+            self.assertIn("scale_code must be in [0, 255]", run("atlas-opt", source(scale).replace(PACK, STATIC_RAW)).stderr)
+
+    def test_static_raw_pack_is_bound_to_its_scale_by_each_contract(self) -> None:
+        load, convert = (lambda line: 'kind = "seli"' in line), (lambda line: '"atlas.vpu_pack"' in line)
+        fields = "CFG contract static raw PACK fields differ from source conversion"
+        for timing in ((), ("--insert-atlas-delays",)):
+            machine = self.checked(source(121).replace(PACK, STATIC_RAW), *MACHINE, *timing)
+            assert_boundaries(self, machine)
+            stray = ("scalar_load", 'kind = "seli", dst = 3 : i32, base = 0 : i32, offset = 122 : i32')
+            owner = re.compile(r"atlas\.virtual_cfg_source = \d+ : i32")
+            for name, changed, diagnostic in (
+                    ("scale", rewrite_line(machine, load, lambda line: increment_field(line, "offset")), fields),
+                    ("scale register", rewrite_line(machine, load, lambda line: increment_field(line, "dst")), fields),
+                    ("source", rewrite_line(machine, convert, lambda line: increment_field(line, "src", 2)), fields),
+                    ("order", moved(machine, convert, load), fields),
+                    # No source operation owns this load, so only the walk over the scale registers sees it.
+                    ("stray load", insert_after(machine, line_index(machine, 'kind = "seli"'), [stray]),
+                     "buffer contract: register-only PACK conversion scale differs"),
+                    ("tile command", rewrite_line(machine, load, lambda line: owner.sub(
+                        lambda tag: f"{tag[0]}, atlas.virtual_tile_command = 0 : i32", line)),
+                     "tile contract has duplicate command id 0")):
+                with self.subTest(change=name, timed=bool(timing)):
+                    assert_boundaries(self, changed, rejects=diagnostic)
+
+    def test_two_live_raw_packs_of_one_tile_each_load_their_scratch_address(self) -> None:
+        dma = '"atlas.virtual_dma_store_fp8"'
+        types = ": (!atlas.virtual_state, !atlas.virtual_fp8, i32, i32) -> !atlas.virtual_state"
+        lines = source().splitlines()
+        first = next(i for i, line in enumerate(lines) if PACK in line)
+        lines[first:first + 1] = [line for name, scale in (("p", 121), ("q", 127)) for line in (
+            f"    %{name}_scale = arith.constant {scale} : i32",
+            f'    %{name} = "atlas.virtual_raw_pack_fp8"(%x, %{name}_scale) '
+            ": (!atlas.virtual_bf16, i32) -> !atlas.virtual_fp8")]
+        last = next(i for i, line in enumerate(lines) if dma in line)
+        lines[last] = lines[last].replace("%done", "%stored")
+        lines[last + 1:last + 1] = ["    %next = arith.constant -1878981632 : i32",
+                                    f"    %done = {dma}(%stored, %q, %next, %bytes) {types}"]
+        machine = self.checked("\n".join(lines) + "\n", "--atlas-compile")
+        self.assertEqual(machine.count('kind = "seld"'), 2)
+        assert_boundaries(self, machine)
 
     def test_automatic_pipeline_removes_scalar_relayout_for_unknown_bf16(self) -> None:
         # Input BF16 carries no finiteness assumption, including at nonunit scale.
