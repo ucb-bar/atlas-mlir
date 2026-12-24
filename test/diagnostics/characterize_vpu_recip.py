@@ -88,11 +88,9 @@ def selected_rtl_recip_bits(raw: int) -> int:
     return sign | (result_exponent << 7) | result_fraction
 
 
-def _assembler_words(assembler_path: Path) -> tuple[int, ...]:
-    if assembler_path.name != "atlas_asm.py":
-        raise ValueError("--assembler must select baremetal/atlas_asm.py")
-    words = tuple(assembler.assemble(ASSEMBLY.read_text(), root=assembler_path.parent))
-    expected = assembler.word("vrecip.bf16 m4, m0", root=assembler_path.parent)
+def _assembler_words() -> tuple[int, ...]:
+    words = tuple(assembler.assemble(ASSEMBLY.read_text()))
+    expected = assembler.word("vrecip.bf16 m4, m0")
     if len(words) != 36 or words[17] != expected:
         raise AssertionError("transcribed VRECIP stream changed")
     return words
@@ -205,8 +203,6 @@ def main() -> None:
     parser.add_argument("--arc-model", required=True, type=Path)
     parser.add_argument("--arc-state", required=True, type=Path)
     parser.add_argument("--modelir", required=True, type=Path)
-    parser.add_argument("--assembler", required=True, type=Path,
-                        help="path to selected baremetal/atlas_asm.py")
     parser.add_argument("--rtl-root", required=True, type=Path)
     parser.add_argument("--arithmetic-root", required=True, type=Path)
     parser.add_argument("--first-panel", type=int, default=0)
@@ -221,10 +217,9 @@ def main() -> None:
     model = args.arc_model.resolve(strict=True)
     state = args.arc_state.resolve(strict=True)
     modelir = args.modelir.resolve(strict=True)
-    assembler = args.assembler.resolve(strict=True)
     source = _source_identity(args.rtl_root.resolve(strict=True),
                               args.arithmetic_root.resolve(strict=True))
-    words = _assembler_words(assembler)
+    words = _assembler_words()
     started = time.monotonic()
     rows, differences = _drive(model, state, modelir, words,
                                args.first_panel, args.panel_count)
@@ -246,7 +241,7 @@ def main() -> None:
         **source,
         "arc_model_sha256": _sha(model),
         "arc_state_sha256": _sha(state),
-        "assembler_sha256": _sha(assembler),
+        "assembler_sha256": _sha(Path(assembler.__file__)),
         "assembly_sha256": _sha(ASSEMBLY),
         "diagnostic_sha256": _sha(Path(__file__)),
         "program_words_sha256": hashlib.sha256(struct.pack("<36I", *words)).hexdigest(),

@@ -75,7 +75,7 @@ def test_mixed_matrix_capture_runs_with_two_exact_results(tmp_path):
 
     linked = tmp_path / "linked.mlir"
     emit_image_call(source, compiled / "compile.json", linked, design=design)
-    binder = image_binder(ROOT, design=design, penguin=runner, penguin_sha256=sha256_file(runner))
+    binder = image_binder(ROOT, design=design, penguin=runner)
     invoke = link_image_calls(linked, design=design, bind=binder)
     def serialize(tensor):
         return tensor.contiguous().view(torch.uint8).numpy().tobytes()

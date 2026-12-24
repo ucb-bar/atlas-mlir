@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from hashlib import file_digest, sha256
+from hashlib import sha256
 import inspect
 import json
 import os
@@ -27,7 +27,9 @@ ATLAS_ECALL = 2
 CHECK_DIRECTORY = "arc"
 _ARC_LOCK = Lock()
 sys.path.insert(0, str(ROOT / "python"))
+from atlas_mlir.toolchain import bin_dir
 
+from atlas_mlir.exactness.penguin_model import verify_runner
 from atlas_mlir_native.layout import pack_bf16_pair_halves, unpack_bf16_pair_halves
 
 
@@ -52,11 +54,6 @@ def _platform(*, modelir=None, model=None, state=None, arc=None):
 
 def _sha(data):
     return sha256(data).hexdigest()
-
-
-def _executable_digest(executable):
-    with executable.open("rb") as stream:
-        return file_digest(stream, "sha256").hexdigest()
 
 
 def _frame(abi, inputs, output_buffers):
@@ -204,40 +201,19 @@ def bind_image(
     image: DeviceImage, signature: FunctionType, *, design: Design,
     modelir: Path | None = None, model: Path | None = None, state: Path | None = None,
     arc: Path | None = None, native_bin: Path | None = None, max_cycles: int = 20000,
-    penguin: Path | None = None, penguin_sha256: str | None = None, timeout: float = 120,
+    penguin: Path | None = None, timeout: float = 120,
 ):
     """Bind one compiled image to a selected Atlas execution platform."""
-    from atlas_mlir_native.tile_abi import TileABI
-
-    if (penguin is None) != (penguin_sha256 is None):
-        raise ValueError("select a Penguin executable with its expected SHA-256")
     if penguin is None:
         modelir, model, state = _platform(modelir=modelir, model=model, state=state, arc=arc)
     else:
         if any(option is not None for option in (arc, modelir, model, state)) or timeout <= 0:
             raise ValueError("select one Atlas platform and a positive timeout")
         penguin = Path(penguin).resolve(strict=True)
-        if not penguin.is_file() or _executable_digest(penguin) != penguin_sha256:
-            raise ValueError("Atlas Penguin model differs from its executable pin")
-    native_bin = Path(native_bin or os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
-    mappings = _mappings(image.record)
-    matrix = tuple(mapping for mapping in mappings if mapping in design.software["mappings"])
-    geometry = TileABI.selected(design, native_bin, **({"mapping": matrix[0]} if matrix else {}))
-    if any(TileABI.selected(design, native_bin, mapping=mapping) != geometry for mapping in matrix[1:]):
-        raise ValueError("Atlas image mappings disagree on their native tile ABI")
-    encoding = image.record["device_image"]
-    word_count = encoding["word_count"]
-    if encoding.get("format", "raw-le32") != "raw-le32":
-        raise ValueError("Atlas requires a raw-le32 device image")
-    if (image.abi.get("schema") != "atlas.oot.tile-abi.v1" or max_cycles < 1
-            or len(image.code) != 4 * word_count or len(image.code) > geometry.imem_bytes):
-        raise ValueError("invalid Atlas device image or ABI")
-    fields = ("tile_m", "tile_n", "tile_k", "register_bytes", "result_registers",
-              "input_slots", "output_slots", "imem_bytes")
-    for name in fields:
-        if image.abi["geometry"][name] != getattr(geometry, name):
-            raise ValueError(f"Atlas ABI geometry differs from the spec: {name}")
-    check_signature(image.abi, signature, geometry, mappings)
+        penguin_sha256 = verify_runner(penguin)
+    if max_cycles < 1:
+        raise ValueError("select a positive cycle bound")
+    mappings = validate_image(image, signature, design, native_bin)
     outputs = [bytes([0xa5]) * slot["bytes"] for slot in image.abi["outputs"]]
 
     def logical(values):
@@ -261,6 +237,32 @@ def bind_image(
         return logical(values)
 
     return invoke
+
+
+def validate_image(image, signature, design, native_bin=None):
+    """Use the native tile geometry for both matrix and vector-only images."""
+    from atlas_mlir_native.tile_abi import TileABI
+
+    native_bin = Path(native_bin) if native_bin else bin_dir(ROOT)
+    mappings = _mappings(image.record)
+    matrix = tuple(mapping for mapping in mappings if mapping in design.software["mappings"])
+    geometry = TileABI.selected(design, native_bin, **({"mapping": matrix[0]} if matrix else {}))
+    if any(TileABI.selected(design, native_bin, mapping=mapping) != geometry for mapping in matrix[1:]):
+        raise ValueError("Atlas image mappings disagree on their native tile ABI")
+    encoding = image.record["device_image"]
+    word_count = encoding["word_count"]
+    if encoding.get("format", "raw-le32") != "raw-le32":
+        raise ValueError("Atlas requires a raw-le32 device image")
+    if (image.abi.get("schema") != "atlas.oot.tile-abi.v1"
+            or not image.code or len(image.code) != 4 * word_count or len(image.code) > geometry.imem_bytes):
+        raise ValueError("invalid Atlas device image or ABI")
+    fields = ("tile_m", "tile_n", "tile_k", "register_bytes", "result_registers",
+              "input_slots", "output_slots", "imem_bytes")
+    for name in fields:
+        if image.abi["geometry"][name] != getattr(geometry, name):
+            raise ValueError(f"Atlas ABI geometry differs from the spec: {name}")
+    check_signature(image.abi, signature, geometry, mappings)
+    return mappings
 
 
 def check_signature(abi, signature, geometry, mappings):

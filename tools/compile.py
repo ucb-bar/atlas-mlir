@@ -6,19 +6,19 @@ from collections import Counter
 from dataclasses import asdict, replace
 from io import StringIO
 import json
-import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
 
+from check_delay_floors import require_floors
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
 from merlin.compiler.interface.tiles import PINS, REUSE, contract_digest, recipe_members
 from merlin.contracts import isa, load_design
-from merlin.contracts.forbidden import forbidden
+from merlin.contracts.isa.policy import forbidden
 from merlin.oot.repository import hooks, manifest
 from merlin.runtime.device_image import publish_image
 from xdsl.dialects.builtin import IntegerAttr, NameLoc, StringAttr, UnitAttr, UnknownLoc, i32
@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 sys.path.insert(0, str(ROOT / "python"))
+from atlas_mlir.toolchain import bin_dir
 from atlas_mlir_native.soc import SOC
 from atlas_mlir_native.tile_abi import TileABI
 
@@ -302,6 +303,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         dma = check_binary(image)
         if dma["status"] != "PASS":
             raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
+        require_floors(design, image)
         identity = ({"mapping": image_mappings[0]} if len(image_mappings) == 1
                     else {"mappings": list(image_mappings)})
         publication = publish_image(work, text.encode(), context, design.name, code=image, abi=abi,
@@ -327,10 +329,10 @@ def main() -> None:
     parser.add_argument("input", type=Path)
     parser.add_argument("--context", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--native-bin", type=Path, default=os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
+    parser.add_argument("--native-bin", type=Path)
     args = parser.parse_args()
     try:
-        compile_image(args.input, args.context, args.out, args.native_bin)
+        compile_image(args.input, args.context, args.out, args.native_bin or bin_dir(ROOT))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"Atlas compile error: {error}")
 

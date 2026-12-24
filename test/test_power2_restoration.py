@@ -3,17 +3,18 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 class Power2RestorationPrototypeTest(unittest.TestCase):
-    @unittest.skipUnless(os.environ.get('ATLAS_RUN_NPU_MODEL') == '1', 'select unchanged model explicitly')
+    @unittest.skipUnless(os.environ.get('ATLAS_PENGUIN_ROOT'), 'ATLAS_PENGUIN_ROOT is unset (penguin-perfmodel rtl-math)')
     def test_selected_model_exhaustive_normal_products_and_broadcasts(self):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temporary:
             receipt = Path(temporary) / 'receipt.json'
-            result = subprocess.run([os.environ['IMPORT_MODEL_PYTHON'],
+            result = subprocess.run([sys.executable,
                 str(Path(__file__).with_name('power2_restoration_model.py')), str(receipt), str(root)],
                 capture_output=True, text=True, timeout=180)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

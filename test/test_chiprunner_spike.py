@@ -23,6 +23,7 @@ void step(void) {
   unsigned starts = STARTS;  /* forwarded to the functional runtime: no launch has started */
   for (int i = 0; i < 4; i++) out[i] = (unsigned char)(in[i] + 1 + starts);
   put("ATLAS STATUS %s CYCLES 1\n");
+  put("ATLAS TICKS LOAD 0 START 0 WAIT 0 CALLS 0\n");
   put("ATLAS HASH y public_output %s\n");  /* the expected output's digest, fixed at build time */
   if (%d) put("ATLAS COMPLETE\n");
   for (;;) {}
@@ -95,7 +96,8 @@ class SpikeStepTests(unittest.TestCase):
         self.assertEqual(journal['completed'][0]['outputs']['y']['after'], hashlib.sha256(b'\x02\x03\x04\x05').hexdigest())
         launch = next((Path(self.tmp.name) / 'logs').glob('launch-1-s0'))
         self.assertEqual((launch / 'uart.log').read_text(),
-                         'ATLAS STATUS 0 CYCLES 1\nATLAS HASH y public_output %s\nATLAS COMPLETE\n' % hashlib.sha256(b'\x02\x03\x04\x05').hexdigest())
+                         'ATLAS STATUS 0 CYCLES 1\nATLAS TICKS LOAD 0 START 0 WAIT 0 CALLS 0\n'
+                         'ATLAS HASH y public_output %s\nATLAS COMPLETE\n' % hashlib.sha256(b'\x02\x03\x04\x05').hexdigest())
 
     def test_failing_status_or_missing_completion_is_a_runtime_failure(self):
         for status, complete in (('3', 0), ('0', 0)):

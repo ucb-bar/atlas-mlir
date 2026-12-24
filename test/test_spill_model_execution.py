@@ -1,15 +1,15 @@
-"""Optional spill execution on a pinned npu_model, separate from RTL checks."""
+"""Spill execution on penguin-perfmodel, the Atlas reference (requires ATLAS_PENGUIN_ROOT), separate from RTL checks.
 
-import dataclasses
-import importlib.metadata
+Ported from npu_model (numerics="rtl"; the MXU cases used randomize_init seed 187). penguin-perfmodel starts the
+registers and MXU buffers from penguin_model.REGISTER_SEED instead, and VMEM is filled with 0xCD as before.
+"""
+
 import json
 import os
 import sys
-import tempfile
 import unittest
-from pathlib import Path
 
-from model_provenance import require_model_revision
+import penguin_model
 
 from test_mxu_spilling import (
     mxu_diamond,
@@ -27,79 +27,58 @@ from test_spill_resources import (
 )
 from test_virtual_spilling import ROOT, compile_program, pressure
 
-MODEL_REVISION = 'b97b2f5a97e432141c4ef8504bec396651d77a8f'
+DRAM_BASE = 0x90000000
 
 
-from tools.model_instructions import model_instruction
+def execute(binary, regions):
+    """Run binary with regions preloaded; dump DRAM from DRAM_BASE through the last region (at least 0x21900 bytes)."""
+    length = max(0x21900, *(address + len(data) - DRAM_BASE for address, data in regions))
+    return penguin_model.run_program(binary, dram=regions, dump_dram=[(DRAM_BASE, length)], max_cycles=500000,
+                                     interlocked=True)
 
 
-@unittest.skipUnless(os.environ.get('ATLAS_RUN_NPU_MODEL') == '1', 'set ATLAS_RUN_NPU_MODEL=1 with the documented model pin')
+@unittest.skipUnless(os.environ.get('ATLAS_PENGUIN_ROOT'), 'ATLAS_PENGUIN_ROOT is unset')
 class SpillModelExecutionTest(unittest.TestCase):
     def test_mxu_spills_restore_before_continuation_on_both_units(self):
-        import torch
-        from npu_model.configs import isa_definition as isa
-        from npu_model.configs.hardware.default import DefaultHardwareConfig
-        from npu_model.logging import LoggerConfig
-        from npu_model.simulation import Simulation
-        from npu_model.software.program import InstantiableProgram
 
         from tools.check_program_decode import decode_binary
 
-        require_model_revision(importlib.metadata.distribution('npu-model'), isa.__file__, MODEL_REVISION)
+        self.assertEqual(penguin_model.penguin_identity()['numerics'], 'rtl')
         inventory = json.loads((ROOT / 'docs/selected-variant-inventory.json').read_text())
-        torch.set_num_threads(1)
-        with tempfile.TemporaryDirectory(prefix='atlas-mxu-spill-model-') as directory:
-            cases = [(unit, continuation, reset, iterations, None)
-                     for unit in (0, 1)
-                     for continuation, reset, iterations in ((False, False, 0), (True, False, 0),
-                                                             (True, True, 0), (True, False, 1),
-                                                             (True, False, 3))]
-            cases += [(None, True, False, 0, take) for take in (0, 1, 2, 3)]
-            for unit, continuation, reset, iterations, take in cases:
-                with self.subTest(unit=unit, continuation=continuation, reset=reset, iterations=iterations, take=take):
-                    if take is None:
-                        tiles, outputs = mxu_inputs(continuation, reset=reset)
-                        source = mxu_loop(unit, iterations) if iterations else mxu_pressure(unit, continuation=continuation, reset=reset)
-                        if iterations:
-                            tiles, outputs = mxu_loop_inputs(iterations)
-                    else:
-                        source = mxu_diamond()
-                        tiles, outputs = mxu_diamond_inputs(take)
-                    _, emitted = compile_program(source)
-                    binary = b''.join(row['word_u32'].to_bytes(4, 'little') for row in emitted['instructions'])
-                    decoded = decode_binary(inventory, binary)
-                    program = InstantiableProgram([model_instruction(row, inventory, isa) for row in decoded['instructions']])
-                    program.dram_base = 0x90000000
-                    initial = bytearray((i*17+43) % 256 for i in range(0x21900))
-                    for i, tile in enumerate(tiles):
-                        initial[i*2048:i*2048+len(tile)] = tile
-                    if take is not None:
-                        initial[0x10000:0x10400] = take.to_bytes(4, 'little') + bytes(1020)
-                    program.memory_regions = [(0, torch.tensor(list(initial), dtype=torch.uint8))]
-                    config = DefaultHardwareConfig()
-                    config.arch_state_config = dataclasses.replace(config.arch_state_config, numerics='rtl',
-                                                                  randomize_init=True, init_seed=187)
-                    simulation = Simulation(config, LoggerConfig(filename=str(Path(directory) / f'{unit}-{continuation}-{reset}-{iterations}-{take}.json')),
-                                            program, verbose=False)
-                    state = simulation.core.arch_state
-                    try:
-                        state.vmem.fill_(0xcd)
-                        simulation.run(max_cycles=500000)
-                        self.assertTrue(state.halted)
-                        self.assertEqual(simulation.get_stats().runtime_errors, 0)
-                        for i, data in enumerate(outputs):
-                            initial[0x20000+i*2048:0x20800+i*2048] = data
-                        self.assertEqual(bytes(state.read_dram(program.dram_base, len(initial)).tolist()), bytes(initial))
-                    finally:
-                        state.close()
+        cases = [(unit, continuation, reset, iterations, None)
+                 for unit in (0, 1)
+                 for continuation, reset, iterations in ((False, False, 0), (True, False, 0),
+                                                         (True, True, 0), (True, False, 1),
+                                                         (True, False, 3))]
+        cases += [(None, True, False, 0, take) for take in (0, 1, 2, 3)]
+        for unit, continuation, reset, iterations, take in cases:
+            with self.subTest(unit=unit, continuation=continuation, reset=reset, iterations=iterations, take=take):
+                if take is None:
+                    tiles, outputs = mxu_inputs(continuation, reset=reset)
+                    source = mxu_loop(unit, iterations) if iterations else mxu_pressure(unit, continuation=continuation, reset=reset)
+                    if iterations:
+                        tiles, outputs = mxu_loop_inputs(iterations)
+                else:
+                    source = mxu_diamond()
+                    tiles, outputs = mxu_diamond_inputs(take)
+                _, emitted = compile_program(source)
+                binary = b''.join(row['word_u32'].to_bytes(4, 'little') for row in emitted['instructions'])
+                decode_binary(inventory, binary)  # the selected decoder admits every emitted word
+                initial = bytearray((i*17+43) % 256 for i in range(0x21900))
+                for i, tile in enumerate(tiles):
+                    initial[i*2048:i*2048+len(tile)] = tile
+                if take is not None:
+                    initial[0x10000:0x10400] = take.to_bytes(4, 'little') + bytes(1020)
+                expected = bytearray(initial)
+                for i, data in enumerate(outputs):
+                    expected[0x20000+i*2048:0x20800+i*2048] = data
+                # The outputs may extend past the preload (the diamond cases do): dump through the last one.
+                run = execute(binary, [(DRAM_BASE, bytes(initial)), (DRAM_BASE + len(initial),
+                                                                     bytes(len(expected) - len(initial)))])
+                self.assertTrue(run.halted, f'{run.stop} {run.halt} {run.error}')
+                self.assertEqual(run.dram[0][:len(expected)], bytes(expected))
 
     def test_spill_programs_execute_with_preserved_inputs_and_guards(self):
-        import torch
-        from npu_model.configs import isa_definition as isa
-        from npu_model.configs.hardware.default import DefaultHardwareConfig
-        from npu_model.logging import LoggerConfig
-        from npu_model.simulation import Simulation
-        from npu_model.software.program import InstantiableProgram
 
         sys.path.insert(0, str(ROOT))
         try:
@@ -107,52 +86,40 @@ class SpillModelExecutionTest(unittest.TestCase):
         finally:
             sys.path.pop(0)
 
-        require_model_revision(importlib.metadata.distribution('npu-model'), isa.__file__, MODEL_REVISION)
+        self.assertEqual(penguin_model.penguin_identity()['numerics'], 'rtl')
         inventory = json.loads((ROOT / 'docs/selected-variant-inventory.json').read_text())
         cases = [('bf16', pressure(), 32), ('block-loop', block_pressure(True), 16),
                  ('scalar', scalar_pressure(), 2), ('scalar-loop', scalar_pressure(True), 2),
                  ('entry', entry_pressure(), 2), ('entry-i1', entry_pressure(True), 2),
                  ('fp8-loop', fp8_block_pressure(), 33)]
-        torch.set_num_threads(1)
-        with tempfile.TemporaryDirectory(prefix='atlas-spill-model-') as directory:
-            for name, source, count in cases:
-                with self.subTest(case=name):
-                    _, emitted = compile_program(source)
-                    binary = b''.join(row['word_u32'].to_bytes(4, 'little') for row in emitted['instructions'])
-                    decoded = decode_binary(inventory, binary)
-                    program = InstantiableProgram([model_instruction(row, inventory, isa) for row in decoded['instructions']])
-                    program.dram_base = 0x90000000
-                    size = 1024 if name == 'fp8-loop' else 2048
-                    tiles = [bytes((j*17+i*29) % 256 for j in range(size)) for i in range(count)]
-                    inputs = [(0x90000000+i*2048, tile) for i, tile in enumerate(tiles)]
-                    if name == 'block-loop':
-                        inputs.append((0x9001f800, bytes([73])*1024))
-                    if name.startswith('scalar'):
-                        inputs.append((0x90010000, (1).to_bytes(4, 'little')+bytes(1020)))
-                    if name.startswith('entry'):
-                        controls = b''.join(value.to_bytes(4, 'little') for value in range(1, 19))
-                        if name == 'entry-i1':
-                            controls += (3).to_bytes(4, 'little')
-                        inputs.append((0x90010000, controls+bytes(1024-len(controls))))
-                    outputs = count if name in ('bf16', 'block-loop', 'fp8-loop') else 1
-                    inputs.append((0x90020000+outputs*size, bytes([91])*64))
-                    program.memory_regions = [(address-program.dram_base, torch.tensor(list(data), dtype=torch.uint8)) for address, data in inputs]
-                    config = DefaultHardwareConfig()
-                    config.arch_state_config = dataclasses.replace(config.arch_state_config, numerics='rtl')
-                    simulation = Simulation(config, LoggerConfig(filename=str(Path(directory) / f'{name}.json')), program, verbose=False)
-                    state = simulation.core.arch_state
-                    try:
-                        state.vmem.fill_(0xcd)
-                        simulation.run(max_cycles=500000)
-                        self.assertTrue(state.halted)
-                        self.assertEqual(simulation.get_stats().runtime_errors, 0)
-                        for i in range(outputs):
-                            expected = tiles[(i+3) % count] if name in ('block-loop', 'fp8-loop') else tiles[i]
-                            self.assertEqual(bytes(state.read_dram(0x90020000+i*size, size).tolist()), expected)
-                        for address, data in inputs:
-                            self.assertEqual(bytes(state.read_dram(address, len(data)).tolist()), data)
-                    finally:
-                        state.close()
+        for name, source, count in cases:
+            with self.subTest(case=name):
+                _, emitted = compile_program(source)
+                binary = b''.join(row['word_u32'].to_bytes(4, 'little') for row in emitted['instructions'])
+                decode_binary(inventory, binary)  # the selected decoder admits every emitted word
+                size = 1024 if name == 'fp8-loop' else 2048
+                tiles = [bytes((j*17+i*29) % 256 for j in range(size)) for i in range(count)]
+                inputs = [(0x90000000+i*2048, tile) for i, tile in enumerate(tiles)]
+                if name == 'block-loop':
+                    inputs.append((0x9001f800, bytes([73])*1024))
+                if name.startswith('scalar'):
+                    inputs.append((0x90010000, (1).to_bytes(4, 'little')+bytes(1020)))
+                if name.startswith('entry'):
+                    controls = b''.join(value.to_bytes(4, 'little') for value in range(1, 19))
+                    if name == 'entry-i1':
+                        controls += (3).to_bytes(4, 'little')
+                    inputs.append((0x90010000, controls+bytes(1024-len(controls))))
+                outputs = count if name in ('bf16', 'block-loop', 'fp8-loop') else 1
+                inputs.append((0x90020000+outputs*size, bytes([91])*64))
+                run = execute(binary, inputs)
+                self.assertTrue(run.halted, f'{run.stop} {run.halt} {run.error}')
+                dram = run.dram[0]
+                for i in range(outputs):
+                    expected = tiles[(i+3) % count] if name in ('block-loop', 'fp8-loop') else tiles[i]
+                    start = 0x20000+i*size
+                    self.assertEqual(dram[start:start+size], expected)
+                for address, data in inputs:
+                    self.assertEqual(dram[address-DRAM_BASE:address-DRAM_BASE+len(data)], data)
 
 
 if __name__ == '__main__':

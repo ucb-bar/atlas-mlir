@@ -1,4 +1,4 @@
-"""Run the two-instruction K64 recurrence on the pinned instruction model."""
+"""Run the two-instruction K64 recurrence on the pinned penguin-perfmodel."""
 import json
 import os
 from pathlib import Path
@@ -13,23 +13,21 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin")).resolve()
 
 
-@unittest.skipUnless(os.environ.get("ATLAS_NPU_MODEL_ROOT") and (BIN / "atlas-opt").is_file(),
-                     "set ATLAS_NPU_MODEL_ROOT and build the native tools")
+@unittest.skipUnless(os.environ.get("ATLAS_PENGUIN_ROOT") and (BIN / "atlas-opt").is_file(),
+                     "set ATLAS_PENGUIN_ROOT and build the native tools")
 class OrderedContinuationModelTest(unittest.TestCase):
     def test_retained_and_published_partials_match_all_bf16_words(self):
         import torch
 
-        npu = Path(os.environ["ATLAS_NPU_MODEL_ROOT"]).resolve()
         runtime_source = ROOT / "python/atlas_mlir/exactness"
-        sys.path[:0] = [str(npu), str(runtime_source), str(ROOT / "python")]
+        sys.path[:0] = [str(runtime_source), str(ROOT / "python")]
         from sources import bind
-        bind(runtime_source, ROOT, modules=("model_runtime",))
-        from model_runtime import MODEL_PIN, ModelRuntime
+        bind(runtime_source, ROOT)
+        import penguin_model
         from atlas_mlir_native.layout import pack_bf16_pair_halves
         from atlas_mlir_native.mxu1_lane import mxu1_cap448_lane
 
-        revision = subprocess.check_output(["git", "-C", npu, "rev-parse", "HEAD"], text=True).strip()
-        self.assertEqual(revision, MODEL_PIN)
+        self.assertEqual(penguin_model.penguin_identity()["numerics"], "rtl")
         torch.set_num_threads(1)
         rng = random.Random(702)
         # Non-symmetric signed operands exercise both 16-column BF16 halves.
@@ -65,16 +63,13 @@ class OrderedContinuationModelTest(unittest.TestCase):
                 for row, tile in zip(abi["inputs"], (a0, w, a1), strict=True):
                     start = row["address"] - base
                     memory[start:start + row["bytes"]] = b"".join(bytes(r) for r in tile)
-                runtime = ModelRuntime(ROOT, npu, [image], work / "model", memory_bytes=extent, memory_base=base)
-                runtime.memory[:] = memory
+                run, actual = penguin_model.run_at(image, base, memory, interlocked=True, max_cycles=1_000_000,
+                                                   scratch=work)
+                self.assertTrue(run.halted and run.halt in ("ebreak", "ecall"), (run.stop, run.halt, run.error))
                 for row, data in zip(abi["outputs"], expected, strict=True):
                     start = row["address"] - base
                     memory[start:start + row["bytes"]] = data
-                for index, (word,) in enumerate(struct.iter_unpack("<I", image)):
-                    runtime.write(None, 0x20000 + index * 4, word)
-                runtime.write(None, 0x40018, 1)
-                runtime.finish()
-                self.assertEqual(runtime.memory, memory)
+                self.assertEqual(actual, bytes(memory))
 
 
 if __name__ == "__main__":

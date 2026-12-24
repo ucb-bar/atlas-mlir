@@ -174,6 +174,12 @@ def load(bundle, elf='chip.elf'):
     return result
 
 
+def complete_records(lines, tag, outputs):
+    """STATUS 0, the host's TICKS, one record per output, and COMPLETE, in emitted order."""
+    head = r'%s STATUS 0 CYCLES [0-9]+\n%s TICKS LOAD [0-9]+ START [0-9]+ WAIT [0-9]+ CALLS [0-9]+' % ((re.escape(tag),)*2)
+    return len(lines) == outputs + 3 and bool(re.fullmatch(head, '\n'.join(lines[:2]))) and lines[-1] == tag + ' COMPLETE'
+
+
 def console_errors(manifest, data, tag):
     """Strict complete UART records with every named digest, in emitted order."""
     text = data.decode('utf-8').replace('\r\n','\n')
@@ -181,9 +187,9 @@ def console_errors(manifest, data, tag):
     lines = text.splitlines()
     wanted = ['%s HASH %s %s %s' % (tag,x['name'],x['role'],x['sha256']) for x in manifest['expected_hashes']]
     errors=[]
-    if len(lines)!=len(wanted)+2 or not lines or not re.fullmatch(re.escape(tag)+r' STATUS 0 CYCLES [0-9]+',lines[0]) or lines[-1]!=tag+' COMPLETE' or not text.endswith('\n'):
+    if not complete_records(lines, tag, len(wanted)) or not text.endswith('\n'):
         errors.append('missing or malformed successful completion')
-    actual=lines[1:-1]
+    actual=lines[2:-1]
     if sorted(actual)!=sorted(wanted): errors.append('UART hashes differ from bound reference')
     return errors
 
@@ -230,11 +236,9 @@ def step_hashes(rows, records, tag):
     hashes = {}
     expected = {(r['id'], r['role']) for r in rows}
     lines = records.splitlines()
-    if (not records.endswith('\n') or len(lines) != len(rows)+2
-            or not re.fullmatch(re.escape(tag) + r' STATUS 0 CYCLES [0-9]+', lines[0])
-            or lines[-1] != tag + ' COMPLETE'):
+    if not records.endswith('\n') or not complete_records(lines, tag, len(rows)):
         raise NumericalError('missing or malformed step completion')
-    for line in lines[1:-1]:
+    for line in lines[2:-1]:
         match = re.fullmatch(re.escape(tag) + r' HASH (\S+) (\S+) ([0-9a-f]{64})', line)
         if not match or (match[1], match[2]) not in expected or match[1] in hashes:
             raise NumericalError('malformed step output hash')

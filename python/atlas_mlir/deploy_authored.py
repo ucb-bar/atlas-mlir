@@ -89,10 +89,7 @@ class AuthoredStages:
         hashes.update({str(program.directory / name): entry['sha256']
                        for name, entry in program.record['files'].items()})
         check_hashes(hashes)
-        host_math = deployment_stages.authored_host_math(out, application.parent)
-        if host_math:
-            hashes.update(host_math['reference_hashes'])
-        context.update(authored_export=source, authored_hashes=hashes, authored_host_math=host_math,
+        context.update(authored_export=source, authored_hashes=hashes,
                        authored_capture_binding=binding)
         deployment_link.objects(context)
 
@@ -103,7 +100,7 @@ class AuthoredStages:
         root = out / 'reference'
         rules = out / 'target-rules.json'
         selected = dict(npu_model_revision=MODEL_REVISION, numerics='rtl', k_order='ascending-k32',
-                        selected_unit='mxu1', execution='host', silu='merlin-host-math-v1',
+                        selected_unit='mxu1', execution='host',
                         host_order={
                             'default': 'lexicographic-f32',
                             'aten.conv2d.default': 'lexicographic-f32',
@@ -111,17 +108,12 @@ class AuthoredStages:
                             'aten.layer_norm.default': 'lexicographic-f32',
                             'aten.native_layer_norm.default': 'lexicographic-f32',
                         })
-        if math := context['authored_host_math']:
-            check_hashes(math['reference_hashes'])
-            selected['host_math'] = math['reference']
         rules.write_text(json.dumps(selected, indent=2) + '\n')
         source = context['authored_export']
         source.verify_unchanged()
         binding = context['authored_capture_binding']
         deployment_stages.evaluate_authored(source.root, rules, root, out / 'reference.log',
                                             binding, context['authored_hashes'][str(binding)])
-        if math:
-            check_hashes(math['reference_hashes'])
         source.verify_unchanged()
         context['reference'] = root
 

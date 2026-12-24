@@ -523,24 +523,19 @@ def _host_elf(root, host, stack_end):
 
 
 class HostArchiveTests(unittest.TestCase):
-    def test_declared_archive_must_be_supplied_by_hash_before_any_build(self):
+    def test_external_archive_refused_before_any_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             application = out / 'compiled' / 'application'
             (application / 'handoff').mkdir(parents=True)
             (application / 'handoff' / 'abi.json').write_text(json.dumps(dict(source='a.c', header='a.h')))
-            archive = out / 'libmath.a'
-            archive.write_bytes(b'archive')
-            other = out / 'libother.a'
-            other.write_bytes(b'other')
-            (application / 'application-c.json').write_text(json.dumps(dict(host_linkage=[dict(
-                schema='merlin.host_linkage_contract.v1', archive_sha256=digest(archive), symbols=['cosf'])])))
-            context = dict(transport='jtag', out=out, host_archives=[other])
+            (application / 'application-c.json').write_text(json.dumps(dict(host_linkage=[dict(symbols=['cosf'])])))
+            context = dict(transport='jtag', out=out)
             prepared = dict(platform_deployment=dict(calls=[dict(placement='host')]))
             with patch.dict('os.environ', ATLAS_BAREMETAL_IDE=tmp), patch.object(d.shutil, 'which', return_value='tool'), \
                     patch('atlas_mlir.deployment_gate.prepare_binding', return_value=prepared), \
                     patch.object(d, '_run') as build:
-                with self.assertRaisesRegex(Refusal, 'declared host math archive is not supplied'):
+                with self.assertRaisesRegex(Refusal, 'external host math archives are unsupported'):
                     d.objects(context)
             build.assert_not_called()
             self.assertFalse((out / 'objects').exists())

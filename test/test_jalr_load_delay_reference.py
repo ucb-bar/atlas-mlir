@@ -25,8 +25,6 @@ def _words() -> tuple[int, ...]:
 
 class JALRLoadDelayReferenceTest(unittest.TestCase):
     def test_typed_words_and_selected_source_timing(self) -> None:
-        if not os.environ.get("ATLAS_ASSEMBLER_ROOT"):
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
         words = _words()
         self.assertEqual(len(words), 14)
         self.assertEqual(words, tuple(assembler.assemble(ASSEMBLY.read_text())))
@@ -81,8 +79,6 @@ class JALRLoadDelayReferenceTest(unittest.TestCase):
             self.skipTest("set selected-source-linked ARC, ModeLIR, and RTL paths")
         model, state, modelir, _ = (pathlib.Path(os.environ[key]).resolve(strict=True)
                                    for key in keys)
-        if not os.environ.get("ATLAS_ASSEMBLER_ROOT"):
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
         words = _words()
         fence_source = SOURCE.read_text().replace(
             '"atlas.delay"(%s5) {cycles = 8 : i32}',

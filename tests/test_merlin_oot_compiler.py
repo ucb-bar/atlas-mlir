@@ -194,6 +194,20 @@ class AtlasTileTests(unittest.TestCase):
             self.assertIn("DMA ring order check failed at word 7", result.stderr)
             self.assertFalse(unsafe.exists())
 
+            fake_emit.write_text(
+                f"#!{sys.executable}\n"
+                "import struct, subprocess, sys\n"
+                f"out = subprocess.check_output([{str(BIN / 'atlas-emit')!r}, *sys.argv[1:]])\n"
+                "if sys.argv[1] == '--raw-le32':\n"
+                "    out = b''.join(struct.pack('<I', 0x1067 if word & 0x707F == 0x1067 else word)  # DELAY 0\n"
+                "                   for word, in struct.iter_unpack('<I', out))\n"
+                "sys.stdout.buffer.write(out)\n"
+            )
+            result = subprocess.run([*command, unsafe, "--native-bin", fake_bin], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Atlas issue floor violation", result.stderr)
+            self.assertFalse(unsafe.exists())
+
             wrong = text.replace(contract_digest(design, "mxu1_matmul"), "0" * 64)
             source.write_text(wrong)
             rejected = temporary / "rejected"

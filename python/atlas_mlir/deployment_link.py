@@ -36,9 +36,6 @@ static atlas_host host;
    form is a sparse ELF whose zero spans are NOBITS, which every loader then skips without reading this table. */
 const uint64_t atlas_window_zero[][2]={ATLAS_WINDOW_ZERO{0,0}};
 extern ssize_t _write(int,const void *,size_t);
-#ifdef ATLAS_HOST_MATH
-extern int merlin_host_check_fp_env(void);
-#endif
 static void emit(const char *s) { _write(1,s,strlen(s)); }
 static void number(uint64_t n) {
   char s[21]; unsigned i=sizeof(s)-1; s[i]=0;
@@ -68,9 +65,6 @@ int main(void) {
   (void)merlin_output_sha256;
   const uint64_t (*zero)[2]=atlas_window_zero; __asm__ volatile("":"+r"(zero));
   int result=clear_window(zero);
-#ifdef ATLAS_HOST_MATH
-  if(!result && !merlin_host_check_fp_env()) result=-1;
-#endif
   atlas_host_map map={MERLIN_DEPLOYMENT_IMEM_BASE,MERLIN_DEPLOYMENT_CSR_BASE,MERLIN_DEPLOYMENT_IMEM_BYTES};
   atlas_host_mmio mmio={atlas_host_direct_read32,atlas_host_direct_write32,0};
   atlas_host_memory memory={0,sync_buffer,0};
@@ -452,6 +446,57 @@ def _object_paths(build):
     return sorted(objects), sorted(sources)
 
 
+_CALL_RELOCATION = r"R_RISCV_CALL(?:_PLT)?\b"
+
+
+def phase_library_calls(code, *, admitted):
+    return set().union(*(_section_library_calls(section, admitted)
+                         for section in re.split(r"^Disassembly of section .*:$", code, flags=re.M)))
+
+
+def _section_library_calls(code, admitted):
+    instructions = {int(address, 16): op.strip() for address, op in re.findall(
+        r"^[ \t]*([0-9a-f]+):[ \t]+((?!R_RISCV_)\S[^\n]*)", code, flags=re.M)}
+    indirect = {address for address, op in instructions.items()
+                if re.match(r"(?:c\.)?(?:call|tail|jal|jalr|jr)\b", op)}
+    direct = {}
+    for address, target in re.findall(
+            r"^[ \t]*([0-9a-f]+):[ \t]+" + _CALL_RELOCATION + r"([^\n]*)", code, flags=re.M):
+        pc = int(address, 16)
+        target = target.strip()
+        if target not in admitted:
+            raise Refusal(f"static merlin.c phase has an unverified call to {target}")
+        if (pc + 4 in direct
+                or not re.fullmatch(r"auipc\s+ra,\s*0x0", instructions.get(pc, ""))
+                or not re.fullmatch(r"jalr\s+ra(?:\s+<[^>]+>)?", instructions.get(pc + 4, ""))):
+            raise ValueError("static merlin.c phase has an unverified call relocation")
+        direct[pc + 4] = target
+    if set(direct) != indirect:
+        raise ValueError("static merlin.c phase contains an unverified call instruction")
+    return set(direct.values())
+
+
+def phase_stack_usage(object_path, entry, *, admitted):
+    from merlin.infra.processes import run
+    from merlin.runtime.artifact import llvm_tool
+
+    symbols = run([llvm_tool("llvm-nm"), "--defined-only", "--extern-only", object_path]).output.splitlines()
+    unresolved = {line.split()[-1] for line in
+                  run([llvm_tool("llvm-nm"), "--undefined-only", object_path]).output.splitlines() if line.strip()}
+    code = run([llvm_tool("llvm-objdump"), "--disassemble", "--reloc", "--no-show-raw-insn", object_path]).output
+    stack = run([llvm_tool("llvm-readobj"), "--stack-sizes", "--relocations", object_path]).output
+    relocated = re.findall(r"^\s*0x[0-9a-fA-F]+\s+" + _CALL_RELOCATION, stack, flags=re.M)
+    decoded = re.findall(r"^[ \t]*[0-9a-f]+:[ \t]+" + _CALL_RELOCATION, code, flags=re.M)
+    if len(relocated) != len(decoded):
+        raise ValueError("static merlin.c phase contains an unverified call relocation")
+    frames = re.findall(r"Functions: \[([^]]+)\]\s+Size: (0x[0-9a-fA-F]+)", stack)
+    libraries = phase_library_calls(code, admitted=admitted)
+    if (len(symbols) != 1 or symbols[0].split()[1:] != ["T", entry] or unresolved != libraries
+            or len(frames) != 1 or frames[0][0] != entry):
+        raise ValueError(f"static merlin.c phase needs one measured RV64 entry: {entry}")
+    return int(frames[0][1], 16), libraries
+
+
 def objects(context, *, directory='objects'):
     """Compile application, checker, startup and drivers without an ELF link."""
     from atlas_mlir_native.elf_build.sections import measure
@@ -473,27 +518,8 @@ def objects(context, *, directory='objects'):
         raise Refusal('paged onchip ELF preparation is unqualified')
     interface = json.loads(safe_path(application / 'handoff' / 'abi.json').read_text())
     c_interface = json.loads(safe_path(application / 'application-c.json').read_text())
-    # Host math is linked only from an archive selected by its declared hash;
-    # its members are bounded by the final ELF record, not by object sizing.
-    candidates = {digest(path): safe_path(path) for path in context.get('host_archives', ())}
-    host_archives = {}
-    for contract in c_interface.get('host_linkage', []):
-        if contract.get('archive_sha256') not in candidates:
-            raise Refusal('declared host math archive is not supplied: ' + str(contract.get('archive_sha256')))
-        host_archives[candidates[contract['archive_sha256']]] = contract['archive_sha256']
-    math = context.get('authored_host_math')
-    math_flags = []
-    admitted = () if 'authored_host_math' in context else ('expf',)
-    if math:
-        from merlin.runtime.host_math_supplier import link_flags
-
-        admitted = math['functions']
-        math_flags = link_flags(admitted)
-        archive = math['archives']['rv64']
-        path = safe_path(archive['path'])
-        if digest(path) != archive['sha256']:
-            raise Refusal('RV64 host-math archive changed before linking')
-        host_archives[path] = archive['sha256']
+    if c_interface.get('host_linkage'):
+        raise Refusal('external host math archives are unsupported')
     root = safe_path(context['out'] / directory)
     root.mkdir(exist_ok=False)
     generated = root / 'generated'
@@ -511,15 +537,13 @@ def objects(context, *, directory='objects'):
     phase_libraries = set()
     phase_entries = set()
     for row in interface.get('host_phases', []):
-        from merlin.runtime.phase_object import phase_stack_usage
-
         entry, member = row['entry'], row['rv64']
         if not re.fullmatch(r'atlas_phase_[0-9]+', entry) or member != f'{entry}.rv64.o':
             raise Refusal('invalid merlin.c host phase member')
         source = safe_path(application / 'handoff' / member)
         target = generated / member
         target.write_bytes(source.read_bytes())
-        stack_bytes, libraries = phase_stack_usage(target, entry, admitted=admitted)
+        stack_bytes, libraries = phase_stack_usage(target, entry, admitted=('expf',))
         if target in phases:
             raise Refusal('duplicate merlin.c host phase')
         phases.append(target)
@@ -538,8 +562,6 @@ def objects(context, *, directory='objects'):
             raise Refusal('platform binding omitted ' + required)
     zero = window_zero_spans(deployment, (generated / 'window.bin').read_bytes())
     harness = _HARNESS.replace('ATLAS_WINDOW_ZERO', ''.join('{%#x,%d},' % span for span in zero))
-    if math:
-        harness = '#define ATLAS_HOST_MATH\n' + harness
     if context.get('f2_pmu'):
         from .deployment_pmu import stage_headers
 
@@ -589,11 +611,11 @@ target_link_libraries(atlas_deployment_objects PRIVATE glossy)
 add_custom_target(atlas_deployment_sizing DEPENDS atlas_deployment_objects glossy)
 add_executable(atlas_deployment $<TARGET_OBJECTS:atlas_deployment_objects>)
 target_link_libraries(atlas_deployment PRIVATE -Wl,--whole-archive glossy -Wl,--no-whole-archive '''
-                     + ''.join(_quoted(path) + ' ' for path in [*phases, *host_archives]) + '''m)
+                     + ''.join(_quoted(path) + ' ' for path in phases) + '''m)
 target_link_options(atlas_deployment PRIVATE "-T''' + str(generated / 'chip.ld').replace('\\', '/').replace('"', '\\"')
                      + '''" -Wl,--gc-sections "-Wl,-Map,'''
-                     + str(root / 'chip.map').replace('\\', '/').replace('"', '\\"') + '" '
-                     + ' '.join(math_flags) + ''')
+                     + str(root / 'chip.map').replace('\\', '/').replace('"', '\\"') + '"'
+                     + ''')
 ''')
     entry = root / 'target.cmake'
     entry.write_text(_DETERMINISTIC_ARCHIVES + 'cmake_language(DEFER CALL include ' + _quoted(final) + ')\n')
@@ -615,14 +637,12 @@ target_link_options(atlas_deployment PRIVATE "-T''' + str(generated / 'chip.ld')
     _run(configure, root / 'configure.log', env=env)
     _configure_check(root / 'configure.log')
     _run([cmake, '--build', build, '--target', 'atlas_deployment_sizing', '-j2'], root / 'objects.log', env=env)
-    if host_archives:
-        check_hashes(host_archives)
     paths, runtime_sources = _object_paths(build)
     measurements = [measure(path) for path in [*paths, *phases]]
     link_command = build / 'CMakeFiles' / 'atlas_deployment.dir' / 'link.txt'
     archives = []
     for argument in shlex.split(link_command.read_text()):
-        if argument.endswith('.a') and safe_path(build / argument) not in host_archives:
+        if argument.endswith('.a'):
             archive = safe_path(build / argument)
             if not archive.is_relative_to(build):
                 raise Refusal('platform archive outside managed build')
@@ -644,9 +664,6 @@ target_link_options(atlas_deployment PRIVATE "-T''' + str(generated / 'chip.ld')
         raise Refusal('bound window plus instruction images exceed the deployment window')
     relocated_host = deployment['host_allocation'].get('placement') == 'after_window_data'
     linked = _sizing_link(build, link_command, root, env, relocating=relocated_host)
-    if host_archives:
-        check_hashes(host_archives)
-        hashes.update((str(path), expected) for path, expected in host_archives.items())
     readelf = shutil.which('riscv64-unknown-elf-readelf')
     if readelf is None:
         raise Refusal('RISC-V readelf must be available on PATH to read generated stack usage')

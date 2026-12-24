@@ -157,11 +157,11 @@ boundary only into or out of such a loop, so a PACK does not complete earlier
 transfers ([DMA across loops](loop-dma-analysis.md)).
 
 Timing passes take `provider=<id>` (default: the module's
-`atlas.timing_provider`, else `npu-model-rtl-match-v1`) from a registry that
+`atlas.timing_provider`, else `atlas-static-timing`) from a registry that
 holds only that default ([`AtlasTimingProvider.h`](../include/Atlas/AtlasTimingProvider.h)).
-The schedulers estimate a DMA transfer with npu_model main's DRAM model
-(`timing::dmaTransferCycles`: 30 cycles, then a 32-byte beat per 23.46 cycles
-loading or 21.68 storing); no check depends on that estimate, since every
+The schedulers estimate a DMA transfer with penguin-perfmodel bb2d5cd's DMA and DRAM model
+(`timing::dmaTransferCycles`: 25 cycles, then a 32-byte beat per 23.46 cycles
+loading or 21.65 storing); no check depends on that estimate, since every
 transfer completes at an explicit `dma.wait`.
 Emission and LLVM handoff of generated programs need `"timed"` state and the
 provider name; hand-written streams need no timing metadata.
@@ -230,9 +230,9 @@ numerical policy, or availability across the stream.
 | `tools/export_llvm_handoff.py` | script | Build the full Atlas → LLVM → ELF bundle for the handoff examples. |
 | `tools/lower_atlas_program.py` | script | Run the stages of `--atlas-compile` and emission, keeping every stage's artifact. |
 
-Both timing passes use npu-model's `rtl-match` rules, ported from
-atlas-compiler-experiments `3ae2b5d`, with DMA VMEM addresses counted in
-words; they are a model, not RTL timing. The LLVM handoff uses one
+Both timing passes default to `atlas-static-timing`. It uses the rules
+ported from atlas-compiler-experiments `3ae2b5d` and counts DMA VMEM
+addresses in words. The LLVM handoff uses one
 inline-assembly block so stock LLVM, which has no Atlas instructions, cannot
 put code between a branch and its delay slot. There is no instruction
 selector, whole-program allocator, Linalg-to-Atlas pass, or callable ABI here.

@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from .provenance import _exporter_pin, _git, _uses_oot
+from .provenance import OOT_EXPORTER, _git
 from .toolchain import ToolchainError
 
 URL = "https://github.com/ucb-ee290c/atlas-torchao.git"
@@ -20,7 +20,7 @@ REFERENCE_LOADER = "src/reference/ref_loader.py"
 def source_root() -> Path:
     """Locate the exporter checkout for the installed compiler stack."""
     return Path(os.environ.get("ATLAS_TORCHAO_ROOT", Path.home() / ".cache" / "atlas-mlir" /
-                               "atlas-torchao" / _exporter_pin())).expanduser().resolve()
+                               "atlas-torchao" / OOT_EXPORTER)).expanduser().resolve()
 
 
 def reference_submodules(root):
@@ -29,7 +29,7 @@ def reference_submodules(root):
     The names and commits come from the PINS table of REFERENCE_LOADER at the pinned revision. Each one must be
     a submodule in that revision's .gitmodules whose recorded commit equals the declared one.
     """
-    revision = _exporter_pin()
+    revision = OOT_EXPORTER
 
     def read(*args):
         try:
@@ -65,11 +65,9 @@ def reference_submodules(root):
     return tuple(paths)
 
 
-def check(root: Path | str, *, require_references: bool | None = None) -> str:
+def check(root: Path | str, *, require_references: bool = False) -> str:
     """Check the pinned checkout and report the state of its reference submodules."""
-    if require_references is None:
-        require_references = not _uses_oot()
-    if _git(root, "rev-parse", "HEAD") != _exporter_pin():
+    if _git(root, "rev-parse", "HEAD") != OOT_EXPORTER:
         raise ToolchainError("atlas-torchao revision differs; call atlas_mlir.torchao.setup() in a fresh directory")
     if _git(root, "status", "--porcelain", "--untracked-files=no"):
         raise ToolchainError("atlas-torchao checkout or reference submodules have tracked changes")
@@ -90,10 +88,8 @@ def setup():
     if not root.exists():
         root.mkdir(parents=True)
         for args in (("init",), ("remote", "add", "origin", URL),
-                     ("fetch", "--depth", "1", "origin", _exporter_pin()),
-                     ("restore", "--source=FETCH_HEAD", "--staged", "--worktree", "--", ".",
-                      ":(exclude,icase)*hammer*", ":(exclude,icase)*vlsi*",
-                      ":(exclude,icase)*tstech16c*", ":(exclude,icase)*tstech16i*"),
+                     ("fetch", "--depth", "1", "origin", OOT_EXPORTER),
+                     ("restore", "--source=FETCH_HEAD", "--staged", "--worktree", "--", "."),
                      ("update-ref", "--no-deref", "HEAD", "FETCH_HEAD")):
             subprocess.run(["git", "-C", str(root), *args], check=True)
         subprocess.run(["git", "-C", str(root), "submodule", "update", "--init", "--depth", "1",
@@ -132,9 +128,9 @@ def activate() -> dict:
         raise ToolchainError("quantized capture needs the pinned exporter sources: call atlas_mlir.torchao.setup()")
     status = check(root)
     # Upstream exporter modules use top-level imports and are missing from its
-    # published package list. Keep this scoped to the capture subprocess; do not
+    # published package list. Keep this scoped to the current interpreter; do not
     # install its conflicting xDSL pins or unrelated training dependencies.
     for directory in (root / "src", root / "src/exporter"):
         sys.path.insert(0, str(directory))
     sys.meta_path.insert(0, _OneModulePerFile(root / "src/exporter"))
-    return {"revision": _exporter_pin(), "reference_submodules": status}
+    return {"revision": OOT_EXPORTER, "reference_submodules": status}

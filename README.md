@@ -26,8 +26,7 @@ The [design page](docs/design.md) explains how a model reaches Atlas.
 
 ## Merlin OOT compiler
 
-The migration branch exposes a second entry through `merlin-oot.json`. The
-current Merlin environment verifies a placed tile program and calls this
+Merlin finds this compiler through `merlin-oot.json`. Merlin verifies a placed tile program and calls this
 repository's native compiler. The returned directory contains functional
 tile SSA, virtual resources, timed instructions, `program.bin` and its DRAM
 ABI. Build, replay and contract details are in the
@@ -35,16 +34,23 @@ ABI. Build, replay and contract details are in the
 
 ## Build
 
-Use MLIR and LLVM from one installation (tested with LLVM/MLIR 23.0.0git,
-`a47bddccec30255619bb8c37fa59700e661d4e66`). The build also needs CMake, Ninja
+To compile and run a model, use the `setup.sh` of [atlascc](https://github.com/ucb-bar/atlascc). It installs
+this compiler with its pinned toolchain. The steps below build this repository alone and run its tests.
+
+Use MLIR and LLVM from one installation (tested with LLVM/MLIR 23.1.2).
+The build also needs CMake, Ninja
 (or `-G "Unix Makefiles"` in place of `-G Ninja`), and a C/C++ compiler.
 
 ```sh
-python -m pip install -e '.[test]' -r tools/requirements-virtual-evaluator.txt
+python -m pip install -e '.[oot,test]' -r tools/requirements-virtual-evaluator.txt
+python -c 'from atlas_mlir.torchao import setup; setup()'
+export ATLAS_TORCHAO_ROOT="$(python -c 'from atlas_mlir.torchao import source_root; print(source_root())')"
+export ATLAS_PENGUIN_ROOT=/path/to/penguin-perfmodel
+python -m atlas_mlir.exactness.penguin_model "$ATLAS_PENGUIN_ROOT"
 cmake -S . -B build -G Ninja \
   -DMLIR_DIR=/path/to/llvm-install/lib/cmake/mlir -DCMAKE_BUILD_TYPE=Release \
   -DPython3_EXECUTABLE="$(command -v python)" \
-  -DATLAS_NPU_MODEL_ROOT=/path/to/npu-model
+  -DATLAS_PENGUIN_ROOT="$ATLAS_PENGUIN_ROOT"
 cmake --build build --parallel 2
 mkdir -p out/work
 export TMPDIR="$PWD/out/work"
@@ -55,53 +61,30 @@ ctest --test-dir build --output-on-failure --no-tests=error
 Set `LD_LIBRARY_PATH=/path/to/compiler/lib:$LD_LIBRARY_PATH` when it differs
 from the system runtime; check with `build/bin/atlas-opt --version`.
 
-`ATLAS_NPU_MODEL_ROOT` must name a usable `npu_model` checkout (tested at
-`b97b2f5` with Python 3.14). Configure checks its assembler and RTL numerics
-imports using `Python3_EXECUTABLE`; CTest adds that path to `PYTHONPATH`.
-Install its dependencies before configuring. Optional execution tests still
-require their explicit environment settings.
+`ATLAS_PENGUIN_ROOT` must name a clean penguin-perfmodel checkout at `PENGUIN_PIN` in
+[`penguin_model.py`](python/atlas_mlir/exactness/penguin_model.py). Configure checks
+the checkout, the recorded release digest, and the executable's RTL numerics.
+The [Merlin OOT guide](docs/merlin-oot.md) describes the compiler tests and their inputs.
 
 CTest runs the portable tests with no hardware. Tests that run the RTL need
-`ATLAS_RTL_ROOT`, `ATLAS_MODEL_ROOT`, `ATLAS_ASSEMBLER_ROOT`, `ATLAS_ARC_MODEL`,
-`ATLAS_ARC_STATE`, `ATLAS_MODELIR_ROOT`, and `ATLAS_LLVM_BIN`; without them they
+`ATLAS_RTL_ROOT`, `ATLAS_ARC_MODEL`, `ATLAS_ARC_STATE`, `ATLAS_MODELIR_ROOT`, and `ATLAS_LLVM_BIN`; without them they
 skip. To run the Python tests against another build, set `ATLAS_OOT_BIN_DIR` to
 its `bin` directory.
 
-The full native/evaluator suite also needs the selected Merlin source and an
-unpacked `npu_model` source tree with its Python dependencies. In particular,
-the arithmetic checks read `tests/rtl/arithmetic.json`; a model wheel alone
-does not include that reference fixture. Select these before running CTest:
+The full native suite also needs the selected Merlin source:
 
 ```sh
 export MERLIN_NATIVE_ROOT=/path/to/merlin
-export NPU_MODEL_ROOT=/path/to/npu_model
-export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT:$NPU_MODEL_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-These are test dependencies; ordinary compilation does not consume the model
-or its reference results. Hardware and model-execution tests remain opt-in.
+Hardware tests remain opt-in.
 
 The full native C export tests also need Clang with RISC-V target support, both
 on `PATH` and in `ATLAS_LLVM_BIN`. The native independence test uses
 `merlin-targetgen` beside the selected Python interpreter or on `PATH`.
 
-`ATLAS_ASSEMBLER_ROOT` selects the directory containing `atlas_asm.py`.
-The shared test helper runs canonical npu_model assembly in a Python 3.14
-subprocess; CTest keeps its own Python interpreter and test dependencies.
-Initialize Atlas's `npu-model` submodule and install `uv`, then prepare its
-locked dependencies outside the source tree:
-
-```sh
-export ATLAS_ASSEMBLER_ROOT=/path/to/atlas-npu/baremetal
-export NPU_MODEL_DIR=/path/to/atlas-npu/npu-model
-export UV_PROJECT_ENVIRONMENT="$PWD/out/assembler-venv"
-uv sync --locked --no-install-project --project "$NPU_MODEL_DIR" --python 3.14
-ctest --test-dir build --output-on-failure
-```
-
-`NPU_MODEL_DIR` defaults to Atlas's sibling `npu-model` directory and must
-match its gitlink. A selected but missing tool or dependency fails the test.
-These assembler revisions are separate from the recorded RTL/model evidence.
+`test/atlas_assembler.py` encodes assembly with penguin-perfmodel's ISA table (`ATLAS_PENGUIN_ROOT`). It is the only assembler the tests use.
 
 ## Quick start
 
@@ -163,6 +146,8 @@ FireSim and boards with an SPI DDR loader. `--jtag` places the application in
 scratchpad for Puffin over JTAG and refuses an overflow. `--simulate` runs the
 packaged positive and negative in Spike. See the [deployment guide](docs/deployment.md)
 for compiler prerequisites and limits.
+
+EXACT and every staged step execute device launches in penguin-perfmodel at `PENGUIN_PIN`, built and recorded with `python -m atlas_mlir.exactness.penguin_model "$ATLAS_PENGUIN_ROOT"` in a clean checkout. The [exactness checker README](python/atlas_mlir/exactness/README.md) lists the other settings.
 
 For a JTAG bench handoff, run both packaged file-only checks:
 

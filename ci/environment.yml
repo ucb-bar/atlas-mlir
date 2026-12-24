@@ -7,6 +7,7 @@ dependencies:
   - cmake>=3.22
   - ninja
   - cxx-compiler
+  - clang=23.1.2
   - mlir=23.1.2
   - llvmdev=23.1.2
   - scikit-build-core

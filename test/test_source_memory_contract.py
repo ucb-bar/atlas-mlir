@@ -95,6 +95,20 @@ def transfer_groups(machine: str) -> list[set[int]]:
     return [{identity} for _, identity, name in source_operations(machine) if name in LAUNCHES]
 
 
+def vector_words(ops: list[str]) -> dict[str, int]:
+    """The VMEM word of each VLOAD and VSTORE, by its command id, from the LUIs and ADDIs before it."""
+    registers, words = {"0": 0}, {}
+    for line in ops:
+        field = lambda name: re.search(rf"\b{name} = (-?\d+)", line)[1]
+        if '"atlas.upper"' in line:
+            registers[field("dst")] = int(field("immediate")) << 12
+        elif '"atlas.alu_imm"' in line and field("src") in registers:
+            registers[field("dst")] = registers[field("src")] + int(field("immediate"))
+        elif '"atlas.vload"' in line or '"atlas.vstore"' in line:
+            words[field("atlas.virtual_tile_command")] = registers[field("base")] + 32 * int(field("offset"))
+    return words
+
+
 def swap_sources(machine: str, first: set[int], second: set[int]) -> str:
     """Move every instruction of the second transfer, in order, before the first transfer starts.
 
@@ -122,7 +136,15 @@ def swap_sources(machine: str, first: set[int], second: set[int]) -> str:
     if '"atlas.branch"' not in machine:
         removed.difference_update(n for n in moved if setup_register(ops[n]))
     rest = [line for n, line in enumerate(ops[start:], start) if n not in removed]
-    return reorder(machine, ops[:start] + [ops[n] for n in shared + moved] + rest)
+    ordered = ops[:start] + [ops[n] for n in shared + moved] + rest
+    # A vector offset counts from what its base register holds there, so each access keeps its word through the move.
+    before, after = vector_words(ops), vector_words(ordered)
+    for n, line in enumerate(ordered):
+        if '"atlas.vload"' in line or '"atlas.vstore"' in line:
+            command = re.search(r"atlas\.virtual_tile_command = (\d+)", line)[1]
+            shift = (before[command] - after[command]) // 32
+            ordered[n] = re.sub(r"offset = (-?\d+)", lambda m: f"offset = {int(m[1]) + shift}", line)
+    return reorder(machine, ordered)
 
 
 class SourceMemoryContractTest(unittest.TestCase):

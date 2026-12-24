@@ -24,9 +24,6 @@ def _emitted() -> tuple[int, ...]:
 
 class JALRReferenceTest(unittest.TestCase):
     def test_typed_words_match_selected_assembler_and_llvm_object(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
         words = _emitted()
         self.assertEqual(len(words), 8)
         self.assertEqual(words, tuple(assembler.assemble(ASSEMBLY.read_text())))

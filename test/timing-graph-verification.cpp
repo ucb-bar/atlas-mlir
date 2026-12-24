@@ -195,4 +195,31 @@ void atlas_test::runTimingGraph(MLIRContext &) {
       }
     }
   }
+  // A DMA store of the first 32 bytes of a VSTORE waits as long as one of all 2,048 bytes.
+  int waits[2];
+  for (int whole = 0; whole < 2; ++whole) {
+    RegValues entry = unknownRegs();
+    entry[1] = 0;
+    entry[2] = 0x80000000;
+    entry[3] = whole ? 2048 : 32;
+    DepGraph graph = buildGraph({{findOp("vstore"), 0, 0, 0}, {findOp("dma.store.ch0"), 2, 1, 3}}, entry, nullptr);
+    waits[whole] = 0;
+    for (const Edge &edge : graph.edges)
+      if (edge.from == 0 && edge.to == 1) waits[whole] = std::max(waits[whole], edge.distance);
+  }
+  check(waits[0] > 1 && waits[0] == waits[1], "a DMA store of a prefix waits for the entire VSTORE",
+        std::to_string(waits[0]) + " and " + std::to_string(waits[1]));
+  // The RTL asserts that no op but a VLOAD writes a register while a VSTORE or a transpose reports it as read.
+  const Instr store{findOp("vstore"), 37, 0, 0}, transpose{findOp("vtrpose.xlu"), 40, 37, 0};
+  const Instr writers[] = {{findOp("vredmin.bf16"), 36, 34, 0}, {findOp("vadd.bf16"), 36, 0, 2},
+                           {findOp("vmatpop.bf16.acc.mxu1"), 36, 0, 0}, {findOp("vtrpose.xlu"), 37, 8, 0}};
+  for (const Instr &reader : {store, transpose})
+    for (const Instr &writer : writers) {
+      if (reader.op == writer.op) continue;
+      int gap = 0;
+      for (const Edge &edge : buildGraph({reader, writer}, unknownRegs(), nullptr).edges)
+        if (edge.kind == EdgeKind::WAR) gap = std::max(gap, edge.distance);
+      check(gap == (reader.op == store.op ? 35 : 34), "a write waits until the RTL reports the register as free",
+            reader.op->name + " then " + writer.op->name + ", " + std::to_string(gap));
+    }
 }

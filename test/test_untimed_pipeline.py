@@ -17,7 +17,7 @@ from verification_support import (
 TAGS = ("atlas.virtual_dma_transfer", "atlas.virtual_mxu_command", "atlas.virtual_tile_command")
 CONTRACTS = ("dma", "mxu", "tile", "cfg", "source_memory")
 TWO_RESOURCE = {row.name: row.source for row in ROWS if row.name in ("two_dma_reverse_await", "two_chains_same_unit")}
-DEFAULT = "npu-model-rtl-match-v1"
+DEFAULT = "atlas-static-timing"
 VLOAD = ("vload", 'dst = 0 : i32, base = 6 : i32, offset = 0 : i32, format = "raw"')
 PUBLISH = ("csr", 'kind = "rrw", dst = 0 : i32, source = 0 : i32, address = 3088 : i32')
 HALT = ("trap", 'kind = "ecall"')

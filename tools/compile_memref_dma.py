@@ -13,10 +13,10 @@ from check_dma_ring import check_binary, launch_window
 from check_program_decode import INVENTORY, decode_binary
 
 from merlin.common.digest import sha256_bytes, sha256_file, write_pretty_json
-from merlin.compiler.schedule.derive import from_design, load_facts
+from merlin.compiler.schedule import from_design, load_facts
 from merlin.compiler.schedule.dma import parse_native_dma
 from merlin.contracts import isa, load_design
-from merlin.contracts.forbidden import forbidden
+from merlin.contracts.isa.policy import forbidden
 from merlin.contracts.isa.command_binding import load_command_binding
 from xdsl.utils.exceptions import ParseError
 

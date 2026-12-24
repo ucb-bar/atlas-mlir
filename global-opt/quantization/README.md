@@ -10,7 +10,7 @@ The saved quantizer takes the original float panels. The signed exponents select
 
 This native compiler accepts the model47 recipe. Merlin separately provides merlin.testgen.float_quant.capture for the legacy MXU0 raw cap240, unit-scale profile with a BF16 rounding step for every product. The two paths have different byte domains and accumulation rules.
 
-To inspect proposed admission after a specification change, run python global-opt/quantization/capture.py PATH_TO_SPEC with this repository's python directory and Merlin on PYTHONPATH. Compare the resulting scheme to schemes.json. Device admission depends on the committed digest.
+After a specification change, `python global-opt/quantization/capture.py PATH_TO_SPEC --out global-opt/quantization/schemes.json` makes the scheme file again, with this repository's python directory and Merlin on PYTHONPATH. Without `--out` it prints the file. The compiler refuses a design whose digest the file does not list. The digest says nothing about the arithmetic, so run [test_activation_pack.py](../../tests/test_activation_pack.py), which compares the lane functions of the specification with those of the capture on every BF16 word.
 
 See [the FP8 numerical contract](../../docs/fp8-numerical-contract.md). The section path uses the BF16 model47 contraction and scalar scale subset. Per-row calibration, attention policies and full-model accuracy require separate evidence.
 

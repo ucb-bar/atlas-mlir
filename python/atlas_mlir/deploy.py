@@ -148,8 +148,6 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
 
     try:
         arguments = step('admit', admit)
-        archive = out / 'host-math' / 'rv64' / 'libmerlin-host-math.a'
-        context['host_archives'] = [archive] if archive.is_file() else []
         step('compile Atlas OOT application', lambda: stages.build(arguments))
         bound = step('measure', lambda: stages.measure(context, arguments))
         if bound is not None:

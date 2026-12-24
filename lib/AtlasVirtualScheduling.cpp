@@ -367,8 +367,8 @@ struct Cost {
 // Explicit transfers in flight at once: one per DMA channel and staging window.
 constexpr unsigned kMaxQueuedDMA = kAtlasDMAChannels;
 
-// A machine operation's timing by npu_model's rules: cycles until its work
-// is done, and until the same operation on other registers and slots can
+// A machine operation's timing by the rules of AtlasTiming.h: cycles until its
+// work is done, and until the same operation on other registers and slots can
 // issue behind it on its unit.
 struct MachineTiming {
   int latency;

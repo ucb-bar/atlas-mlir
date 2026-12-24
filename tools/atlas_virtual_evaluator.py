@@ -19,7 +19,10 @@ except ModuleNotFoundError as error:
     raise ImportError("Atlas virtual parsing requires tools/requirements-virtual-evaluator.txt") from error
 
 
-TileFormat = Literal["bf16", "fp8"]
+TileFormat = Literal["bf16", "fp8", "bf16_row"]
+_INPUTS = {"atlas.virtual_input_bf16": "bf16", "atlas.virtual_input_fp8": "fp8",
+           "atlas.virtual_input_bf16_row": "bf16_row"}
+_INPUT_BYTES = {"bf16": 2048, "fp8": 1024, "bf16_row": 64}
 
 
 class VirtualInterfaceError(ValueError):
@@ -37,22 +40,25 @@ def _require(condition: bool, message: str) -> None:
 
 @dataclass(frozen=True)
 class Tile:
-    """1024 raw encodings, indexed as row * 32 + column; no quantization."""
+    """A logical tile or one unexpanded BF16 input row, in row-major order."""
 
     format: TileFormat
     bits: tuple[int, ...]
 
     def __post_init__(self) -> None:
-        _require(self.format in ("bf16", "fp8"), "tile format must be bf16 or fp8")
+        _require(self.format in _INPUT_BYTES, "unsupported tile format")
         bits = tuple(self.bits)
-        _require(len(bits) == 1024, "logical tiles must contain 32x32 encodings")
-        limit = 1 << (16 if self.format == "bf16" else 8)
+        if self.format == "bf16_row":
+            _require(len(bits) == 32, "a BF16 row must contain 32 encodings")
+        else:
+            _require(len(bits) == 1024, "logical tiles must contain 32x32 encodings")
+        limit = 1 << (8 if self.format == "fp8" else 16)
         _require(all(type(value) is int and 0 <= value < limit for value in bits), f"{self.format} tile requires unsigned raw integer encodings")
         object.__setattr__(self, "bits", bits)
 
     @property
-    def shape(self) -> tuple[int, int]:
-        return (32, 32)
+    def shape(self) -> tuple[int, ...]:
+        return (32,) if self.format == "bf16_row" else (32, 32)
 
 
 @dataclass(frozen=True)
@@ -174,6 +180,7 @@ def _type_kind(attr: Attribute) -> tuple[str, int | None]:
 # Operand kinds, result kinds, attributes. MXU unit equality is checked separately.
 _SIGNATURES = {
     "start": ((), ("state",), ()),
+    "input_bf16_row": (("state",), ("state", "bf16"), ("index",)),
     "input_bf16": (("state",), ("state", "bf16"), ("index",)),
     "input_fp8": (("state",), ("state", "fp8"), ("index",)),
     "output_bf16": (("state", "bf16"), ("state",), ("index",)),
@@ -341,9 +348,9 @@ def parse_program(source: str, *, function: str | None = None) -> ParsedProgram:
         for op in block.ops:
             _check_operation(op, flat=selected is None)
             name = operation_name(op)
-            if name in ("atlas.virtual_input_bf16", "atlas.virtual_input_fp8"):
+            if name in _INPUTS:
                 index = _integer_attribute(op, "index")
-                format: TileFormat = "bf16" if name.endswith("bf16") else "fp8"
+                format = _INPUTS[name]
                 _require(index not in inputs or inputs[index] == format, f"input {index} is declared with conflicting tile formats")
                 inputs[index] = format
             elif name == "atlas.virtual_output_bf16":
@@ -354,12 +361,35 @@ def parse_program(source: str, *, function: str | None = None) -> ParsedProgram:
 
 
 def _numerics(unit: str):
+    """penguin-perfmodel's RTL arithmetic (atlas_mlir/exactness/penguin_numerics.py over the pinned rtl-math)."""
     try:
-        import torch
-        from npu_model.configs.numerics import RtlNumerics
-    except ModuleNotFoundError as error:
-        raise ImportError(f"{unit} execution requires the npu-model Python environment and its source root on PYTHONPATH") from error
-    return torch, RtlNumerics
+        import penguin_numerics
+    except ModuleNotFoundError:
+        import importlib.util
+        import sys
+        from pathlib import Path
+
+        # This checkout's atlas_mlir first, so the arithmetic matches these tools; else the importable atlas_mlir.
+        exactness = Path(__file__).resolve().parents[1] / "python/atlas_mlir/exactness"
+        if not (exactness / "penguin_numerics.py").is_file():
+            spec = importlib.util.find_spec("atlas_mlir")
+            exactness = Path(spec.origin).parent / "exactness" if spec is not None and spec.origin else exactness
+        if not (exactness / "penguin_numerics.py").is_file():
+            raise ImportError(f"{unit} execution requires atlas_mlir/exactness/penguin_numerics.py") from None
+        sys.path.insert(0, str(exactness))
+        import penguin_numerics
+    import numpy
+
+    return numpy, penguin_numerics
+
+
+def _extremum(numerics, rows, name: str):
+    """The ordered-bit min/max over each row. That order is total, so a left-to-right
+    fold of the binary min/max selects the same raw bits."""
+    result = rows[:, :1]
+    for column in range(1, rows.shape[1]):
+        result = numerics.binary(name, result, rows[:, column:column + 1])
+    return result
 
 
 def evaluate_tile_operation(op: Operation, operands: tuple[Tile, ...]) -> Tile:
@@ -387,41 +417,37 @@ def evaluate_tile_operation(op: Operation, operands: tuple[Tile, ...]) -> Tile:
         from atlas_mlir_native.exp_lane import vexp_bf16_bits
 
         return Tile("bf16", tuple(vexp_bf16_bits(code) for code in operands[0].bits))
-    torch, RtlNumerics = _numerics("VPU")
-    # Reinterpret owned raw bits: floating-point conversion would lose encodings.
-    owned = tuple(torch.tensor(tile.bits, dtype=torch.uint16).view(torch.bfloat16).reshape(32, 32) for tile in operands)
+    np, numerics = _numerics("VPU")
+    # Owned raw bits: floating-point conversion would lose encodings.
+    owned = tuple(np.array(tile.bits, dtype=np.uint16).reshape(32, 32) for tile in operands)
     if kind in ("add", "sub", "mul", "row_sum"):
         # Require nearest-even rounding and gradual underflow.
-        probe_a = torch.tensor((0x0001, 0x0080, 0x3F80, 0xBF80), dtype=torch.uint16).view(torch.bfloat16)
-        probe_b = torch.tensor((0x0001, 0x8081, 0x8001, 0x0001), dtype=torch.uint16).view(torch.bfloat16)
-        if tuple(RtlNumerics.add(probe_a, probe_b).view(torch.uint16).tolist()) != (0x0002, 0x8001, 0x3F80, 0xBF80):
+        probe_a = np.array((0x0001, 0x0080, 0x3F80, 0xBF80), dtype=np.uint16)
+        probe_b = np.array((0x0001, 0x8081, 0x8001, 0x0001), dtype=np.uint16)
+        if tuple(numerics.binary("add", probe_a, probe_b).tolist()) != (0x0002, 0x8001, 0x3F80, 0xBF80):
             raise UnsupportedVirtualMode(f"BF16 {kind} requires FP32 round-to-nearest-even with gradual underflow")
     if name == "atlas.virtual_vpu_reduce":
         if kind == "row_sum":
-            result = RtlNumerics.row_sum(owned[0])
+            result = numerics.row_sum(owned[0])[:, None]
         elif kind == "row_min":
-            result = RtlNumerics.amin(owned[0], dim=1)
+            result = _extremum(numerics, owned[0], "min")
         elif kind == "row_max":
-            result = RtlNumerics.amax(owned[0], dim=1)
-        result = result.expand_as(owned[0])
-    elif kind == "add":
-        result = RtlNumerics.add(*owned)
-    elif kind == "sub":
-        result = RtlNumerics.sub(*owned)
-    elif kind == "mul":
-        result = RtlNumerics.mul(*owned)
+            result = _extremum(numerics, owned[0], "max")
+        result = np.broadcast_to(result, owned[0].shape)
+    elif kind in ("add", "sub", "mul"):
+        result = numerics.binary(kind, *owned)
     elif kind == "relu":
-        result = RtlNumerics.unary("relu", owned[0])
+        result = numerics.unary("relu", owned[0])
     elif kind == "exp2":
-        result = RtlNumerics.unary("exp2", owned[0])
+        result = numerics.unary("exp2", owned[0])
     elif kind == "recip":
-        result = RtlNumerics.unary("rcp", owned[0])
+        result = numerics.unary("rcp", owned[0])
     elif kind in ("pack_fp8", "pack_roundtrip_bf16"):
-        result = RtlNumerics.to_fp8(owned[0], _integer_attribute(op, "scale_code"))
+        result = numerics.to_fp8(owned[0], _integer_attribute(op, "scale_code"))
         if kind == "pack_roundtrip_bf16":
-            result = RtlNumerics.from_fp8(result, 127)
+            result = numerics.from_fp8(result, 127)
     fp8 = kind == "pack_fp8"
-    return Tile("fp8" if fp8 else "bf16", tuple(result.contiguous().view(torch.uint8 if fp8 else torch.uint16).flatten().tolist()))
+    return Tile("fp8" if fp8 else "bf16", tuple(np.asarray(result, np.uint8 if fp8 else np.uint16).flatten().tolist()))
 
 
 def _mxu_unit(op: Operation) -> int:
@@ -431,21 +457,20 @@ def _mxu_unit(op: Operation) -> int:
 
 
 def _mxu_tile(kind: str, operands: tuple[Tile, ...], scale: int = 127, *, unit: int = 0) -> Tile:
-    torch, RtlNumerics = _numerics("MXU")
-    tensors = tuple(torch.tensor(tile.bits, dtype=torch.uint8 if tile.format == "fp8" else torch.uint16)
-                    .view(torch.float8_e4m3fn if tile.format == "fp8" else torch.bfloat16).reshape(32, 32) for tile in operands)
+    np, numerics = _numerics("MXU")
+    arrays = tuple(np.array(tile.bits, dtype=np.uint8 if tile.format == "fp8" else np.uint16).reshape(32, 32)
+                   for tile in operands)
     if kind == "matmul":
         # These integer datapaths interpret every raw addend, including IEEE
         # special encodings; using a host BF16 matmul would change their bits.
         # Stored weights are W[N,K], while the numerical helper consumes B[K,N].
-        matmul = RtlNumerics.systolic_matmul if unit == 0 else RtlNumerics.inner_product_matmul
-        result = matmul(tensors[0], tensors[1].T.contiguous(), tensors[2])
+        result = numerics.matmul("mxu0" if unit == 0 else "mxu1", arrays[0], arrays[1].T, arrays[2])
     elif kind == "seed_fp8":
-        result = RtlNumerics.from_fp8(tensors[0], 127)
+        result = numerics.from_fp8(arrays[0], 127)
     else:
-        result = RtlNumerics.acc_to_fp8(tensors[0], scale)
+        result = numerics.to_fp8(arrays[0], scale, accumulator=True)
     fp8 = kind == "readout_fp8"
-    return Tile("fp8" if fp8 else "bf16", tuple(result.contiguous().view(torch.uint8 if fp8 else torch.uint16).flatten().tolist()))
+    return Tile("fp8" if fp8 else "bf16", tuple(np.asarray(result, np.uint8 if fp8 else np.uint16).flatten().tolist()))
 
 
 def _check_mxu_handles(operations: tuple[Operation, ...]) -> None:
@@ -528,7 +553,9 @@ def _boundary_ranges(program: ParsedProgram) -> tuple[tuple[int, int, str], ...]
         _require(isinstance(attribute, builtin.IntegerAttr), f"{kind} DRAM base must be an integer attribute")
         for index in indices:
             address = attribute.value.data + (index * 2048 if kind != "control" else 0)
-            size = 4 * len(program.control_widths) if kind == "control" else (1024 if kind == "input" and program.input_formats[index] == "fp8" else 2048)
+            size = 4 * len(program.control_widths) if kind == "control" else 2048
+            if kind == "input":
+                size = _INPUT_BYTES[program.input_formats[index]]
             _require(0 <= address and address + size <= 1 << 32, f"{kind} boundary span exceeds 32-bit DRAM")
             ranges.append((address, size, kind))
     return tuple(ranges)
@@ -551,6 +578,8 @@ def _check_dma(operations: tuple[Operation, ...], boundaries: tuple[tuple[int, i
 def _tile_bytes(tile: Tile) -> bytes:
     if tile.format == "fp8":
         return bytes(tile.bits)
+    if tile.format == "bf16_row":
+        return b"".join(word.to_bytes(2, "little") for word in tile.bits)
     return b"".join(tile.bits[row * 32 + col].to_bytes(2, "little") for half in (0, 16) for row in range(32) for col in range(half, half + 16))
 
 
@@ -558,6 +587,8 @@ def _tile_from_bytes(data: bytes, format: TileFormat) -> Tile:
     if format == "fp8":
         return Tile("fp8", tuple(data))
     words = tuple(int.from_bytes(data[index:index + 2], "little") for index in range(0, len(data), 2))
+    if format == "bf16_row":
+        return Tile(format, words)
     return Tile("bf16", tuple(words[(col // 16) * 512 + row * 16 + col % 16] for row in range(32) for col in range(32)))
 
 
@@ -737,12 +768,13 @@ def evaluate(program: ParsedProgram, inputs: RuntimeInputs, *, max_steps: int = 
                 _require(state is not None and value(op.operands[0]) is state, f"{name}: expected current dynamic state token")
                 if isinstance(op, func.ReturnOp):
                     return final_result()
-                if name in ("atlas.virtual_input_bf16", "atlas.virtual_input_fp8"):
+                if name in _INPUTS:
                     index = _integer_attribute(op, "index")
                     address = _boundary_address(program, "input", index)
                     original = inputs.tiles[index]
-                    size = 1024 if original.format == "fp8" else 2048
-                    values[op.results[1]] = original if address is None else _tile_from_bytes(memory.read(address, size), original.format)
+                    size = _INPUT_BYTES[original.format]
+                    data = original if address is None else _tile_from_bytes(memory.read(address, size), original.format)
+                    values[op.results[1]] = Tile("bf16", data.bits * 32) if data.format == "bf16_row" else data
                 elif name == "atlas.virtual_output_bf16":
                     index = _integer_attribute(op, "index")
                     outputs[index] = value(op.operands[1], Tile)

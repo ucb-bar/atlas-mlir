@@ -1,10 +1,8 @@
 """Mutable scratch dependencies allow independent transfers to overlap."""
 import json
-import os
-import subprocess
 
 import numpy as np
-import pytest
+from penguin_application import execute
 from atlas_test_fixtures.native_support import DRAM_BASE, NATIVE_CHECKS, NATIVE_PIPELINES
 from test_virtual_scheduling import (
     S,
@@ -111,8 +109,7 @@ def test_cache_priority_reaches_first_output_through_mutable_slots():
     assert order[lines['load_b']] < order[lines['load_a']]
 
 
-@pytest.mark.skipif(not os.environ.get('ATLAS_RUST_NPU_MODEL'), reason='select Rust simulator')
-def test_rust_random_schedules_preserve_whole_memory(tmp_path):
+def test_penguin_random_schedules_preserve_whole_memory(tmp_path):
     initial = bytearray([0xa5]) * 73728
     # Raw patterns include NaNs/subnormals; this graph only moves their bytes.
     rng = np.random.default_rng(62019)
@@ -121,10 +118,6 @@ def test_rust_random_schedules_preserve_whole_memory(tmp_path):
     expected[65536:67584] = initial[:2048]
     expected[67584:69632] = initial[2048:4096]
     expected[69632:71680] = initial[:2048]
-    memory = tmp_path / 'memory.bin'
-    memory.write_bytes(initial)
-    config = tmp_path / 'config.json'
-    config.write_text(json.dumps({'compute': 'cpu', 'dram_base': DRAM_BASE, 'dram_size': len(initial)}))
     for seed in (None, *range(8)):
         source = schedule(fixture(), "enhanced-virtual-scheduling=true",
                           *((f'random-seed={seed}',) if seed is not None else ()))
@@ -136,13 +129,5 @@ def test_rust_random_schedules_preserve_whole_memory(tmp_path):
         emitted = run('atlas-emit', machine.stdout, '--program-json')
         assert emitted.returncode == 0, emitted.stderr
         physical = json.loads(emitted.stdout)
-        work = tmp_path / str(seed)
-        work.mkdir()
-        program = work / 'program.bin'
-        program.write_bytes(b''.join(row['word_u32'].to_bytes(4, 'little') for row in physical['instructions']))
-        subprocess.run([os.environ['ATLAS_RUST_NPU_MODEL'], str(program), '--config', str(config),
-            '--load', f'{DRAM_BASE}:{memory}', '--dump-state', str(work / 'state')],
-            check=True, capture_output=True)
-        actual = b''.join((work / 'state' / f'dram_{a:016x}.bin').read_bytes()
-                         for a in range(DRAM_BASE, DRAM_BASE + len(initial), 4096))
+        actual, _ = execute(physical, initial, DRAM_BASE, tmp_path / str(seed))
         assert actual == expected

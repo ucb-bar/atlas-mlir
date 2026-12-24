@@ -34,7 +34,7 @@ def measure(request):
     tools = Path(os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
     tensors = load_program(bundle, request["program"], io_only=True)
     if request["normalized"]["weight_layouts"]:
-        from merlin.compiler.normalize.weights import WeightLayout, bind_layouts
+        from merlin.compiler.normalize import WeightLayout, bind_layouts
 
         layouts = [WeightLayout(row["argument"], row["name"], tuple(row["permutation"]),
                                 tuple(row["stored_shape"]), tuple(row["bound_shape"]))

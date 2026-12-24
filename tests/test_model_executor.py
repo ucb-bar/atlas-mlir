@@ -1,4 +1,4 @@
-"""Whole-operator ABI, reduction continuity and qualification on the physical instruction model."""
+"""Whole-operator ABI and reduction continuity on penguin-perfmodel, one launch per physical image."""
 
 from hashlib import sha256
 import json
@@ -12,10 +12,10 @@ import torch
 from atlas_mlir_native.model_executor import ModelExecutor
 from atlas_mlir_native.mxu1_lane import mxu1_cap448_lane
 
-REQUIRED = ("MERLIN_OOT_DESIGN", "NPU_MODEL_ROOT", "NPU_PYTHON", "ATLAS_CHECKER_QUALIFICATION")
+REQUIRED = ("MERLIN_OOT_DESIGN", "ATLAS_PENGUIN_ROOT", "ATLAS_MODEL_CHECKER_PYTHON")
 pytestmark = pytest.mark.skipif(
     not all(os.environ.get(k) for k in REQUIRED),
-    reason="supply the Atlas design, functional model and numerical qualification",
+    reason="supply the Atlas design, penguin-perfmodel, and the checker's Python",
 )
 
 
@@ -57,12 +57,7 @@ def test_compiled_image_matches_independent_scalar_lanes(executor, m, n, k, segm
     call = executor.receipt()["calls"][-1]
     assert call["operand_sha256"] == [sha256(x.numpy().tobytes()).hexdigest() for x in (a, w)]
     assert call["output_sha256"] == sha256(want.tobytes()).hexdigest()
-    assert (
-        call["qualification_sha256"]
-        == sha256(
-            (Path(os.environ["ATLAS_CHECKER_QUALIFICATION"]) / "qualification.json").read_bytes()
-        ).hexdigest()
-    )
+    assert (call["backend"], call["numerics"]) == ("penguin-perfmodel", "rtl")
     launches = ((m + 31) // 32) * ((n + 31) // 32)
     assert call["k32_instructions"] == launches * sum(segments)
     for idx, (path, record, panels) in enumerate(
@@ -77,7 +72,7 @@ def test_compiled_image_matches_independent_scalar_lanes(executor, m, n, k, segm
         assert [port["dtype"] for port in ports] == ["fp8_e4m3fn"] * (2 * panels) + (["bf16"] if idx else [])
         assert (path.parent / "bundle/export.pt2").is_file()
         assert (path.parent / "lowered/tile/interface.mlir").is_file()
-    assert call["dot_build"]["library_sha256"] and call["batched_adapter_build"]["library_sha256"]
+    assert call["reference_model_binary_sha256"] and call["model_driver_sha256"]
 
 
 def test_invalid_codes_do_not_launch_or_create_receipts(executor):
@@ -88,21 +83,6 @@ def test_invalid_codes_do_not_launch_or_create_receipts(executor):
         for a, w in ((invalid, valid), (valid, invalid)):
             with pytest.raises(ValueError, match="outside the selected FP8 contract"):
                 executor.contract(a, w)
-    assert executor.receipt()["contractions"] == before
-
-
-def test_passing_record_for_a_different_native_library_is_refused(executor, monkeypatch, tmp_path):
-    record = json.loads((Path(os.environ["ATLAS_CHECKER_QUALIFICATION"]) / "qualification.json").read_text())
-    record["backend_identity"]["build"]["library_sha256"] = "0" * 64
-    fake = tmp_path / "different-library"
-    fake.mkdir()
-    (fake / "qualification.json").write_text(json.dumps(record))
-    monkeypatch.setenv("ATLAS_CHECKER_QUALIFICATION", str(fake))
-    before = executor.receipt()["contractions"]
-    executor.close()  # The new model process must authenticate its own arithmetic implementation.
-    codes = torch.tensor([[0x38]], dtype=torch.uint8)
-    with pytest.raises(RuntimeError, match="does not match adapter, library, table, or original sources"):
-        executor.contract(codes, codes)
     assert executor.receipt()["contractions"] == before
 
 

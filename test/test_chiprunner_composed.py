@@ -204,6 +204,15 @@ def test_simulator_exposes_resident_schedule():
 
     deployment = {'provider': {}}
     schedule = Mock(return_value=None)
-    with patch.dict(sys.modules, {'functional_runtime': SimpleNamespace(resident_schedule=schedule)}):
+    with patch.dict(sys.modules, {'penguin_runtime': SimpleNamespace(resident_schedule=schedule)}):
         assert composed_sim.resident_schedule(deployment) is None
     schedule.assert_called_once_with(deployment)
+
+
+def test_simulator_reads_the_pin_from_the_step_runtime():
+    from atlas_mlir.chiprunner import composed_sim
+    from atlas_mlir.exactness import penguin_model
+
+    model = composed_sim.reference_model()
+    assert Path(model.__file__) == composed_sim.application_runtime()[0] / 'penguin_model.py'
+    assert (model.PENGUIN_PIN, model.PENGUIN_REPOSITORY) == (penguin_model.PENGUIN_PIN, penguin_model.PENGUIN_REPOSITORY)

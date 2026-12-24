@@ -57,15 +57,13 @@ outputs, guards and repeated invocation results when the board is exercised.
 ## Execute a typed Merlin image on Penguin
 
 Merlin's linked MLIR names `program.bin` and its checked ABI. Give the Atlas
-runtime a Penguin executable built with RTL numerics, and its expected
-SHA-256. The adapter uses the same input and output layout as the Arc route.
+runtime the [recorded Penguin build](merlin-oot.md) with RTL numerics. The adapter uses the same input and output layout as the Arc route.
 It requires ECALL completion and checks that input and guard bytes survive.
 
 ```python
 from merlin.runtime.device_image import image_binder, link_image_calls
 
-bind = image_binder(atlas_repo, design=design, penguin=penguin_executable,
-                    penguin_sha256=penguin_digest)
+bind = image_binder(atlas_repo, design=design, penguin=penguin_executable)
 invoke = link_image_calls(linked_mlir, design=design, bind=bind)
 reports = []
 outputs = invoke(input_buffers, reports.append)

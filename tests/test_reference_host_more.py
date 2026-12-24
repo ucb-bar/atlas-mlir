@@ -127,25 +127,9 @@ def _bf16(codes):
     return Tensor(np.asarray(codes, np.uint16), "bf16")
 
 
-def test_bf16_sigmoid_uses_binary32_opmath_and_host_expf(tmp_path):
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    from merlin.runtime import host_math_supplier as host_math
-
-    root = Path(host_math.__file__).resolve().parent
-    subprocess.run([sys.executable, str(root / "build.py"), "--target", "x86", "--out", str(tmp_path)],
-                   check=True, capture_output=True)
-    rules = {"host_math": {"binding_path": str(root / "__init__.py"), "build_dir": str(tmp_path / "x86")}}
-    x = _bf16([0x0000, 0x8000, 0x3f80, 0xc0a0, 0x7f80, 0xff80, 0x0001, 0x42c8])
-    out = host.call("aten.sigmoid.default", [x], {}, rules)
-    assert out.dtype == "bf16"
-    assert out.raw.tolist() == [0x3f00, 0x3f00, 0x3f3b, 0x3bdb, 0x3f80, 0x0000, 0x3f00, 0x3f80]
-    with pytest.raises(ValueError, match="NaN"):
-        host.call("aten.sigmoid.default", [_bf16([0x3f80, 0x7fc0])], {}, rules)
-    with pytest.raises(ValueError, match="BF16 only"):
-        host.call("aten.sigmoid.default", [f32([0])], {}, rules)
+def test_bf16_sigmoid_requires_host_math():
+    with pytest.raises(ValueError, match="sigmoid.*unsupported host math"):
+        host.call("aten.sigmoid.default", [_bf16([0x3f80])], {})
 
 
 def test_inference_dropout_is_identity_and_training_dropout_refuses():
