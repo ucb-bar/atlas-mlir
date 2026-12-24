@@ -72,6 +72,8 @@ class atlas_mmio_t : public abstract_device_t {
     return true;
   }
   bool store(reg_t addr, size_t len, const uint8_t* bytes) override {
+    if (len == 8 && addr % 8 == 0 && addr < 0x20000)  // The bus splits it. The loader does this to IMEM only.
+      return store(addr, 4, bytes) && store(addr + 4, 4, bytes + 4);
     if (len != 4 || addr % 4) return false;
     uint8_t message[13] = {'W'};
     uint64_t address = base_ + addr;

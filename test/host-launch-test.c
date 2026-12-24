@@ -4,8 +4,11 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 enum { IMEM = 0x20000, CSR = 0x40000 };
 
@@ -14,6 +17,7 @@ typedef struct {
   unsigned status_reads;
   unsigned starts;
   unsigned imem_writes;
+  uint32_t next_word;
   unsigned cache_before;
   unsigned cache_after;
   int halt_reason;
@@ -57,7 +61,11 @@ static void write32(void *context, uintptr_t address, uint32_t value) {
   }
   assert(address >= IMEM && address < IMEM + sizeof(device->words));
   assert((address & 3) == 0);
-  device->words[(address - IMEM) / 4] = value;
+  /* A callback gets the words of a program one by one, in order, each once. */
+  uint32_t index = (address - IMEM) / 4;
+  assert(index == 0 || index == device->next_word);
+  device->next_word = index + 1;
+  device->words[index] = value;
   ++device->imem_writes;
 }
 
@@ -86,7 +94,38 @@ static uint64_t tick(void *context) {
   return ++*counter;
 }
 
+/* A directly mapped IMEM gets each word in its place, whatever the count and the alignment. The program ends right before a
+ * page that nobody may read, so a line that is read ahead lies in the program. A missing fence before the start write, a
+ * word written twice, and an 8-byte store that is not aligned do not show here. */
+static void direct_load_test(void) {
+  enum { MOST = 200 };
+  _Alignas(8) static uint32_t imem[MOST + 8], csr[8];
+  size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  uint8_t *pages = mmap(0, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(pages != MAP_FAILED && page >= 4 * MOST && !mprotect(pages + page, page, PROT_NONE));
+  uint32_t *end = (uint32_t *)(pages + page);
+  csr[ATLAS_CSR_STATUS / 4] = 5;
+  for (size_t base = 1; base < 3; ++base)
+    for (size_t count = 1; count <= MOST; ++count)
+      for (int raw = 0; raw < 2; ++raw) {
+        atlas_host host;
+        atlas_host_map map = {(uintptr_t)(imem + base), (uintptr_t)csr, sizeof(uint32_t) * (MOST + 5)};
+        assert(atlas_host_init(&host, map, (atlas_host_mmio){atlas_host_direct_read32, atlas_host_direct_write32, 0},
+                               (atlas_host_memory){1, 0, 0}) == ATLAS_HOST_OK);
+        for (size_t i = 0; i < count; ++i) end[(ptrdiff_t)i - (ptrdiff_t)count] = (uint32_t)(i + 1) << 12 | 0x13;
+        end[-1] = 0x73;
+        for (size_t i = 0; i < MOST + 8; ++i) imem[i] = 0xdeadbeef;
+        assert((raw ? atlas_host_load_raw : atlas_host_load)(&host, end - count, count) == ATLAS_HOST_OK);
+        size_t body = raw ? count - 1 : count, written = raw ? count + 5 : count;
+        for (size_t i = 0; i < body; ++i) assert(imem[base + i] == (end - count)[i]);
+        if (raw) assert(imem[base + body + 1] == 0xc1102ff3u && imem[base + body + 5] == 0x73);
+        for (size_t i = 0; i < MOST + 8; ++i) assert((i >= base && i < base + written) || imem[i] == 0xdeadbeef);
+      }
+  assert(!munmap(pages, 2 * page));
+}
+
 int main(void) {
+  direct_load_test();
   fake_device device = {.halt_reason = 2};
   atlas_host host = setup(&device);
   uint32_t program[] = {0x13, 0x73, 0x8067};

@@ -263,6 +263,25 @@ class SizingLinkTests(unittest.TestCase):
             with self.assertRaisesRegex(Refusal, 'one output and one map'):
                 d._sizing_link(root, command, root, None)
 
+    def test_sizing_link_refuses_a_jump_that_does_not_reach(self):
+        compiler = shutil.which('riscv64-unknown-elf-gcc')
+        self.assertTrue(compiler, 'RISC-V GCC is required')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'layout.S').write_text('.globl _start\n_start: jal far\n')
+            command = root / 'link.txt'
+            for far, reaches in ((0x90000, True), (0x900000, False)):
+                symbols = ' '.join(f'-Wl,--defsym={name}={value}' for name, value in
+                                   (('far', far), ('__bss_end', 4096), ('__heap_start', 4096), ('__stack_end', 8192)))
+                command.write_text(f'{compiler} -nostdlib -Wl,-Ttext=0x10000 {symbols} layout.S -o out.elf -Wl,-Map,out.map')
+                with self.subTest(reaches=reaches):
+                    if reaches:
+                        d._sizing_link(root, command, root, None)
+                    else:
+                        with self.assertRaisesRegex(Refusal, 'sizing link failed; see .*sizing.log'):
+                            d._sizing_link(root, command, root, None)
+                self.assertTrue((root / 'sizing.elf').is_file())
+
 
 class GeneratedStackTests(unittest.TestCase):
     """The stack bound covers generated C only, from GCC's -fstack-usage/-fcallgraph-info=su data."""

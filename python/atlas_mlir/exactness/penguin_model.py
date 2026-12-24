@@ -38,7 +38,7 @@ VMEM_BUS_BASE = 0x2000_0000
 IMEM_BYTES = 128 << 10
 VMEM_FILL = 0xCD  # VMEM's contents before every launch, nonzero so a read of unwritten VMEM changes results
 REGISTER_SEED = 217
-IMAGE_MAX_CYCLES = 50_000_000
+IMAGE_MAX_CYCLES = 100_000_000
 
 BUILD = ["cargo", "build", "--locked", "--release", "--features", "rtl-numerics", "--target-dir", "target"]
 RUNNER = Path("target/release/npu-model-rs")

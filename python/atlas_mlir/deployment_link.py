@@ -1,8 +1,10 @@
 """Prepare measured platform objects, then link only authenticated EXACT inputs."""
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
+from multiprocessing import get_context, parent_process
 import os
 import re
 from pathlib import Path
@@ -10,6 +12,7 @@ import shlex
 import shutil
 import struct
 import subprocess
+from threading import Thread
 
 from .deploy import HOST_VECTOR_UNCHECKED, Refusal, check_hashes, digest, safe_path
 from merlin.common.cache import write_artifact
@@ -94,6 +97,10 @@ int main(void) {
   else number((uint64_t)result);
   emit(" CYCLES "); number(elapsed); emit("\n");
   if(result) return 1; fence();
+  emit(RECORD_TAG " TICKS LOAD "); number(host.timings.load_ticks);
+  emit(" START "); number(host.timings.start_ticks);
+  emit(" WAIT "); number(host.timings.wait_ticks);
+  emit(" CALLS "); number(host.timings.call_ticks); emit("\n");
 #ifdef ATLAS_F2_PMU
   for(unsigned i=0;i<TILE_PMU_COUNTER_COUNT;i++) {
     emit(RECORD_TAG " PMU "); emit(atlas_pmu_events[i]); emit(" "); number(tile_pmu_read_counter(TILE_PMU_BASE,i)); emit("\n");
@@ -447,6 +454,9 @@ def _object_paths(build):
 
 
 _CALL_RELOCATION = r"R_RISCV_CALL(?:_PLT)?\b"
+# Merlin evaluates an FP32 exponential in FP64, so a host phase calls exp where it called expf.
+# LLVM turns the copy and fill loops of a host phase into memcpy and memset.
+PHASE_CALLS = ("expf", "exp", "memcpy", "memset")
 
 
 def phase_library_calls(code, *, admitted):
@@ -466,9 +476,10 @@ def _section_library_calls(code, admitted):
         target = target.strip()
         if target not in admitted:
             raise Refusal(f"static merlin.c phase has an unverified call to {target}")
+        pair = instructions.get(pc, "") + "\n" + instructions.get(pc + 4, "")
+        # A call links in ra. A phase that ends with the call jumps through t1 instead.
         if (pc + 4 in direct
-                or not re.fullmatch(r"auipc\s+ra,\s*0x0", instructions.get(pc, ""))
-                or not re.fullmatch(r"jalr\s+ra(?:\s+<[^>]+>)?", instructions.get(pc + 4, ""))):
+                or not re.fullmatch(r"auipc\s+(?:ra,\s*0x0\njalr\s+ra|t1,\s*0x0\njr\s+t1)(?:\s+<[^>]+>)?", pair)):
             raise ValueError("static merlin.c phase has an unverified call relocation")
         direct[pc + 4] = target
     if set(direct) != indirect:
@@ -495,6 +506,12 @@ def phase_stack_usage(object_path, entry, *, admitted):
             or len(frames) != 1 or frames[0][0] != entry):
         raise ValueError(f"static merlin.c phase needs one measured RV64 entry: {entry}")
     return int(frames[0][1], 16), libraries
+
+
+# An image is one line of megabytes, and GCC's indentation warning reads the file again for every guarded statement.
+OBJECT_OPTIONS = ('-Os', '-ffunction-sections', '-fdata-sections', '-fstack-usage', '-fcallgraph-info=su',
+                  '-Wno-misleading-indentation', '-fno-fast-math', '-ffp-contract=off', '-frounding-math',
+                  '-DATLAS_IMAGE_SECTIONS')
 
 
 def objects(context, *, directory='objects'):
@@ -543,7 +560,7 @@ def objects(context, *, directory='objects'):
         source = safe_path(application / 'handoff' / member)
         target = generated / member
         target.write_bytes(source.read_bytes())
-        stack_bytes, libraries = phase_stack_usage(target, entry, admitted=('expf',))
+        stack_bytes, libraries = phase_stack_usage(target, entry, admitted=PHASE_CALLS)
         if target in phases:
             raise Refusal('duplicate merlin.c host phase')
         phases.append(target)
@@ -603,8 +620,7 @@ set_directory_properties(PROPERTIES LINK_OPTIONS "${deployment_link_options}")
 add_library(atlas_deployment_objects OBJECT
 ''' + '\n'.join(_quoted(p) for p in sources) + ''')
 target_include_directories(atlas_deployment_objects PRIVATE ''' + _quoted(generated) + ''')
-target_compile_options(atlas_deployment_objects PRIVATE -Os -ffunction-sections -fdata-sections -fstack-usage -fcallgraph-info=su
-  -fno-fast-math -ffp-contract=off -frounding-math -DATLAS_IMAGE_SECTIONS)
+target_compile_options(atlas_deployment_objects PRIVATE ''' + ' '.join(OBJECT_OPTIONS) + ''')
 target_compile_options(atlas_deployment_objects PRIVATE "$<$<COMPILE_LANGUAGE:ASM>:-Wa,-I,'''
                      + str(generated).replace('\\', '/').replace('"', '\\"') + '''>")
 target_link_libraries(atlas_deployment_objects PRIVATE glossy)
@@ -948,7 +964,8 @@ def _sizing_link(build, link_command, root, env, *, relocating=False):
         arguments.append('-Wl,--no-relax')
     with safe_path(root / 'sizing.log').open('w') as stream:
         subprocess.run([*arguments, '-Wl,--noinhibit-exec'], cwd=build, stdout=stream, stderr=subprocess.STDOUT, env=env)
-    if not elf.is_file():
+    # With --noinhibit-exec the linker also goes on past a jump that does not reach, and the final link would refuse it.
+    if not elf.is_file() or 'relocation truncated' in (root / 'sizing.log').read_text(errors='replace'):
         raise Refusal('sizing link failed; see ' + str(root / 'sizing.log'))
     _, symbols = _elf_symbols(elf.read_bytes())
     try:
@@ -1289,6 +1306,16 @@ def step_workers():
     except AttributeError:
         cores = os.cpu_count() or 1
     return max(1, min(MAX_STEP_WORKERS, cores))
+
+
+def _end_with_parent():
+    """A killed deploy cannot end its workers, so each one waits for the end of its parent."""
+    Thread(target=lambda: (parent_process().join(), os._exit(1)), daemon=True).start()
+
+
+def worker_pool(workers):
+    """Processes for work that holds the GIL. They end with this process, however it ends."""
+    return ProcessPoolExecutor(workers, mp_context=get_context('spawn'), initializer=_end_with_parent)
 
 
 def _parallel(function, items):

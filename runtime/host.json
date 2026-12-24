@@ -1,5 +1,7 @@
 {
   "expand_bf16": true,
+  "optimize_host_ir": true,
+  "data_cache": {"bytes": 16384, "line_bytes": 64},
   "target_triple": "riscv64-unknown-elf",
   "compatible_triples": ["riscv64", "riscv64-unknown-unknown", "riscv64-unknown-none-elf"],
   "object_flags": ["-mattr=+m,+a,+f,+d,+c", "-target-abi=lp64d", "-code-model=medium"],

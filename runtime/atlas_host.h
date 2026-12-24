@@ -48,6 +48,7 @@ typedef struct {
 typedef uint64_t (*atlas_host_read_clock)(void *context);
 typedef struct {
   uint64_t load_ticks, start_ticks, wait_ticks;
+  uint64_t call_ticks; /* whole device calls: operand copies, load, start, wait, result copies */
 } atlas_host_timings;
 
 typedef enum {
@@ -114,6 +115,8 @@ atlas_host_result atlas_host_init(atlas_host *host, atlas_host_map map,
 /* Set or disable the clock while idle; reset cumulative timing totals. */
 atlas_host_result atlas_host_set_clock(atlas_host *host,
                                       atlas_host_read_clock clock, void *context);
+/* The platform clock, or 0 without one. */
+uint64_t atlas_host_now(const atlas_host *host);
 atlas_host_result atlas_host_load(atlas_host *host, const uint32_t *words,
                                   size_t word_count);
 /* Retain a reset-entry image across invocations. The array must be immutable
@@ -176,8 +179,10 @@ atlas_host_result atlas_host_wait(atlas_host *host, size_t max_polls);
 uint32_t atlas_host_direct_read32(void *context, uintptr_t address);
 void atlas_host_direct_write32(void *context, uintptr_t address, uint32_t word);
 
-/* Coherent directly mapped DRAM only. Noncoherent platforms supply callbacks
- * with their own cache maintenance. Source and destination must not overlap. */
+/* Coherent directly mapped memory only: DRAM, or Atlas' own data memory, which
+ * takes ordinary 64-bit accesses too. Noncoherent platforms supply callbacks
+ * with their own cache maintenance. Source and destination must not overlap.
+ * With both of these a generated driver copies a panel straight to and from its port. */
 int atlas_host_direct_memory_write(void *, uintptr_t, const uint8_t *, size_t);
 int atlas_host_direct_memory_read(void *, uintptr_t, uint8_t *, size_t);
 

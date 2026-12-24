@@ -248,7 +248,7 @@ class KitTests(unittest.TestCase):
         runner = json.loads((self.context['kit'] / 'manifest.json').read_text())['runner']
         self.assertEqual(runner, dict(schema='atlas.kit.v1', record_tag=RECORD_TAG))
         self.assertTrue(_HARNESS.startswith('#define RECORD_TAG "%s"\n' % RECORD_TAG))
-        for record in ('STATUS ', 'HASH ', 'COMPLETE\\n'):
+        for record in ('STATUS ', 'TICKS LOAD ', 'HASH ', 'COMPLETE\\n'):
             self.assertEqual(_HARNESS.count('emit(RECORD_TAG " ' + record + '")'), 1)
         self.assertNotIn(RECORD_TAG + ' ', _HARNESS)
 
