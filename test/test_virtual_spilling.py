@@ -215,7 +215,54 @@ def execute_copies(program, inputs, visits=None, runtime=None):
     raise AssertionError("byte/control execution work limit exceeded")
 
 
+def binary_reads(count, pairs):
+    """Keep `count` BF16 inputs live and add the given pairs of them."""
+    body = [f'%s0 = "atlas.virtual_start"() : () -> {STATE}']
+    for i in range(count):
+        body.append(f'%s{i+1}, %v{i} = "atlas.virtual_input_bf16"(%s{i}) {{index = {i} : i32}} : ({STATE}) -> ({STATE}, {BF16})')
+    def binary(result, kind, lhs, rhs):
+        body.append(f'{result} = "atlas.virtual_vpu_binary"({lhs}, {rhs}) {{kind = "{kind}"}} : ({BF16}, {BF16}) -> {BF16}')
+    total = '%v0'
+    for n, (lhs, rhs) in enumerate(pairs):
+        binary(f'%p{n}', 'add', f'%v{lhs}', f'%v{rhs}')
+        binary(f'%t{n}', 'max', total, f'%p{n}')
+        total = f'%t{n}'
+    for i in range(count):
+        binary(f'%u{i}', 'max', total, f'%v{i}')
+        total = f'%u{i}'
+    body += [f'%done = "atlas.virtual_output_bf16"(%s{count}, {total}) {{index = 0 : i32}} : ({STATE}, {BF16}) -> {STATE}',
+             f'return %done : {STATE}']
+    return wrap(body)
+
+
 class VirtualSpillingTest(unittest.TestCase):
+    def assert_bank_safe(self, program):
+        # Tensor register r is in MREG bank r % 32. An instruction cannot read
+        # two registers of one bank; reading one register twice is fine.
+        binaries = [row["fields"] for row in program["instructions"] if row["operation"] == "atlas.vpu_binary"]
+        self.assertTrue(binaries)
+        for fields in binaries:
+            if fields["lhs"] != fields["rhs"]:
+                self.assertNotEqual(fields["lhs"] % 32, fields["rhs"] % 32, fields)
+
+    def test_binary_operands_are_colored_into_different_mreg_banks(self):
+        source = binary_reads(20, [(i, j) for i in range(4) for j in range(16, 20)])
+        _, program = compile_program(source, spill=False)
+        self.assert_bank_safe(program)
+
+    def test_unavoidable_mreg_bank_conflict_is_spilled(self):
+        # All 17 values are added pairwise, but BF16 pairs have 16 distinct
+        # bank positions, so no coloring without a reload can work.
+        source = binary_reads(17, [(i, j) for i in range(17) for j in range(i)])
+        direct = run(source, "--lower-atlas-virtual-to-machine")
+        self.assertNotEqual(direct.returncode, 0)
+        self.assertIn("need the same MREG bank", direct.stderr)
+        spilled = run(source, "--spill-atlas-virtual", "--verify-atlas-virtual-stream")
+        self.assertEqual(spilled.returncode, 0, spilled.stderr)
+        self.assertIn('"atlas.virtual_reload_bf16"', spilled.stdout)
+        _, program = compile_program(source)
+        self.assert_bank_safe(program)
+
     def test_pressure_in_one_loop_does_not_demote_an_unrelated_loop_phi(self):
         for choose_fast in (False,True):
             with self.subTest(choose_fast=choose_fast):

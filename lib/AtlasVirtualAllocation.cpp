@@ -25,6 +25,9 @@ namespace {
 constexpr unsigned kTensorPairTemporary = 62;
 // A function with FP8 values keeps m0..m31 for them and puts BF16 pairs above.
 constexpr unsigned kFP8Registers = 32;
+// Tensor register r is in MREG bank r % 32, so BF16 pairs this many colors
+// apart share both their banks.
+constexpr unsigned kBankPeriodPairs = 16;
 // Each DMA transfer in flight holds a channel and a staging window the size of
 // a BF16 tile.
 constexpr uint32_t kStagingWindowWords = kAtlasBF16TileWords;
@@ -654,31 +657,63 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
   }
   demand.peakValues.assign(peakValues.begin(), peakValues.end());
 
+  llvm::DenseMap<Value, unsigned> colors;
+  // One instruction cannot read two registers of a bank in the same cycle, and
+  // no delay separates its own reads. Only the VPU binary reads two BF16 tiles.
+  llvm::DenseMap<Value, SmallVector<Value, 2>> readTogether;
+  if (kind == RegisterKind::BF16)
+    function.walk([&](VirtualVPUBinaryOp op) {
+      if (op.getLhs() == op.getRhs())
+        return;
+      readTogether[op.getLhs()].push_back(op.getRhs());
+      readTogether[op.getRhs()].push_back(op.getLhs());
+    });
+  auto sharesBank = [&](Value value, unsigned color) {
+    auto peers = readTogether.find(value);
+    return peers != readTogether.end() && llvm::any_of(peers->second, [&](Value peer) {
+      auto found = colors.find(peer);
+      return found != colors.end() && found->second % kBankPeriodPairs == color % kBankPeriodPairs;
+    });
+  };
+
   // Stable degree-first coloring reduces pressure without depending on
   // textual SSA names. Any coloring is checked against the graph below.
   std::stable_sort(values.begin(), values.end(), [&](Value a, Value b) {
     return neighbors[a].size() > neighbors[b].size();
   });
-  llvm::DenseMap<Value, unsigned> colors;
   unsigned firstScalar = firstScalarValue(fixedResources, hasPack);
   unsigned count = demand.capacity;
   unsigned used = 0;
   for (Value value : values) {
-    bool assigned = false;
+    // The lowest free color whose bank no co-operand uses. Without one, take
+    // the lowest free color to finish measuring the fit, and fail below.
+    std::optional<unsigned> chosen;
     for (unsigned color = 0; color < count; ++color) {
       if (failed(work.charge(neighbors[value].size() + 1))) return failure();
       bool conflict = llvm::any_of(neighbors[value], [&](Value other) {
         auto found = colors.find(other);
         return found != colors.end() && found->second == color;
       });
-      if (!conflict) {
-        colors[value] = color;
-        used = std::max(used, color + 1);
-        assigned = true;
+      if (conflict)
+        continue;
+      bool bankConflict = sharesBank(value, color);
+      if (!chosen || !bankConflict)
+        chosen = color;
+      if (!bankConflict)
         break;
-      }
     }
-    if (!assigned) {
+    if (chosen) {
+      colors[value] = *chosen;
+      used = std::max(used, *chosen + 1);
+      if (demand.bankConflict.empty() && sharesBank(value, *chosen)) {
+        demand.bankConflict.push_back(value);
+        for (Value peer : readTogether[value])
+          if (colors.contains(peer) && !llvm::is_contained(demand.bankConflict, peer))
+            demand.bankConflict.push_back(peer);
+      }
+    } else {
+      // Too many values: recovering that may also separate the banks.
+      demand.bankConflict.clear();
       InFlightDiagnostic diag = function.emitOpError();
       if (kind == RegisterKind::BF16)
         diag << (mixedFp8 ? "mixed " : "") << "virtual BF16 interference exceeds "
@@ -691,6 +726,8 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
       return diag;
     }
   }
+  if (!demand.bankConflict.empty())
+    return function.emitOpError("BF16 operands of one instruction need the same MREG bank");
   for (Value value : values) {
     for (Value other : neighbors[value])
       if (colors[value] == colors[other])

@@ -121,6 +121,10 @@ struct RegisterPressure {
   // Union of values held at all points attaining that peak, including
   // operands/results. Pressure recovery must not demote unrelated phis.
   llvm::SmallVector<Value> peakValues;
+  // When the values fit but one instruction would read two registers of an
+  // MREG bank: the value without a bank-safe register and the co-operands that
+  // block it. Spilling one shortens its lifetime to a reload per use.
+  llvm::SmallVector<Value> bankConflict;
   // The registers the coloring used; empty when it did not fit.
   std::optional<unsigned> used;
 };
