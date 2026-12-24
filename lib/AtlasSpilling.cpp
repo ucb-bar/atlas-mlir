@@ -744,7 +744,9 @@ struct SpillAtlasVirtualPass
       }
       auto protectedScalars = scalar ? addressProofScalars(function) : llvm::DenseSet<Value>{};
       RegisterKind pressured = scalar ? RegisterKind::Scalar : RegisterKind::BF16;
-      const auto &peak = plan.registerPressure(pressured).peakValues;
+      // A bank conflict is recovered from its own operands first.
+      const RegisterPressure &demand = plan.registerPressure(pressured);
+      const auto &peak = demand.bankConflict.empty() ? demand.peakValues : demand.bankConflict;
       llvm::DenseSet<Value> peakValues(peak.begin(), peak.end());
       unsigned demoted = spillBlockArguments(function, pressured, protectedScalars,
                                              &peakValues);
@@ -777,6 +779,7 @@ struct SpillAtlasVirtualPass
           order[&op] = index++;
       Value victim;
       unsigned longest = 0;
+      bool victimInConflict = false;
       for (Block &block : function.getBody()) {
         for (Operation &op : block) {
           if (isAtlasSpillLoad(&op) || isAtlasSpillStore(&op) || isAtlasSlotAccess(&op))
@@ -795,7 +798,11 @@ struct SpillAtlasVirtualPass
             for (Operation *user : value.getUsers())
               last = std::max(last, order.lookup(user));
             unsigned span = last - first;
-            if (span > longest) {
+            // Operands that are already reloads cannot be spilled again; then
+            // the longest other value frees a register.
+            bool inConflict = span >= 2 && llvm::is_contained(demand.bankConflict, value);
+            if (std::make_pair(inConflict, span) > std::make_pair(victimInConflict, longest)) {
+              victimInConflict = inConflict;
               longest = span;
               victim = value;
             }
