@@ -1266,13 +1266,13 @@ def test_a_deploy_of_one_fixture_lists_no_build(tmp_path, monkeypatch, fixtures,
     def lower(root, bundle, designs, out, **_):
         (out / "forward").mkdir(parents=True)
         (out / "forward/interface.mlir").touch()
-        (out / "forward/context.json").write_text(json.dumps(dict(designs=dict(atlas=str(SPEC)))))
+        (out / "forward/context.json").write_text(json.dumps(dict(designs=dict(atlas=str(SPEC)), dispatches=[])))
         return dict(ok=True, quantization=dict(admitted=True), programs=dict(forward=dict(check=True)))
 
     def link(interface, out, **_):
         out.mkdir()
-        for name in ("image-graph.json", "linked.mlir"):
-            (out / name).touch()
+        (out / "image-graph.json").touch()
+        (out / "linked.mlir").write_text("func.func @forward() { return }")
         return dict(groups=[], host_regions={})
 
     called = []
@@ -1281,6 +1281,8 @@ def test_a_deploy_of_one_fixture_lists_no_build(tmp_path, monkeypatch, fixtures,
     monkeypatch.setattr(repository.hooks, "lower", lower)
     monkeypatch.setattr(image_graph, "link", link)
     monkeypatch.setattr(PlacedStages, "_bind", lambda *_: None)
+    (tmp_path / "capture").mkdir()
+    (tmp_path / "capture/source.json").write_text(json.dumps(dict(gathers=0)))
     stages = PlacedStages(None, SimpleNamespace(fixtures=[None] * fixtures), False)
     with pytest.raises(FileNotFoundError, match="bundle.json"):  # The step after the build reads the capture.
         stages.build(tmp_path)

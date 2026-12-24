@@ -23,6 +23,7 @@ from safetensors.torch import load_file
 from m2m.api import convert
 from m2m.bundle import write_manifest, write_program
 from m2m.contract_tile import tile
+from m2m.ir.text import module_to_text
 from m2m.ir.decompositions import DecompResult, _bin_build, _elementwise, _splat_scalar, decompose_mul_tensor
 from m2m.quantize.authored import AuthoredRule, rewrite
 from atlas_mlir_native.row_rules import LastAxis, RowQuantizer, rms_chain
@@ -36,8 +37,9 @@ from atlas_mlir.exactness.goldens import (
     SOURCES, cumulative, hardware, last_steps, product_site, replay, resolve_unit, select_units, timestep)
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
-from . import mxu1_capture, vector_capture
+from . import mxu1_capture, vector_capture, virtual_gather
 from .export_loader import _fixtures, _json, _member, _tensors, load_export
+from .window_moves import pack_before_windows
 
 FP8 = torch.float8_e4m3fn
 BF16 = torch.bfloat16
@@ -47,6 +49,7 @@ _LANES = {torch.ops.aten.mul.Tensor: torch.ops.atlas_contract.mul_bf16.default,
           torch.ops.aten.add.Tensor: torch.ops.atlas_contract.bias_bf16.default,
           torch.ops.aten.sub.Tensor: torch.ops.atlas_contract.sub_bf16.default}
 _ANGLES = (torch.ops.aten.sin.default, torch.ops.aten.cos.default)
+WINDOWS = "host-windows.mlir"  # the program of a capture before its PACKs trade places with the windows
 _READOUT = "Atlas matrix readout requires finite normal BF16 or zero"
 _RESTORE = "Atlas matrix restoration requires finite normal BF16 or zero"
 
@@ -1755,7 +1758,19 @@ def _mxu1_outputs(bundle, case):
     }
 
 
-def capture(oot, design, source, output, *, fixture=0, selected=None, panels=False, sealed=None):
+def restore_windows(output, reasons):
+    """Give a finished capture the program in which the host gathers every window, for a placement that refused one."""
+    output = Path(output)
+    model, manifest, record = output / "bundle/forward/model.mlir", output / "bundle/bundle.json", output / "source.json"
+    model.write_bytes((output / WINDOWS).read_bytes())
+    bundle = json.loads(manifest.read_text())
+    bundle["programs"][0]["files"][model.name] = {"sha256": sha256_file(model), "bytes": model.stat().st_size}
+    write_manifest(manifest.parent, bundle)
+    write_pretty_json(record, json.loads(record.read_text()) | {
+        "refused_gathers": reasons, "bundle_sha256": sha256_file(manifest)})
+
+
+def capture(oot, design, source, output, *, fixture=0, selected=None, panels=False, sealed=None, onchip=False):
     """Capture one authenticated fixture and record operand identities before placement.
 
     sealed is the goldens folder of another fixture of this export, whose seal covers every fixture."""
@@ -1842,6 +1857,10 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     device = {site: calls for site, calls in origins.items() if site in checked}
     converted, occurrences = convert_checked(deployed, inputs, device, design, rules, recipe=recipe)
     row_programs = row_capture.expand_rows(converted, design)
+    # On chip all images and the host share one small memory, and gathered tiles would take room there.
+    if gathers := 0 if onchip else pack_before_windows(converted.module, virtual_gather.limits(design)):
+        (output / WINDOWS).write_text(converted.mlir_text)
+        converted.mlir_text = module_to_text(converted.module)
     root = output / "bundle"
     entry = write_program(root / "forward", mlir_text=converted.mlir_text, arguments=converted.arguments,
                           outputs=outputs)
@@ -1860,7 +1879,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
         "reports": reports, "bindings": bindings, "lineage": origins, "occurrences": occurrences,
         # The run refuses a step outside 0 to this one, by the index of its input. Atlas has no measured sine for it.
         "last_steps": [last.get(node.name) for node in graph.graph.nodes if node.op == "placeholder"],
-        "host_operations": _host_operations(original, reports), "row_programs": row_programs,
+        "host_operations": _host_operations(original, reports), "row_programs": row_programs, "gathers": gathers,
         # Live ports carry row-major 32 by 32 panels of these logical tensors (see panels and assemble).
         "panels": {"input": layout and list(layout), "output": list(shapes[0]) if panelled else None},
     })

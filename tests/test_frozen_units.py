@@ -2806,7 +2806,8 @@ def test_a_site_that_cuts_a_part_of_an_operand_keeps_its_place():
     program = torch.export.export(Part(), (x, y))
     want, names = program.module()(x, y), [node.name for node in program.graph.nodes if node.op == "call_function"]
     at = names.index("permute")
-    window_panels.panelize(program, {"site": names[:at], "layout": names[at:at + 1], "last": names[at + 1:]})
+    with pytest.warns(UserWarning, match="the site of mul_bf16 keeps its place, since it cuts a part of y"):
+        window_panels.panelize(program, {"site": names[:at], "layout": names[at:at + 1], "last": names[at + 1:]})
     assert torch.equal(program.module()(x, y), want)
 
 

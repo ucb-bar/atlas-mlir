@@ -4,7 +4,7 @@ from merlin.compiler.frontend import ir
 import pytest
 
 from atlas_mlir import image_graph
-from atlas_mlir.image_graph import host_sites, localize_scalars, order_by_dependency, sink_allocations
+from atlas_mlir.image_graph import captured_sites, localize_scalars, order_by_dependency, sink_allocations
 from placed_text import rewrite
 
 TEXT = '''"builtin.module"() ({
@@ -127,7 +127,7 @@ def test_a_shared_constant_names_no_site_of_another_region():
 }) : () -> ()
 '''
     # The pad names itself, a constant of one site is that site's work, and pad_1 belongs elsewhere.
-    assert host_sites(region) == ["full", "pad"]
+    assert captured_sites(ir.parse(region)) == ["full", "pad"]
 
 
 def test_both_rewrites_on_one_parse_equal_two_separate_passes():
@@ -285,7 +285,9 @@ def test_the_linked_graph_uses_the_order(tmp_path, monkeypatch):
 
     monkeypatch.setattr(image_graph, "PlacedProgram", read)
     monkeypatch.setattr(image_graph, "pack_dense_rows", lambda module: False)  # It reads dispatches, and these are stubs.
-    source = tmp_path / "interface.mlir"
+    monkeypatch.setattr(image_graph, "image_capacity", lambda design, onchip: None)  # No order for the images either.
+    source, context = tmp_path / "interface.mlir", tmp_path / "context.json"
     source.write_text(ir.print_generic(_program("a dev x; b neg a; c dev b; d dev y; e neg d; f dev e", "c f")))
+    context.write_text("{}")
     with pytest.raises(LookupError, match="^a d b e c f$"):
-        image_graph.link(source, tmp_path / "out", design=None, design_path=None, context=None)
+        image_graph.link(source, tmp_path / "out", design=None, design_path=None, context=context)

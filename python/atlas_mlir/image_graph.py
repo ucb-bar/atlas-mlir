@@ -662,6 +662,9 @@ def plan_images(program, capacity):
                 sum(WORD_BYTES * words + moved for words, moved in counts))
 
     for first, end in _runs(rows, capacity):
+        if rows[end - 1].is_move:  # A gather takes its PACKs into one image. There is no other plan to compare it with.
+            selection[tuple(range(first, end))] = f"atlas_image_{len(selection)}"
+            continue
         # A product takes its loops where they need fewer launches than its straight-line images, or as many and a lower
         # sum of the bytes that move and WORD_BYTES for each instruction word. Loops are cut in the given order of the
         # calls. What stands between them shares tiles, so it is cut as one stretch. A product does not show which launches
@@ -690,12 +693,29 @@ def plan_images(program, capacity):
 
 def _runs(rows, capacity):
     """Yield the bounds of each run, whose calls stand side by side and can share an image."""
-    first = 0
+    def packs(row):  # for a gather, which takes them into its own image
+        return row.mapping == "pack_fp8" and all(use.operation in moves for use in row.call.results[0].uses)
+
+    first, moves = 0, {row.call for row in rows if row.is_move}
     for end, row in enumerate(rows, 1):
         if (end == len(rows) or rows[end].unit != row.unit or rows[end].call.prev_op is not row.call
+                or row.is_move or packs(rows[end]) and not packs(row)
                 or row.mapping != rows[end].mapping and (_separate(row, capacity) or _separate(rows[end], capacity))):
             yield first, end
             first = end
+
+
+def split_gathers(source, design):
+    """Count the gathers of a lowered program that link cannot give an image with every PACK of their codes.
+
+    Such an image holds these PACKs and nothing else. A PACK can also run a device step before the others, or give its
+    codes to another call, as when two equal images became one.
+    """
+    capacity = image_capacity(design)
+    rows = dispatches(_to_plan(source, capacity))
+    images = [rows[first:end] for first, end in _runs(rows, capacity) if rows[end - 1].is_move]
+    return sum(list(gather.call.operands) != [row.call.results[0] for row in packs]
+               or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images)
 
 
 def order_by_kind(rows, capacity):
@@ -711,6 +731,9 @@ def order_by_kind(rows, capacity):
         kind = row.mapping if _separate(row, capacity) else ""
         before = [place[v.owner] for v in row.call.operands if v.owner in place and place[v.owner][0] == stretch]
         place[row.call] = stretch, max((level + (kind != other) for _, level, other in before), default=0), kind
+        if row.is_move:  # A gather takes its PACKs into one image, so those that only it reads wait for it.
+            place |= {v.owner: place[row.call] for v in row.call.operands
+                      if v.has_one_use() and v.owner in place and place[v.owner][0] == stretch}
         last = row.call
     return sorted(range(len(rows)), key=lambda i: place[rows[i].call])
 
@@ -934,12 +957,18 @@ def pack_dense_rows(module):
     """Let each pack read dense rows where the host writes its tile and no other dispatch reads it.
 
     A pack of dense rows needs no copy loop after it. A tensor has one layout in a launch, so a tile that an image
-    makes, or that another lane or a product reads too, keeps its column halves.
+    makes, or that another lane or a product reads too, keeps its column halves. So does each tile that a gather reads
+    beside such a one.
     """
     rows = {row.call: row for row in dispatches(module)}
     packs = {call for call, row in rows.items() if row.mapping == "pack_fp8"}
     dense = [rows[call] for call in packs if call.operands[0].owner not in rows
              and all(use.operation in packs or use.operation not in rows for use in call.operands[0].uses)]
+    # A gather reads all its tiles in one layout.
+    mixed = [row for row in rows.values() if row.mapping == "gather"
+             and not {rows[value.owner].call for value in row.call.operands} <= {row.call for row in dense}]
+    held = {value.owner for row in mixed for value in row.call.operands}
+    dense = [row for row in dense if row.call not in held]
     for row in dense:
         row.function.attributes[DENSE_ROWS] = UnitAttr()
     return bool(dense)
@@ -967,12 +996,12 @@ def localize_scalars(module):
     return bool(local)
 
 
-def host_sites(region):
-    """Name the captured operations that one host region computes.
+def captured_sites(region):
+    """Name the captured operations that one host region or move computes.
 
     An allocation computes nothing, and after CSE it or a shared constant may name another region's site.
     """
-    return sorted({site.data for op in ir.parse(region).walk() if ir.op_name(op) != "tensor.empty"
+    return sorted({site.data for op in region.walk() if ir.op_name(op) != "tensor.empty"
                    for names in [op.attributes.get("prov.original_sites", ())]
                    if len(names) == 1 or ir.op_name(op) not in ("arith.constant", "tensor.splat")
                    for site in names})
@@ -998,31 +1027,39 @@ def compile_host_region(out, symbol, region, launched, constants, returned, tile
     return {"rv64_object": deployed.relative_to(out).as_posix(), "rv64_sha256": sha256_file(deployed),
             "target_triple": profile.target_triple, "temporary_bytes": temporary, "live_rows": rows,
             "constant_results": fixed, "source_rows": sources, "joined_rows": joined, "turned_rows": turned,
-            "sites": host_sites(region),
+            "sites": captured_sites(ir.parse(region)),
             "native_library": verifier["library"].relative_to(out).as_posix(),
             "native_sha256": sha256_file(verifier["library"]),
             "arguments": verifier["arguments"], "results": verifier["results"]}
 
 
-def link(source, out, *, design, design_path, context, selection=None, timeout=3600):
-    """Compile every image and host region of a placed program and check the linked graph."""
-    out = Path(out).resolve()
+def _to_plan(source, capacity=None):
+    """Read a lowered program and put its operations in the order in which images are planned.
+
+    Without a capacity its calls keep their own order, which the indices of given images name."""
     module = ir.parse(Path(source).read_text())
     for edit in (order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows):
         edit(module)
-    program = PlacedProgram(module, design)
+    if capacity:
+        for order in order_by_kind, order_by_product:
+            order_by_plan(module, [order(dispatches(module), capacity)])
+    return module
+
+
+def link(source, out, *, design, design_path, context, selection=None, timeout=3600):
+    """Compile every image and host region of a placed program and check the linked graph."""
+    out = Path(out).resolve()
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
+    program = PlacedProgram(_to_plan(source, capacity if planned else None), design)
     if planned:
-        for order in order_by_kind, order_by_product:
-            program, _ = _ordered(program, {tuple(order(program.dispatches, capacity)): "program"}, design)
         plan = plan_images(program, capacity)
         program, selection = _ordered(program, plan, design)
     if not selection:
         raise ValueError("an Atlas deploy requires at least one placed image")
     for indices in selection:
         rows = [program.dispatches[i] for i in indices]
-        if not _placeable(program, rows, capacity) and not _looped(program, rows, capacity):
+        if not (rows[-1].is_move or _placeable(program, rows, capacity) or _looped(program, rows, capacity)):
             raise CapacityError(f"selected image {selection[indices]} exceeds image capacity")
 
     out.mkdir(parents=True, exist_ok=True)
@@ -1087,7 +1124,9 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     finally:
         pool.shutdown(cancel_futures=True)
     # The digest and the dispatch indices name the program in the order of the images.
-    record.update(groups=[{"indices": list(indices), "symbol": symbol} for indices, symbol in sorted(selection.items())],
+    moves = {i: {"moves": captured_sites(row.function)} for i, row in enumerate(program.dispatches) if row.is_move}
+    record.update(groups=[{"indices": list(indices), "symbol": symbol, **moves.get(indices[-1], {})}
+                          for indices, symbol in sorted(selection.items())],
                   source="placed.mlir", host_regions=regions)
     write_pretty_json(out / "image-graph.json", record)
     return record

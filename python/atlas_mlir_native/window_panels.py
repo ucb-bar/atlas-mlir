@@ -592,8 +592,8 @@ def _trade(graph, signature, owners, number, calls, late):
     M undoes L. So a site that reads a value of Atlas runs before the layout, on the tiles that Atlas made, unless each
     of its own tiles is put together from boxes of them, which _plan does. Neither takes more tiles than the site had.
     A ReLU or a static PACK of a whole value has the tiles that other calls read of it. Zero stays zero in both.
-    The capture has checked that a site cuts whole operands and joins whole results. Only a PACK that is cut into tiles
-    joins none, since a product reads them, so it stays.
+    A site that cuts a part of an operand stays, and a warning names it. The capture has checked that a site joins whole
+    results. Only a PACK that is cut into tiles joins none, since a product reads them, so it stays.
     """
     from .export_capture import _crop, _split
 
@@ -650,6 +650,7 @@ def _trade(graph, signature, owners, number, calls, late):
         lanes = torch.nn.functional.pad(lanes, (0, -lanes.shape[1] % 32, 0, -lanes.shape[0] % 32))
         tiles = [tile for row in lanes.split(32) for tile in row.split(32, 1)]
         if len(tiles) != len(calls) or not all(map(torch.equal, tiles, (number(call.args[at]) for call in calls))):
+            warnings.warn(f"the site of {calls[0].name} keeps its place, since it cuts a part of {whole.name}")
             return False
     sources, olds, function = traded
     dead = {*calls, *_layout([result, *(arg for call in calls for arg in call.all_input_nodes)])}

@@ -68,7 +68,7 @@ class Builder(ScalarBuilder):
 
     def module(self, state, abi):
         self.emit(f'return {state} : {STATE}')
-        first, last = abi["outputs"][0], abi["outputs"][-1]
+        first, last = (end(abi["outputs"], key=lambda port: port["address"]) for end in (min, max))
         attrs = (f'atlas.input_dram_base = {abi["inputs"][0]["address"]} : i64, '
                  f'atlas.output_dram_base = {first["address"]} : i64, '
                  f'atlas.output_dram_bytes = {last["address"] + last["bytes"] - first["address"]} : i64')

@@ -6,6 +6,8 @@ import json
 from math import prod
 from pathlib import Path
 import runpy
+import shutil
+import sys
 
 from . import deployment_gate, deployment_kit, deployment_link, shared_build
 from .deploy import Refusal, check_hashes, digest
@@ -148,16 +150,61 @@ def _lowered_values(nodes, env, regions):
     return folded, source
 
 
-def region_differences(nodes, env, regions, hosts, raw):
+def gathered(nodes, env, regions, moves, raw, size):
+    """Return for each image of moves its cut, which is a captured value with its tiles and readers, and its codes.
+
+    Such an image packs before it moves. It reads the elements of the value in memory order, as whole tiles of SIZE bytes
+    that zeros complete, and returns what the captured PACKs of the moved tiles return. If it reads several values, they are its
+    tiles, and there is no cut.
+    """
+    _, source = _lowered_values(nodes, env, regions)
+    constants = unnamed_constants(nodes, regions)
+    found = {}
+    for symbol, names in moves.items():
+        inside = [n for n in nodes if n.name in names]
+        values = list(dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
+                                    if a.name not in names and a not in constants))
+        packs = {user for n in inside for user in n.users if user.name not in names}
+        tiles = [data[at:at + size].ljust(size, b'\0') for data in (raw(env[v]) for v in values)
+                 for at in range(0, len(data), size)]
+        found[symbol] = (values[0] if len(values) == 1 else None, tiles, names), [raw(env[n]) for n in nodes if n in packs]
+    return found
+
+
+def gather_ports(block, moves):
+    """Return for each image of moves the call results that it reads, with the place of the operand and whether only such images read it.
+
+    BLOCK is the body of the linked program. A result is named by the symbol of its call and its index.
+    """
+    def callee(op):
+        return op.callee.root_reference.data if hasattr(op, 'callee') else None
+
+    return {callee(op): {(callee(value.owner), value.index): (place, all(callee(use.operation) in moves for use in value.uses))
+                         for place, value in enumerate(op.operands) if value.owner is not block}
+            for op in block.ops if callee(op) in moves}
+
+
+def taken_over(planned, lineage, moved):
+    """Return the planned host operations whose captured calls all belong to moves that Atlas makes.
+
+    An operation without a captured call, such as a flatten that became two reshapes, stays with the host.
+    """
+    return [op for op in planned if (names := lineage[op['site']]) and moved.issuperset(names)]
+
+
+def region_differences(nodes, env, regions, hosts, raw, cuts=()):
     """Return the host regions whose reads or results differ from the captured program.
 
     A region reads the values it first uses and returns those used outside it, as captured. Its host function may
     take the reads in another order, so they are compared as a multiset, and the results in order. A constant that no
     region names is not read, because lowering writes it inside each region that uses it. A wrong one shows only where
-    it changes a result on the inputs that are run.
+    it changes a result on the inputs that are run. No captured call names the cuts for the images of moves, so each of
+    the CUTS has the ports that its image reads. A region returns the tiles there, and the value itself only to its other
+    readers.
 
     Lowering may merge the first operation of a call with an equal one of an earlier region, which then names the call
-    too. So a region has to match without the calls that a later region names, or with those of them that it returns.
+    too. So a region has to match without the calls that a later region names, or without only those of them that others
+    read and it does not return. Values with equal bytes are not told apart.
     """
     import torch
 
@@ -168,19 +215,25 @@ def region_differences(nodes, env, regions, hosts, raw):
         for user in node.users:
             yield from readers(user) if user.name in folded else (user,)
 
-    def read_outside(node, names):
-        return any(u.name not in names for u in readers(node))
+    def read_outside(node, names, cut):  # The moves that take the tiles of a cut do not read the value itself.
+        return any(u.name not in names and u.name not in cut.get(source(node), ()) for u in readers(node))
 
     differ, later = [], set()
     for symbol, args, results in reversed(hosts):
-        region, results = regions[symbol], list(results)
-        begun = {n.name for n in nodes if n.name in region & later and read_outside(n, region)
+        region, taken, cut = regions[symbol], set(), {}
+        for value, tiles, moved, ports in cuts:
+            for (host, at), (place, alone) in ports.items():
+                if host == symbol and results[at:at + 1] == tiles[place:place + 1]:
+                    cut[value] = cut.get(value, set()) | moved
+                    taken |= {at} if alone else set()
+        results = [data for at, data in enumerate(results) if at not in taken]
+        begun = {n.name for n in nodes if n.name in region & later and read_outside(n, region, cut)
                  and not (isinstance(env[n], torch.Tensor) and raw(env[n]) in results)}
         for names in (region - later, region - begun):
             inside = [n for n in nodes if n.name in names]
-            reads = dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
+            reads = dict.fromkeys(a for a in (*(source(a) for n in inside for a in n.all_input_nodes), *cut)
                                   if a.name not in names and a not in constants)
-            returned = {source(n) for n in inside if read_outside(n, names)}
+            returned = {source(n) for n in inside if read_outside(n, names, cut)}
             if (Counter(raw(env[n]) for n in reads) == Counter(args)
                     and [raw(env[n]) for n in inside if n in returned] == results):
                 break
@@ -290,11 +343,12 @@ class PlacedStages:
 
         self.source.verify_unchanged()
         capture(data_root(), self.design, export, out / 'capture', fixture=self.fixture, panels=True,
-                sealed=self.sealed)
+                sealed=self.sealed, onchip=self.jtag)
         self.sealed = out / 'capture/goldens'
         return out
 
     def _compile(self, interface, compiled):
+        from merlin.compiler.frontend import ir
         from merlin.runtime.device_image import load_image
         from . import image_graph
 
@@ -323,6 +377,8 @@ class PlacedStages:
             self.hashes[str(compiled / region['native_library'])] = region['native_sha256']
         self.regions = {symbol: set(region['sites']) for symbol, region in regions.items()}
         self.host_sites = set().union(*self.regions.values())
+        self.moves = {group['symbol']: set(group['moves']) for group in self.groups if 'moves' in group}
+        self.ports = gather_ports(ir.entry_function(ir.parse(linked.read_text())).body.block, self.moves)
         self.images = {}
         for group in self.groups:
             symbol = group['symbol']
@@ -373,8 +429,30 @@ class PlacedStages:
 
         return link_image_calls(linked, design=self.design, bind=bind, bind_host=bind_host)
 
+    def _refused_gathers(self, out, lowered):
+        """Return why marked gathers have to stay on the host. Refuse if one is missing without a reason."""
+        from .image_graph import split_gathers
+
+        marked = _read(out / 'capture/source.json')['gathers']
+        placed = sum('moves' in row for row in _read(lowered / 'forward/context.json')['dispatches'])
+        if placed == marked:
+            split = marked and split_gathers(lowered / 'forward/interface.mlir', self.design)
+            return ['no image can hold a gather with all the PACKs of its codes'] * split
+        if self.shared:
+            reasons = _read(self.first / 'capture/source.json').get('refused_gathers', [])
+            missing = not reasons
+        else:
+            rows = _read(lowered / 'forward/dispatch-search.json')['refusals']
+            reasons = [row.get('reason', row['code']) for row in rows
+                       if row['code'] == 'marked_moves' or row.get('mapping') == 'gather']
+            missing = placed + len(reasons) != marked
+        if missing:
+            raise Refusal(f'the capture marks {marked} gathers, {placed} are placed, and the refusals are {reasons}')
+        return reasons
+
     def build(self, out):
         from atlas_mlir_native.authored_application import publish_placed
+        from atlas_mlir_native.export_capture import restore_windows
         from merlin.oot.repository import hooks
         from merlin.runtime.abi import signature
         from merlin.verification.numerical import load_program
@@ -391,11 +469,23 @@ class PlacedStages:
             context = lowered / 'forward/context.json'
             context.write_text(context.read_text().replace(f'{self.first}/', f'{out}/'))
             shared_build.check_values(bundle, lowered, self.design)
-        if not self.shared:
+
+        def lower():
             report = hooks.lower(root, bundle, [self.design], lowered, check_level='final',
                                  elements=frozenset({'bf16', 'f8E4M3FN'}))
             if not (report['ok'] and report['quantization']['admitted'] and report['programs']['forward']['check']):
                 raise Refusal('authored placement did not pass final verification')
+
+        if not self.shared:
+            lower()
+        if reasons := self._refused_gathers(out, lowered):
+            # A gather that stays on the host would hand on codes there, which no captured value holds. So the host
+            # gathers every window of this deploy, from the program before the PACKs traded places.
+            print(f'the host gathers the windows: {reasons}', file=sys.stderr)
+            restore_windows(out / 'capture', reasons)
+            if not self.shared:  # The first fixture has lowered the restored program.
+                shutil.rmtree(lowered)
+                lower()
         interface = lowered / 'forward/interface.mlir'
         linked, regions = self._compile(interface, compiled)
         self.invoke = self._bind(linked, regions)
@@ -475,14 +565,18 @@ class PlacedStages:
             raise Refusal('placed capture differs from the selected source')
         self._check_rows(source, out / 'capture/deployed.pt2')
         sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced']
-        self.host_ops = source['host_operations']
+        moved = set().union(*self.moves.values())
+        planned, self.gathers = source['host_operations'], source['gathers']
+        self.refused_gathers = source.get('refused_gathers', [])
+        self.moved_ops = taken_over(planned, source['lineage'], moved)
+        self.host_ops = [op for op in planned if op not in self.moved_ops]
         self.lane_ports = self._lane_ports()
         unplanned = unplanned_host_calls(source, self.host_sites)
         # A planned call may leave no operation. Placed execution shows on every input that it hands on its input.
-        self.folded = unplanned - self.host_sites
+        self.folded = unplanned - self.host_sites - moved
         if unplanned & self.host_sites:
             raise Refusal('outlined host operations differ from capture')
-        accounted = sites + [op['site'] for op in self.host_ops]
+        accounted = sites + [op['site'] for op in planned]
         if Counter(accounted) != Counter(source['lineage'].keys()) or len(sites) != len(source['reports']):
             raise Refusal('placed image must cover every authored site')
         self.sites = sites
@@ -687,7 +781,7 @@ class PlacedStages:
                      if self.constant_tiles.get((name, number), data) != data]
             if wrong:
                 raise Refusal(f'placed {label} host regions make other constants than the link: {wrong}')
-            if hosts or self.folded or self.lane_ports:
+            if hosts or self.folded or self.lane_ports or self.moves:
                 # The captured program must itself reproduce the independent replay.
                 if deployed is None:
                     deployed = self.captured
@@ -706,7 +800,14 @@ class PlacedStages:
                 changed = changed_calls(nodes, engine.env, self.regions, self.folded)
                 if changed:
                     raise Refusal(f'host calls that left no operation change their value: {changed}')
-                differ = region_differences(nodes, engine.env, self.regions, hosts, raw)
+                cuts = gathered(nodes, engine.env, self.regions, self.moves, raw,
+                                self.design.software['programming']['image_capacity']['slot_bytes'])
+                differ = region_differences(nodes, engine.env, self.regions, hosts, raw,
+                                            [(*cut, self.ports[image]) for image, (cut, _) in cuts.items() if cut[0] is not None])
+                for group, call in zip(self.groups, trace, strict=True):
+                    if group['symbol'] in cuts:
+                        (_, tiles, _), codes = cuts[group['symbol']]
+                        differ += [group['symbol']] * ((tiles, codes) != (list(call[2]), list(call[3])))
                 if differ:
                     raise Refusal(f'linked host boundaries differ from the captured program in {differ}')
                 if _join(tuple(map(raw, torch.utils._pytree.tree_leaves(captured))), fixture.outputs,
@@ -758,7 +859,9 @@ class PlacedStages:
             hashes[str(path)] = digest(path)
         gate.verify()
         placed = dict(fixture=self.fixture, compile_sha256=self.identity, groups=self.groups,
-                      sites_on_atlas=self.sites, host_ops=self.host_ops, launch_ceiling=len(programs), runs=runs,
+                      sites_on_atlas=self.sites, moves_on_atlas=self.moved_ops, host_ops=self.host_ops,
+                      gathers=dict(marked=self.gathers, placed=len(self.moves), refused=self.refused_gathers),
+                      launch_ceiling=len(programs), runs=runs,
                       launches=[dict(launch.record, strict_memory_sha256=strict[i]) for i, launch in enumerate(self.launches)],
                       units=selections, parameters_sha256=self.source.inventory['export/model.safetensors']['sha256'],
                       runner_sha256=runner_sha, checks=checks)

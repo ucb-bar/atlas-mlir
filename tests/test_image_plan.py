@@ -284,9 +284,55 @@ def test_the_calls_of_a_lane_with_its_own_images_run_together(host, separate, or
                                  f"func.func @main(%a: {tile}, %b: {tile}) -> ({tile}, {tile}) {{", *lines[:4], host,
                                  *lines[4:], f"func.return %3, %7 : {tile}, {tile}", "}"]))
     functions = {op.sym_name.data: op for op in module.ops}
-    rows = [SimpleNamespace(call=op, mapping=op.callee.string_value(), function=functions[op.callee.string_value()])
+    rows = [SimpleNamespace(call=op, is_move=False, mapping=op.callee.string_value(), function=functions[op.callee.string_value()])
             for op in ir.entry_function(module).body.block.ops if op.name == "func.call"]
     assert order_by_kind(rows, {"separate_port_types": separate}) == order
+
+
+def _named_rows(module):
+    """The calls of a program as the planner reads them, each with the name of its function as its mapping."""
+    functions = {op.sym_name.data: op for op in module.ops}
+    return [SimpleNamespace(call=op, unit=0, is_move=name == "gather", is_elementwise=False, mapping=name,
+                            function=functions[name])
+            for op in ir.entry_function(module).body.block.ops if op.name == "func.call"
+            for name in [op.callee.string_value()]]
+
+
+def _program(types, calls, arguments, results):
+    """The text of a program that makes CALLS, (name, operands), of functions with these TYPES."""
+    return "\n".join([*(f"func.func private @{name}{typ}" for name, typ in types.items()),
+                      f"func.func @main({', '.join(f'%{name}: {typ}' for name, typ in arguments.items())}) "
+                      f"-> ({', '.join(results.values())}) {{",
+                      *(f"%{n} = func.call @{name}({args}) : {types[name]}" for n, (name, args) in enumerate(calls)),
+                      f"func.return {', '.join(results)} : {', '.join(results.values())}", "}"])
+
+
+def test_a_gather_is_judged_in_the_order_of_the_images(tmp_path, monkeypatch):
+    """One PACK stands before the power of two that the other needs. It waits for the gather when images are planned."""
+    tile, code, cell = "tensor<32x32xbf16>", "tensor<32x32xi8>", "tensor<1x1xi32>"
+    types = {"peak": f"({tile}) -> {cell}", "power": f"({cell}) -> {tile}", "pack_fp8": f"({tile}) -> {code}",
+             "gather": f"({code}, {code}) -> {code}"}
+    calls = [("pack_fp8", "%b"), ("peak", "%a"), ("power", "%1"), ("pack_fp8", "%2"), ("gather", "%0, %3")]
+    source = tmp_path / "interface.mlir"
+    source.write_text(_program(types, calls, dict(a=tile, b=tile), {"%4": code}))
+    capacity = {"separate_port_types": ["i32"]}
+    monkeypatch.setattr(image_graph, "dispatches", _named_rows)
+    monkeypatch.setattr(image_graph, "image_capacity", lambda design: capacity)
+    assert list(image_graph._runs(_named_rows(image_graph._to_plan(source)), capacity)) == [(0, 1), (1, 2), (2, 3), (3, 5)]
+    assert list(image_graph._runs(_named_rows(image_graph._to_plan(source, capacity)), capacity)) == [(0, 1), (1, 2), (2, 5)]
+    assert not image_graph.split_gathers(source, None)
+
+
+def test_the_calls_take_the_order_by_kind_before_the_order_by_product(tmp_path, monkeypatch):
+    """The exponent stands between two chains of one product. They come together only once it has left their run."""
+    tile, code, cell = "tensor<32x32xbf16>", "tensor<32x32xi8>", "tensor<1x1xi32>"
+    types = {"mxu1_matmul": f"({code}, {code}) -> {tile}", "silu": f"({tile}) -> {tile}", "peak": f"({tile}) -> {cell}"}
+    calls = [("mxu1_matmul", "%a, %b"), ("silu", "%0"), ("peak", "%x"), ("mxu1_matmul", "%a, %c")]
+    source = tmp_path / "interface.mlir"
+    source.write_text(_program(types, calls, dict(a=code, b=code, c=code, x=tile), {"%1": tile, "%2": cell, "%3": tile}))
+    monkeypatch.setattr(image_graph, "dispatches", _named_rows)
+    planned = image_graph._to_plan(source, {"separate_port_types": ["i32"]})
+    assert [row.mapping for row in _named_rows(planned)] == ["mxu1_matmul", "mxu1_matmul", "silu", "peak"]
 
 
 def test_a_product_waits_for_the_step_that_loads_its_columns_anyway(tmp_path, monkeypatch):

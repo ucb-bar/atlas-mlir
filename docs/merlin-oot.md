@@ -39,9 +39,16 @@ Each port owns one 2,048-byte slot, and an i32 travels in one 32-byte DMA unit. 
 
 The `transpose` lane transposes the E4M3FN codes of one tile on the transpose unit and changes no code.
 A transpose of a quantizer's codes over their last two dimensions becomes one such step for each tile, and whole tiles only change place.
-Any other transpose stays on the host.
+Any other transpose stays on the host, unless a gather takes it over.
 A product can take a transposed tile inside its own image, as in attention, and the step then adds no image and no port. When the tile is regrouped between them or the image is full, the step has ports of its own.
 Placed execution does not compare these calls one by one. Capture compares the transposed value with the export, and the image check requires one `VTRPOSE_XLU` word for each placed step.
+
+The `gather` move takes the windows of a convolution from the codes of its image. Without it the host copies every element once for each window that holds it, and Atlas packs all those copies.
+A fixed PACK works on each element alone, so the capture packs the image first and lets the moves copy codes. It does this only where all window tiles have one fixed exponent, the moves read one value or whole tiles of 32 by 32, nothing else packs these elements, and the codes with the padded image fit VMEM. The capture compares the source of every element before and after the trade. With `--jtag` nothing trades places, since all tiles then share the memory on the chip. Before a maximum the pixels of one tile lie apart and the tiles follow the maxima, and a gather takes such tiles too. Whole tiles that the moves read have to hold the image in memory order, as those of a ReLU on an input do, or its lines. Those behind a convolution hold pixels by channels, and their windows stay on the host.
+The capture marks these moves for Merlin, which proves the marks again and places them as one call. `virtual_gather` generates its image: the vector unit packs each tile once, and the scalar core copies one code after another. The compiler runs the image on codes that number their places, and compares each tile with the call.
+The host cuts the image into whole tiles in memory order, which no captured call names. Placed execution compares that cut and the gathered codes with the captured program on every input. The receipt lists the captured calls that a gather took over in `moves_on_atlas`, beside `host_ops`, and `gathers` compares the groups that the capture marked with those that Merlin placed.
+If Merlin refuses a marked group, or no image can hold a group with all the PACKs of its codes, the deploy lowers the program from before the PACKs traded places, in which the host gathers every window, and `gathers` keeps the reason. A group that is missing without a reason stops the deploy.
+No cost is compared for a gather, so an image that has more tiles than its windows is gathered too. It moves 2,048 bytes more for each tile of the image and takes more Atlas cycles than the PACKs alone, and its image may take half of an instruction memory, so a program near that limit can need one more launch.
 
 ## Python environments
 
