@@ -11,12 +11,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .mxu1_lane import mxu1_cap448_lane
+from .mxu1_lane import mxu1_cap448_tile
 from .pack_lane import pack_bf16_lane
 from .tile_abi import MAPPING
 
 POLICY = "mxu1-model47-e4m3-cap448-anchor-bf16-seeded-ordered-v1"
-EXPORTER_REVISION = "6400f1258dadc7c14ce623320062adda42cd826f"
+EXPORTER_REVISION = "eea3faeedf42bf48673a353e86424443fd7990f4"
 EXPORTER_FILE = "src/reference/ref_numerics.py"
 EXPORTER_SHA256 = "3d9c8c4284121c6f8b71b75643619b61669796597112cd1969173223eedea470"
 IPT_FILE = "src/mxu/accum_torch.py"
@@ -78,18 +78,17 @@ class QuantizePair(torch.nn.Module):
 
 
 def reference_tile(lhs, rhs, seed=None):
-    """Independent raw output words from PR53's ordered K32 integer oracle."""
+    """Independent raw output words from the tile form of the ordered K32 integer oracle."""
     if any(x.dtype != torch.float8_e4m3fn or tuple(x.shape) != (32, 32) for x in (lhs, rhs)):
         raise ValueError("MXU1 expects two physical 32x32 E4M3FN panels")
-    a, b = (x.contiguous().view(torch.uint8).tolist() for x in (lhs, rhs))
+    a, b = (x.contiguous().view(torch.uint8).numpy() for x in (lhs, rhs))
     if seed is None:
-        seeds = [[0] * 32 for _ in range(32)]
+        seeds = np.zeros((32, 32), np.uint16)
     else:
         if seed.dtype != torch.bfloat16 or tuple(seed.shape) != (32, 32):
             raise ValueError("MXU1 continuation expects a 32x32 BF16 seed")
-        seeds = seed.contiguous().view(torch.uint16).tolist()
-    result = [[mxu1_cap448_lane(row, col, seeds[m][n]) for n, col in enumerate(b)] for m, row in enumerate(a)]
-    return torch.tensor(result, dtype=torch.uint16).view(torch.bfloat16)
+        seeds = seed.contiguous().view(torch.uint16).numpy()
+    return torch.from_numpy(mxu1_cap448_tile(a, b, seeds)).view(torch.bfloat16)
 
 
 def abstract_tile(lhs, rhs, seed=None):

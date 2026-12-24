@@ -11,7 +11,10 @@ from atlas_mlir_native.static_quantize import emit_pack
 
 def test_live_head_exponents_and_e4m3_bits(tmp_path):
     torch = pytest.importorskip("torch")
-    reference = pytest.importorskip("reference.ref_numerics")
+    from atlas_mlir.torchao import activate
+
+    activate()
+    from reference import ref_numerics as reference
     cc = shutil.which("cc")
     if cc is None:
         pytest.skip("host C compiler is unavailable")

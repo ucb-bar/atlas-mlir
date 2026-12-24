@@ -10,6 +10,7 @@ from merlin.contracts import isa, load_design
 import tools
 
 tools.__path__ = [str(Path(__file__).resolve().parents[1] / "tools")]  # Merlin has a folder of this name too.
+from tools import transfer_calls
 from tools.atlas_issue_rules_table import OUTPUT, RELEASES, check_releases, read_table, render, verify
 from tools.check_delay_floors import check_floors, floors
 from tools.transfer_calls import LOAD, SLOT, call, routine
@@ -48,6 +49,17 @@ TABLE = read_table()
 MXU = TABLE["kMxuTiming"]
 DMA = ("DMA_STORE_ANY", {"size_register": 1})
 MOVE = ("VMOV", {"source": 2, "destination": 4})
+
+
+def test_the_words_of_a_transfer_call_are_those_of_the_design(design):
+    """A call waits in its delay slot until a scalar load right before it has written its register."""
+    *_, (_, written) = TABLE["kScalarLsuTiming"]
+    commands = {"NOP": ("ADDI", {}), "SLOT": ("DELAY", {"cycles": written}), "LOAD": ("DMA_LOAD_ANY", {}),
+                "STORE": ("DMA_STORE_ANY", {}), "_WAIT": ("DMA_WAIT_ANY", {}), "_JAL": ("JAL", {}), "_JALR": ("JALR", {}),
+                "_BRANCH": ("BEQ", {}), "_BNE": ("BNE", {})}
+    for name, command in commands.items():
+        assert image(design, command) == getattr(transfer_calls, name).to_bytes(4, "little"), name
+    assert image(design, ("ECALL", {}), ("EBREAK", {})) == struct.pack("<2I", *transfer_calls._HALTS)
 
 
 def test_new_instruction_needs_an_issue_rule(design, monkeypatch):

@@ -20,6 +20,20 @@ def wrapper_prefix(fx_sites, export_sites):
     return candidates.pop()
 
 
+def load_inputs(case):
+    """Read the positional inputs of one fixture."""
+    import torch
+
+    inputs = []
+    for record in case.inputs:
+        admit_input_dtype(record.dtype)
+        tensor = torch.from_numpy(record.to_numpy().copy())
+        if record.dtype == 'BF16':
+            tensor = tensor.view(torch.bfloat16)
+        inputs.append(tensor)
+    return inputs
+
+
 def load_saved_program(bundle):
     """Load an authenticated FX program and its original positional fixture inputs."""
     from .torchao import activate
@@ -30,13 +44,7 @@ def load_saved_program(bundle):
     import exporter.atlas_fx_ops  # noqa: F401
     bundle.verify_unchanged()
     program = torch.export.load(bundle.graph_path)
-    inputs = []
-    for record in bundle.fixtures[0].inputs:
-        admit_input_dtype(record.dtype)
-        tensor = torch.from_numpy(record.to_numpy().copy())
-        if record.dtype == 'BF16':
-            tensor = tensor.view(torch.bfloat16)
-        inputs.append(tensor)
+    inputs = load_inputs(bundle.fixtures[0])
     args, kwargs = torch.utils._pytree.tree_unflatten(inputs, program.call_spec.in_spec)
     if kwargs or any(not isinstance(item, torch.Tensor) for item in args):
         raise ValueError('capture requires flat positional tensor inputs')

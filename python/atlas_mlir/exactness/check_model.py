@@ -3,6 +3,8 @@
 Public buffers use the published CPU addresses. Tile I/O callbacks copy between
 that CPU window and the instruction model's separate device memory, exactly as
 the generated counted runtime requests; this checker adds no execution plan.
+Where the two are one window, the host has the board's direct access instead,
+and the model's device memory is that window.
 
 Deploy's EXACT gate runs this file by path in the checker interpreter. It loads its siblings here and
 the declared Atlas decoder from their files (sources.py) and imports nothing of the compiler it checks:
@@ -51,12 +53,14 @@ def build_library(bundle, output):
     source = output / "model-shim.c"
     source.write_text('''#include "deployment_adapter.h"
 static atlas_host model_host;
+int atlas_join_copies;
 int model_bind(atlas_host_read32 read32,atlas_host_write32 write32,
                atlas_tile_write write,atlas_tile_read read) {
   atlas_host_map map={MERLIN_DEPLOYMENT_IMEM_BASE,MERLIN_DEPLOYMENT_CSR_BASE,MERLIN_DEPLOYMENT_IMEM_BYTES};
   atlas_host_mmio mmio={read32,write32,0};
   atlas_host_memory memory={1,0,0};
-  atlas_tile_memory_io io={write,read,0};
+  atlas_tile_memory_io io={write?write:atlas_host_direct_memory_write,read?read:atlas_host_direct_memory_read,0};
+  atlas_join_copies=write!=0;
   int status=atlas_host_init(&model_host,map,mmio,memory);
   return status ? status : merlin_deployment_bind(&model_host,io,MERLIN_DEPLOYMENT_MAX_POLLS);
 }
@@ -82,7 +86,7 @@ uint64_t model_counter(unsigned which) {
         if Path(name).name != name or name != f"{row['entry']}.native.o":
             raise ValueError("invalid native host phase member")
         native.append(handoff / name)
-    # A host that needs a row which it leaves out then gives another output.
+    # The host then fills the bytes that it leaves out of a result with 0xff. A use of them shows if it changes an output.
     command = [compiler, "-O2", "-std=c11", "-shared", "-fPIC", "-DATLAS_FILL_UNREAD", *WARNINGS,
                "-I", str(handoff), str(handoff / "capsule_combined.c"), str(source), *map(str, native),
                "-Wl,--no-undefined", "-lm", "-o", str(library)]
@@ -188,7 +192,7 @@ def check_resident_counters(label, published, execution, counters):
 
 def run_case(label, payload, library, deployment, images, plans, expected, output, fill=b"\0", arena=b"", *,
              atlas_root):
-    from penguin_runtime import PenguinFunctionalRuntime, resident_schedule
+    from penguin_runtime import GARBAGE, PenguinFunctionalRuntime, resident_schedule
 
     host, device = memory_windows(deployment)
     base, size = host["address"], host["bytes"]
@@ -199,8 +203,14 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
     if device != host and any(payload[device_range]):
         raise AssertionError("payload writes the device window through the host map")
     output.mkdir(parents=True, exist_ok=True)
-    ct.memset(base, 0, size)
-    ct.memmove(base, payload, len(payload))
+    # The loader clears what lies between the buffers. Here that is garbage, so that a copy which the host leaves out shows
+    # even if its bytes are zero.
+    ct.memset(base, GARBAGE if device == host else 0, size)
+    for row in ([*deployment["inputs"], *deployment.get("state_inputs", []), *deployment["outputs"],
+                 *filter(None, [deployment.get("parameters")])]
+                if device == host else [dict(address=base, bytes=len(payload))]):
+        first = row["address"] - base
+        ct.memmove(row["address"], payload[first:first + row["bytes"]], row["bytes"])
     staging = (fill * (device["bytes"] // len(fill) + 1))[:device["bytes"]]
     if device != host and any(staging):
         ct.memmove(device["address"], staging, device["bytes"])
@@ -217,7 +227,7 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
     memory = {None: None, "onchip": "vmem", "oot_fixed_window": "dram"}[placement]
     runtime = PenguinFunctionalRuntime(atlas_root, None,
         images, output / "execution", memory_base=device["address"], memory_bytes=device["bytes"], image_plans=plans,
-        dma_memory=memory,
+        dma_memory=memory, direct=device == host,
         max_instructions=128000000,
         # The device reads the resident arena in place, so the model's device memory starts with it loaded.
         **(dict(immutable_loads=[(deployment["resident"]["address"], arena)], capacity_base=device["address"],

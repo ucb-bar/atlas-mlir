@@ -85,6 +85,16 @@ def test_bundle_raw_storage_and_inferred_contract(saved):
     assert load_export(saved / "fx").root == saved
 
 
+@pytest.mark.parametrize("name", ["export", "fx"])
+def test_an_export_folder_may_have_the_name_of_its_parts(saved, tmp_path_factory, name):
+    root = tmp_path_factory.mktemp("named") / name
+    saved.rename(root)
+    for path in (root, root / "export", root / "fx"):
+        assert load_export(path).root == root
+    (root / "export" / "export").mkdir()  # An empty folder is no export.
+    assert load_export(root / "export").root == root
+
+
 @pytest.mark.parametrize("name", ["model.pt2", "fixtures.safetensors", "policy.json", "buffer_inventory.json", "graph_inspection.json"])
 def test_changed_inventory_member_refuses(saved, name):
     p = saved / "fx" / name
@@ -150,9 +160,13 @@ def test_conflicting_outer_manifest_refuses(saved):
         load_export(saved)
 
 
-def test_changed_after_intake_refuses(saved):
+@pytest.mark.parametrize("member", ["fx/model.pt2", "hw/fixtures_hw.json", "hw/fixtures_hw_mxu1.safetensors"])
+def test_changed_after_intake_refuses(saved, member):
+    if member.startswith("hw/"):
+        (saved / "hw").mkdir()
+        (saved / member).write_bytes(b"initial")
     bundle = load_export(saved)
-    (saved / "fx/model.pt2").write_bytes(b"mutated")
+    (saved / member).write_bytes(b"mutated")
     with pytest.raises(ExportLoadError, match="changed after intake"):
         bundle.verify_unchanged()
 

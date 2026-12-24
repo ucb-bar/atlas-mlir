@@ -204,6 +204,17 @@ class DeployTests(unittest.TestCase):
             b.deploy(self.export, out=lexical_out, stages=Stub())
         self.assertFalse(self.out.exists())
 
+    def test_placed_deploy_requires_the_matching_image_receipt_before_link(self):
+        class Missing(Stub):
+            def measure(self, context, arguments):
+                context.update(placed='a' * 64, fixture=0)
+
+        stub = Missing()
+        with self.assertRaisesRegex(b.Refusal, 'placed verification'):
+            b.deploy(self.export, out=self.out, stages=stub)
+        self.assertNotIn('link', stub.calls)
+        self.assertNotIn('package', stub.calls)
+
     def test_gate_requires_authenticated_receipt(self):
         with self.assertRaisesRegex(b.Refusal, 'hashes'):
             b.Gate(self.out, {}).verify()

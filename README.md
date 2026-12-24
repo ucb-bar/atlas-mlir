@@ -24,6 +24,8 @@ and a small C runtime for the host side.
 `pyproject.toml` pins the model2MLIR capture dependency.
 The [design page](docs/design.md) explains how a model reaches Atlas.
 
+To read the code, follow a deployment. `python/atlas_mlir/deploy_placed.py` drives it, through the capture in `python/atlas_mlir_native/export_capture.py`, the image plan in `python/atlas_mlir/image_graph.py`, the compiler driver `tools/compile.py` with `conversion/`, and the checks. `test/` holds the tests of the dialect, the native compiler, the host runtime, and packaging, and `tests/` those of the Merlin route from capture to deployment. CTest runs both.
+
 ## Merlin OOT compiler
 
 Merlin finds this compiler through `merlin-oot.json`. Merlin verifies a placed tile program and calls this
@@ -32,14 +34,41 @@ tile SSA, virtual resources, timed instructions, `program.bin` and its DRAM
 ABI. Build, replay and contract details are in the
 [Merlin OOT guide](docs/merlin-oot.md).
 
+## Deploy and run an authored export
+
+Use the [atlascc CLI](https://github.com/ucb-bar/atlascc) with the configured
+compiler environment and an authenticated export:
+
+```sh
+atlascc deploy EXPORT -o OUT
+atlascc deploy EXPORT -o OUT --jtag
+atlascc run OUT
+atlascc run OUT --simulate
+```
+
+`OUT` must be fresh. Deploy uses the authored Merlin OOT compiler and requires
+bound EXACT against an independent nonzero reference and an executed
+output-changing mutation before linking and packaging. DDR is the default for
+FireSim and boards with an SPI DDR loader. `--jtag` places the application in
+scratchpad for Puffin over JTAG and refuses an overflow. `--simulate` runs the
+packaged positive and negative in Spike. See the [deployment guide](docs/deployment.md)
+for compiler prerequisites and limits.
+
+EXACT and every staged step execute device launches in penguin-perfmodel at `PENGUIN_PIN`, built and recorded with `python -m atlas_mlir.exactness.penguin_model "$ATLAS_PENGUIN_ROOT"` in a clean checkout. The [exactness checker README](python/atlas_mlir/exactness/README.md) lists the other settings.
+
 ## Build
 
 To compile and run a model, use the `setup.sh` of [atlascc](https://github.com/ucb-bar/atlascc). It installs
 this compiler with its pinned toolchain. The steps below build this repository alone and run its tests.
 
-Use MLIR and LLVM from one installation (tested with LLVM/MLIR 23.1.2).
-The build also needs CMake, Ninja
-(or `-G "Unix Makefiles"` in place of `-G Ninja`), and a C/C++ compiler.
+Use MLIR, LLVM, and the C/C++ compiler of one installation (tested with LLVM/MLIR 23.1.2).
+With an older compiler the link of `atlas-opt` can fail. In an atlascc install, `envs/build` has all three.
+Set `CC` and `CXX` to its `bin/x86_64-conda-linux-gnu-cc` and `bin/x86_64-conda-linux-gnu-c++`.
+The build also needs CMake and Ninja (or `-G "Unix Makefiles"` in place of `-G Ninja`).
+
+The tests need a [penguin-perfmodel](https://github.com/ucb-ee194-tapeout/penguin-perfmodel) checkout at `PENGUIN_PIN` and Rust (`cargo`) to build it.
+The one for `tools/compile_memref_dma.py` also needs the CIRCT facts of the Atlas RTL ([how to make them](docs/merlin-oot.md#python-environments)) and is left out without them.
+To build only `atlas-opt` and `atlas-emit`, run just the two `cmake` commands, with `-DATLAS_ENABLE_TESTS=OFF` in the first.
 
 ```sh
 python -m pip install -e '.[oot,test]' -r tools/requirements-virtual-evaluator.txt
@@ -109,7 +138,7 @@ atlas-torchao export and [deploy it with atlascc](#deploy-and-run-an-authored-ex
 | [Dialect reference](docs/dialect-reference.md) | Operations, verifiers, passes, tools, adding a pass. |
 | [Compiler pipeline](docs/compiler-pipeline.md) | Virtual lowering, interpreter, physical program, DMA, LLVM handoff. |
 | [Register spilling](docs/register-spilling.md) | FP8/BF16 pressure recovery, VMEM slots, checks and current limits. |
-| [Design](docs/design.md) | How a model reaches Atlas, numerics, and optional schedules. |
+| [Design](docs/design.md) | How a model reaches Atlas, who decides what, and numerics. |
 | [Host launch](docs/host-launch.md) | Host runtime, memory map, mailbox, board builds. |
 | [Hardware status](docs/hardware-status.md) | Which instructions have run on the RTL, and known RTL/model differences. |
 
@@ -127,27 +156,7 @@ guide](docs/instruction-memory.md) covers final size checks and long branches.
 
 The [already-quantized intake guide](docs/already-quantized-intake.md) records byte-preserving code transport and the paired BF16 readout factor domain.
 
-## Deploy and run an authored export
-
-Use the [atlascc CLI](https://github.com/ucb-bar/atlascc) with the configured
-compiler environment and an authenticated export:
-
-```sh
-atlascc deploy EXPORT -o OUT
-atlascc deploy EXPORT -o OUT --jtag
-atlascc run OUT
-atlascc run OUT --simulate
-```
-
-`OUT` must be fresh. Deploy uses the authored Merlin OOT compiler and requires
-bound EXACT against an independent nonzero reference and an executed
-output-changing mutation before linking and packaging. DDR is the default for
-FireSim and boards with an SPI DDR loader. `--jtag` places the application in
-scratchpad for Puffin over JTAG and refuses an overflow. `--simulate` runs the
-packaged positive and negative in Spike. See the [deployment guide](docs/deployment.md)
-for compiler prerequisites and limits.
-
-EXACT and every staged step execute device launches in penguin-perfmodel at `PENGUIN_PIN`, built and recorded with `python -m atlas_mlir.exactness.penguin_model "$ATLAS_PENGUIN_ROOT"` in a clean checkout. The [exactness checker README](python/atlas_mlir/exactness/README.md) lists the other settings.
+## JTAG bench handoff
 
 For a JTAG bench handoff, run both packaged file-only checks:
 

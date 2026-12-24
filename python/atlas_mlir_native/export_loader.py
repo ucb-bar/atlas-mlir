@@ -245,6 +245,11 @@ def verify_bundle_receipt(path):
     return verification
 
 
+def export_root(path: Path) -> Path:
+    """The export that PATH names, by itself or by its export/ or fx/ directory. Its own folder may have such a name too."""
+    return path.parent if path.name in ("export", "fx") and not (path / "export" / "manifest.json").is_file() else path
+
+
 def load_export(path: str | os.PathLike[str]) -> ExportBundle:
     """Read an export_module out_dir or a saved export/fx bundle.
 
@@ -252,9 +257,7 @@ def load_export(path: str | os.PathLike[str]) -> ExportBundle:
     every declared inventory member, checks cross-manifest bindings, and reads
     tensor headers. It never imports torch, runs a graph, or changes weights.
     """
-    root = _safe_path(Path(path))
-    if root.name in ("export", "fx"):
-        root = root.parent
+    root = export_root(_safe_path(Path(path)))
     export_dir, fx_dir = _member(root, "export"), _member(root, "fx")
     inventory: dict[str, dict[str, Any]] = {}
 
@@ -311,6 +314,11 @@ def load_export(path: str | os.PathLike[str]) -> ExportBundle:
             _fail("bundle manifest is missing its inventory")
         for name, expected in bundle_manifest["files"].items():
             record(_member(root, name), expected)
+    # Optional hardware replay is generated after the export manifest.
+    for name in ("hw/fixtures_hw.json", "hw/fixtures_hw_mxu1.safetensors"):
+        path = _member(root, name)
+        if path.exists():
+            record(path)
     verification_path = _member(root, "verify_bundle.json")
     record(verification_path)
     verification = verify_bundle_receipt(verification_path)

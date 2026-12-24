@@ -33,9 +33,6 @@ contiguous, indexed local I/O must first be lowered to explicit DMA, and target
 attributes must agree. See [single-program profiling](single-program-profiling.md)
 for the supported interface and tests.
 
-Native Python compilation records the actual single registered pipeline invocation in
-`compilation-pipeline.json`.
-
 ### Device temporaries
 
 An allocated DRAM buffer is not initialized storage. Explicit DMA may read a

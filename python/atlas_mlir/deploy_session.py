@@ -8,7 +8,7 @@ import numpy as np
 from atlas_mlir import deployment_gate, deployment_kit, deployment_link
 from atlas_mlir.deploy import Refusal, check_hashes, digest, safe_path
 from atlas_mlir_native.export_loader import (
-    SESSION_BUNDLE, SESSION_EXPORT, SESSION_PHASES as PHASES, SESSION_SOURCES, _json, load_export,
+    SESSION_BUNDLE, SESSION_EXPORT, SESSION_PHASES as PHASES, SESSION_SOURCES, _json, export_root, load_export,
 )
 
 
@@ -16,7 +16,7 @@ EVALUATOR = Path(__file__).resolve().parents[1] / "atlas_mlir_native/checkpoint_
 
 
 def session_root(export):
-    root = export.parent if export.name in ("export", "fx") else export
+    root = export_root(export)
     captures = [f"{phase}/fx_manifest.json" for phase in PHASES]
     if all(safe_path(root / name).is_file() for name in (SESSION_EXPORT, SESSION_BUNDLE, *captures)):
         from atlas_mlir_native.native_fx import verify_phase

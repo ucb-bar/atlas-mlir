@@ -18,6 +18,7 @@ import ctypes as ct
 from collections import Counter
 from hashlib import sha256
 import json
+import mmap
 from pathlib import Path
 import re
 
@@ -110,13 +111,19 @@ def resident_schedule(deployment):
     return dict(starts=schedule, imem_words=imem_words)
 
 
+# Large in BF16, since an addition would hide a small number.
+GARBAGE = 0x7F
+LIBC = ct.CDLL(None, use_errno=True)
+
+
 class PenguinFunctionalRuntime:
     """The generated host's callback ABI, with every launch executed by penguin-perfmodel."""
 
     def __init__(self, atlas_root: Path, model_root: Path | None, images: list[bytes], output: Path,
                  *, memory_bytes=262144, memory_base=None, image_plans=None, max_instructions=1_000_000,
                  immutable_loads=(), capacity_base=None,
-                 capacity_bytes=None, resident_images=None, max_cycles=None, dma_memory=None, dma_limits=None):
+                 capacity_bytes=None, resident_images=None, max_cycles=None, dma_memory=None, dma_limits=None,
+                 direct=False):
         from tools.check_program_decode import decode_binary
 
         if type(memory_bytes) is not int or memory_bytes <= 0:
@@ -156,7 +163,11 @@ class PenguinFunctionalRuntime:
         if load > memory_bytes or store > self.staging_bytes:
             raise ValueError("DMA bounds exceed mapped device memory")
         self.dma_window = dma_window(self.base, load, store, memory=dma_memory)
-        self.memory = bytearray([0xa5]) * memory_bytes
+        # With DIRECT access the host copies to and from its own memory at these addresses, and no callback sees it. That
+        # memory is locked while a launch runs.
+        self.direct = direct
+        self.memory = (memoryview((ct.c_ubyte * memory_bytes).from_address(self.base)).cast("B") if direct
+                       else bytearray([0xa5]) * memory_bytes)
         for address, data in immutable_loads:
             self.memory[address - self.base:address - self.base + len(data)] = data
         self.ranges = {d: output_ranges(plan, self.base, len(self.memory)) for d, plan in self.image_plans.items()}
@@ -185,7 +196,8 @@ class PenguinFunctionalRuntime:
                                   imem_words_written=0,
                                   words={digest: [int.from_bytes(raw[i:i+4], "little") for i in range(0, len(raw), 4)]
                                          for digest, (raw, _) in self.images.items()})
-        self.callbacks = READ(self.read), WRITE(self.write), MEMORY(self.put), MEMORY(self.get)
+        access = (MEMORY(), MEMORY()) if direct else (MEMORY(self.put), MEMORY(self.get))
+        self.callbacks = READ(self.read), WRITE(self.write), *access
         self._refresh_progress("ready")
 
     def _refresh_progress(self, status):
@@ -206,8 +218,14 @@ class PenguinFunctionalRuntime:
         self.polls += 1
         if self.polls == 1:
             return 0
+        self._protect(mmap.PROT_READ | mmap.PROT_WRITE)
         self.running = False
         return 3 if self.errors else 5
+
+    def _protect(self, access):
+        """Set the host's ACCESS to the memory that it shares with the device. With 0, PROT_NONE, a host that touches it faults."""
+        if self.direct and LIBC.mprotect(ct.c_void_p(self.base), ct.c_size_t(len(self.memory)), access):
+            raise OSError(ct.get_errno(), "mprotect of the shared window failed")
 
     def write(self, _, address, word):
         if 0x20000 <= address < 0x40000:
@@ -236,6 +254,7 @@ class PenguinFunctionalRuntime:
         self.polls, self.running = 0, True
         try:
             self._launch()
+            self._protect(0)
         except Exception as error:
             self.errors.append(repr(error))
             try:
@@ -310,7 +329,8 @@ class PenguinFunctionalRuntime:
         self.check_dma(run.dma, active, constants)
         actual = (run.dram if kind == "dram" else run.vmem)[0]
         check_immutable_memory(initial, actual, self.ranges[digest])
-        self.memory[:active] = actual
+        for first, last in self.ranges[digest]:
+            self.memory[first:last] = actual[first:last]
         for key in ("load", "store"):
             self.dma[key] += listed[key]
         self.launches.append(dict(index=self.starts, image_sha256=digest,
@@ -389,6 +409,8 @@ class PenguinFunctionalRuntime:
 
     def finish(self):
         after = penguin_model.penguin_identity(self.model_root)
+        if self.running:
+            self.errors.append("the host did not wait for the last launch")
         if self.residency is not None and self.starts != len(self.residency["starts"]):
             self.errors.append(f"{self.starts} starts differ from the published resident schedule's "
                                f"{len(self.residency['starts'])}")

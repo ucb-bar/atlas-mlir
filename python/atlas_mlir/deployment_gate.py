@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
@@ -86,7 +87,7 @@ def prepare_binding(context):
     else:
         source = context['authored_export']
         source.verify_unchanged()
-        inputs = [(row.dtype.lower(), row.shape, row.read_bytes()) for row in source.fixtures[0].inputs]
+        inputs = [(row.dtype.lower(), row.shape, row.read_bytes()) for row in source.fixtures[context.get('fixture', 0)].inputs]
     if sorted(row['index'] for row in deployment['inputs']) != list(range(len(inputs))):
         raise Refusal('source and deployment input indices differ')
     payloads = {}
@@ -143,6 +144,11 @@ def _reference(context, deployment):
         if (record.get('mode') != 'independent_checkpoint'
                 or record.get('implementation_sha256') != {session.evaluator.name: digest(session.evaluator)}):
             raise Refusal('session requires its bound independent checkpoint evaluator')
+    elif context.get('placed'):
+        if (record.get('mode') != 'hardware_fixture' or record.get('fixture') != context['fixture']
+                or record.get('inventory') != context['authored_export'].inventory
+                or record.get('placed_compile_sha256') != context['placed']):
+            raise Refusal('placed fixture or compile identity differs')
     elif record.get('ordinary_framework_kernels_called') is not False:
         raise Refusal('independent source reference authentication missing')
     else:
@@ -236,6 +242,8 @@ def bind(context):
     from atlas_mlir_native import reference_eval
     session = context.get('session_invocation')
     evaluator_root = session.evaluator.parent if session else Path(reference_eval.__file__).parent
+    if context.get('placed'):
+        evaluator_root = CHECKER
     members = {'expected.npz': digest(reference / 'expected.npz'),
                'source-reference.json': digest(reference / 'source-reference.json')}
     if not record.get('implementation_sha256'):
@@ -255,6 +263,8 @@ def bind(context):
         original_deployment_sha256=digest(application / 'deployment.json'),
         platform_deployment=prepared['platform_deployment'], objects_receipt_sha256=digest(objects['receipt'])))
     scope = ('authenticated checkpoint session' if session else 'unchanged authenticated source export fixture zero')
+    if context.get('placed'):
+        scope = f"authenticated placed fixture {context['fixture']}"
     bundle_manifest = dict(deployment=deployment, scope=scope + '; no hardware claim',
         expected_hashes=expected_hashes, window_sha256=digest(bundle / 'window.bin'),
         binding_sha256=digest(bundle / 'binding.json'))
@@ -421,7 +431,9 @@ def exact(context):
         output.rename(context['out'] / 'exact-first-flip')
         (context['out'] / 'exact.log').rename(context['out'] / 'exact-first-flip.log')
     if completed.returncode:
-        raise Refusal('bound model execution refused; see ' + str(context['out'] / 'exact.log'))
+        fault = ' by a memory fault, as when the host touches the window while a launch runs'
+        raise Refusal('bound model execution refused' + fault * (completed.returncode == -signal.SIGSEGV)
+                      + '; see ' + str(context['out'] / 'exact.log'))
     record = _json(receipt)
     if record.get('checker_sha256') != hashes[str(checker)] or record.get('bundle_manifest_sha256') != digest(context['bundle'] / 'manifest.json'):
         raise Refusal('checker or bundle identity differs from execution receipt')
