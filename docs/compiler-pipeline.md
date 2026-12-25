@@ -351,8 +351,8 @@ Editing words inside the final inline-assembly string skips every check.
   delays instead.
 - The evaluator runs a subset of VPU kinds and is tested on finite,
   representable inputs, not every FP8/BF16 encoding.
-- Results on the RTL standalone core are diagnostic. Nothing here has run on
-  an integrated SoC or FPGA.
+- Results on the RTL standalone core are diagnostic. The
+  [results page](placed-results.md) has the runs on the chip.
 
 ### DMA across loops
 

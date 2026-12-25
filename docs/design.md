@@ -27,3 +27,5 @@ This repository owns the capture rules, the cut into images and launches, the lo
 Each device route declares its arithmetic, and admission refuses inputs outside the declared domain ([FP8 numerical contract](fp8-numerical-contract.md)). MXU1 contractions keep the ascending K32 order, the BF16 rounding after each K32 step, and the final exponent restoration. The [K32 domain proof](already-quantized-k32-domain.md) bounds every readout of admitted operands, and the [PACK scale audit](pack-scale-domain.md) covers the raw scale codes.
 
 The cut into images, loops, and launches does not change the arithmetic. It changes where operands live and how often they are loaded.
+
+The [results page](placed-results.md) lists the models that deploy, with their launches, cycles, and chip times.
