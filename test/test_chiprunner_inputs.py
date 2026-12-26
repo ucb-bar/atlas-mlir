@@ -93,8 +93,9 @@ class InputTests(unittest.TestCase):
 
     def test_missing_simulator_dependency_is_failure(self):
         from atlas_mlir.chiprunner.composed_sim import runtime_identity
-        with patch.dict(os.environ, {'ATLAS_NPU_MODEL_ROOT': '', 'NPU_MODEL_ROOT': ''}):
-            with self.assertRaisesRegex(ValueError, 'required'): runtime_identity()
+        # The composed simulator's model is penguin-perfmodel (composed_sim.model_root reads ATLAS_PENGUIN_ROOT).
+        with patch.dict(os.environ, {'ATLAS_PENGUIN_ROOT': ''}):
+            with self.assertRaisesRegex(ValueError, 'ATLAS_PENGUIN_ROOT is required'): runtime_identity()
 
 
 if __name__ == '__main__':

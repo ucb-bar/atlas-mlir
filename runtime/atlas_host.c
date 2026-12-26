@@ -71,7 +71,7 @@ atlas_host_result atlas_host_set_clock(atlas_host *host,
   return ATLAS_HOST_OK;
 }
 
-static uint64_t clock_now(atlas_host *host) {
+uint64_t atlas_host_now(const atlas_host *host) {
   return host && host->clock ? host->clock(host->clock_context) : 0;
 }
 
@@ -169,6 +169,32 @@ static atlas_host_result place_image(atlas_host *host, const uint32_t *words, si
   return ATLAS_HOST_OK;
 }
 
+/* Read the line of WORD into the cache. No instruction waits for x0, so the core goes on at once. */
+static void read_ahead(const uint32_t *word) {
+#if defined(__riscv)
+  __asm__ __volatile__("lw x0, %0" ::"m"(*word));
+#else
+  (void)*(volatile const uint32_t *)word;
+#endif
+}
+
+/* Write a program from the start of IMEM. A directly mapped IMEM takes two words at a time, while the next four lines of
+ * the program come from memory. These stores need no order among themselves, since Atlas is halted, and the fence in
+ * start_program puts all of them before the start write. */
+static void write_words(atlas_host *host, const uint32_t *words, size_t count) {
+  enum { LINE = 64 / sizeof(*words), AHEAD = 4 * LINE };
+  const uintptr_t base = host->map.imem_base;
+  size_t i = 0;
+  if (host->mmio.write32 == atlas_host_direct_write32 && base % 8 == 0) {
+    for (size_t line = LINE; line < AHEAD && line < count; line += LINE) read_ahead(words + line);
+    for (; i + 1 < count; i += 2) {
+      if (i % LINE == 0 && i + AHEAD < count) read_ahead(words + i + AHEAD);
+      *(volatile uint64_t *)(base + 4 * i) = words[i] | (uint64_t)words[i + 1] << 32;
+    }
+  }
+  for (; i < count; ++i) host->mmio.write32(host->mmio.context, base + 4 * i, words[i]);
+}
+
 static atlas_host_result load_program(atlas_host *host, const uint32_t *words,
                                   size_t word_count) {
   if (!host)
@@ -187,8 +213,7 @@ static atlas_host_result load_program(atlas_host *host, const uint32_t *words,
     return ATLAS_HOST_INVALID;
   if (!(host->mmio.read32(host->mmio.context, host->map.csr_base + ATLAS_CSR_STATUS) & ATLAS_HALTED))
     return ATLAS_HOST_NOT_READY;
-  for (size_t index = 0; index < word_count; ++index)
-    host->mmio.write32(host->mmio.context, host->map.imem_base + 4 * index, words[index]);
+  write_words(host, words, word_count);
   host->program_loaded = 1;
   ++host->image_loads;
   host->imem_words_written += word_count;
@@ -197,9 +222,9 @@ static atlas_host_result load_program(atlas_host *host, const uint32_t *words,
 
 atlas_host_result atlas_host_load(atlas_host *host, const uint32_t *words,
                                   size_t word_count) {
-  uint64_t begin = clock_now(host);
+  uint64_t begin = atlas_host_now(host);
   atlas_host_result result = load_program(host, words, word_count);
-  if (host && host->clock) host->timings.load_ticks += clock_now(host) - begin;
+  if (host && host->clock) host->timings.load_ticks += atlas_host_now(host) - begin;
   return result;
 }
 
@@ -264,8 +289,7 @@ static atlas_host_result load_raw_program(atlas_host *host, const uint32_t *word
   }
   if (!(host->mmio.read32(host->mmio.context, host->map.csr_base + ATLAS_CSR_STATUS) & ATLAS_HALTED))
     return ATLAS_HOST_NOT_READY;
-  for (size_t index = 0; index < word_count - 1; ++index)
-    host->mmio.write32(host->mmio.context, host->map.imem_base + 4 * index, words[index]);
+  write_words(host, words, word_count - 1);
   for (size_t index = 0; index < sizeof epilogue / sizeof epilogue[0]; ++index)
     host->mmio.write32(host->mmio.context, host->map.imem_base + 4 * (word_count - 1 + index), epilogue[index]);
   host->program_loaded = 1;
@@ -277,9 +301,9 @@ static atlas_host_result load_raw_program(atlas_host *host, const uint32_t *word
 
 atlas_host_result atlas_host_load_raw(atlas_host *host, const uint32_t *words,
                                       size_t word_count) {
-  uint64_t begin = clock_now(host);
+  uint64_t begin = atlas_host_now(host);
   atlas_host_result result = load_raw_program(host, words, word_count);
-  if (host && host->clock) host->timings.load_ticks += clock_now(host) - begin;
+  if (host && host->clock) host->timings.load_ticks += atlas_host_now(host) - begin;
   return result;
 }
 
@@ -353,9 +377,9 @@ static atlas_host_result start_program(atlas_host *host,
 atlas_host_result atlas_host_start(atlas_host *host,
                                    const atlas_host_buffer *buffers,
                                    size_t buffer_count) {
-  uint64_t begin = clock_now(host);
+  uint64_t begin = atlas_host_now(host);
   atlas_host_result result = start_program(host, buffers, buffer_count);
-  if (host && host->clock) host->timings.start_ticks += clock_now(host) - begin;
+  if (host && host->clock) host->timings.start_ticks += atlas_host_now(host) - begin;
   return result;
 }
 
@@ -427,8 +451,8 @@ static atlas_host_result wait_program(atlas_host *host, size_t max_polls) {
 }
 
 atlas_host_result atlas_host_wait(atlas_host *host, size_t max_polls) {
-  uint64_t begin = clock_now(host);
+  uint64_t begin = atlas_host_now(host);
   atlas_host_result result = wait_program(host, max_polls);
-  if (host && host->clock) host->timings.wait_ticks += clock_now(host) - begin;
+  if (host && host->clock) host->timings.wait_ticks += atlas_host_now(host) - begin;
   return result;
 }

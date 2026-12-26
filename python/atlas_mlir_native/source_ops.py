@@ -4,10 +4,10 @@ Codes use signless i8 MLIR storage with code_dtype=uint8. Exponents use i32
 storage with exponent_dtype=int32; they are data, not integer scale attributes.
 """
 from xdsl.dialects.builtin import (BFloat16Type, Float16Type, Float32Type, Float64Type,
-                                   IntegerType, StringAttr, TensorType)
+                                   FloatAttr, IntegerAttr, IntegerType, StringAttr, TensorType, bf16, f32)
 from xdsl.ir import Dialect
-from xdsl.irdl import (IRDLOperation, irdl_op_definition, operand_def,
-                       opt_operand_def, result_def, traits_def)
+from xdsl.irdl import (IRDLOperation, attr_def, irdl_op_definition, operand_def, opt_attr_def,
+                       opt_operand_def, result_def, traits_def, var_operand_def)
 from xdsl.traits import Pure
 from xdsl.utils.exceptions import VerifyException
 
@@ -118,4 +118,45 @@ class PVMatmulOp(IRDLOperation):
     verify_ = _verify_contraction
 
 
-Atlas = Dialect("atlas", [QuantizeActOp, QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp], [])
+@irdl_op_definition
+class RowOp(IRDLOperation):
+    """A row program or named unary table from the selected Atlas design."""
+    name = "atlas.row"
+    input = operand_def(TensorType)
+    result = result_def(TensorType)
+    program = attr_def(StringAttr)
+    design_sha256 = attr_def(StringAttr)
+    epsilon = opt_attr_def(FloatAttr)
+    traits = traits_def(Pure())
+
+    def verify_(self):
+        x, out = self.input.type, self.result.type
+        if (self.epsilon is not None) != (self.program.data in ("rms_norm", "layer_norm")):
+            raise VerifyException("incorrect row epsilon binding")
+        if x != out or x.element_type not in (bf16, f32):
+            raise VerifyException("row program must preserve BF16 or FP32 input type")
+
+
+@irdl_op_definition
+class SpanOp(IRDLOperation):
+    """One output tile of a row reduction spelled over the BF16 tiles of a logical row."""
+    name = "atlas.row_span"
+    tiles = var_operand_def(TensorType)
+    result = result_def(TensorType)
+    program = attr_def(StringAttr)
+    design_sha256 = attr_def(StringAttr)
+    width = attr_def(IntegerAttr)
+    index = attr_def(IntegerAttr)
+    epsilon = opt_attr_def(FloatAttr)
+    traits = traits_def(Pure())
+
+    def verify_(self):
+        tile = TensorType(bf16, (32, 32))
+        if (self.program.data not in ("rms_norm", "layer_norm", "softmax", "cumsum") or self.result.type != tile
+                or (self.epsilon is None) != (self.program.data in ("softmax", "cumsum"))
+                or any(v.type != tile for v in self.tiles)
+                or not 0 <= self.index.value.data < -(-self.width.value.data // 32)):
+            raise VerifyException("spelled row needs BF16 tiles of one reduced row")
+
+
+Atlas = Dialect("atlas", [QuantizeActOp, QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp, RowOp, SpanOp], [])

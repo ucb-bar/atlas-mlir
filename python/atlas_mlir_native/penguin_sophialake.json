@@ -58,6 +58,10 @@
       "evidence": "accelerator frequency not established by selected sources"
     }
   ],
+  "mxu_fp8_pop": {
+    "supported": false,
+    "evidence": "VMATPOP_FP8 on either MXU can emit NaN near saturation, including during PACK relayout"
+  },
   "board_program": {
     "start": "tsi",
     "completion": "tohost",

@@ -1,8 +1,10 @@
 """Validate the permitted scalar library calls in native host phases."""
 
+import subprocess
+
 import pytest
 
-from merlin.runtime.phase_object import phase_library_calls
+from atlas_mlir.deployment_link import PHASE_CALLS, phase_library_calls, phase_stack_usage
 
 
 REFERENCE = """
@@ -31,6 +33,7 @@ def test_native_phase_call_offsets_are_section_local():
     REFERENCE.replace("expf", "dlsym"),
     REFERENCE.replace("expf", "expf + 0x4"),
     REFERENCE.replace("jalr   ra", "jalr   a0"),
+    REFERENCE.replace("jalr   ra", "jr     t1"),
     REFERENCE.replace("R_RISCV_CALL_PLT expf", "R_RISCV_RELAX *ABS*"),
     REFERENCE + "2f4: jr a0\n",
 ])
@@ -39,68 +42,40 @@ def test_native_phase_rejects_unverified_call(code):
         phase_library_calls(code, admitted=("expf",))
 
 
-def test_authored_host_math_refuses_mismatched_probe(tmp_path, monkeypatch):
+def test_phase_refuses_non_newlib_symbol_by_name():
     from atlas_mlir.deploy import Refusal
-    from atlas_mlir.deployment_stages import authored_host_math
-    from merlin.runtime import host_math_supplier
-    from merlin.runtime.host_math_supplier import qualification
 
-    handoff = tmp_path / 'handoff'
-    handoff.mkdir()
-    (handoff / 'abi.json').write_text(
-        '{"host_phases": [{"entry": "phase", "rv64": "phase.rv64.o", "native": "phase.native.o"}]}'
-    )
-    objects = [handoff / f'phase.{target}.o' for target in ('rv64', 'native')]
-    for obj in objects:
-        obj.write_bytes(b'object')
-
-    def fail_probe(paths, out, log, *, policy_sha256, vectors_sha256):
-        assert paths == objects
-        assert policy_sha256 == host_math_supplier.sha256(host_math_supplier.POLICY_PATH)
-        assert vectors_sha256 == host_math_supplier.sha256(qualification.VECTORS_PATH)
-        raise ValueError('rv64 host-math archive self-test failed')
-
-    monkeypatch.setattr(qualification, 'qualify_supplier', fail_probe)
-    with pytest.raises(Refusal, match='rv64 host-math archive self-test failed'):
-        authored_host_math(tmp_path, tmp_path)
+    with pytest.raises(Refusal, match="unverified call to vendor_exp"):
+        phase_library_calls(REFERENCE.replace("expf", "vendor_exp"), admitted=("expf",))
 
 
-def test_rv64_objects_refuse_archive_changed_during_preparation(tmp_path, monkeypatch):
-    from atlas_mlir import deployment_link
-    from atlas_mlir.deploy import Refusal, digest
+def test_phase_admits_the_copies_of_the_optimizer_and_no_other():
+    from atlas_mlir.deploy import Refusal
 
-    monkeypatch.setenv('ATLAS_BAREMETAL_IDE', str(tmp_path))
-    monkeypatch.setattr(deployment_link.shutil, 'which', lambda name: name)
-    monkeypatch.setattr(deployment_link, 'window_zero_spans', lambda *_: [])
-    monkeypatch.setattr(deployment_link, '_configure_check', lambda _: None)
-    for member, text in (
-        ('glossy/src/startup/crt0.S', '_start:\n.cfi_startproc\nli t0, (MSTATUS_FS | MSTATUS_XS | MSTATUS_VS)\ncsrs mstatus, t0\n'),
-        ('glossy/src/trap/trap.S', 'li t0, MSTATUS_MPP\ncsrs mstatus, t0\n'),
-        ('handoff/abi.json', '{"source":"main.c","header":"main.h"}'),
-        ('handoff/main.c', ''),
-        ('handoff/main.h', ''),
-        ('handoff/deployment_adapter.h', ''),
-        ('application-c.json', '{}'),
-    ):
-        path = tmp_path / member
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
-    archive = tmp_path / 'libmerlin-host-math.a'
-    archive.write_bytes(b'qualified archive')
-    context = dict(
-        out=tmp_path, application=tmp_path, transport='spi',
-        settings=dict(clock_hz=100_000_000, mtime_hz=100_000, receiver_baud=115_200),
-        authored_host_math=dict(functions=['expf'], archives={'rv64': dict(path=archive, sha256=digest(archive))}),
-        binding=dict(platform_deployment={'calls': [{'placement': 'device'}]},
-                     generated={f'handoff/{name}': b'' for name in
-                                ('chip.ld', 'window.S', 'window.bin', 'harness_sha256.h')}),
-    )
+    tail = REFERENCE.replace("auipc  ra", "auipc  t1").replace("jalr   ra", "jr     t1")
+    for code in (REFERENCE, tail):
+        for call in ("memcpy", "memset"):
+            assert phase_library_calls(code.replace("expf", call), admitted=PHASE_CALLS) == {call}
+        with pytest.raises(Refusal, match="unverified call to memmove"):
+            phase_library_calls(code.replace("expf", "memmove"), admitted=PHASE_CALLS)
 
-    def run(command, log, *, env):
-        if 'atlas_deployment_sizing' in command:
-            archive.write_bytes(b'drifted archive')
 
-    monkeypatch.setattr(deployment_link, '_run', run)
-    with pytest.raises(Refusal, match='hash drift: .*libmerlin-host-math.a'):
-        deployment_link.objects(context)
-    assert 'objects' not in context
+def test_a_phase_counts_the_same_frame_for_either_exponential(tmp_path):
+    from atlas_mlir.deploy import Refusal
+    from merlin.runtime.artifact import llvm_tool
+
+    def usage(call, kind):
+        source, target = tmp_path / f"{call}.ll", tmp_path / f"{call}.o"
+        source.write_text(f"declare {kind} @{call}({kind})\n"
+                          f"define void @phase(ptr %p) {{\n  %x = load {kind}, ptr %p\n"
+                          f"  %y = call {kind} @{call}({kind} %x)\n  store {kind} %y, ptr %p\n  ret void\n}}\n")
+        subprocess.run([llvm_tool("llc"), "-O2", "-mtriple=riscv64-unknown-elf", "-mattr=+m,+a,+f,+d,+c",
+                        "-target-abi=lp64d", "-code-model=medium", "-stack-size-section", "-filetype=obj",
+                        source, "-o", target], check=True)
+        return phase_stack_usage(target, "phase", admitted=PHASE_CALLS)
+
+    frame, calls = usage("expf", "float")
+    assert frame > 0 and calls == {"expf"}
+    assert usage("exp", "double") == (frame, {"exp"})
+    with pytest.raises(Refusal, match="unverified call to pow"):
+        usage("pow", "double")

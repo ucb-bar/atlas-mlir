@@ -10,6 +10,7 @@ from unittest import TestCase, main, mock
 import numpy as np
 
 from atlas_mlir_native.reference_eval import EvaluationError, Tensor, evaluate, inspect_ops
+from atlas_mlir_native.reference_eval import device
 
 
 def ref(name):
@@ -86,7 +87,8 @@ class SourceReferenceEvalTest(TestCase):
                  node("later", "aten.cos.default", [ref("x")]),
                  node("device", "atlas.qlinear.default", [ref("x")]),
                  output_node(ref("first"))]
-        rules = {"npu_model_revision": "b97b2f5", "numerics": "rtl", "selected_unit": "MXU0", "k_order": "K32"}
+        rules = {"reference_model_revision": device.MODEL_REVISION, "numerics": "rtl", "selected_unit": "MXU0",
+                 "k_order": "K32"}
         audit = inspect_ops(graph, rules)
         self.assertIsNone(audit["first_unsupported"])
         self.assertEqual(audit["status"], "covered")

@@ -1,0 +1,134 @@
+"""Replace each eligible DMA command of 1 KiB or more by a call of the routine of transfer_calls.py.
+
+Every other word stays, also the DELAY before a command and the wait behind it. So two instructions without a call between
+them keep their distance, and a call takes longer than any instruction is at work. The routine first waits for its four
+channels and ends when its own transfers have ended, so each wait of the program still stands behind all that it is for.
+"""
+from __future__ import annotations
+
+import struct
+
+from check_delay_floors import _HALTS, _SCALAR_LOADS, _SCALAR_STORES, _registers, _signed12, branch_targets, decode_image
+from transfer_calls import GROUP, LOAD, SLOT, STORE, aimed, call, routine, written_out
+
+LEAST = 1024
+_MOVES = {"DMA_LOAD_ANY": LOAD, "DMA_STORE_ANY": STORE}
+_LOADED = "loaded"  # In place of the number of a register that a scalar load or a counter may have set.
+
+
+class _Program:
+    """The decoded words of an image, and what its scalar registers hold."""
+
+    def __init__(self, design, image):
+        rows = {row["id"]: row for row in design.isa["instructions"]}
+        self.words = decode_image(design, image)
+        self.targets = branch_targets(self.words, image)
+        self.read, self.written = ([{index for file, index in _registers(rows[name], operands, access) if file == "scalar_register"}
+                                    for name, operands in self.words] for access in ("read", "write"))
+
+    def after(self, pc):
+        """The words that can follow a word. A redirect goes on from its delay slot."""
+        if self.words[pc][0] in _HALTS:
+            return []
+        if pc - 1 in self.targets:
+            return [self.targets[pc - 1]] + [pc + 1] * (self.words[pc - 1][0] != "JAL")
+        return [pc + 1]
+
+    def numbers(self):
+        """The number that each register holds before each word, if it is the same on every path. None at a word that no
+        path reaches. A register that a load sets anew holds the new value for every reader, or strict Penguin refuses it."""
+        found, work = [None] * (len(self.words) + 1), [(0, {0: 0})]
+        while work:
+            pc, now = work.pop()
+            if (held := found[pc]) is not None:
+                loaded = [r for r in {*held, *now} if _LOADED in (held.get(r), now.get(r))]
+                now = dict(held.items() & now.items()) | dict.fromkeys(loaded, _LOADED)
+            if now == held:
+                continue
+            found[pc] = now
+            if pc == len(self.words):
+                continue
+            (name, row), value = self.words[pc], None
+            if name in _SCALAR_LOADS or name.startswith("CSR") or any(now.get(r) == _LOADED for r in self.read[pc]):
+                value = _LOADED
+            elif name == "LUI":
+                value = row["upper_immediate"] << 12
+            elif name == "ADDI" and row["rs1"] in now:
+                value = now[row["rs1"]] + _signed12(row["immediate"]) & 0xFFFFFFFF
+            now = {r: held for r, held in now.items() if r not in self.written[pc]}
+            if value is not None:
+                now |= dict.fromkeys(self.written[pc], value)
+            work += [(to, now) for to in self.after(pc)]
+        return found
+
+    def live(self):
+        """The scalar registers that some path from a word reads before it writes them."""
+        live, changed = [set() for _ in range(len(self.words) + 1)], True
+        while changed:
+            changed = False
+            for pc in reversed(range(len(self.words))):
+                before = set().union(*(live[to] for to in self.after(pc))) - self.written[pc] | self.read[pc]
+                changed |= before != live[pc]
+                live[pc] = before
+        return live
+
+
+def call_blocks(design, image):
+    """Replace commands by calls. Return the new image, the place of each call and of each routine, and the new place of
+    each word. An image that keeps its words comes back with the reason and None.
+
+    No word count decides here, since a call pays by time. A block of 1 KiB saves about 5,400 cycles of the chip as a load
+    and 3,600 as a store, and the 33 words of its routine take about 2,500 to load.
+    """
+    program = _Program(design, image)
+    words, numbers = program.words, program.numbers()
+
+    def kept(why):
+        return image, why, None
+
+    if any(name in ("AUIPC", "JALR") or name == "JAL" and row["rd"] for name, row in words):
+        return kept("a word depends on its own place")
+    if numbers[-1] is not None:
+        return kept("a path runs on past the last word")
+    # A scalar load writes its register in the third cycle behind it. If a JAL writes its link in that cycle, the load has
+    # the only write port and the link is lost (ScalarCore.scala:467 and 471 to 473). A wait or a DELAY between them may
+    # bring that about. Right behind the load nothing stands between, and SLOT is long enough.
+    near, barred = {pc for pc, (name, _) in enumerate(words) if name in _SCALAR_LOADS}, set()
+    for step in range(3):
+        near = {to for pc in near for to in program.after(pc) if to < len(words)}
+        barred |= near if step else set()
+    sites = {}
+    for pc, (name, row) in enumerate(words):
+        if numbers[pc] is None:
+            continue
+        if (name in _SCALAR_LOADS or not program.written[pc]) and _LOADED in (
+                numbers[pc].get(r) for r in ({row["rs1"]} if name in _SCALAR_STORES else program.read[pc])):
+            return kept("a loaded value may reach a branch or an address, so no run shows every path")
+        if name in _MOVES and pc - 1 not in program.targets and pc not in barred:
+            registers = tuple(row[f"{field}_register"] for field in ("host_address", "local_address", "size"))
+            size = numbers[pc].get(registers[2])
+            if size and size >= LEAST and size % GROUP == 0:
+                sites[pc] = registers
+    if len(set(sites.values())) != 1:
+        return kept("the commands do not share their registers" if sites else "no command that a call can replace")
+    (block,), live = set(sites.values()), program.live()
+    free = [r for r in range(1, 32) if r not in block and not any(r in live[pc + 1] for pc in sites)][:6]
+    if len(free) < 6:
+        return kept("no six registers are free at every call")
+    code, places, calls, routines = [], [], [], {}
+    for pc, (word,) in enumerate(struct.iter_unpack("<I", image)):
+        places.append(len(code))
+        code += [word, SLOT] if pc in sites else [word]
+    for name in sorted({words[pc][0] for pc in sites}):
+        routines[name] = len(code)
+        code += routine(_MOVES[name], (*block, *free))
+    try:
+        for pc, target in program.targets.items():
+            code[places[pc]] = aimed(code[places[pc]], places[target] - places[pc])
+        for pc in sites:
+            calls.append(places[pc])
+            code[places[pc]] = call(free[0], routines[words[pc][0]] - places[pc])
+        written_out(code)
+    except ValueError as error:
+        return kept(str(error))
+    return struct.pack(f"<{len(code)}I", *code), {"calls": calls, "routines": sorted(routines.values())}, places

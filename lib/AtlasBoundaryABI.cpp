@@ -13,7 +13,7 @@ static uint64_t slotIndex(Operation *op) {
 bool mlir::atlas::hasAtlasBoundaryTiles(func::FuncOp function) {
   return function
       .walk([](Operation *op) {
-        return isa<VirtualInputFP8Op, VirtualInputBF16Op, VirtualOutputBF16Op>(op)
+        return isa<VirtualInputFP8Op, VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualOutputBF16Op>(op)
                    ? WalkResult::interrupt()
                    : WalkResult::advance();
       })
@@ -54,7 +54,7 @@ FailureOr<AtlasBoundaryABI> AtlasBoundaryABI::read(func::FuncOp function,
     if (!hasAtlasBoundaryTiles(function)) abi.inputSlots = 0;
   }
   function.walk([&](Operation *op) {
-    if (isa<VirtualInputFP8Op, VirtualInputBF16Op>(op))
+    if (isa<VirtualInputFP8Op, VirtualInputBF16Op, VirtualInputBF16RowOp>(op))
       abi.inputSlots = std::max(abi.inputSlots, slotIndex(op) + 1);
     else if (isa<VirtualOutputBF16Op>(op))
       abi.outputSlots = std::max(abi.outputSlots, slotIndex(op) + 1);

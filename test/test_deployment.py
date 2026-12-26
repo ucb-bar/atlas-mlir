@@ -13,7 +13,7 @@ from atlas_mlir import provenance, toolchain
 class DeploymentTest(unittest.TestCase):
     def test_build_environment_records_the_placement_solver(self):
         def record(name):
-            return {"version": "0.68.0" if name == "xdsl" else name + " version"}
+            return {"version": "0.80.0" if name == "xdsl" else name + " version"}
 
         with patch.object(provenance, "unique_plugins"), patch.object(provenance, "build_record", return_value={}), \
                 patch.object(provenance, "dependency_record", side_effect=record):
@@ -23,18 +23,17 @@ class DeploymentTest(unittest.TestCase):
     def test_install_pins_match_provenance(self):
         project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]
         extras = project["optional-dependencies"]
-        requirements = [*project["dependencies"], *extras["capture"]]
+        requirements = [*project["dependencies"], *extras["oot"]]
         urls = provenance.install_urls(requirements)
         self.assertEqual(set(urls), {"merlin", "m2m"})
-        self.assertIn("xdsl==0.68.0", requirements)
+        self.assertIn("xdsl==0.80.0", requirements)
         self.assertIn(provenance.PINS["merlin"], urls["merlin"])
-        self.assertEqual(provenance.PINS["merlin"], "99066dad4d1a70d3df28721e37f6b897a848bbd9")
-        self.assertTrue(urls["m2m"].endswith(provenance.PINS["m2m"]))
+        self.assertIn(provenance.PINS["m2m"], urls["m2m"])
 
     def test_install_pins_parse_wheel_requirements(self):
         merlin = "https://example.invalid/merlin/archive/" + "a" * 40 + ".zip"
         m2m = "git+https://example.invalid/model2MLIR.git@" + "b" * 40
-        wheel = ["numpy", f"merlin[semantic-search]@ {merlin}", f'm2m@ {m2m} ; extra == "capture"']
+        wheel = ["numpy", f"merlin@ {merlin}", f'm2m@ {m2m} ; extra == "oot"']
         self.assertEqual(provenance.install_urls(wheel), {"merlin": merlin, "m2m": m2m})
         for broken in (wheel[:2], [*wheel, wheel[1]], ["merlin @ https://example.invalid/merlin.zip", wheel[2]]):
             with self.assertRaises(toolchain.ToolchainError):
@@ -85,14 +84,33 @@ def test_retired_per_call_reference_api_is_absent():
     assert 'inputs' not in inspect.signature(composed.Session.call).parameters
     assert not hasattr(step_inputs, 'load_inputs')
 
+
 def test_capture_provenance_records_the_selected_exporter_pin():
-    for xdsl, torch, pin in (
-        (provenance.CAPTURE_XDSL, "2.11.0+cpu", provenance.PINS["atlas-torchao"]),
-        (provenance.OOT_XDSL, "2.11.0+cpu", provenance.OOT_EXPORTER),
-    ):
-        versions = {"xdsl": xdsl, "torch": torch}
-        with patch.object(provenance.metadata, "version", side_effect=versions.__getitem__), \
-             patch.object(provenance, "unique_plugins"), patch.object(provenance, "build_record", return_value={}), \
-             patch.object(provenance, "dependency_record",
-                          side_effect=lambda name: {"version": versions.get(name, "pinned")}):
-            assert provenance.environment_record(capture=True)["atlas-torchao"] == {"revision": pin}
+    versions = {"xdsl": "0.80.0", "torch": "2.10.0+cpu", "torchao": "0.17.0"}
+    with patch.object(provenance, "unique_plugins"), patch.object(provenance, "build_record", return_value={}), \
+         patch.object(provenance, "dependency_record",
+                      side_effect=lambda name: {"version": versions.get(name, "pinned")}):
+        assert provenance.environment_record(capture=True)["atlas-torchao"] == {"revision": provenance.OOT_EXPORTER}
+        versions["xdsl"] = "0.68.0"
+        with pytest.raises(toolchain.ToolchainError, match="pinned xDSL"):
+            provenance.environment_record(capture=True)
+
+
+def test_penguin_requires_a_matching_build_receipt(tmp_path):
+    from atlas_mlir.exactness import penguin_model as penguin
+
+    runner = tmp_path / penguin.RUNNER
+    runner.parent.mkdir(parents=True)
+    runner.write_bytes(b"original")
+    with pytest.raises(ValueError, match="Missing recorded"):
+        penguin.verify_runner(runner)
+    runner.with_suffix(".build.json").write_text("{}")
+    with patch.object(penguin, "_check_source"), pytest.raises(ValueError, match="differs from the recorded"):
+        penguin.verify_runner(runner)
+
+
+def test_provenance_refuses_another_merlin():
+    with patch.object(provenance.metadata, "distribution") as distribution:
+        distribution.return_value.read_text.return_value = '{"vcs_info": {"commit_id": "other"}}'
+        with pytest.raises(toolchain.ToolchainError, match="merlin must be installed from commit"):
+            provenance.dependency_record("merlin")

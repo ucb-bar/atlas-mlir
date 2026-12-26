@@ -33,7 +33,7 @@ struct DMALaunch {
 DMALaunch dmaLaunch(Operation &op) {
   DMALaunch launch;
   llvm::TypeSwitch<Operation *>(&op)
-      .Case<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMAStoreFP8Op,
+      .Case<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp, VirtualDMAStoreFP8Op,
             VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>([&](auto x) {
         launch = {x.getNext(), x.getDramByte(), x.getSizeBytes()};
       });
@@ -57,11 +57,10 @@ public:
                      llvm::ArrayRef<VirtualRegisterAssignment> assignments,
                      const FixedResourcePlacement &fixed,
                      llvm::ArrayRef<int32_t> scalarArgumentRegs,
-                     llvm::ArrayRef<VirtualDMAAssignment> dmaAssignments,
-                     DMAAwaitBasePolicy awaitBasePolicy)
+                     llvm::ArrayRef<VirtualDMAAssignment> dmaAssignments)
       : function(function), assignments(assignments), fixed(fixed),
         scalarArgumentRegs(scalarArgumentRegs), dmaAssignments(dmaAssignments),
-        awaitBasePolicy(awaitBasePolicy), assemblyState(function) {}
+        assemblyState(function) {}
 
   LogicalResult verify() {
     if (failed(verifyAtlasDMAAllocation(function, dmaAssignments)))
@@ -432,8 +431,9 @@ private:
   }
 
   // These are scalar effects of the current lowering, not hardware timing:
-  // launch copies DRAM, then size, then materializes staging; an await reads
-  // its first half before materializing the second. SELI writes the E bank.
+  // launch copies DRAM, then size, then materializes staging. SELI writes the
+  // E bank. A vector access keeps a base in its bank and sets any other one,
+  // so what its base holds then depends on the accesses before it.
   LogicalResult helperEffects(Operation &op, HelperRegisters &contents,
                               bool diagnose, HelperWriters *writers = nullptr) {
     auto write = [&](unsigned reg, std::optional<uint32_t> value) {
@@ -443,12 +443,9 @@ private:
       if (writers)
         (*writers)[reg] = &op;
     };
-    // Sunk staging VLOADs run before this operation, each setting the base
-    // of every half it reads.
-    for (Value loaded : stagingLoads.lookup(&op)) {
-      const DMATransferPlacement &p = *dmaPlacements.lookup(loaded);
-      write(p.stagingReg, p.stagingWord + kAtlasRegisterWords * (p.halves - 1));
-    }
+    // Sunk staging VLOADs run before this operation.
+    for (Value loaded : stagingLoads.lookup(&op))
+      write(dmaPlacements.lookup(loaded)->stagingReg, std::nullopt);
     auto [transfer, dram, size] = dmaLaunch(op);
     if (transfer) {
       const DMATransferPlacement &p = *dmaPlacements.lookup(transfer);
@@ -460,11 +457,16 @@ private:
       };
       capture(p.dramReg, dram);
       capture(p.sizeReg, size);
-      // A BF16 store also writes its second-half base, then restores this one.
       write(p.stagingReg, p.stagingWord);
       return success();
     }
 
+    if (auto row = dyn_cast<VirtualInputBF16RowOp>(op)) {
+      write(fixed.inputBaseReg, fixed.inputWord + row.getIndex() * kAtlasBF16TileWords);
+      write(fixed.inputDramReg, std::nullopt);
+      write(fixed.halfSizeReg, kAtlasRegisterBytes);
+      return success();
+    }
     bool input = isa<VirtualInputFP8Op, VirtualInputBF16Op>(op);
     bool output = isa<VirtualOutputBF16Op>(op);
     if (input || output) {
@@ -483,7 +485,7 @@ private:
       return success();
     }
     if (isa<VirtualPackFP8Op>(op)) {
-      write(fixed.outputBaseReg, fixed.packWord);
+      write(fixed.outputBaseReg, std::nullopt);
       write(fixed.packSourceRegs[0], fixed.packWord * 4);
       write(fixed.packSourceRegs[1], fixed.packWord * 4 + kAtlasRegisterBytes / 2);
       write(fixed.packDestinationReg, fixed.packRelayoutWord * 4);
@@ -495,7 +497,7 @@ private:
                            fixed.packDestinationReg, fixed.packRowReg,
                            fixed.packTemporaryRegs[0], fixed.packTemporaryRegs[1]})
         write(reg, std::nullopt);
-      write(fixed.inputBaseReg, fixed.packRelayoutWord);
+      write(fixed.inputBaseReg, std::nullopt);
       return success();
     }
     if (auto constant = dyn_cast<arith::ConstantOp>(op);
@@ -712,7 +714,6 @@ private:
   const FixedResourcePlacement &fixed;
   llvm::ArrayRef<int32_t> scalarArgumentRegs;
   llvm::ArrayRef<VirtualDMAAssignment> dmaAssignments;
-  DMAAwaitBasePolicy awaitBasePolicy;
   llvm::DenseMap<Value, const DMATransferPlacement *> dmaPlacements;
   llvm::DenseMap<Operation *, SmallVector<Value, 2>> stagingLoads;
   AsmState assemblyState;
@@ -729,9 +730,8 @@ LogicalResult mlir::atlas::verifyAtlasRegisterAllocation(
     llvm::ArrayRef<VirtualRegisterAssignment> assignments,
     const FixedResourcePlacement &fixed,
     llvm::ArrayRef<int32_t> scalarArgumentRegs,
-    llvm::ArrayRef<VirtualDMAAssignment> dmaAssignments,
-    DMAAwaitBasePolicy awaitBasePolicy) {
+    llvm::ArrayRef<VirtualDMAAssignment> dmaAssignments) {
   return AllocationVerifier(function, assignments, fixed, scalarArgumentRegs,
-                            dmaAssignments, awaitBasePolicy)
+                            dmaAssignments)
       .verify();
 }

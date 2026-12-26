@@ -248,6 +248,7 @@ void runBufferContract(MLIRContext &);
 void runCFGContract(MLIRContext &);
 void runDMAAllocation(MLIRContext &);
 void runDMAHelper(MLIRContext &);
+void runLineLoads(MLIRContext &);
 void runMXUAllocation(MLIRContext &);
 void runMXUContract(MLIRContext &);
 void runPackLoop(MLIRContext &);

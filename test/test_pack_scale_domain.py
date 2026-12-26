@@ -6,13 +6,11 @@ Scale 255 aliases 254 in the VPU datapath; it is not a NaN scale here.
 
 from __future__ import annotations
 
-import dataclasses
 import hashlib
 import json
 import os
 from pathlib import Path
 import struct
-import tempfile
 import time
 import unittest
 
@@ -56,18 +54,18 @@ def bf16_strips(words: list[int]) -> bytes:
 
 class PackScaleDomainTest(unittest.TestCase):
     def test_all_bf16_encodings_at_all_256_raw_scale_bytes(self) -> None:
-        import torch
+        import numpy as np
+        import penguin_numerics
         from atlas_mlir_native.pack_lane import pack_bf16_lane
-        from npu_model.configs.numerics import RtlNumerics
 
-        torch.set_num_threads(1)
-        words = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+        # penguin-perfmodel's rtl-math VPU converter (penguin_numerics.to_fp8).
+        words = np.arange(65536, dtype=np.uint16)
         began = time.monotonic()
         rows = []
         for scale in range(256):
             with self.subTest(scale=scale):
                 expected = bytes(pack_oracle(bits, scale) for bits in range(65536))
-                actual = bytes(RtlNumerics.to_fp8(words, scale).view(torch.uint8).tolist())
+                actual = penguin_numerics.to_fp8(words, scale).astype(np.uint8).tobytes()
                 selected = bytes(pack_bf16_lane(bits, scale) for bits in range(65536))
                 for name, observed in (("actual model VPU converter", actual),
                                        ("selected scalar reference", selected)):
@@ -84,79 +82,60 @@ class PackScaleDomainTest(unittest.TestCase):
             "elapsed_seconds": time.monotonic() - began, "per_scale": rows})
 
     def test_emitted_scalar_and_default_programs_execute_every_raw_scale(self) -> None:
-        import torch
-        from npu_model.configs import isa_definition as isa
-        from npu_model.configs.hardware.default import DefaultHardwareConfig
-        from npu_model.configs.numerics import RtlNumerics
-        from npu_model.logging import LoggerConfig
-        from npu_model.simulation import Simulation
-        from npu_model.software.program import InstantiableProgram
+        import penguin_model
         from tools.check_program_decode import decode_binary
-        from tools.model_instructions import model_instruction
+
+        # Each program executes on penguin-perfmodel (rtl-numerics, --interlocked).
+        self.assertEqual(penguin_model.penguin_identity()["numerics"], "rtl")
 
         self.assertTrue((BIN / "atlas-opt").is_file(), "build atlas-opt first")
         self.assertTrue((BIN / "atlas-emit").is_file(), "build atlas-emit first")
-        torch.set_num_threads(1)
         inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
         output = 0x10000
         initial = bytearray((offset * 17 + 43) % 256 for offset in range(output + 1024 + 64))
-        config = DefaultHardwareConfig()
-        config.arch_state_config = dataclasses.replace(config.arch_state_config, numerics="rtl")
         began = time.monotonic()
         rows = []
-        with tempfile.TemporaryDirectory(prefix="atlas-pack-scale-domain-") as temporary:
-            # Reuse one trace path, keeping disk use bounded across 512 runs.
-            trace = str(Path(temporary) / "execution.json")
-            for scale in range(256):
-                words = panel_words(scale)
-                initial[:2048] = bf16_strips(words)
-                expected = bytearray(initial)
-                expected[output:output + 1024] = bytes(pack_oracle(bits, scale) for bits in words)
-                for route in ("scalar", "default"):
-                    with self.subTest(scale=scale, route=route):
-                        if route == "scalar":
-                            machine = lower(source(scale))
-                            self.assertIn('"atlas.scalar_store"', machine)
-                            self.assertIn('"atlas.branch"', machine)
-                            self.assertEqual(machine.count('"atlas.vpu_pack"'), 1)
-                        else:
-                            compiled = run("atlas-opt", source(scale), "--atlas-compile")
-                            self.assertEqual(compiled.returncode, 0, compiled.stderr)
-                            machine = compiled.stdout
-                            self.assertNotIn('"atlas.scalar_store"', machine)
-                            self.assertEqual(machine.count('"atlas.vpu_pack"'), 2)
-                        binary = b"".join(word.to_bytes(4, "little") for word in emitted(machine))
-                        decoded = decode_binary(inventory, binary)
-                        program = InstantiableProgram([
-                            model_instruction(row, inventory, isa) for row in decoded["instructions"]])
-                        program.dram_base = 0x90000000
-                        program.memory_regions = [(0, torch.tensor(list(initial), dtype=torch.uint8))]
-                        simulation = Simulation(config, LoggerConfig(filename=trace), program, verbose=False)
-                        try:
-                            state = simulation.core.arch_state
-                            self.assertIsInstance(state.math, RtlNumerics)
-                            state.vmem.fill_(0xcd)
-                            simulation.run(max_cycles=100000)
-                            self.assertTrue(state.halted, f"scale={scale}, route={route}")
-                            self.assertEqual(simulation.get_stats().runtime_errors, 0)
-                            # Whole initialized DRAM comparison binds row/column
-                            # layout and proves input and output guards survive.
-                            observed = bytes(state.read_dram(program.dram_base, len(initial)).tolist())
-                            if observed != bytes(expected):
-                                offset = next(i for i, (a, b) in enumerate(zip(observed, expected)) if a != b)
-                                self.fail(f"DRAM mismatch at 0x{program.dram_base + offset:08x}: "
-                                          f"actual=0x{observed[offset]:02x}, expected=0x{expected[offset]:02x}")
-                            rows.append({"scale": scale, "route": route,
-                                "cycles": simulation.get_stats().cycles,
-                                "program_words": len(binary) // 4,
-                                "program_sha256": hashlib.sha256(binary).hexdigest(),
-                                "output_sha256": hashlib.sha256(observed[output:output + 1024]).hexdigest(),
-                                "checked_dram_bytes": len(initial)})
-                        finally:
-                            simulation.close()
+        dram_base = 0x90000000
+        for scale in range(256):
+            words = panel_words(scale)
+            initial[:2048] = bf16_strips(words)
+            expected = bytearray(initial)
+            expected[output:output + 1024] = bytes(pack_oracle(bits, scale) for bits in words)
+            for route in ("scalar", "default"):
+                with self.subTest(scale=scale, route=route):
+                    if route == "scalar":
+                        machine = lower(source(scale))
+                        self.assertIn('"atlas.scalar_store"', machine)
+                        self.assertIn('"atlas.branch"', machine)
+                        self.assertEqual(machine.count('"atlas.vpu_pack"'), 1)
+                    else:
+                        compiled = run("atlas-opt", source(scale), "--atlas-compile")
+                        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+                        machine = compiled.stdout
+                        self.assertNotIn('"atlas.scalar_store"', machine)
+                        self.assertEqual(machine.count('"atlas.vpu_pack"'), 2)
+                    binary = b"".join(word.to_bytes(4, "little") for word in emitted(machine))
+                    decode_binary(inventory, binary)  # the selected decoder admits every emitted word
+                    result = penguin_model.run_program(binary, dram=[(dram_base, bytes(initial))],
+                                                       dump_dram=[(dram_base, len(initial))],
+                                                       max_cycles=100000, interlocked=True)
+                    self.assertTrue(result.halted, f"scale={scale}, route={route}: {result.stop} {result.error}")
+                    # Whole initialized DRAM comparison binds row/column
+                    # layout and proves input and output guards survive.
+                    observed = result.dram[0]
+                    if observed != bytes(expected):
+                        offset = next(i for i, (a, b) in enumerate(zip(observed, expected)) if a != b)
+                        self.fail(f"DRAM mismatch at 0x{dram_base + offset:08x}: "
+                                  f"actual=0x{observed[offset]:02x}, expected=0x{expected[offset]:02x}")
+                    rows.append({"scale": scale, "route": route,
+                        "cycles": result.cycles,
+                        "program_words": len(binary) // 4,
+                        "program_sha256": hashlib.sha256(binary).hexdigest(),
+                        "output_sha256": hashlib.sha256(observed[output:output + 1024]).hexdigest(),
+                        "checked_dram_bytes": len(initial)})
         self.assertEqual(len(rows), 512)
         record_evidence("programs", {"status": "PASS", "scales": 256, "programs": 512,
-            "lanes_per_program": 1024, "model": "npu_model", "numerics": "rtl",
+            "lanes_per_program": 1024, "model": "penguin-perfmodel", "numerics": "rtl",
             "elapsed_seconds": time.monotonic() - began, "per_scale_route": rows})
 
     def test_out_of_byte_range_scales_are_rejected(self) -> None:

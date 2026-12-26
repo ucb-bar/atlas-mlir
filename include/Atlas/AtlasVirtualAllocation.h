@@ -36,6 +36,9 @@ struct DMATransferPlacement {
 // layout, not a parameter: lowerPack's loop is written for exactly this row.
 constexpr unsigned kPackRelayoutRowWords = 8;
 
+// A function with FP8 values keeps m0..m31 for them and puts BF16 pairs above.
+constexpr unsigned kFP8Registers = 32;
+
 struct FixedResourcePlacement {
   unsigned tensorTemporary;
   unsigned scalarTemporary;
@@ -64,6 +67,7 @@ struct FixedResourcePlacement {
   unsigned dmaSizeReg;
   uint32_t spillWord;
   uint32_t spillWindowWords;
+  uint32_t loopSpillWindowWords;
   unsigned scaleReg;
   std::array<unsigned, 2> packSourceRegs;
   unsigned packDestinationReg;
@@ -86,6 +90,15 @@ struct FixedResourcePlacement {
                      packTemporaryRegs[1]});
   }
 };
+
+// The lowering marks a function that walks a rectangle of products, and its machine program keeps the mark.
+constexpr llvm::StringLiteral kAtlasProductLoop = "atlas.product_loop";
+
+// The spill frame of a function or a machine program, from FixedResourcePlacement::spillWord. A product loop holds the
+// tiles that every round reads there, so its frame runs on through VMEM banks 3 to 5, unless its ports lie in them.
+uint32_t atlasSpillFrameWords(Operation *program);
+// The same for a product loop whose ports start at a device address.
+uint32_t atlasLoopSpillFrameWords(uint64_t inputBase);
 
 enum class RegisterKind { BF16, FP8, Scalar };
 using RegisterCapacities = std::array<unsigned, 3>;

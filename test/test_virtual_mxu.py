@@ -111,7 +111,7 @@ class VirtualMXUTest(unittest.TestCase):
         self.assertNotEqual(changed, machine)
         rejected = run("atlas-emit", changed)
         self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("timing resource conflict: VLOAD path 0 busy", rejected.stderr)
+        self.assertIn("timing resource conflict: VMEM bank 0 busy", rejected.stderr)
 
     def test_nonunit_pack_scale_changes_only_selected_seli_words(self) -> None:
         mlp_source = (EXAMPLES / "virtual_fp8_two_layer_mlp.mlir").read_text()

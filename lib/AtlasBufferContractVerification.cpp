@@ -5,6 +5,7 @@
 #include "Atlas/AtlasGeneratedArtifact.h"
 #include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasTarget.h"
+#include "Atlas/AtlasTileContractVerification.h"
 #include "Atlas/AtlasVirtualAllocation.h"
 #include "Atlas/AtlasPackLoop.h"
 #include "Atlas/AtlasStream.h"
@@ -35,6 +36,7 @@ struct Derived {
   std::vector<Read> reads;
   std::vector<Pack> packs;
   std::map<int32_t, SlotWrite> slotWrites, copyWrites;
+  std::map<int32_t, int32_t> dmaSlotLoads;  // the writer that a launch into a slot stands for
   std::map<int32_t, uint32_t> scalarSlotLoads, scalarSlotStores;
   std::set<int32_t> zeroStores, indexedStores;
   struct Initialization { int32_t block; uint32_t first, bytes; };
@@ -173,7 +175,7 @@ void deriveCountedInitializations(DictionaryAttr cfg, Derived &d) {
 // not against RTL.
 uint32_t packWord(uint32_t word) { return (word % 8) / 4 * 128 + word / 8 * 4 + word % 4; }
 
-FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
+FailureOr<Derived> derive(Operation *program, DictionaryAttr cfg, ArrayAttr records) {
   auto operations = cfg ? cfg.getAs<ArrayAttr>("operations") : ArrayAttr{};
   if (!operations || !records) return failure();
   Derived d;
@@ -194,13 +196,14 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
   std::map<int32_t, unsigned> spillWidths;
   std::set<int32_t> spillReads;
   auto fixed = VirtualAllocationPlan().fixed();
+  uint32_t spillFrameWords = atlasSpillFrameWords(program);
   std::set<int32_t> slotReads;
   std::map<uint32_t, std::pair<uint32_t, StringRef>> slots;
   auto values = cfg.getAs<ArrayAttr>("values");
   auto declareSlot = [&](uint32_t word, uint32_t words, StringRef kind) {
     unsigned alignment = words == 1 ? 1 : kAtlasRegisterWords;
     if (word < fixed.spillWord || word % alignment ||
-        uint64_t(word) + words > uint64_t(fixed.spillWord) + fixed.spillWindowWords)
+        uint64_t(word) + words > uint64_t(fixed.spillWord) + spillFrameWords)
       return false;
     for (auto [address, geometry] : slots) {
       if (address == word) return geometry == std::make_pair(words, kind);
@@ -218,7 +221,8 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
     bool save = name == "atlas.virtual_save", restore = name == "atlas.virtual_restore",
          copy = name == "atlas.virtual_slot_copy";
     bool byteLoad = name == "atlas.virtual_slot_load", byteStore = name == "atlas.virtual_slot_store";
-    if (!save && !restore && !copy && !byteLoad && !byteStore) continue;
+    bool direct = name == VirtualDMALoadSlotOp::getOperationName();
+    if (!save && !restore && !copy && !byteLoad && !byteStore && !direct) continue;
     if (!values) return failure();
     auto word = contractI32(op, "slot_word"), words = contractI32(op, "slot_words");
     StringRef kind = contractString(op, "slot_kind");
@@ -228,6 +232,14 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
          : kind == "i1" || kind == "i32" ? *words != 1
                                        : kind != "raw" || *words % kAtlasRegisterWords) ||
         !declareSlot(*word, *words, kind)) return failure();
+    if (direct) {
+      auto commands = contractI32Array(op, "tile_commands");
+      if (kind != "fp8" || commands.size() != 2 || commands[0] < 0 || commands[0] >= int32_t(tiles.size()) ||
+          tiles[commands[0]].kind != "dma_load" || tiles[commands[0]].vmem != uint32_t(*word) * 4 ||
+          tiles[commands[0]].bytes != kAtlasRegisterBytes) return failure();
+      d.dmaSlotLoads[commands[0]] = -*word - 1;
+      continue;
+    }
     if (byteLoad || byteStore) {
       auto offset = contractI32(op, "byte_offset");
       StringRef access = contractString(op, "kind");
@@ -315,7 +327,7 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
           t.vmem != base + half * kAtlasRegisterBytes ||
           base % kAtlasRegisterBytes || base < fixed.spillWord * 4 ||
           uint64_t(base) + halves * kAtlasRegisterBytes >
-              uint64_t(fixed.spillWord + fixed.spillWindowWords) * 4 ||
+              uint64_t(fixed.spillWord + spillFrameWords) * 4 ||
           !spillWriters.emplace(id, std::make_pair(*source, half)).second) return failure();
       for (auto [word, geometry] : slots)
         if (uint64_t(t.vmem) < uint64_t(word + geometry.first) * 4 &&
@@ -346,10 +358,36 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
       spillReads.insert(id);
     }
   }
+  std::set<int32_t> rowLoads;
   for (Attribute a : operations) {
     atlasProofRecord(AtlasProofKind::Buffer);
     auto op = dyn_cast<DictionaryAttr>(a);
     if (!op) return failure();
+    if (contractString(op, "name") == VirtualInputBF16RowOp::getOperationName()) {
+      auto commands = contractI32Array(op, "tile_commands");
+      using Row = BF16RowCommands;
+      if (commands.size() != Row::Count || llvm::any_of(commands, [&](int32_t id) {
+            return id < 0 || unsigned(id) >= tiles.size();
+          })) return failure();
+      const Tile &pad = tiles[commands[Row::Pad]], &saved = tiles[commands[Row::SaveHigh]];
+      const Tile &restore = tiles[commands[Row::RestoreHigh]];
+      if (pad.kind != "vstore" || saved.kind != "vstore" || restore.kind != "vload" ||
+          saved.vmem != pad.vmem + kAtlasRegisterBytes || restore.vmem != saved.vmem ||
+          restore.after != std::vector<int32_t>{commands[Row::SaveHigh]}) return failure();
+      spillReads.insert(commands[Row::RestoreHigh]);
+      constexpr unsigned bytes = kAtlasBF16RowBytes / 2;
+      for (unsigned i : {Row::HighDMA, Row::LowDMA}) {
+        const Tile &dma = tiles[commands[i]], &wait = tiles[commands[i + 1]], &load = tiles[commands[i + 2]];
+        if (dma.kind != "dma_load" || dma.bytes != bytes || dma.vmem != pad.vmem ||
+            wait.kind != "dma_wait" || wait.after != std::vector<int32_t>{commands[i]} ||
+            load.kind != "vload" || load.vmem != pad.vmem ||
+            load.after != std::vector<int32_t>{commands[i + 1]}) return failure();
+        int32_t id = commands[i + 2];
+        rowLoads.insert(id);
+        d.reads.push_back({id, commands[i], pad.vmem, bytes, 0, false});
+        d.reads.push_back({id, commands[Row::Pad], pad.vmem + bytes, kAtlasRegisterBytes - bytes, bytes / 4, false});
+      }
+    }
     if (contractString(op, "name") == VirtualRawPackFP8Op::getOperationName()) {
       auto commands = contractI32Array(op, "tile_commands");
       if (commands.size() != 2 || commands[0] < 0 || commands[1] != commands[0] + 1 ||
@@ -392,7 +430,7 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
         copy(store, Tile{t.kind, first, uint32_t(end-first), {}});
       }
     } else if (t.kind == "vload" || t.kind == "mailbox_load" || t.kind == "slot_load" || t.kind == "slot_index_load" || t.kind == "slot_index_store") {
-      if (slotReads.count(id)) continue;
+      if (slotReads.count(id) || rowLoads.count(id)) continue;
       if (t.after.size() != 1) return failure();
       int32_t writer = t.after[0];
       if (tiles[writer].kind == "dma_wait" && tiles[writer].after.size() == 1) writer = tiles[writer].after[0];
@@ -506,7 +544,7 @@ bool merge(State &to, const State &from) {
 
 FailureOr<DictionaryAttr> mlir::atlas::buildAtlasBufferContract(
     func::FuncOp function, DictionaryAttr cfgContract, ArrayAttr tileContract) {
-  auto derived = derive(cfgContract, tileContract);
+  auto derived = derive(function, cfgContract, tileContract);
   if (failed(derived))
     return function.emitOpError("buffer contract cannot derive tile readers and PACK endpoints");
   // CFG operation ids number every source operation in block order.
@@ -537,7 +575,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
   auto contract = module->getAttrOfType<DictionaryAttr>(kAtlasBufferContract);
   auto bad = [&]() -> LogicalResult { return module.emitOpError("buffer contract has malformed or inconsistent source records"); };
   auto retained = contract ? contract.getAs<ArrayAttr>("packs") : ArrayAttr{};
-  auto derived = derive(module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract), module->getAttrOfType<ArrayAttr>(kAtlasTileContract));
+  auto derived = derive(module, module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract), module->getAttrOfType<ArrayAttr>(kAtlasTileContract));
   if (!contract || !retained || failed(derived) || retained.size() != derived->packs.size()) return bad();
   for (auto [record, pack] : llvm::zip(retained, derived->packs)) {
     auto d = dyn_cast<DictionaryAttr>(record);
@@ -557,29 +595,16 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
     auto found = llvm::find_if(derived->packs, [&](const Pack &p) { return source == p.source; });
     return found == derived->packs.end() ? nullptr : &*found;
   };
-  auto registerRoundtrip = [&](Operation *op) -> DictionaryAttr {
+  auto sourceOf = [&](Operation *op) -> DictionaryAttr {
     auto source = contractTag(op, kAtlasTagCFGSource);
     auto cfg = module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract);
     auto records = cfg ? cfg.getAs<ArrayAttr>("operations") : ArrayAttr{};
     if (source && records) for (Attribute raw : records) {
       atlasProofRecord(AtlasProofKind::Buffer);
       auto record = dyn_cast<DictionaryAttr>(raw);
-      if (record && contractI32(record, "id") == source &&
-          contractString(record, "name") == "atlas.virtual_pack_roundtrip_bf16") return record;
+      if (record && contractI32(record, "id") == source) return record;
     }
     return {};
-  };
-  auto rawPack = [&](Operation *op) {
-    auto source = contractTag(op, kAtlasTagCFGSource);
-    auto cfg = module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract);
-    auto records = cfg ? cfg.getAs<ArrayAttr>("operations") : ArrayAttr{};
-    if (source && records) for (Attribute raw : records) {
-      atlasProofRecord(AtlasProofKind::Buffer);
-      auto record = dyn_cast<DictionaryAttr>(raw);
-      if (record && contractI32(record,"id") == source &&
-          contractString(record,"name") == "atlas.virtual_raw_pack_fp8") return true;
-    }
-    return false;
   };
 
   // The conversion's ERF entry must hold the source code when it issues.
@@ -588,15 +613,17 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
     for (size_t pc = s.starts[block]; pc < s.blockEnd(block); ++pc) {
       atlasProofTransfer(AtlasProofKind::Buffer);
       if (auto conversion = dyn_cast<VPUPackOp>(s.ops[pc])) {
+        auto record = sourceOf(conversion);
+        StringRef name = record ? contractString(record, "name") : StringRef{};
         // CFG authenticates the runtime scalar store, SELD and raw PACK;
         // the buffer walk below proves SELD reads that store's current word.
-        if (rawPack(conversion)) continue;
-        // The CFG contract checks the register-only helper's fields and origins.
-        if (auto record = registerRoundtrip(conversion)) {
+        if (name == "atlas.virtual_raw_pack_fp8") continue;
+        // The CFG contract checks a register-only helper's fields and origins.
+        if (name == "atlas.virtual_pack_roundtrip_bf16" || name == "atlas.virtual_static_raw_pack_fp8") {
           uint32_t expected = conversion.getDirection() == "bf16_to_fp8"
               ? uint32_t(*contractI32(record, "scale_code")) : 127;
           if (scale[conversion.getScaleReg()] != expected)
-            return conversion.emitOpError("CFG contract PACK roundtrip conversion scale differs");
+            return conversion.emitOpError("buffer contract: register-only PACK conversion scale differs");
           continue;
         }
         const Pack *p = packOf(conversion);
@@ -675,7 +702,10 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
         for (uint32_t i = 0; i < t.bytes / 4; ++i) state.memory.erase(t.vmem / 4 + i);
         for (uint32_t i = 0; i < t.bytes; ++i) state.initialized.erase(t.vmem + i);
       }
-      if (t.kind == "dma_wait" && t.after.size() == 1 && tiles[t.after[0]].kind == "dma_load") write(state, t.after[0], tiles[t.after[0]]);
+      if (t.kind == "dma_wait" && t.after.size() == 1 && tiles[t.after[0]].kind == "dma_load") {
+        auto direct = derived->dmaSlotLoads.find(t.after[0]);
+        write(state, direct == derived->dmaSlotLoads.end() ? t.after[0] : direct->second, tiles[t.after[0]]);
+      }
     }
     unsigned zeroReg = 0, zeroWidth = 0;
     if (auto x = dyn_cast<VLoadOp>(op)) { zeroReg = x.getDst(); zeroWidth = 1; }

@@ -39,24 +39,3 @@ def runtime_headers(runtime):
             raise ValueError(f"selected Atlas runtime header is absent or unsafe: {name}")
         headers[name] = path.read_text()
     return headers
-
-
-def runtime_members(headers: dict[str, str], source: str, linkage: str):
-    """Keep standalone exports unchanged; separate exports share identical files.
-
-    Region headers still contain the guarded public declarations. The application
-    links ``runtime/atlas_host.c`` once, alongside all region translation units.
-    This selects packaging only, never a different launch protocol or driver.
-    """
-    if linkage == "embedded":
-        return {"atlas_host.c": source}, {}, {}
-    if linkage != "separate":
-        raise ValueError("runtime linkage must be embedded or separate")
-    return (
-        {},
-        {
-            **{"runtime/" + name: text.encode() for name, text in headers.items()},
-            "runtime/atlas_host.c": source.encode(),
-        },
-        {"runtime_linkage": "separate", "runtime_source": "runtime/atlas_host.c"},
-    )

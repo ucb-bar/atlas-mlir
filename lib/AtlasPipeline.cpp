@@ -35,7 +35,7 @@ struct FinalizeAtlasMandatoryCompilationPass
     auto state = module->getAttrOfType<StringAttr>(kAtlasTimingState);
     auto provider = module->getAttrOfType<StringAttr>(kAtlasTimingProvider);
     if (!state || state.getValue() != "timed" || !provider ||
-        provider.getValue() != timing::kNpuModelTimingProviderId) {
+        provider.getValue() != timing::kAtlasStaticTimingProviderId) {
       module.emitError("mandatory finalization requires a timed built-in generated stream");
       return signalPassFailure();
     }
@@ -65,9 +65,12 @@ void buildScheduleStage(OpPassManager &pm, bool enhancedVirtualScheduling) {
 
 // The schedule may exceed the registers; spilling recovers it.
 void buildSpillStage(OpPassManager &pm, bool scheduled,
-                     bool enhancedVirtualScheduling) {
+                     const AtlasCompileOptions &options) {
+  bool enhancedVirtualScheduling = options.enhancedVirtualScheduling;
   pm.addPass(createSpillAtlasVirtualPass(enhancedVirtualScheduling));
   pm.addPass(createVerifyAtlasVirtualStreamPass());
+  if (!options.mxuPackRelayout)
+    return;
   pm.addPass(createLowerAtlasPackRelayoutPass());
   // The first schedule costed each PACK as its scalar relayout loop; order
   // the MXU round trips that replaced them by their own cost.
@@ -114,7 +117,7 @@ void mlir::atlas::buildAtlasCompilePipeline(OpPassManager &pm,
                                             const AtlasCompileOptions &options) {
   buildVerifyStage(pm, options);
   buildScheduleStage(pm, options.enhancedVirtualScheduling);
-  buildSpillStage(pm, /*scheduled=*/true, options.enhancedVirtualScheduling);
+  buildSpillStage(pm, /*scheduled=*/true, options);
   buildLowerStage(pm, options);
   buildTimeStage(pm, /*mandatory=*/true);
 }
@@ -126,7 +129,7 @@ void mlir::atlas::buildAtlasCompileUnscheduledPipeline(
     pm.addPass(createLowerAtlasGuardedPackPass());
   }
   // Spilling admits MXU pressure, so it runs before strict verification.
-  buildSpillStage(pm, /*scheduled=*/false, options.enhancedVirtualScheduling);
+  buildSpillStage(pm, /*scheduled=*/false, options);
   buildLowerStage(pm, options);
   insertDMAWaits(pm);
   pm.addPass(createInsertAtlasDelaysPass());
@@ -155,7 +158,7 @@ void mlir::atlas::registerAtlasCompilePipelines() {
   PassPipelineRegistration<AtlasCompileOptions>(
       "atlas-compile-spill", "atlas-compile stage 3: spill register pressure",
       [](OpPassManager &pm, const AtlasCompileOptions &options) {
-        buildSpillStage(pm, /*scheduled=*/true, options.enhancedVirtualScheduling);
+        buildSpillStage(pm, /*scheduled=*/true, options);
       });
   PassPipelineRegistration<AtlasCompileOptions>(
       "atlas-compile-lower",

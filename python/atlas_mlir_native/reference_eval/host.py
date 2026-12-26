@@ -2,24 +2,19 @@
 
 NumPy supplies storage and individual IEEE binary32 arithmetic instructions;
 no framework kernel, BLAS, or NumPy transcendental participates. Reductions
-and host matmul require a declared or capture-bound binary32 order. Transcendentals
-use merlin.runtime.host_math's authenticated fixed ABI and shared policy.
+and host matmul require a declared or capture-bound binary32 order.
 """
 from __future__ import annotations
 
-import importlib.util
-import json
 from collections.abc import Mapping
-from pathlib import Path
 
 import numpy as np
 
 from .evaluator import Tensor, _axis, _convert, _cpu_options, _dtype, _round_f32_to_bf16, _tensor
 from .source_io import (
     AVX512_BF16_MATVEC, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN, DEFAULT_X86_F32_MEAN,
-    HOST_ORDER_TARGETS, MATMUL_TARGETS, checked_path,
+    HOST_ORDER_TARGETS, MATMUL_TARGETS,
 )
-from ..export_loader import _safe_path
 
 _CONSTRUCTORS = {"aten.arange.default", "aten.arange.start", "aten.arange.start_step",
                  "aten.ones.default", "aten.zeros.default", "aten.full.default",
@@ -274,47 +269,6 @@ def _ordered(rules, target):
     return order
 
 
-def _host_math(function, raw, rules):
-    config = (rules or {}).get("host_math")
-    if not isinstance(config, Mapping) or not {"binding_path", "build_dir"} <= config.keys():
-        raise ValueError(f"{function} requires the merlin.runtime.host_math binding_path/build_dir and shared policy")
-    def safe(path):
-        return checked_path(_safe_path(Path(path)))
-    binding = safe(config["binding_path"])
-    build = safe(config["build_dir"])
-    policy = safe(config.get("policy_path", binding.parent / "host-unary-math-policy.json"))
-    # The supplier accesses these descendants itself. Admit every path first,
-    # rejecting symlinks before loading any policy, sources or shared object.
-    supplier = json.loads(policy.read_text())
-    for path in (binding.parent / "host_math.h", binding.parent / "third_party/core-math/REVISION",
-                 build / "build-receipt.json", build / "libmerlin-host-math.so"):
-        safe(path)
-    for entry in supplier.get("functions", {}).values():
-        safe(binding.parent / "third_party/core-math" / entry["source"])
-    spec = importlib.util.spec_from_file_location("atlas_reference_host_math", binding)
-    if spec is None or spec.loader is None:
-        raise ValueError("merlin.runtime.host_math Python binding is unavailable")
-    module = importlib.util.module_from_spec(spec)
-    # Loading a supplier must not write a __pycache__ there.
-    exec(compile(binding.read_bytes(), str(binding), "exec"), module.__dict__)
-    # Admission precedes loading/calling a shared library; missing host-math functions
-    # therefore stop with their exact names rather than reaching any fallback.
-    module.load_policy(policy, required=[function])
-    engine = module.HostMath(build, policy_path=policy, required=[function])
-    raw = np.asarray(raw, dtype=np.uint32)
-    result = np.empty(raw.shape, np.uint32)
-    for index in np.ndindex(raw.shape):
-        result[index] = engine.call_bits(function, int(raw[index]))
-    return result.view(np.float32)
-
-
-def _unary_math(function, value, rules):
-    value = _tensor(value)
-    if value.dtype not in {"f32", "bf16"}:
-        raise ValueError("host transcendental requires F32 or BF16 input")
-    return _pack(_host_math(function, _numbers(value).view(np.uint32), rules), value.dtype)
-
-
 def _constructor(target, args, kwargs):
     allowed = ("dtype", "device", "layout", "pin_memory", "memory_format")
     _cpu_options(kwargs)
@@ -524,7 +478,7 @@ def call(target, args, kwargs, target_rules=None, *, capture_order=None):
                 raise ValueError("source f32 rsqrt is qualified for finite nonnegative inputs")
             with np.errstate(divide="ignore"):
                 return _pack(np.divide(np.float32(1), np.sqrt(x)), "f32")
-        return _unary_math(_MATH[target], args[0], rules)
+        raise ValueError(f"{target} requires unsupported host math: {_MATH[target]}")
     if target in _UNARY:
         _signature(args, kwargs, 1)
         value, op = _tensor(args[0]), _UNARY[target]
@@ -1202,54 +1156,18 @@ def _torch_bf16_layer_norm(target, value, shape, options):
 
 
 def _composite(target, args, kwargs, rules):
-    if target == "aten.sigmoid.default":
-        # PyTorch's CPU BF16 kernel: binary32 1/(1+exp(-x)), one BF16 rounding.
+    if target in {"aten.sigmoid.default", "aten.gelu.default", "aten.softmax.int", "aten._softmax.default"}:
+        raise ValueError(f"{target} requires unsupported host math")
+    if target == "aten.silu.default":
         _signature(args, kwargs, 1)
-        value = _tensor(args[0]); x = _numbers(value)
-        if value.dtype != "bf16": raise ValueError("source sigmoid is qualified for BF16 only")
-        if np.isnan(x).any(): raise ValueError("source BF16 sigmoid NaN input is unqualified")
-        exp = _host_math("expf", np.negative(x).view(np.uint32), rules)
-        return _pack(np.divide(np.float32(1), np.add(np.float32(1), exp)), value.dtype)
-    if target in {"aten.silu.default", "aten.gelu.default"}:
-        _signature(args, kwargs, 1, 2 if "gelu" in target else 1, ("approximate",) if "gelu" in target else ())
-        value = _tensor(args[0]); x = _numbers(value)
-        if value.dtype not in {"f32", "bf16"}: raise ValueError("activation requires floating input")
-        if "silu" in target:
-            if not np.isfinite(x).all(): raise ValueError("source SiLU is qualified for finite inputs")
-            neg = np.negative(x)
-            contract = (rules or {}).get("silu", "torch-cpu-sleef")
-            if contract == "merlin-host-math-v1":
-                exp = _host_math("expf", neg.view(np.uint32), rules)
-            elif contract == "torch-cpu-sleef":
-                exp = _sleef_expf(neg)
-            else:
-                raise ValueError("unsupported SiLU contract")
-            return _pack(np.divide(x, np.add(np.float32(1), exp)), value.dtype)
-        approximate = args[1] if len(args) > 1 else kwargs.get("approximate", "none")
-        if approximate == "none":
-            erf = _host_math("erff", np.multiply(x, np.float32(0.7071067811865476)).view(np.uint32), rules)
-            result = np.multiply(np.multiply(x, np.float32(0.5)), np.add(np.float32(1), erf))
-        elif approximate == "tanh":
-            cube = np.multiply(np.multiply(x, x), x)
-            inner = np.multiply(np.float32(0.7978845608028654), np.add(x, np.multiply(np.float32(0.044715), cube)))
-            tanh = _host_math("tanhf", inner.view(np.uint32), rules)
-            result = np.multiply(np.multiply(x, np.float32(0.5)), np.add(np.float32(1), tanh))
-        else: raise ValueError("unknown GELU approximation")
-        return _pack(result, value.dtype)
-    if target in {"aten.softmax.int", "aten._softmax.default"}:
-        _signature(args, kwargs, 2, 3, ("dtype",) if target == "aten.softmax.int" else ())
-        value = _tensor(args[0]); dtype = value.dtype
-        if target == "aten._softmax.default" and len(args) > 2 and args[2] is not False:
-            raise ValueError("half_to_float softmax is not qualified")
-        if target == "aten.softmax.int":
-            requested = args[2] if len(args) > 2 else kwargs.get("dtype")
-            if requested is not None: dtype = _dtype(requested)
-        value = _pack(_numbers(value), "f32")
-        maximum = _reduce(value, [args[1]], True, "max", rules, target)
-        shifted = np.subtract(_numbers(value), _numbers(maximum))
-        exp = _host_math("expf", shifted.view(np.uint32), rules)
-        total = _reduce(_pack(exp, "f32"), [args[1]], True, "sum", rules, target)
-        return _pack(np.divide(exp, _numbers(total)), dtype)
+        value = _tensor(args[0])
+        x = _numbers(value)
+        if value.dtype not in {"f32", "bf16"} or not np.isfinite(x).all():
+            raise ValueError("source SiLU requires finite floating input")
+        if (rules or {}).get("silu", "torch-cpu-sleef") != "torch-cpu-sleef":
+            raise ValueError("unsupported SiLU contract")
+        exp = _sleef_expf(np.negative(x))
+        return _pack(np.divide(x, np.add(np.float32(1), exp)), value.dtype)
     names = ("weight", "eps") if target == "aten.rms_norm.default" else ("weight", "bias", "eps", "cudnn_enable")
     _signature(args, kwargs, 2, 2 + len(names), names)
     options = dict(zip(names, args[2:]))
@@ -1272,8 +1190,9 @@ def _composite(target, args, kwargs, rules):
     centered = np.subtract(_numbers(x), _numbers(mean))
     variance = _reduce(_pack(np.multiply(centered, centered), "f32"), dims, True, "mean", rules, target)
     radicand = np.add(_numbers(variance), np.float32(eps))
-    inv = (np.divide(np.float32(1), np.sqrt(radicand)) if ordered_norm
-           else _host_math("rsqrtf", radicand.view(np.uint32), rules))
+    if not ordered_norm:
+        raise ValueError(f"{target} requires unsupported host math: rsqrtf")
+    inv = np.divide(np.float32(1), np.sqrt(radicand))
     result = np.multiply(centered, inv)
     for affine, operation in ((weight, np.multiply), (bias, np.add)):
         if affine is not None:

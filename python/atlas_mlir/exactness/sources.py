@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 import types
 
-RUNTIME = ('model_runtime', 'functional_runtime')  # in import order: functional_runtime imports model_runtime
+RUNTIME = ("model_runtime", "penguin_model", "penguin_runtime")  # in import order: penguin_runtime imports both
 INTERFACES = ('check_variant_inventory', 'check_program_decode', 'model_instructions')
 
 

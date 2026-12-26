@@ -15,6 +15,7 @@ from atlas_mlir.toolchain import data_root
 
 WINDOW_SECTION = ".atlas_window"
 PARAMETER_SECTION = ".atlas_parameters"
+RESIDENT_SECTION = ".atlas_resident"
 DDR_ALIGNMENT = 4096
 
 # A saved deployment that predates the provider's window section name passes its own (from its frozen window.S)
@@ -195,7 +196,7 @@ SECTIONS {{
     if resident is not None:
         # The resident arena is a read-only load of its own after the window, in the resident capacity.
         resident_section, address, size = resident
-        text = (text.replace("window PT_LOAD FLAGS(6);", "window PT_LOAD FLAGS(6); resident PT_LOAD FLAGS(4);")
+        text = (text.replace(f"FLAGS(6);{parameters_load}", f"FLAGS(6);{parameters_load} resident PT_LOAD FLAGS(4);")
                 .replace(f"LENGTH = {window_bytes} }}", f"LENGTH = {window_bytes}\n RESIDENT (r) : ORIGIN = {address}, LENGTH = {size} }}")
                 .replace(" /DISCARD/ :", f" {resident_section} : {{ KEEP(*({resident_section})) }} >RESIDENT :resident\n /DISCARD/ :"))
     return _spaced(text).encode()

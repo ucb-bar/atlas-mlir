@@ -14,6 +14,7 @@
 #include "Atlas/AtlasVirtualVerification.h"
 #include "Atlas/AtlasVirtualToMachine.h"
 #include "Atlas/AtlasGeneratedSchedule.h"
+#include "Atlas/AtlasLineLoads.h"
 #include "Atlas/AtlasStream.h"
 #include "Atlas/AtlasProgramComposition.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -48,6 +49,7 @@ int main(int argc, char **argv) {
   mlir::atlas::registerVerifyAtlasGeneratedSchedulePass();
   mlir::atlas::registerVerifyAtlasTimingPass();
   mlir::atlas::registerAtlasCompilePipelines();
+  mlir::atlas::registerLoadAtlasLinesPass();
   return mlir::asMainReturnCode(
       mlir::MlirOptMain(argc, argv, "Atlas dialect verifier\n", registry));
 }

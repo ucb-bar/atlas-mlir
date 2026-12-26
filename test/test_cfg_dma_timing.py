@@ -83,6 +83,18 @@ class CFGDMATimingTest(unittest.TestCase):
             [addi(4, 0, 256), upper(7, 0x90000), upper(9, 2), addi(9, 9, -32), store, WAIT, HALT],
             "DMA store size must not exceed 4096 bytes")
 
+    def test_dma_past_the_end_of_vmem_behind_a_jump(self) -> None:
+        # The size is set before the jump, and only the start behind it. The last line fits.
+        for direction in ("load", "store"):
+            for start in (0, -8):
+                ops = [upper(7, 0x90000), addi(9, 0, 32), ("jump", 'kind = "jal", dst = 0 : i32, base = 0 : i32, offset = 4 : i32'),
+                       nop(), upper(4, 0x60), addi(4, 4, start), (dma()[0], dma()[1].replace("load", direction)), WAIT, HALT]
+                if start:
+                    result = run(OPT, program(ops), "--verify-atlas-timing")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assert_timing_rejects(ops, "VMEM access past the end of VMEM")
+
     def test_counted_prefetch_loop(self) -> None:
         source = (ROOT / "test/lit/cfg_dma_prefetch.mlir").read_text()
         result = run(OPT, source, "--verify-atlas-machine-stream", "--verify-atlas-timing")

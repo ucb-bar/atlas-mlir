@@ -17,7 +17,7 @@ namespace {
 // by AtlasCore.scala; every staging half is one aligned register transfer.
 
 bool isLaunch(Operation *op) {
-  return isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op,
+  return isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp,
              VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op);
 }
 
@@ -88,6 +88,9 @@ private:
     unsigned halves = isa<VirtualDMALoadBF16Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(launch) ? 2 : 1;
     if (placement.halves != halves)
       return assignmentError(transfer, "DMA placement halves do not match the transfer format");
+    if (auto load = dyn_cast<VirtualDMALoadSlotOp>(launch);
+        load && placement.stagingWord != load.getSlot().getDefiningOp<VirtualSlotOp>().getSlotWord())
+      return assignmentError(transfer, "DMA placement is not the slot of its load");
     if (placement.channel >= kAtlasDMAChannels)
       return assignmentError(transfer, "DMA channel is outside [0, 7]");
     if (placement.id > 0x7FFFFFFFU)

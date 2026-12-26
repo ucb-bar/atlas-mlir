@@ -564,8 +564,8 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
 
     Bindings may use ``input_target``, placeholder ``target``, or node id.
     The source metadata controls the logical dtype; unsigned BF16/F32 inputs
-    remain raw bits. ``target_rules`` declares source arithmetic order, host-math
-    supplier, and selected device unit independently of compiler outputs.
+    remain raw bits. ``target_rules`` declares source arithmetic order
+    and selected device unit independently of compiler outputs.
     """
     if not isinstance(constants, Mapping) or not isinstance(inputs, Mapping):
         raise TypeError("constants and inputs must be source binding mappings")

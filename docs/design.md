@@ -1,55 +1,31 @@
 # Atlas compiler design
 
-This page explains how a model reaches Atlas, who decides what, and which optional schedules exist. It replaces the earlier per-optimization notes.
+This page explains how a model reaches Atlas and who decides what.
 
 ## Flow
 
-1. An atlas-torchao export carries FP8 codes and int32 exponents.
-2. model2MLIR captures it, and Merlin's application compiler partitions the graph into host and device regions.
-3. The Atlas native provider (`python/atlas_mlir_native`) admits each device region under the [FP8 numerical contract](fp8-numerical-contract.md) and lowers it to Atlas virtual SSA.
-4. `atlas-opt` lowers virtual SSA to machine IR, and `atlas-emit` writes the instruction words ([compiler pipeline](compiler-pipeline.md)).
-5. Merlin emits the host C that launches each image; Baremetal-IDE links the host ELF ([C integration](baremetal-c-integration.md), [host launch](host-launch.md)).
-6. `atlascc deploy` runs these steps, checks the result against an independent reference, and writes a kit ([deployment](deployment.md)).
+`atlascc deploy` takes an atlas-torchao export, which carries FP8 codes and int32 exponents, through these steps:
 
-Exports that are already quantized keep their codes and exponents unchanged ([already-quantized intake](already-quantized-intake.md)).
+1. **Capture.** [`export_capture.py`](../python/atlas_mlir_native/export_capture.py) rewrites the saved PyTorch graph into tiles for the matrix products and lanes for the supported vector work, such as sums, activations, norms, and softmax. The rewritten graph must give the bytes of the [Atlas reference](../python/atlas_mlir/exactness/README.md). model2MLIR converts it to MLIR.
+2. **Placement.** Merlin matches each tile and lane against the Atlas design and places those that it admits. The operations that remain become host regions, and deploy stops if one of them cannot be compiled.
+3. **Images.** [`image_graph.py`](../python/atlas_mlir/image_graph.py) cuts the placed calls into device images by the capacities of the design. It compiles each image with [`tools/compile.py`](../tools/compile.py) and cuts an image again if the compiler finds it too large.
+4. **Lowering.** `tools/compile.py` writes the image in the tile dialect, and `atlas-opt` lowers it to virtual SSA. Python writes the virtual SSA itself for gathers and for the lanes that compute or apply an exponent at run time. `atlas-opt` then lowers to machine IR, and `atlas-emit` writes the instruction words ([compiler pipeline](compiler-pipeline.md)).
+5. **Launches.** [`launch_link.py`](../python/atlas_mlir_native/launch_link.py) joins images into launches. On DDR, adjacent images can share one if they fit the instruction memory, the tensors that they share have fitting layouts, the linker finds room for them in device memory, and their loops together stay below the cycle limit of a launch ([deployment](deployment.md)). The host C that starts them is generated.
+6. **Check.** Deploy runs this host C and the host regions natively, with the launches in penguin-perfmodel. For every stored input the output must match the reference byte for byte, and a run with one input byte changed must give another output.
+7. **Link.** After the check, the program is linked with the Baremetal-IDE platform into one ELF and packaged ([host launch](host-launch.md)).
+
+Exports that are already quantized keep their codes and exponents unchanged ([already-quantized intake](already-quantized-intake.md)). If a capture rule refuses an export, `--allow-retained` permits the older capture route for the first input.
 
 ## Who decides what
 
-Merlin owns the target-neutral parts: capture, the semantic graph, partitioning, liveness, placement, residency planning, host math, and the host C.
+Merlin owns the target-neutral parts, which are matching and placement, the checks of the placed program, the split into host regions, and the link between images. Its Atlas design declares the tiles, the lanes and their arithmetic, and the memory capacities.
 
-Atlas owns the device facts: the device families and their admission rules, the FP8 contract, tile sizes and memory capacities, the lowering of each admitted region, and every instruction word.
-
-Atlas supplies the region plan today through a priority order and a selected fusion list. That grouping is temporary. Its replacement is declared implementation families with Merlin selecting the cover.
+This repository owns the capture rules, the cut into images and launches, the lowering of each image, every instruction word, and the compilation of the host regions.
 
 ## Numerics
 
-Each admitted device route declares its arithmetic, and admission refuses inputs outside the declared domain. MXU1 contractions keep the ascending K32 order, the BF16 readout after each K32 step, and the final exponent restoration. The [K32 domain proof](already-quantized-k32-domain.md) bounds every intermediate readout, and the [PACK scale audit](pack-scale-domain.md) covers the raw scale codes.
+Each device route declares its arithmetic, and admission refuses inputs outside the declared domain ([FP8 numerical contract](fp8-numerical-contract.md)). MXU1 contractions keep the ascending K32 order, the BF16 rounding after each K32 step, and the final exponent restoration. The [K32 domain proof](already-quantized-k32-domain.md) bounds every readout of admitted operands, and the [PACK scale audit](pack-scale-domain.md) covers the raw scale codes.
 
-No schedule on this page changes arithmetic. Each one changes only where operands live or how often they are loaded, and each candidate still passes the instruction-memory, allocation, DMA, timing, and publication checks that the default schedule passes. A candidate that fails a check is refused, not relaxed.
+The cut into images, loops, and launches does not change the arithmetic. It changes where operands live and how often they are loaded.
 
-## Pipelines
-
-`--native-pipeline mandatory` is the default and the only pipeline deploy uses. `--native-pipeline optimized` reschedules the program; only the compiler verifiers and encoding checks examine the rescheduled program, while the native semantic checks run on the mandatory lowering of the same virtual program. See [Merlin OOT guide](merlin-oot.md) for the full option list.
-
-## Recipe
-
-Atlas declares no recipe. Deploy uses the mandatory pipeline and places every window in Merlin's memory budget of a declared region (see [deployment.md](deployment.md)).
-
-## Measured effect
-
-These numbers come from Rust-model runs with RTL numerics on earlier branches. They were not rerun on this head, and none ran on silicon.
-
-| Fixture | Baseline | With the earlier dispatch-reduction recipe and later folds |
-| --- | --- | --- |
-| One TinyLlama decoder layer | 226,725,080 cycles, 586 dispatches | 82,772,819 cycles, 59 dispatches |
-| One SmolVLA vision block | not recorded on the same basis | 766,046,001 cycles, 147 dispatches |
-
-Every output word of both fixtures matched the independent selected-arithmetic reference in those runs.
-
-## Open work
-
-One dispatch per layer is not reached. The distinct images of one layer total more than the 131,072-byte IMEM, and adjacent kernels disagree on physical layout and lifetime, so they cannot be concatenated without a shared layout contract.
-
-The optimized pipeline and its switches follow separately, once the board spill limit is fixed.
-
-The priority order and fusion list are replaced by declared families with Merlin selecting the cover, as stated above.
+The [results page](placed-results.md) lists the models that deploy, with their launches, cycles, and chip times.

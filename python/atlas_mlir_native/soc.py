@@ -130,6 +130,9 @@ def board_program(document):
 
 
 BOARD_PROGRAM = board_program(_DOCUMENT)
+MXU_FP8_POP = _DOCUMENT["mxu_fp8_pop"]["supported"]
+if type(MXU_FP8_POP) is not bool:
+    raise ValueError("SoC declaration requires boolean MXU FP8 pop support")
 
 
 def host_stack(document):

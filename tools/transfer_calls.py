@@ -1,0 +1,135 @@
+"""The one form of call that an image may hold, and the image with these calls written out in place.
+
+A routine moves one block between DRAM and VMEM, line by line. The hub takes one access of a 64-byte DRAM line at a time and
+works on four lines. The DMA engine sends the two halves of a line one after the other, so a command longer than half a
+line waits for itself. The routine has commands of half a line on four lines under way, and moves the lower half of each
+line first. It stands behind a word that does not run on into it. `JAL link` with SLOT in the delay slot enters it at its
+first word, and it returns by `JALR x0, link, 1`, since the link names that slot. A tool that follows an image writes the
+calls out first, and then needs no rule for a call or a return.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+NOP = 0x13
+SLOT = 0x301067  # DELAY 3. A scalar load right before the call writes its register in that time, and nothing else may.
+_HOST = json.loads((Path(__file__).resolve().parents[1] / "runtime/selected-host-map.json").read_text())
+LINE, CHANNELS = _HOST["dram_line_bytes"], _HOST["dram_lines_in_flight"]  # The lines that the hub works on at once.
+HALF = LINE // 2  # The loop of load-atlas-lines loads this much at a time too.
+GROUP = LINE * CHANNELS  # The bytes whose half lines one pass of the loop of a routine moves.
+LOAD, STORE = 0x7B, 0x200007B  # The commands without their fields.
+_JAL, _BRANCH, _BNE, _JALR, _WAIT = 0x6F, 0x63, 0x1063, 0x67, 0x200007F
+_HALTS = 0x73, 0x100073
+
+
+def _distance(word):
+    """The words from a JAL or a branch to its target."""
+    if word & 0x7F == _JAL:
+        value, bits = (word >> 21 & 0x3FF) | (word >> 20 & 1) << 10 | (word >> 12 & 0xFF) << 11 | (word >> 31) << 19, 20
+    else:
+        value, bits = (word >> 8 & 15) | (word >> 25 & 63) << 4 | (word >> 7 & 1) << 10 | (word >> 31) << 11, 12
+    return value - (value >> bits - 1 << bits)
+
+
+def aimed(word, distance):
+    """A JAL or a branch with another distance."""
+    bits = 20 if word & 0x7F == _JAL else 12
+    if not -(1 << bits - 1) <= distance < 1 << bits - 1:
+        raise ValueError(f"a branch over {distance} words, with the calls written out")
+    if bits == 20:
+        return word & 0xFFF | (distance & 0x3FF) << 21 | (distance >> 10 & 1) << 20 | (distance >> 11 & 0xFF) << 12 | (
+            distance >> 19 & 1) << 31
+    return word & 0x1FFF07F | (distance & 15) << 8 | (distance >> 4 & 63) << 25 | (distance >> 10 & 1) << 7 | (
+        distance >> 11 & 1) << 31
+
+
+def call(link, distance):
+    return aimed(_JAL | link << 7, distance)
+
+
+def routine(command, registers):
+    """The words that move a block of a multiple of GROUP bytes. They change the last six of the REGISTERS."""
+    dram, vmem, size, link, half, host, local, left, again = registers
+    fields = (host << 15 | local << 7 if command == LOAD else host << 7 | local << 15) | half << 20
+
+    def add(rd, rs1, immediate):
+        return NOP | rd << 7 | rs1 << 15 | (immediate & 0xFFF) << 20
+
+    waits = [_WAIT | channel << 12 for channel in range(CHANNELS)]
+    lines = [word for channel, wait in enumerate(waits) for word in (
+        add(host, host, LINE), wait, command | channel << 12 | fields, add(local, local, LINE // 4))][1:]
+    inner = [*lines, add(left, left, -GROUP), aimed(_BNE | left << 15, -len(lines) - 1), add(host, host, LINE)]
+    # Once from the first byte, and once more for the upper half of each line. The word behind a branch is in its delay slot.
+    return [add(half, 0, HALF), add(host, dram, 0), add(local, vmem, 0), add(again, 0, 1),
+            add(left, size, 0), *inner, add(host, dram, HALF), add(local, vmem, HALF // 4),
+            aimed(_BNE | again << 15, -len(inner) - 3), add(again, 0, 0),
+            *waits, _JALR | link << 15 | 1 << 20, NOP]
+
+
+SIZE = len(routine(LOAD, range(1, 10)))
+
+
+def _routines(words):
+    """Return {call: first word of its routine}, and refuse every other use of a link or a JALR."""
+    jumps = {pc: pc + _distance(word) for pc, word in enumerate(words) if word & 0x7F in (_JAL, _BRANCH)}
+    calls = {pc: target for pc, target in jumps.items() if words[pc] & 0x7F == _JAL and words[pc] >> 7 & 31}
+    returns = {pc for pc, word in enumerate(words) if word & 0x707F == _JALR}
+
+    def need(good, pc, why):
+        if not good:
+            raise ValueError(f"word {pc}: {why}")
+
+    for pc, first in calls.items():
+        body = words[max(first, 0):first + SIZE]
+        need(len(body) == SIZE, pc, "a JAL that links calls no routine")
+        half, host, local, again, left = (word >> 7 & 31 for word in body[:5])
+        dram, vmem, size = (body[at] >> 15 & 31 for at in (1, 2, 4))
+        registers = dram, vmem, size, words[pc] >> 7 & 31, half, host, local, left, again
+        need(len({0, *registers}) == 10 and body == routine(body[6] & STORE, registers), pc, "a JAL that links calls no routine")
+        # In numbers of its own, since the comparison above would follow a fault in `routine`.
+        need(body[-2] == 0x100067 | (words[pc] >> 7 & 31) << 15, pc, "a routine returns to another word than the one behind the slot")
+        need(words[pc + 1:pc + 2] == [SLOT] and not {pc - 1} & {*jumps, *returns}, pc, "a call has another word in its delay slot, or is in one")
+        ends = first and words[first - 1] in _HALTS and first - 2 not in jumps
+        need(ends or first > 1 and (first - 2 in returns or words[first - 2] & 0xFFF == _JAL), first,
+             "the word before a routine runs on into it")
+    inside = {pc: first for first in calls.values() for pc in range(first, first + SIZE)}
+    for pc in returns:
+        need(pc in inside, pc, "JALR target is unknown")
+    for pc, target in jumps.items():
+        need(pc in calls or inside.get(pc) == inside.get(target), pc, "a jump into or out of a routine")
+        need(target - 1 not in calls, pc, "a jump to the delay slot of a call")
+    return calls, inside
+
+
+def written_out(words, once=False):
+    """Return the words with each call replaced by its routine, and the word that each of them comes from.
+
+    The JAL and the JALR become NOPs, which take the same cycle. With ONCE the loops of a routine run once, so that the time
+    through it is a lower bound and nothing splits the block around a call.
+    """
+    if not any(word & 0x707F == _JALR for word in words):
+        return list(words), range(len(words))
+    calls, inside = _routines(words)
+    flat, origin, starts = [], [], {}
+    for pc, word in enumerate(words):
+        if pc in inside:
+            continue
+        starts[pc] = len(flat)
+        flat.append(NOP if pc in calls else word)
+        origin.append(pc)
+        if first := calls.get(pc - 1):
+            body = range(first, first + SIZE)
+            flat += [NOP if words[at] & 0x7F == _JALR or once and words[at] & 0x7F == _BRANCH else words[at] for at in body]
+            origin += body
+    starts[len(words)] = len(flat)
+    for pc, at in starts.items():
+        if pc < len(words) and pc not in calls and words[pc] & 0x7F in (_JAL, _BRANCH):
+            target = pc + _distance(words[pc])
+            if target not in starts:
+                raise ValueError(f"word {pc}: redirect leaves the program")
+            try:
+                flat[at] = aimed(words[pc], starts[target] - at)
+            except ValueError as error:
+                raise ValueError(f"word {pc}: {error}") from None
+    return flat, origin

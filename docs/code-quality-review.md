@@ -50,7 +50,7 @@ The order of passes from virtual IR to machine code is spelled out by hand in fo
 The divergence has a measurable cost. Nicolas's `virtual_fp8_mlp_16_tiles.mlir`,
 lowered with the driver's passes (no boundary conversion, delay insertion),
 takes **58,102** cycles on npu_model main (63.6% DMA busy). The full pipeline
-(`--atlas-compile`) takes **36,055** (99.3% DMA busy), with identical output. The default native pipeline schedules
+(`--atlas-compile`) takes **36,055** (99.3% DMA busy), with identical output. These cycle counts were measured on npu_model main and were not repeated on penguin-perfmodel. The default native pipeline schedules
 nothing, and the faster one is behind an environment variable
 (`binding.py:169-175`). The stage table in `docs/compiler-pipeline.md` is a
 fifth description of the order.

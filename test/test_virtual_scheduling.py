@@ -695,6 +695,31 @@ class VirtualSchedulingTest(unittest.TestCase):
                        (EXAMPLES / "virtual_fp8_two_layer_mlp_bias.mlir").read_text()):
             self.assertEqual(self.scheduled(source), self.scheduled(source))
 
+    def test_a_tie_for_the_spilled_value_schedules_alike_in_every_run(self) -> None:
+        # The last add is the last use of both a0 and a1, and only a0 has uses before it.
+        def store(value: str) -> None:
+            index = len(addresses)
+            addresses.append(const(f"d{index}", 2415984640 + 2048 * index - 2**32))
+            body.append(dma_store(f"s{index}", f"s{index + 1}", value, f"d{index}"))
+
+        tiles = range(28)
+        addresses: list[str] = []
+        body = [unary(f"u{i}", "a0") for i in range(8)]
+        for i in tiles[2:10]:
+            store(f"a{i}")
+        for i in tiles[2:]:
+            body.append(add(f"x{i}", f"a{i}", f"u{i % 8}"))
+            store(f"x{i}")
+        body.append(add("z", "a0", "a1"))
+        store("z")
+        source = function("tie", [
+            start(), *(inp(f"io{i}", f"io{i + 1}", f"t{i}", i) for i in tiles),
+            "cf.br " + edge("bb1", ["io28", *(f"t{i}" for i in tiles)], [S] + [T] * 28),
+            f"^bb1(%s0: {S}, " + ", ".join(f"%a{i}: {T}" for i in tiles) + "):",
+            const("size", 2048), *addresses, *body, f"return %s{len(addresses)} : {S}",
+        ], attrs=ABI + ", atlas.output_dram_bytes = 131072 : i64")
+        self.assertEqual(len({self.scheduled(source) for _ in range(16)}), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

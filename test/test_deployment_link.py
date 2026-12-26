@@ -263,6 +263,35 @@ class SizingLinkTests(unittest.TestCase):
             with self.assertRaisesRegex(Refusal, 'one output and one map'):
                 d._sizing_link(root, command, root, None)
 
+    def test_sizing_link_refuses_a_jump_that_does_not_reach(self):
+        compiler = shutil.which('riscv64-unknown-elf-gcc')
+        self.assertTrue(compiler, 'RISC-V GCC is required')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'layout.S').write_text('.globl _start\n_start: jal far\n')
+            command = root / 'link.txt'
+            for far, reaches in ((0x90000, True), (0x900000, False)):
+                symbols = ' '.join(f'-Wl,--defsym={name}={value}' for name, value in
+                                   (('far', far), ('__bss_end', 4096), ('__heap_start', 4096), ('__stack_end', 8192)))
+                command.write_text(f'{compiler} -nostdlib -Wl,-Ttext=0x10000 {symbols} layout.S -o out.elf -Wl,-Map,out.map')
+                with self.subTest(reaches=reaches):
+                    if reaches:
+                        d._sizing_link(root, command, root, None)
+                    else:
+                        with self.assertRaisesRegex(Refusal, 'sizing link failed; see .*sizing.log'):
+                            d._sizing_link(root, command, root, None)
+                self.assertTrue((root / 'sizing.elf').is_file())
+
+
+class ObjectOptionTests(unittest.TestCase):
+    def test_generated_objects_skip_the_indentation_warning_that_wall_enables(self):
+        compiler = shutil.which('riscv64-unknown-elf-gcc')
+        self.assertTrue(compiler, 'RISC-V GCC is required')
+        listed = subprocess.run([compiler, '-Wall', '-Wextra', *d.OBJECT_OPTIONS, '-Q', '--help=warnings'],
+                                check=True, capture_output=True, text=True).stdout
+        self.assertRegex(listed, r'-Wmisleading-indentation\s+\[disabled\]')
+        self.assertRegex(listed, r'-Wunused-variable\s+\[enabled\]')
+
 
 class GeneratedStackTests(unittest.TestCase):
     """The stack bound covers generated C only, from GCC's -fstack-usage/-fcallgraph-info=su data."""
@@ -523,24 +552,19 @@ def _host_elf(root, host, stack_end):
 
 
 class HostArchiveTests(unittest.TestCase):
-    def test_declared_archive_must_be_supplied_by_hash_before_any_build(self):
+    def test_external_archive_refused_before_any_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             application = out / 'compiled' / 'application'
             (application / 'handoff').mkdir(parents=True)
             (application / 'handoff' / 'abi.json').write_text(json.dumps(dict(source='a.c', header='a.h')))
-            archive = out / 'libmath.a'
-            archive.write_bytes(b'archive')
-            other = out / 'libother.a'
-            other.write_bytes(b'other')
-            (application / 'application-c.json').write_text(json.dumps(dict(host_linkage=[dict(
-                schema='merlin.host_linkage_contract.v1', archive_sha256=digest(archive), symbols=['cosf'])])))
-            context = dict(transport='jtag', out=out, host_archives=[other])
+            (application / 'application-c.json').write_text(json.dumps(dict(host_linkage=[dict(symbols=['cosf'])])))
+            context = dict(transport='jtag', out=out)
             prepared = dict(platform_deployment=dict(calls=[dict(placement='host')]))
             with patch.dict('os.environ', ATLAS_BAREMETAL_IDE=tmp), patch.object(d.shutil, 'which', return_value='tool'), \
                     patch('atlas_mlir.deployment_gate.prepare_binding', return_value=prepared), \
                     patch.object(d, '_run') as build:
-                with self.assertRaisesRegex(Refusal, 'declared host math archive is not supplied'):
+                with self.assertRaisesRegex(Refusal, 'external host math archives are unsupported'):
                     d.objects(context)
             build.assert_not_called()
             self.assertFalse((out / 'objects').exists())

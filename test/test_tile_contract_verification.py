@@ -84,7 +84,8 @@ class TileContractVerificationTest(BoundaryChecks, unittest.TestCase):
                 self.assertEqual(facts[-2]['bytes'], size)
                 self.assertEqual(facts[-2]['after'], tuple(r['id'] for r in stores))
                 self.accepted(machine)
-                self.rejected(mutate(machine, stores[-1]['id'], 'offset = 0', 'offset = 8'),
+                half = 8 * (len(stores) - 1)
+                self.rejected(mutate(machine, stores[-1]['id'], f'offset = {half}', f'offset = {half + 8}'),
                               'captured vector VMEM byte address mismatch')
                 if offset and size == 32:
                     # Even a coordinated instruction/tile-record edit cannot
@@ -106,7 +107,7 @@ class TileContractVerificationTest(BoundaryChecks, unittest.TestCase):
         for identity, field in ((2, "dst"), (3, "dst"), (4, "src"), (5, "src")):
             index = next(n for n, line in enumerate(ops) if tag(identity) in line)
             reg = re.search(rf"{field} = (\d+) : i32", ops[index])[1]
-            mutations = [(f"{field} = {reg} : i32", f"{field} = 42 : i32", MISMATCH), ("offset = 0", "offset = 8", "captured vector VMEM byte address mismatch"),
+            mutations = [(f"{field} = {reg} : i32", f"{field} = 42 : i32", MISMATCH), (f"offset = {identity % 2 * 8}", "offset = 16", "captured vector VMEM byte address mismatch"),
                          ("base = 4", "base = 15", "cannot prove captured vector VMEM byte address"), ('format = "raw"', 'format = "bf16"', "format must be raw"),
                          (f", {tag(identity)}", "", "requires a command tag on every generated tile transfer")]
             mutations += [(tag(identity), f"{TAG} = {value}", BAD_TAG) for value in ("999 : i32", "-1 : i32", "0 : i64", '"bad"')]
@@ -116,6 +117,13 @@ class TileContractVerificationTest(BoundaryChecks, unittest.TestCase):
             for changed, diagnostic in changes:
                 with self.subTest(command=identity, diagnostic=diagnostic):
                     self.rejected(changed, diagnostic)
+        # A second half counts from the base that the first half set. Another value there is stale, also one that leaves
+        # the access inside VMEM and 1 KiB aligned, or takes it over the end of its bank.
+        first, restored = line_index(machine, tag(2)), insert_after(machine, line_index(machine, tag(3)), constant(4, 0x20000))
+        self.accepted(restored)
+        for base in (0x20100, 0x2FF00):
+            with self.subTest(stale_base=hex(base)):
+                self.rejected(insert_after(restored, first, constant(4, base)), "captured vector VMEM byte address mismatch")
         last = line_index(machine, tag(7))
         self.rejected(insert_after(machine, last, [("vload", 'dst = 44 : i32, base = 4 : i32, offset = 0 : i32, format = "raw"')]),
                       "requires a command tag on every generated tile transfer")
@@ -130,9 +138,21 @@ class TileContractVerificationTest(BoundaryChecks, unittest.TestCase):
         machine = insert_after(lower(copy("bf16")), 2, constant(15, 0x20100))
         for identity in (2, 3, 4, 5):
             machine = mutate(machine, identity, "base = 4 : i32", "base = 15 : i32")
-            if identity in (2, 4):
-                machine = mutate(machine, identity, "offset = 0", "offset = -8")
+            old, new = (0, -8) if identity in (2, 4) else (8, 0)
+            machine = mutate(machine, identity, f"offset = {old} : i32", f"offset = {new} : i32")
         self.accepted(machine)
+
+    def test_both_ends_of_the_offset_are_accepted_and_the_next_step_is_refused(self) -> None:
+        # 2047 is no multiple of 1 KiB from an aligned base, so 2040 is the largest offset that such a base takes.
+        source = lower(copy("bf16"))
+        for base, offset in ((0x30000, -2048), (0x2FF00, -2040), (0x10100, 2040), (0x10020, 2047)):
+            machine = insert_after(source, 2, constant(15, base))
+            machine = mutate(mutate(machine, 2, "base = 4 : i32", "base = 15 : i32"), 2, "offset = 0 : i32", f"offset = {offset} : i32")
+            with self.subTest(base=hex(base), offset=offset):
+                self.accepted(machine)
+                beyond = offset + (1 if offset > 0 else -1)
+                step = "offset (32-word units)" if beyond in (2048, -2049) else "invalid VMEM span"
+                self.rejected(mutate(machine, 2, f"offset = {offset} : i32", f"offset = {beyond} : i32"), step)
 
     def test_rv32_address_wrap_is_proved_before_vmem_domain_checks(self) -> None:
         for base, diagnostic in ((0xffffffe0, None), (0x00100000, "vector DMA memory access has invalid VMEM span"),
@@ -190,10 +210,8 @@ class TileContractVerificationTest(BoundaryChecks, unittest.TestCase):
         # Give both stores a stable base so their independence does not depend
         # on the number of address-setup instructions emitted around them.
         vector = insert_after(vector, 2, constant(15, 0x20000))
-        for identity, offset in ((4, 0), (5, 8)):
+        for identity in (4, 5):
             vector = mutate(vector, identity, "base = 4 : i32", "base = 15 : i32")
-            if offset:
-                vector = mutate(vector, identity, "offset = 0 : i32", f"offset = {offset} : i32")
         ops = operations(vector)
         first, second = (next(n for n, line in enumerate(ops) if tag(i) in line) for i in (4, 5))
         self.accepted(reorder(vector, ops[:first] + [ops[second]] + ops[first + 1:second] + [ops[first]] + ops[second + 1:]))

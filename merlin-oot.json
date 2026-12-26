@@ -5,7 +5,7 @@
   "flavor": "cpp",
   "input": "merlin.placed",
   "output": "device_image",
-  "accepts": ["dispatch_tile", "dispatch_elementwise"],
+  "accepts": ["dispatch_tile", "dispatch_elementwise", "dispatch_move"],
   "tile_mappings": ["mxu0_matmul", "mxu1_matmul"],
   "dialects": [
     {"level": "tile", "name": "atlas_tile", "path": "dialect/tile", "summary": "Functional FP8 contractions, BF16 sign-clearing ReLU, and scaled E4M3 pack."},

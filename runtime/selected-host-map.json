@@ -8,5 +8,7 @@
   "imem_capacity_bytes": 131072,
   "csr_base": 262144,
   "start_csr_offset": 24,
-  "dma_command_slots": 8
+  "dma_command_slots": 8,
+  "dram_line_bytes": 64,
+  "dram_lines_in_flight": 4
 }

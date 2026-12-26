@@ -12,6 +12,8 @@
 //     (canOverlapAtlasGeneratedDMA): scalar memory outside an analyzed
 //     loop, redirects, CSR, the halt;
 //   - an analyzed loop whose VMEM meets its staging window;
+//   - any other instruction if the transfer loads a slot, and a load of a slot
+//     if it does not;
 //   - entry to any other branch target, so the wait stays on the fall-through
 //     path.
 // The wait goes immediately before that instruction. Timing passes may still
@@ -50,7 +52,7 @@ struct Transfer {
   // Launch index modulo kAtlasDMALaunchWindow, counted from the last drain.
   unsigned ringSlot = 0;
   Span staging, dram;
-  bool store = false;
+  bool store = false, slotLoad = false;
   // Its DMA.WAIT in the tile contract and that command's source owner.
   int32_t waitCommand = -1, ownerOperation = -1, ownerBlock = -1;
 };
@@ -212,6 +214,8 @@ LogicalResult mlir::atlas::insertAtlasDMAWaits(ModuleOp module) {
   auto all = [](const Transfer &) { return true; };
   for (size_t pc = 0; pc < n; ++pc) {
     Operation *op = ops[pc];
+    bool slotLoad = op->hasAttr(kAtlasTagDMASlotLoad);
+    complete(pc, [&](const Transfer &t) { return t.slotLoad != slotLoad; });
     // An analyzed loop's only other entry is its own back-edge, so transfers stay
     // in flight through it unless it touches their staging windows.
     const AtlasLoop *loop = findAtlasLoopAt(loops, pc);
@@ -237,6 +241,7 @@ LogicalResult mlir::atlas::insertAtlasDMAWaits(ModuleOp module) {
                ((t.store || launch.store) && t.dram.overlaps(launch.dram));
       });
       launch.ringSlot = nextSlot;
+      launch.slotLoad = slotLoad;
       pending.push_back(*id);
       nextSlot = (nextSlot + 1) % kAtlasDMALaunchWindow;
     } else if (isa<VLoadOp, VStoreOp>(op)) {
@@ -291,6 +296,8 @@ LogicalResult mlir::atlas::insertAtlasDMAWaits(ModuleOp module) {
       wait->setAttr(kAtlasTagTileCommand, rewriter.getI32IntegerAttr(t.waitCommand));
       wait->setAttr(kAtlasTagCFGBlock, rewriter.getI32IntegerAttr(t.ownerBlock));
       wait->setAttr(kAtlasTagCFGSource, rewriter.getI32IntegerAttr(t.ownerOperation));
+      if (t.slotLoad)
+        wait->setAttr(kAtlasTagDMASlotLoad, rewriter.getUnitAttr());
       op->setOperand(0, wait.getResult());
     }
   }

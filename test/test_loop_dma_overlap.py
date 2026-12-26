@@ -18,7 +18,7 @@ def constant(dst, value):
 
 def loop_program(*, limit=7, source=4096, destination=8192,
                  unknown_limit=False, unknown_address=False, stride=12,
-                 store=False, extra_entry=False, dma_inside=False):
+                 store_stride=20, store=False, extra_entry=False, dma_inside=False):
     # No PACK operation, helper annotation or source-operation identity exists.
     setup = [*constant(1, source), *constant(2, destination),
              addi(3, 0, 0), addi(4, 23 if unknown_limit else 0, limit),
@@ -30,7 +30,7 @@ def loop_program(*, limit=7, source=4096, destination=8192,
         setup.append(addi(1, 23, 0))
     body = [("scalar_load", 'kind = "lw", dst = 5 : i32, base = 1 : i32, offset = 0 : i32'),
             ("scalar_store", 'kind = "sw", src = 5 : i32, base = 2 : i32, offset = 0 : i32'),
-            addi(1, 1, stride), addi(2, 2, 20), addi(3, 3, 1)]
+            addi(1, 1, stride), addi(2, 2, store_stride), addi(3, 3, 1)]
     if dma_inside:
         # Complete the entry transfer, then launch a new one and read its
         # destination before waiting. A wait alone inside the loop is safe.
@@ -103,14 +103,19 @@ class LoopDMAOverlapTest(unittest.TestCase):
                 self.assertRegex(result.stderr, r"no decidable exit|conflict|block boundary")
 
     def test_unsupported_loop_is_legal_once_dma_has_completed(self):
-        source = loop_program(unknown_limit=True)
-        # Move the completion before entering the loop, preserving the state
-        # chain and the loop's relative branch displacement.
         from verification_support import operations, reorder
-        ops = operations(source)
-        wait = next(op for op in ops if '"atlas.dma_wait"' in op)
-        ops.remove(wait)
-        launch = next(i for i, op in enumerate(ops) if '"atlas.dma"' in op)
-        source = reorder(source, ops[:launch + 1] + [wait] + ops[launch + 1:])
-        result = run("atlas-opt", source, "--insert-atlas-delays", "--verify-atlas-timing")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        # With no limit known, a store that moves on in each pass leaves VMEM at some pass.
+        for options, legal in (({"stride": 0, "store_stride": 0}, True), ({}, False)):
+            with self.subTest(options=options):
+                source = loop_program(unknown_limit=True, **options)
+                # Move the completion before entering the loop, preserving the state
+                # chain and the loop's relative branch displacement.
+                ops = operations(source)
+                wait = next(op for op in ops if '"atlas.dma_wait"' in op)
+                ops.remove(wait)
+                launch = next(i for i, op in enumerate(ops) if '"atlas.dma"' in op)
+                source = reorder(source, ops[:launch + 1] + [wait] + ops[launch + 1:])
+                result = run("atlas-opt", source, "--insert-atlas-delays", "--verify-atlas-timing")
+                self.assertEqual(result.returncode == 0, legal, result.stderr)
+                if not legal:
+                    self.assertIn("VMEM access past the end of VMEM", result.stderr)

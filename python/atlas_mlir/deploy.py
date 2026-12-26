@@ -91,8 +91,77 @@ class Gate:
             raise Refusal('bound positive EXACT and executed output-changing mutation required')
 
 
+def verify_placed(receipt, compile_sha256, fixture):
+    record = json.loads(safe_path(receipt).read_bytes())
+    placed = record.get('placed', {})
+    images = record.get('instruction_images', [])
+    checks = placed.get('checks', {})
+    launches = placed.get('launches', [])
+    if (not compile_sha256 or type(fixture) is not int or not images or not placed
+            or placed.get('compile_sha256') != compile_sha256 or placed.get('fixture') != fixture
+            or placed.get('launch_ceiling') != len(images) or len(launches) != len(images)
+            or any(not launch['images'] or len(launch['strict_memory_sha256']) != 2 for launch in launches)
+            or any(record.get(label, {}).get('launch_count') != len(images) for label in ('positive', 'negative'))
+            or set(checks) != {'positive', 'strict', 'negative', 'mismatch', 'corrupt'}
+            or any(not isinstance(rows, list) or not rows or not all(rows)
+                   or (label != 'mismatch' and len(rows) != sum(len(launch['images']) for launch in launches))
+                   for label, rows in checks.items())):
+        raise Refusal('missing or inconsistent placed verification')
+    return images, launches
+
+
+def verify_placed_kit(kit, status):
+    from merlin.runtime.device_image import load_image
+
+    from atlas_mlir_native.launch_link import join_images
+    from .deploy_authored import deployment_design
+
+    check = kit / 'qualification/check.json'
+    application = kit / 'application'
+    graph = application / 'image-graph.json'
+    identity = status.get('placed_compile_sha256')
+    if (not identity or not status.get('placed_check_sha256') or not check.is_file() or not graph.is_file()
+            or digest(check) != status['placed_check_sha256'] or digest(graph) != identity):
+        raise Refusal('placed deployment changed since qualification')
+    programs, launches = verify_placed(check, identity, status.get('fixture'))
+    images = {image['symbol']: image for image in json.loads(graph.read_bytes())['images']}
+    if sorted(images) != sorted(symbol for launch in launches for symbol in launch['images']):
+        raise Refusal('placed image inventory differs from qualification')
+    design = deployment_design(None)
+    for i, (launch, program) in enumerate(zip(launches, programs, strict=True)):
+        tile = application / 'tiles' / str(i)
+        try:
+            members = [(symbol, load_image(tile / str(k) / 'compile.json', design, digest=images[symbol]['compile_sha256']))
+                       for k, symbol in enumerate(launch['images'])]
+            code = join_images([(symbol, image.code, image.abi) for symbol, image in members], launch['addresses'], design)
+        except (OSError, ValueError) as error:
+            raise Refusal(f'placed image changed since qualification: {error}') from None
+        if not hashlib.sha256(code).hexdigest() == digest(tile / 'program.bin') == launch['sha256'] == program['sha256']:
+            raise Refusal('placed launch differs from its images')
+
+
+def same_program(first, other, fixture):
+    """Each fixture is captured alone, and takes the build of fixture 0 only for an equal program.
+
+    So a value baked into one shows as another image or host object.
+    """
+    def parts(out):
+        graph = json.loads((out / 'kit/application/image-graph.json').read_bytes())
+        images = {f"image {image['symbol']}": (image['compile_sha256'], image['input_sha256'])
+                  for image in graph['images']}
+        # The graph digest covers how images and host regions are wired. The native library of a host region depends on
+        # the install, so compare the object the board runs.
+        return images | {'graph': graph['graph_sha256']} | {f'host object {symbol}': region['rv64_sha256']
+                         for symbol, region in graph['host_regions'].items()}
+
+    ours, theirs = parts(first), parts(other)
+    differing = sorted(part for part in ours.keys() | theirs.keys() if ours.get(part) != theirs.get(part))
+    if differing:
+        raise Refusal(f'fixture {fixture} compiles to another program than fixture 0: ' + ', '.join(differing))
+
+
 def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None, f2_pmu=False,
-           runner_tools: Mapping[str, Path] | None = None) -> Path:
+           runner_tools: Mapping[str, Path] | None = None, allow_retained=False) -> Path:
     from .deployment_pmu import export_profile
 
     export = safe_path(export)
@@ -117,7 +186,7 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
     out.mkdir(parents=True)
     context = dict(export=export, out=out, settings=settings,
                    transport='jtag' if jtag else 'spi', board='sophialake', f2_pmu=f2_pmu, profile=profile)
-    status = dict(status='INCOMPLETE', completed=[], settings=settings, transport=context['transport'])
+    status = dict(status='INCOMPLETE', provider='unselected', completed=[], settings=settings, transport=context['transport'])
     if allow_host_vector:
         settings['allow_host_vector'] = True
         status['host_vector_qualification'] = HOST_VECTOR_UNCHECKED
@@ -142,14 +211,25 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
                     raise Refusal('composed sessions require a staged FireSim DDR platform')
                 stages = SessionStages(profile, authored.design, hashes)
                 context['export'] = root
+                status['provider'] = 'session'
             else:
-                stages = authored
+                stages, arguments = authored.select(export, out, status, allow_retained=allow_retained)
+                return arguments
+        else:
+            status['provider'] = getattr(type(stages), 'provider', 'injected')
         return stages.admit(context['export'], out)
 
+    pool, others = None, []
     try:
         arguments = step('admit', admit)
-        archive = out / 'host-math' / 'rv64' / 'libmerlin-host-math.a'
-        context['host_archives'] = [archive] if archive.is_file() else []
+        if status['provider'] == 'placed' and stages.fixture == 0 and len(stages.source.fixtures) > 1:
+            from .deployment_link import step_workers, worker_pool
+
+            # Every fixture is a complete deploy in its own folder.
+            pool = worker_pool(step_workers())
+            others = [pool.submit(deploy, export, out=out / 'fixtures' / str(case.index), jtag=jtag,
+                                  allow_host_vector=allow_host_vector, runner_tools=runner_tools,
+                                  stages=stages.for_fixture(case.index)) for case in stages.source.fixtures[1:]]
         step('compile Atlas OOT application', lambda: stages.build(arguments))
         bound = step('measure', lambda: stages.measure(context, arguments))
         if bound is not None:
@@ -162,6 +242,10 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
         if not isinstance(gate, Gate):
             raise Refusal('missing bound EXACT evidence')
         gate.verify()
+        if (status['provider'] == 'placed') != bool(context.get('placed')):
+            raise Refusal('provider disagrees with placed verification')
+        if context.get('placed'):
+            verify_placed(gate.receipt, context['placed'], context['fixture'])
         context['gate'] = gate
         # Recheck directly at the link boundary. The link adapter must check during linking too.
         gate.verify()
@@ -174,10 +258,27 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
         package_options = {} if runner_tools is None else {'runner_tools': runner_tools}
         step('package', lambda: stages.package(context, **package_options))
         gate.verify()
+        if context.get('placed'):
+            packaged = out / 'kit/qualification/check.json'
+            if digest(packaged) != gate.hashes[str(gate.receipt)]:
+                raise Refusal('packaged placed verification differs')
+            status['placed_check_sha256'] = digest(packaged)
+            status['placed_compile_sha256'] = context['placed']
+            status['fixture'] = stages.fixture
+            if shared := getattr(stages, 'shared', None):
+                status['shared_build'] = shared
+            verify_placed_kit(out / 'kit', status)
+            if stages.fixture == 0:
+                status['fixtures'] = len(stages.source.fixtures)
+                for case, other in zip(stages.source.fixtures[1:], others, strict=True):
+                    same_program(out, other.result(), case.index)
+            gate.verify()
         status['status'] = 'PACKAGED'
     except Exception as error:
         status['error'] = str(error)
         raise
     finally:
         (out / 'deploy-status.json').write_text(json.dumps(status, indent=2) + '\n')
+        if pool is not None:
+            pool.shutdown()  # Let every started fixture finish, so a failed deploy keeps all statuses.
     return out

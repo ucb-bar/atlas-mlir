@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a compiled, ordered-K Atlas section on the pinned instruction model."""
+"""Run a compiled, ordered-K Atlas section in the pinned penguin-perfmodel."""
 
 from __future__ import annotations
 
@@ -7,8 +7,6 @@ import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
-import struct
-import subprocess
 import sys
 
 import numpy as np
@@ -43,22 +41,15 @@ def frame(abi, inputs, expected):
 
 
 def check(oot, model_root, compiled, capsule, out):
-    """Re-use the independent decoder and RTL-numerics simulator used by PR 53."""
-    import torch
-
-    # The checker imports only the OOT's independent decoder/runtime and BF16 layout.
+    """Run the section in penguin-perfmodel with RTL numerics and compare its BF16 result word for word."""
     sys.path.insert(0, str(oot / "python/atlas_mlir/exactness"))
     sys.path.insert(0, str(oot / "python"))
-    sys.path.insert(0, str(model_root))
     from sources import bind
-    bind(oot / "python/atlas_mlir/exactness", oot, modules=("model_runtime",))
-    from model_runtime import MODEL_PIN, ModelRuntime
+    bind(oot / "python/atlas_mlir/exactness", oot, modules=("penguin_model",))
+    import penguin_model
     from atlas_mlir_native.layout import pack_bf16_pair_halves, unpack_bf16_pair_halves
 
-    revision = subprocess.check_output(["git", "-C", str(model_root), "rev-parse", "HEAD"], text=True).strip()
-    if revision != MODEL_PIN:
-        raise ValueError(f"NPU model revision {revision} differs from required {MODEL_PIN}")
-    torch.set_num_threads(1)
+    identity = penguin_model.penguin_identity(model_root)
     abi_bytes = (compiled / "abi.json").read_bytes()
     raw = (compiled / "program.bin").read_bytes()
     abi = json.loads(abi_bytes)
@@ -81,26 +72,23 @@ def check(oot, model_root, compiled, capsule, out):
     # A full-K program issues a pair of tile DMAs per panel. Give longer
     # streams a proportional watchdog while retaining the one-tile default.
     max_cycles = max(100_000, 4096 * len(lhs))
-    runtime = ModelRuntime(oot, model_root, [raw], out, memory_bytes=len(initial),
-                           memory_base=base, max_cycles=max_cycles)
-    runtime.memory[:] = initial
-    for index, (word,) in enumerate(struct.iter_unpack("<I", raw)):
-        runtime.write(None, 0x20000 + index * 4, word)
-    runtime.write(None, 0x40018, 1)
-    receipt = runtime.finish()
-    actual = runtime.memory
+    out.mkdir(parents=True, exist_ok=True)
+    run, actual = penguin_model.run_at(raw, base, initial, interlocked=True, max_cycles=max_cycles,
+                                       binary=Path(identity["binary"]), scratch=out)
+    if not run.halted or run.halt not in ("ebreak", "ecall"):
+        raise AssertionError(f"section failed to halt normally: stop={run.stop} halt={run.halt} error={run.error}")
     if actual[:lo] != initial[:lo] or actual[hi:] != initial[hi:]:
         raise AssertionError("instruction model changed bytes outside the declared BF16 result")
     logical = unpack_bf16_pair_halves(bytes(actual[lo:hi]))
     np.testing.assert_array_equal(np.frombuffer(logical, dtype="<u2").reshape(32, 32), result, strict=True)
     (out / "readback.bf16le").write_bytes(logical)
-    report = {"schema": "atlas.oot.model-section-check.v1", "model_revision": revision,
-              "numerics": receipt["numerics"], "halted": True, "runtime_errors": receipt["errors"],
+    report = {"schema": "atlas.oot.model-section-check", "model_revision": identity["revision"],
+              "numerics": identity["numerics"], "halt": run.halt,
               "program_sha256": sha256(raw).hexdigest(), "abi_sha256": sha256(abi_bytes).hexdigest(),
               "tensors_sha256": sha256((capsule / "tensors.npz").read_bytes()).hexdigest(),
               "output_sha256": sha256(logical).hexdigest(), "result_words_checked": result.size,
               "k_panels": int(lhs.shape[0]), "logical_k_capacity": int(lhs.shape[0]) * 32,
-              "model_cycles": receipt["total_cycles"], "watchdog_cycles": max_cycles,
+              "model_cycles": run.cycles, "watchdog_cycles": max_cycles,
               "nonzero_magnitudes": int(np.count_nonzero(result & 0x7fff)),
               "guard_and_input_bytes_checked": len(initial) - len(expected), "instructions": len(raw) // 4}
     (out / "check.json").write_text(json.dumps(report, indent=2) + "\n")

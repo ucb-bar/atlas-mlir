@@ -3,21 +3,20 @@
 Public buffers use the published CPU addresses. Tile I/O callbacks copy between
 that CPU window and the instruction model's separate device memory, exactly as
 the generated counted runtime requests; this checker adds no execution plan.
+Where the two are one window, the host has the board's direct access instead,
+and the model's device memory is that window.
 
-Deploy's EXACT gate runs this file by path in the qualified interpreter. It loads its siblings here and
+Deploy's EXACT gate runs this file by path in the checker interpreter. It loads its siblings here and
 the declared Atlas decoder from their files (sources.py) and imports nothing of the compiler it checks:
-python check_model.py --bundle B --out O --receipt R --atlas-root ROOT --qualification DIR.
+python check_model.py --bundle B --out O --receipt R --atlas-root ROOT.
 """
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 import ctypes as ct
-from functools import wraps
 from hashlib import sha256
 import importlib.util
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -25,8 +24,7 @@ import time
 
 import numpy as np
 
-PIN = "b97b2f5a97e432141c4ef8504bec396651d77a8f"
-MEMORY_REFERENCE_SHA256 = "211081f8f356bccf397069de24f9fc328420b7589642c50f211565c0cfd78ca0"
+REFERENCE_MODEL = "penguin-perfmodel"
 # Fills for the separate-window sentinel runs: a 255-byte cycle and its complement differ at every byte.
 SENTINELS = (bytes(range(1, 256)), bytes(value ^ 0xFF for value in range(1, 256)))
 
@@ -36,24 +34,9 @@ def digest(data):
 
 
 def model_checkout_identity():
-    """Measure the checkout supplying the imported functional model."""
-    import npu_model
-
-    package = Path(npu_model.__file__).resolve().parent
-    root = Path(subprocess.check_output(
-        ["git", "-C", str(package), "rev-parse", "--show-toplevel"], text=True).strip())
-    if (selected := os.environ.get("ATLAS_NPU_MODEL_ROOT")) and root != Path(selected).resolve():
-        raise AssertionError("imported functional model differs from the configured checkout")
-    revision = subprocess.check_output(
-        ["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
-    status = subprocess.check_output(
-        ["git", "-C", str(root), "status", "--porcelain=v1", "--untracked-files=normal"], text=True)
-    identity = dict(root=str(root), package=str(package), revision=revision,
-                    clean=not status, status_porcelain=status, expected_revision=PIN)
-    if revision != PIN or status:
-        raise AssertionError("functional model checkout is not clean at the required revision: " +
-                             json.dumps(identity, sort_keys=True))
-    return identity
+    """Measure the checkout supplying the functional model."""
+    import penguin_model
+    return penguin_model.penguin_identity()
 
 
 def write_json(path, value):
@@ -61,17 +44,23 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
-def build_library(bundle, output, host_math=None):
+# An image is one line of megabytes, and GCC's indentation warning reads the file again for every guarded statement.
+WARNINGS = ("-Wall", "-Wextra", "-Werror", "-Wno-misleading-indentation")
+
+
+def build_library(bundle, output):
     handoff = bundle / "application/handoff"
     source = output / "model-shim.c"
     source.write_text('''#include "deployment_adapter.h"
 static atlas_host model_host;
+int atlas_join_copies;
 int model_bind(atlas_host_read32 read32,atlas_host_write32 write32,
                atlas_tile_write write,atlas_tile_read read) {
   atlas_host_map map={MERLIN_DEPLOYMENT_IMEM_BASE,MERLIN_DEPLOYMENT_CSR_BASE,MERLIN_DEPLOYMENT_IMEM_BYTES};
   atlas_host_mmio mmio={read32,write32,0};
   atlas_host_memory memory={1,0,0};
-  atlas_tile_memory_io io={write,read,0};
+  atlas_tile_memory_io io={write?write:atlas_host_direct_memory_write,read?read:atlas_host_direct_memory_read,0};
+  atlas_join_copies=write!=0;
   int status=atlas_host_init(&model_host,map,mmio,memory);
   return status ? status : merlin_deployment_bind(&model_host,io,MERLIN_DEPLOYMENT_MAX_POLLS);
 }
@@ -97,19 +86,10 @@ uint64_t model_counter(unsigned which) {
         if Path(name).name != name or name != f"{row['entry']}.native.o":
             raise ValueError("invalid native host phase member")
         native.append(handoff / name)
-    math_args, math_evidence = [], {}
-    if host_math:
-        from merlin.runtime.host_math_supplier import link_flags
-
-        archive = bundle / 'host-math.a'
-        archive_sha = digest(archive.read_bytes())
-        if archive_sha != host_math['archive_sha256']:
-            raise ValueError('native host-math archive differs from the bound manifest')
-        math_args = ['-Wl,--no-undefined', *link_flags(host_math['functions']), str(archive)]
-        math_evidence = {'host_math_archive_sha256': archive_sha}
-    command = [compiler, "-O2", "-std=c11", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+    # The host then fills the bytes that it leaves out of a result with 0xff. A use of them shows if it changes an output.
+    command = [compiler, "-O2", "-std=c11", "-shared", "-fPIC", "-DATLAS_FILL_UNREAD", *WARNINGS,
                "-I", str(handoff), str(handoff / "capsule_combined.c"), str(source), *map(str, native),
-               *math_args, "-lm", "-o", str(library)]
+               "-Wl,--no-undefined", "-lm", "-o", str(library)]
     completed = subprocess.run(command, capture_output=True, text=True)
     (output / "host-build.log").write_text(completed.stdout + completed.stderr)
     if completed.returncode:
@@ -120,7 +100,6 @@ uint64_t model_counter(unsigned which) {
         generated_header_sha256=digest((handoff / "capsule_combined.h").read_bytes()),
         adapter_header_sha256=digest((handoff / "deployment_adapter.h").read_bytes()),
         **({"host_phases": {path.name: digest(path.read_bytes()) for path in native}} if native else {}),
-        **math_evidence,
         library_sha256=digest(library.read_bytes()))
 
 
@@ -147,49 +126,6 @@ class FixedWindow:
     def close(self):
         if self.libc.munmap(self.base, self.size):
             raise OSError(ct.get_errno(), "munmap failed")
-
-
-class DMAAudit:
-    def __init__(self, base, size, load_size=None):
-        """Every DMA stays in [base, base + size); loads alone may reach load_size (a resident arena after it)."""
-        self.base, self.size = base, size
-        self.limits = dict(load=size if load_size is None else load_size, store=size)
-        self.commands, self.bytes, self.spans = Counter(), Counter(), {}
-        self.sequence, self.originals = sha256(), {}
-
-    def __enter__(self):
-        from npu_model.configs.isa_definition import DMA_LOAD, DMA_STORE
-        for instruction_type, operation, register in ((DMA_LOAD, "load", "rs1"), (DMA_STORE, "store", "rd")):
-            original = instruction_type.exec
-            self.originals[instruction_type] = original
-
-            def wrap(original, operation, register):
-                @wraps(original)
-                def execute(instruction, state):
-                    address = state.dma_dram_address(state.read_xrf(getattr(instruction, register)))
-                    length = state.read_xrf(instruction.rs2)
-                    if not self.base <= address < address + length <= self.base + self.limits[operation]:
-                        raise AssertionError(f"DMA {operation} leaves published window: {address:#x}+{length}")
-                    original(instruction, state)
-                    self.commands[operation] += 1
-                    self.bytes[operation] += length
-                    low, high = self.spans.get(operation, (address, address + length))
-                    self.spans[operation] = min(low, address), max(high, address + length)
-                    self.sequence.update(json.dumps((operation, address, length), separators=(",", ":")).encode() + b"\n")
-                return execute
-
-            instruction_type.exec = wrap(original, operation, register)
-        return self
-
-    def __exit__(self, *unused):
-        for instruction_type, original in self.originals.items():
-            instruction_type.exec = original
-
-    def record(self):
-        return dict(scope="every executed DMA_LOAD and DMA_STORE", commands=dict(self.commands),
-                    bytes=dict(self.bytes), spans={key: dict(first=low, end=high)
-                    for key, (low, high) in self.spans.items()},
-                    ordered_events_sha256=self.sequence.hexdigest(), bounds_checked_before_execution=True)
 
 
 def memory_windows(deployment):
@@ -223,6 +159,9 @@ def memory_windows(deployment):
     for row in deployment["provider"].get("reservations", []):
         if not device["address"] <= row["address"] <= row["address"] + row["bytes"] <= device_end:
             raise AssertionError(f"provider reservation lies outside the device window: {row.get('name')}")
+        if any(row["address"] < other["address"] + other["bytes"] and other["address"] < row["address"] + row["bytes"]
+               for other in deployment.get("allocations", [])):
+            raise AssertionError(f"provider reservation overlaps a published buffer: {row.get('name')}")
     return host, device
 
 
@@ -251,9 +190,10 @@ def check_resident_counters(label, published, execution, counters):
         raise AssertionError(f"{label}: resident IMEM counters differ from the deployment record")
 
 
-def run_case(label, payload, library, deployment, runtime_options, images, plans, expected, output, fill=b"\0",
-             arena=b"", *, atlas_root):
-    from functional_runtime import FunctionalModelRuntime, resident_schedule
+def run_case(label, payload, library, deployment, images, plans, expected, output, fill=b"\0", arena=b"", *,
+             atlas_root):
+    from penguin_runtime import GARBAGE, PenguinFunctionalRuntime, resident_schedule
+
     host, device = memory_windows(deployment)
     base, size = host["address"], host["bytes"]
     # Separate windows are one physical memory on the chip. The model sees device
@@ -263,8 +203,14 @@ def run_case(label, payload, library, deployment, runtime_options, images, plans
     if device != host and any(payload[device_range]):
         raise AssertionError("payload writes the device window through the host map")
     output.mkdir(parents=True, exist_ok=True)
-    ct.memset(base, 0, size)
-    ct.memmove(base, payload, len(payload))
+    # The loader clears what lies between the buffers. Here that is garbage, so that a copy which the host leaves out shows
+    # even if its bytes are zero.
+    ct.memset(base, GARBAGE if device == host else 0, size)
+    for row in ([*deployment["inputs"], *deployment.get("state_inputs", []), *deployment["outputs"],
+                 *filter(None, [deployment.get("parameters")])]
+                if device == host else [dict(address=base, bytes=len(payload))]):
+        first = row["address"] - base
+        ct.memmove(row["address"], payload[first:first + row["bytes"]], row["bytes"])
     staging = (fill * (device["bytes"] // len(fill) + 1))[:device["bytes"]]
     if device != host and any(staging):
         ct.memmove(device["address"], staging, device["bytes"])
@@ -277,9 +223,12 @@ def run_case(label, payload, library, deployment, runtime_options, images, plans
         immutable.append(deployment["resident"])
     before = [(row, ct.string_at(row["address"], row["bytes"])) for row in immutable]
     residency = resident_schedule(deployment)
-    runtime = FunctionalModelRuntime(atlas_root, Path(os.environ["ATLAS_NPU_MODEL_ROOT"]),
+    placement = deployment.get("placement")
+    memory = {None: None, "onchip": "vmem", "oot_fixed_window": "dram"}[placement]
+    runtime = PenguinFunctionalRuntime(atlas_root, None,
         images, output / "execution", memory_base=device["address"], memory_bytes=device["bytes"], image_plans=plans,
-        max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True, **runtime_options,
+        dma_memory=memory, direct=device == host,
+        max_instructions=128000000,
         # The device reads the resident arena in place, so the model's device memory starts with it loaded.
         **(dict(immutable_loads=[(deployment["resident"]["address"], arena)], capacity_base=device["address"],
                 capacity_bytes=device["bytes"] + len(arena)) if arena else {}),
@@ -288,21 +237,15 @@ def run_case(label, payload, library, deployment, runtime_options, images, plans
     library.model_bind.restype = library.model_run.restype = ct.c_int
     library.model_counter.argtypes, library.model_counter.restype = [ct.c_uint], ct.c_uint64
     started = time.monotonic()
-    # Device DMA may also read the resident arena after the window, and never store into it.
-    with DMAAudit(device["address"], device["bytes"], device["bytes"] + len(arena)) as dma:
-        bind_status = library.model_bind(*runtime.callbacks)
-        status = library.model_run() if bind_status == 0 else bind_status
-        execution = runtime.finish()
-    if status or not execution["launches"] or not dma.commands["load"] or not dma.commands["store"]:
+    bind_status = library.model_bind(*runtime.callbacks)
+    status = library.model_run() if bind_status == 0 else bind_status
+    execution = runtime.finish()
+    if status or not execution["launches"] or not runtime.dma["load"] or not runtime.dma["store"]:
         raise AssertionError(f"{label}: generated application failed: bind={bind_status}, run={status}")
     counters = dict(zip(("image_loads", "image_reuses", "imem_words_written", "launches"),
                         (library.model_counter(i) for i in range(4)), strict=True))
     if residency:
         check_resident_counters(label, deployment["provider"]["imem_residency"], execution, counters)
-    if arena:
-        start = deployment["resident"]["address"] - runtime.base
-        if bytes(runtime.memory[start:start + len(arena)]) != arena:
-            raise AssertionError(f"{label}: the device changed its resident arena")
     if device != host and ct.string_at(device["address"], device["bytes"]) != staging:
         raise AssertionError(f"{label}: generated host code wrote the device window through the host map")
     for row, original in before:
@@ -327,10 +270,14 @@ def run_case(label, payload, library, deployment, runtime_options, images, plans
         outputs.append(dict(index=row["index"], name=row["id"], role=row["role"], address=row["address"],
             bytes=len(actual), sha256=digest(actual), expected_sha256=digest(reference),
             mismatched_bytes=len(differences), exact=not differences, path=member))
+    dma = dict(scope="every executed DMA load and store, from penguin-perfmodel's --json dma list",
+               **runtime.dma_record(), bounds_checked_before_execution=False, bounds_checked_per_transfer=True,
+               bounds_check="after the model runs, before its memory is taken back; a violation fails the launch")
     record = dict(schema="atlas.model_case.v1", case=label, result="EXACT" if mismatch is None else "MISMATCH",
         bind_status=bind_status, run_status=status, outputs=outputs, first_mismatch=mismatch,
         elapsed_seconds=time.monotonic()-started, launch_count=len(execution["launches"]),
-        total_instructions=execution["total_instructions"], dma=dma.record(),
+        total_instructions=execution["total_instructions"], dma=dma,
+        reference_model=REFERENCE_MODEL, total_cycles=execution.get("total_cycles"),
         host_counters=counters,
         runtime_path="execution/runtime.json", runtime_sha256=digest((output / "execution/runtime.json").read_bytes()),
         public_buffers_hashed_at_published_addresses=True, immutable_buffers_unchanged=True)
@@ -347,29 +294,6 @@ def bind_sources(atlas_root, modules):
     sources.bind(here, atlas_root, modules)
 
 
-def qualified_execution_options(native_qualification, memory_qualification, native_cache):
-    from npu_model.configs import numerics, rtl_math
-    from npu_model.functional import state as original_state
-    from qualified_native_dot import load_qualified_math
-
-    native_qualification, memory_qualification = Path(native_qualification), Path(memory_qualification)
-    proxy = load_qualified_math(numerics.NUMERICS["rtl"], rtl_math.product,
-        {"numerics": numerics.__file__, "rtl_math": rtl_math.__file__}, native_qualification, native_cache,
-        compiler=os.environ.get("ATLAS_MODEL_CHECKER_CC", "cc"))
-    memory_receipt = json.loads(memory_qualification.read_text())
-    memory_sha = digest(Path(original_state.__file__).read_bytes())
-    if memory_sha != MEMORY_REFERENCE_SHA256 or memory_receipt.get("reference_source_sha256") != memory_sha:
-        raise ValueError("Atlas VMEM source differs from the pin or qualification receipt")
-    memory_proof = {"implementation": "npu_model.functional.state.SparseByteMemory",
-                    "reference_source_sha256": memory_sha, "default_byte": 0xCD}
-    metadata = {"backend": "qualified_native",
-        "arithmetic": proxy.execution_metadata(), "memory": memory_proof,
-        "native_qualification_file_sha256": sha256(native_qualification.read_bytes()).hexdigest(),
-        "memory_qualification_file_sha256": sha256(memory_qualification.read_bytes()).hexdigest(),
-        "independent_reference_engine_used_for_execution": False}
-    return dict(math_proxy=proxy, memory_factory=None, execution_metadata=metadata)
-
-
 def _default_flip_offset(data):
     return next((i for i, value in enumerate(data) if value & 0x7f), 0)
 
@@ -381,8 +305,6 @@ def main():
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--atlas-root", type=Path, required=True,
                         help="Atlas support files: tools/ (instruction decoder) and docs/ (variant inventory)")
-    parser.add_argument("--qualification", type=Path, required=True,
-                        help="directory with qualification.json and memory-qualification.json")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--flip-offset", type=int,
                         help="byte offset in the selected input; default first byte with nonzero low seven bits or zero")
@@ -415,8 +337,7 @@ def main():
             raise AssertionError("instruction image changed")
         images.append(raw)
         plans[digest(raw)] = json.loads((application / Path(row["path"]).parent / "execution_plan.json").read_text())
-    host_math = manifest.get("host_math")
-    library_path, build = build_library(bundle, output, host_math)
+    library_path, build = build_library(bundle, output)
     write_json(output / "host-build.json", build)
     if args.prepare_only:
         print("PREPARED", library_path, flush=True)
@@ -427,21 +348,14 @@ def main():
     if len(rows) != 1:
         raise ValueError("negative requires exactly one bound mutation input")
     mutation = rows[0]
-    bind_sources(atlas_root, ("model_runtime", "qualified_native_dot"))
+    bind_sources(atlas_root, ("model_runtime", "penguin_model", "penguin_runtime"))
     model_identity = model_checkout_identity()
-    options = qualified_execution_options(args.qualification / "qualification.json",
-        args.qualification / "memory-qualification.json", output / "native-cache")
-    # functional_runtime imports the rest of npu_model. Binding it last keeps the import order, and so the order of
-    # the model source hashes each execution record lists, what it was before the checker moved.
-    bind_sources(atlas_root, ("functional_runtime",))
     arena = resident_arena(deployment, application)
     window = FixedWindow(deployment["window"]["address"], deployment["window"]["bytes"] + len(arena))
     try:
         library = ct.CDLL(str(library_path))
-        if host_math and library.merlin_host_check_fp_env() != 1:
-            raise ValueError("native host-math supplier requires round-to-nearest and gradual underflow")
         print("RUN positive", flush=True)
-        positive = run_case("positive", payload, library, deployment, options, images, plans, expected, output / "positive",
+        positive = run_case("positive", payload, library, deployment, images, plans, expected, output / "positive",
                             arena=arena, atlas_root=atlas_root)
         if positive["result"] != "EXACT":
             raise AssertionError("positive execution differs from frozen expected output")
@@ -464,7 +378,7 @@ def main():
             changed_byte_count=sum(a != b for a, b in zip(payload, negative_payload, strict=True)))
         write_json(output / "negative-byte-flip.json", changed)
         print("RUN negative", json.dumps(changed, sort_keys=True), flush=True)
-        negative = run_case("negative", bytes(negative_payload), library, deployment, options, images, plans,
+        negative = run_case("negative", bytes(negative_payload), library, deployment, images, plans,
                             expected, output / "negative", arena=arena, atlas_root=atlas_root)
         if negative["result"] != "MISMATCH" or negative["first_mismatch"] is None:
             raise AssertionError("negative byte flip did not influence a declared output")
@@ -475,7 +389,7 @@ def main():
             for index, fill in enumerate(SENTINELS):
                 label = f"sentinel-{index}"
                 print("RUN", label, flush=True)
-                record = run_case(label, payload, library, deployment, options, images, plans, expected,
+                record = run_case(label, payload, library, deployment, images, plans, expected,
                                   output / label, fill, arena=arena, atlas_root=atlas_root)
                 if record["result"] != "EXACT":
                     raise AssertionError(f"{label}: execution differs from frozen expected output")
@@ -488,10 +402,9 @@ def main():
         if model_checkout_identity() != model_identity:
             raise AssertionError("functional model checkout changed during execution")
         receipt = dict(schema="atlas.model_check.v1", status="PASS", model_revision=model_identity["revision"],
-            model_checkout=model_identity,
-            qualification_sha256={"qualification.json": options["execution_metadata"]["native_qualification_file_sha256"],
-                "memory-qualification.json": options["execution_metadata"]["memory_qualification_file_sha256"]},
-            backend="qualified_native", scope=manifest["scope"], positive=positive, negative=negative,
+            model_checkout=model_identity, reference_model=REFERENCE_MODEL,
+            scope=manifest["scope"],
+            positive=positive, negative=negative,
             byte_flip=changed, same_application_library=True, same_instruction_images=True,
             independent_expected_unchanged=True, instruction_images=[dict(path=row["path"], sha256=row["sha256"],
                 bytes=row["bytes"]) for row in deployment["provider"]["images"]],

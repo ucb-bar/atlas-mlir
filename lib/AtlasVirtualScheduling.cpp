@@ -68,7 +68,7 @@ bool isDMA(Operation *op) {
 // around them, and insert-atlas-dma-waits completes every transfer before one.
 // A PACK is no such barrier; transfers stay in flight across its relayout.
 bool isImplicitMemory(Operation *op) {
-  return isa<VirtualInputBF16Op, VirtualInputFP8Op, VirtualOutputBF16Op>(op);
+  return isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op, VirtualOutputBF16Op>(op);
 }
 
 // An explicit table, finer than the ops' declared memory effects: a PACK
@@ -93,9 +93,9 @@ Effects effectsOf(Operation *op, bool enhancedVirtualScheduling) {
   else if (auto matmul = dyn_cast<VirtualMXUMatmulOp>(op))
     e.writes = bit(kUnit0 + matmul.getUnit());
   else if (!isDMA(op) &&
-           !isa<VirtualInputBF16Op, VirtualInputFP8Op, VirtualOutputBF16Op,
+           !isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op, VirtualOutputBF16Op,
                 VirtualVPUUnaryOp, VirtualVPUBinaryOp, VirtualVPUReduceOp,
-                VirtualVPUSplatOp, VirtualXLUTransposeOp,
+                VirtualVPUSplatOp, VirtualXLUTransposeOp, VirtualStaticRawPackFP8Op,
                 VirtualScaleConstantOp, VirtualSlotOp,
                 arith::ConstantOp, arith::AddIOp, arith::CmpIOp,
                 arith::SubIOp, arith::AndIOp, arith::OrIOp, arith::XOrIOp,
@@ -367,8 +367,8 @@ struct Cost {
 // Explicit transfers in flight at once: one per DMA channel and staging window.
 constexpr unsigned kMaxQueuedDMA = kAtlasDMAChannels;
 
-// A machine operation's timing by npu_model's rules: cycles until its work
-// is done, and until the same operation on other registers and slots can
+// A machine operation's timing by the rules of AtlasTiming.h: cycles until its
+// work is done, and until the same operation on other registers and slots can
 // issue behind it on its unit.
 struct MachineTiming {
   int latency;
@@ -451,6 +451,10 @@ Cost costOf(Operation *op, bool enhancedVirtualScheduling) {
   static const int registerStore = timing::dmaTransferCycles(kAtlasRegisterBytes, true);
   // Boundary tiles move one register at a time, each transfer waited for
   // before the next instruction issues.
+  if (isa<VirtualInputBF16RowOp>(op))
+    return blocking(Unit::Dma, timingOf("vli.all").latency + 2 * vstore.latency +
+                                   2 * timing::dmaTransferCycles(kAtlasBF16RowBytes / 2, false) +
+                                   3 * vload.latency + 2 * timingOf("vredmax.bf16").latency);
   if (isa<VirtualInputBF16Op, VirtualInputFP8Op>(op))
     return blocking(Unit::Dma, registersOf(isa<VirtualInputFP8Op>(op)) *
                                    (registerLoad + vload.latency));
@@ -469,6 +473,8 @@ Cost costOf(Operation *op, bool enhancedVirtualScheduling) {
     cost.queuedDMA = true;
     return cost;
   }
+  if (isa<VirtualDMALoadSlotOp>(op))
+    return blocking(Unit::Dma, registerLoad);
   if (isa<VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp, VirtualDMAStoreFP8Op>(op)) {
     // VSTOREs into the staging window, then the transfer once they land.
     int registers = registersOf(isa<VirtualDMAStoreFP8Op>(op));
@@ -537,6 +543,8 @@ Cost costOf(Operation *op, bool enhancedVirtualScheduling) {
     // Both conversions use the reserved tensor temporary and scratch ERF.
     return blocking(Unit::Vpu,
         timingOf("vpack.bf16.fp8").latency + timingOf("vunpack.fp8.bf16").latency + 2 * timingOf("seli").latency);
+  if (isa<VirtualStaticRawPackFP8Op>(op))
+    return onVpu("vpack.bf16.fp8");
   if (isa<VirtualPackFP8Op>(op)) {
     // Pack, then relayout the FP8 tile through VMEM in a scalar loop of eight
     // words a row (lowerPack). Each store hides behind the next word's load,
@@ -655,13 +663,14 @@ public:
       int spills = counts[k] - std::max(capacity[k], peak[k]);
       if (spills <= 0)
         continue;
-      Value victim;
+      // The last use, then the uses left, so a tie does not follow the order
+      // of the set, which changes from run to run.
+      std::pair<unsigned, unsigned> victim;
       for (Value value : values)
-        if (registerKindOf(value) == kKinds[k] &&
-            (!victim || lastUse.lookup(value) > lastUse.lookup(victim)))
-          victim = value;
-      int reloads = victim ? std::max(1u, remaining.lookup(victim)) : 1;
-      cycles += spills * spillCycles(kKinds[k], reloads);
+        if (registerKindOf(value) == kKinds[k])
+          victim = std::max(victim, std::pair(lastUse.lookup(value),
+                                              remaining.lookup(value)));
+      cycles += spills * spillCycles(kKinds[k], std::max(1u, victim.second));
     }
     return cycles;
   }
@@ -1004,7 +1013,8 @@ LogicalResult scheduleBlock(Block &block, unsigned index,
                             const Liveness &liveness,
                             const KindCounts &capacity,
                             std::optional<unsigned> randomSeed,
-                            bool enhancedVirtualScheduling) {
+                            bool enhancedVirtualScheduling,
+                            bool mustFit = false) {
   AtlasWorkBudget work(block.getParentOp(), "virtual-scheduling");
   FailureOr<BlockGraph> graph = buildGraph(block, enhancedVirtualScheduling, work);
   if (failed(graph))
@@ -1040,6 +1050,9 @@ LogicalResult scheduleBlock(Block &block, unsigned index,
       best = estimate;
     }
   }
+  // A restored tile cannot be spilled, so the other mode takes such a block.
+  if (mustFit && scheduler.spillCost(opsOf(order), capacity))
+    return scheduleBlock(block, index, liveness, capacity, randomSeed, false);
   std::vector<unsigned> source(g.nodes.size());
   std::iota(source.begin(), source.end(), 0u);
   int sourceCycles = cycles(source);
@@ -1088,9 +1101,18 @@ struct ScheduleAtlasVirtualPass
         capacity[indexOf(kind)] = capacities[indexOf(kind)];
       Liveness liveness(function);
       unsigned index = 0;
+      // A loop restores its held tiles at every step, and only the enhanced
+      // mode lets the next load run beside a restore. That takes more
+      // instructions, and the timing check compares those of each block pair
+      // by pair within one work limit, so a loop of large blocks goes without.
+      bool loop = !enhancedVirtualScheduling && !seed &&
+                  function->hasAttr(kAtlasProductLoop) &&
+                  llvm::all_of(function.getBody(), [](Block &block) {
+                    return block.getOperations().size() <= 4096;
+                  });
       for (Block &block : function.getBody())
         if (failed(scheduleBlock(block, index++, liveness, capacity, seed,
-                                 enhancedVirtualScheduling)))
+                                 enhancedVirtualScheduling || loop, loop)))
           return signalPassFailure();
     }
     // Every order the dependence graph allows must verify, so a failure here

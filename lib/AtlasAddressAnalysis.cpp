@@ -321,7 +321,7 @@ LogicalResult mlir::atlas::verifyAtlasOutputBuffer(Operation *operation) {
       op->emitOpError("explicit output buffers require DMA stores, not indexed outputs");
       return WalkResult::interrupt();
     }
-    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op);
+    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp>(op);
     bool store = isa<VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op);
     if (load || store) {
       auto address = provenI32AddressSpan(op->getOperand(load ? 1 : 2),op);
@@ -336,7 +336,7 @@ LogicalResult mlir::atlas::verifyAtlasOutputBuffer(Operation *operation) {
         return WalkResult::interrupt();
       }
       readsOutput |= load && address->first < end && first < stop;
-    } else if (isa<VirtualInputFP8Op, VirtualInputBF16Op>(op)) {
+    } else if (isa<VirtualInputFP8Op, VirtualInputBF16Op, VirtualInputBF16RowOp>(op)) {
       auto input = function->getAttrOfType<IntegerAttr>("atlas.input_dram_base");
       auto index = op->getAttrOfType<IntegerAttr>("index");
       if (!valid(input) || !index || index.getInt() < 0 ||
@@ -344,8 +344,14 @@ LogicalResult mlir::atlas::verifyAtlasOutputBuffer(Operation *operation) {
         op->emitOpError("indexed input has no checked DRAM range");
         return WalkResult::interrupt();
       }
-      uint64_t start = uint64_t(input.getInt())+uint64_t(index.getInt())*2048;
-      uint64_t stop = start+(isa<VirtualInputFP8Op>(op) ? 1024 : 2048);
+      uint64_t start = uint64_t(input.getInt())+uint64_t(index.getInt())*2048, last = start;
+      if (auto row = dyn_cast<VirtualInputBF16RowOp>(op); row && row.getDramByte()) {
+        auto address = provenI32AddressSpan(row.getDramByte(), op);
+        if (!address) return WalkResult::interrupt();
+        start = address->first, last = address->last;
+      }
+      uint64_t stop = last + (isa<VirtualInputBF16RowOp>(op) ? kAtlasBF16RowBytes :
+                               isa<VirtualInputFP8Op>(op) ? kAtlasRegisterBytes : kAtlasBF16TileBytes);
       if (stop > (1ULL << 32) || (start < end && first < stop)) {
         op->emitOpError("indexed input overlaps the declared output buffer or overflows DRAM");
         return WalkResult::interrupt();

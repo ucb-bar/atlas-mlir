@@ -84,6 +84,18 @@ def test_only_bound_native_recipe_is_admitted():
         assert admit_recipe(schemes, {**body, field: changed})
 
 
+@pytest.mark.skipif(not os.environ.get("MERLIN_OOT_DESIGN"), reason="selected Atlas design required")
+def test_the_scheme_file_is_the_one_that_its_command_makes():
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    folder = Path(__file__).resolve().parents[2] / "global-opt/quantization"
+    made = subprocess.run([sys.executable, folder / "capture.py", os.environ["MERLIN_OOT_DESIGN"]],
+                          capture_output=True, text=True, check=True).stdout
+    assert made == (folder / "schemes.json").read_text()
+
+
 @pytest.mark.skipif(not (os.environ.get("ATLAS_TORCHAO_ROOT") and os.environ.get("MERLIN_OOT_DESIGN")),
                     reason="pinned Atlas exporter and selected design are required")
 def test_complete_reduction_observes_parents_before_positive_zero_tail(tmp_path):

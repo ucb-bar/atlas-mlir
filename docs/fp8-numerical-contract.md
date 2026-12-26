@@ -72,8 +72,8 @@ alone do not verify that accumulator. See [the lane implementation](../python/at
 and [the K32 domain test](../test/test_quantized_k32_domain.py).
 
 The following equations specify one output lane of the selected model47 route
-(`mxu1_lane.py:mxu1_cap448_lane`, attributed there to unmodified npu_model
-`b97b2f5a97e432141c4ef8504bec396651d77a8f:configs/rtl_math.py:ipt_row`).
+(`mxu1_lane.py:mxu1_cap448_lane`, attributed there to penguin-perfmodel
+`rtl-math/src/mxu.rs` `inner_product_dot`).
 They describe the selected contract. Round 4's separate scalar comparisons and
 device-region model executions are scoped below; no RTL simulation was run.
 For each nonzero FP8 pair with exponent fields `ea, eb`, fractions `fa, fb`:
@@ -195,7 +195,7 @@ Separate device-region instruction simulation now runs the actual emitted
 K32/K64 binaries on pinned npu_model b97b2f5 with numerics='rtl', matching the
 entire guarded arena on admitted nonzero inputs. The model DRAM window base is
 configured to match compiled addresses. This is a functional numerical model,
-not fresh RTL simulation or hardware. Executed activation mutations change the
+not fresh RTL simulation or hardware. This run was measured on npu_model b97b2f5 and was not repeated on penguin-perfmodel. Executed activation mutations change the
 outputs. Individual exponent and restored-overflow refusals set status1 and may
 write device staging output. Atomic public publication is the host status guard's
 obligation; temporary device output has no unchanged-on-failure promise. The

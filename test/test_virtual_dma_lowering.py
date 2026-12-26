@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from itertools import product
 import json
-import os
 from pathlib import Path
 import re
 import tempfile
@@ -227,7 +226,7 @@ class VirtualDMALoweringTest(unittest.TestCase):
         write = max(i for i in range(ninth[0]) if entries[i]["operation"] == "atlas.vstore")
         self.assertLess(launches[WINDOW + 1][0], write)
         fields = entries[write]["fields"]
-        self.assertEqual(snapshots[write][1][fields["base"]] + fields["offset"] * 8, first[2])
+        self.assertEqual(snapshots[write][1][fields["base"]] + fields["offset"] * 32, first[2])
 
     def test_pack_leaves_an_independent_load_in_flight(self) -> None:
         # The PACK's relayout loop touches only its own scratch, so the load
@@ -282,7 +281,7 @@ class VirtualDMALoweringTest(unittest.TestCase):
         self.assertLess(read, ninth[0])
         self.assert_wait_before(entries, launches[WINDOW][0], first[1][MARKER])
         fields = entries[read]["fields"]
-        self.assertEqual(snapshots[read][1][fields["base"]] + fields["offset"] * 8, first[2])
+        self.assertEqual(snapshots[read][1][fields["base"]] + fields["offset"] * 32, first[2])
 
     def test_random_schedules_lower_twelve_loads_without_window_exhaustion(self) -> None:
         # Share the output address so random scalar hoisting cannot exhaust
@@ -393,7 +392,7 @@ class VirtualDMALoweringTest(unittest.TestCase):
                     elif entry["operation"] == "atlas.dma_wait":
                         waits.append(fields["channel"])
                     elif entry["operation"] == "atlas.vload":
-                        loads.append(registers[fields["base"]] + fields["offset"] * 8)
+                        loads.append(registers[fields["base"]] + fields["offset"] * 32)
                 self.assertEqual(launches, [
                     (0, (4, 7, 9), STAGING_WORD, 0x80000000),
                     (1, (4, 7, 9), STAGING_WORD + 512, 0x80000800),
@@ -755,9 +754,6 @@ class VirtualDMALoweringTest(unittest.TestCase):
                 self.assertEqual(object_words(machine), emitted(machine))
 
     def test_selected_assembler_matches_dma_and_vector_words(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
         for fmt in ("fp8", "bf16"):
             for entry in instructions(lower(copy(fmt))):
                 operation, fields = entry["operation"], entry["fields"]

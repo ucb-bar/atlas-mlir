@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import hashlib
 import json
+import shutil
 import tempfile
 import unittest
 
@@ -91,8 +92,9 @@ class GateAdapterTest(unittest.TestCase):
         (root / 'output_000.bin').write_bytes(self.values.tobytes())
         record = dict(case='positive', bind_status=0, run_status=0, launch_count=1,
             total_instructions=1, public_buffers_hashed_at_published_addresses=True,
-            immutable_buffers_unchanged=True, result='EXACT',
-            dma={'bounds_checked_before_execution': True, 'commands': {'load': 1, 'store': 1}},
+            immutable_buffers_unchanged=True, result='EXACT', reference_model='penguin-perfmodel',
+            dma={'bounds_checked_before_execution': False, 'bounds_checked_per_transfer': True, 'transfers': 2,
+                 'commands': {'load': 1, 'store': 1}},
             runtime_path='execution/runtime.json', runtime_sha256=sha(root / 'execution/runtime.json'),
             outputs=[dict(index=0, name='value', address=4096, bytes=4,
                 path='output_000.bin', sha256=sha(root / 'output_000.bin'),
@@ -143,6 +145,16 @@ class GateAdapterTest(unittest.TestCase):
         record['dma']['commands']['store'] = 0
         with self.assertRaisesRegex(Refusal, 'DMA'):
             _case(self.out, self.out / 'exact', 'positive', record, self.deployment)
+
+    def test_case_requires_per_transfer_bounds_from_penguin(self):
+        for top, dma in (({'reference_model': 'unsupported'}, {}), ({}, {'bounds_checked_before_execution': True}),
+                         ({}, {'bounds_checked_per_transfer': False}), ({}, {'transfers': 0})):
+            record = self._case_record()
+            record.update(top)
+            record['dma'].update(dma)
+            with self.subTest(top=top, dma=dma), self.assertRaisesRegex(Refusal, 'bounded DMA'):
+                _case(self.out, self.out / 'exact', 'positive', record, self.deployment)
+            shutil.rmtree(self.out / 'exact')
 
     def test_case_refuses_runtime_hash_drift(self):
         record = self._case_record()

@@ -186,13 +186,13 @@ struct Program : IssuedStream {
   void expect(StringRef name, bool valid, ArrayRef<StringRef> fragments = {}) {
     expectVerified(name, valid, fragments, [&] {
       auto stream = readAtlasStream(*module, AtlasStreamReadMode::Verification);
-      return failed(stream) ? failure() : verifyAtlasTimedStream(*stream, timing::npuModelTimingProvider());
+      return failed(stream) ? failure() : verifyAtlasTimedStream(*stream, timing::atlasStaticTimingProvider());
     });
   }
   void expectDMA(StringRef name, bool valid, size_t cap) {
     expectVerified(name, valid, {}, [&] {
       auto stream = readAtlasStream(*module, AtlasStreamReadMode::Verification);
-      return failed(stream) ? failure() : checkAtlasDMACFG(*stream, timing::npuModelTimingProvider(), cap);
+      return failed(stream) ? failure() : checkAtlasDMACFG(*stream, timing::atlasStaticTimingProvider(), cap);
     });
   }
 };
@@ -238,7 +238,7 @@ void footprintState(MLIRContext &context) {
     p.addi(10, 10, -1);
     Operation *back = p.branch(10); p.nop(); p.halt(); p.aim(back, loop);
     auto stream = readAtlasStream(*p.module, AtlasStreamReadMode::Verification);
-    auto provider = timing::npuModelTimingProvider();
+    auto provider = timing::atlasStaticTimingProvider();
     // Keep the built-in id deliberately: callback identity, not its label,
     // determines whether the audited register-independent rules apply.
     provider.footprint = [](const timing::Instr &in, const timing::RegValues &regs) {
@@ -307,7 +307,7 @@ void widening(MLIRContext &context) {
     size_t body = custom.ops.size(); custom.addi(10, 10, 1);
     Operation *back = custom.jump(); custom.nop(); custom.aim(back, body); custom.halt();
     auto stream = readAtlasStream(*custom.module, AtlasStreamReadMode::Verification);
-    auto provider = timing::npuModelTimingProvider();
+    auto provider = timing::atlasStaticTimingProvider();
     provider.id = "synthetic-no-widening";
     expectVerified("custom provider fails closed at the last disjunct without queued work", false, {}, [&] {
       return failed(stream) ? failure() : checkAtlasDMACFG(*stream, provider, 1);

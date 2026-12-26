@@ -12,9 +12,9 @@ HEADERS = ("tile_pmu_platform.h", "tile_pmu.h", "pmu_mmio.h")
 
 def export_profile(export):
     from merlin.oot import designs
-    from atlas_mlir_native.export_loader import _json
+    from atlas_mlir_native.export_loader import _json, export_root
 
-    root = export.parent if export.name in ("export", "fx") else export
+    root = export_root(export)
     directory = safe_path(root / "platform")
     selected = os.environ.get("ATLAS_F2_PMU_PLATFORM")
     if not directory.exists():

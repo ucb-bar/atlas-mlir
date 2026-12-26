@@ -9,19 +9,21 @@ import subprocess
 import sys
 import tempfile
 
+from check_delay_floors import require_floors
 from check_dma_ring import check_binary, launch_window
 from check_program_decode import INVENTORY, decode_binary
 
 from merlin.common.digest import sha256_bytes, sha256_file, write_pretty_json
-from merlin.compiler.schedule.derive import from_design, load_facts
+from merlin.compiler.schedule import from_design, load_facts
 from merlin.compiler.schedule.dma import parse_native_dma
 from merlin.contracts import isa, load_design
-from merlin.contracts.forbidden import forbidden
+from merlin.contracts.isa.policy import forbidden
 from merlin.contracts.isa.command_binding import load_command_binding
 from xdsl.utils.exceptions import ParseError
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
+from atlas_mlir.toolchain import bin_dir
 from atlas_mlir_native.memref_dma import lower
 
 
@@ -127,6 +129,7 @@ def compile_image(source, bindings, design, out, binaries, *, facts, commands):
         ring = check_binary(code, window=window, inventory=inventory)
         if ring["status"] != "PASS":
             raise ValueError(f"Atlas DMA ring rejected word {ring['word']}: {ring['reason']}")
+        require_floors(design, code)
         decoded = decode_binary(inventory, code)
         modes = design.isa["instructions"]
         disallowed = forbidden(design)
@@ -166,13 +169,13 @@ def main():
     parser.add_argument("--bind", type=_binding,
                         nargs="+", required=True, metavar="ORDINAL=DRAM_BASE")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--native-bin", type=Path, default=ROOT / "build/bin")
+    parser.add_argument("--native-bin", type=Path)
     args = parser.parse_args()
     try:
         bindings = dict(args.bind)
         if len(bindings) != len(args.bind):
             raise ValueError("multiple bindings for one caller buffer")
-        compile_image(args.input, bindings, load_design(args.design), args.out, args.native_bin,
+        compile_image(args.input, bindings, load_design(args.design), args.out, args.native_bin or bin_dir(ROOT),
                       facts=args.facts, commands=args.commands)
     except (OSError, ValueError, ParseError, subprocess.CalledProcessError) as error:
         sys.exit(f"Atlas MemRef DMA: {error}")

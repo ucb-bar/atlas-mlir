@@ -58,7 +58,25 @@ LogicalResult scheduleBlock(const AtlasStream &s, size_t block, bool generated,
       g.out[from].push_back(index);
       g.in[to].push_back(index);
     };
+    // Loads into slots keep their places and their order.
+    for (int i = 0, last = -1; i < static_cast<int>(end - begin); ++i) {
+      if (op(i)->hasAttr(kAtlasTagDMASlotLoad)) {
+        for (int before = std::max(last, 0); before < i; ++before)
+          edge(before, i);
+        last = i;
+      } else if (last >= 0) {
+        edge(last, i);
+      }
+    }
+    // VLOADs issue in source order. The last one of a tile claims all its halves, so another tile may take a half's
+    // register only after it, and the wait before the first one covers a half that only its prefill wrote.
+    int lastLoad = -1;
     for (int i = 0; i < static_cast<int>(end - begin); ++i) {
+      if (nodes[i].op->opClass == OpClass::VLoad) {
+        if (lastLoad >= 0)
+          edge(lastLoad, i);
+        lastLoad = i;
+      }
       if (nodes[i].op->opClass == OpClass::DmaWait) {
         waits.push_back(i);
       } else if (nodes[i].op->opClass == OpClass::DmaLoad ||
@@ -96,7 +114,7 @@ LogicalResult scheduleBlock(const AtlasStream &s, size_t block, bool generated,
     if (!waitingPreds[i]) ready.set(i);
   }
 
-  // npu_model's DMA timing only decides when to issue a dma.wait; after the
+  // DMA timing only decides when to issue a dma.wait; after the
   // wait the schedule assumes nothing.
   int channelRelease[kAtlasDMAChannels] = {};
   int dmaQueueEnd = 0;
@@ -360,9 +378,9 @@ LogicalResult scheduleStream(ModuleOp module, bool insertDelays, StringRef reque
   if (failed(writeAtlasStream(module, *stream, order, before, after,
                               insertDelays ? StringRef(provider->id) : StringRef())))
     return failure();
-  // The list scheduler spaces work with the npu-model graph; a timed result
+  // The list scheduler spaces work with the built-in provider's graph; a timed result
   // under any other provider must pass that provider's verification.
-  if (insertDelays && provider->id != kNpuModelTimingProviderId)
+  if (insertDelays && provider->id != kAtlasStaticTimingProviderId)
     return verifyAtlasTiming(module, *provider);
   return success();
 }
@@ -376,7 +394,7 @@ struct ScheduleAtlasStreamPass
                            llvm::cl::desc("Insert timing delays after reordering"),
                            llvm::cl::init(true)};
   Option<std::string> provider{*this, "provider",
-                               llvm::cl::desc("Registered timing provider id (default: the retained atlas.timing_provider, else npu-model-rtl-match-v1)"),
+                               llvm::cl::desc("Registered timing provider id (default: the retained atlas.timing_provider, else atlas-static-timing)"),
                                llvm::cl::init("")};
 
   StringRef getArgument() const final { return "schedule-atlas-stream"; }

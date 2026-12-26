@@ -117,21 +117,22 @@ LogicalResult mlir::atlas::verifyAtlasSlotOperation(Operation *op) {
     StringRef kind = slot.getKind();
     int64_t words = slot.getWordsAttr().getInt();
     auto fixed = VirtualAllocationPlan().fixed();
+    auto function = op->getParentOfType<func::FuncOp>();
+    uint32_t window = function ? atlasSpillFrameWords(function) : 0;
     if ((kind == "bf16" ? words != kAtlasBF16TileWords : kind == "fp8" ? words != kAtlasRegisterWords :
          kind == "i1" || kind == "i32" ? words != 1 :
          kind != "raw" || words <= 0 || words % kAtlasRegisterWords) ||
-        words > fixed.spillWindowWords ||
+        words > window ||
         (slot.getPurpose() != "spill" && slot.getPurpose() != "edge" &&
          slot.getPurpose() != "scratch"))
       return op->emitOpError("invalid VMEM slot kind, extent or purpose");
     int64_t word = slot.getSlotWordAttr().getInt();
     unsigned alignment = words == 1 ? 1 : kAtlasRegisterWords;
     if (word != -1 && (word < fixed.spillWord || word % alignment ||
-        uint64_t(word) + words > uint64_t(fixed.spillWord) + fixed.spillWindowWords))
+        uint64_t(word) + words > uint64_t(fixed.spillWord) + window))
       return op->emitOpError("VMEM slot is unaligned or outside the temporary pool");
     if (slot.getPinned() && word == -1)
       return op->emitOpError("pinned VMEM slot needs an address");
-    auto function = op->getParentOfType<func::FuncOp>();
     if (!function || op->getBlock() != &function.front())
       return op->emitOpError("VMEM slots must be declared in the entry block");
     return success();
@@ -172,8 +173,9 @@ LogicalResult mlir::atlas::verifyAtlasSpillOperation(Operation *op) {
     auto slot = op->getAttrOfType<IntegerAttr>("slot_word");
     auto fixed = VirtualAllocationPlan().fixed();
     unsigned words = atlasSpillWords(op);
-    if (!slot || slot.getInt() < fixed.spillWord ||
-        uint64_t(slot.getInt()) + words > uint64_t(fixed.spillWord) + fixed.spillWindowWords ||
+    auto function = op->getParentOfType<func::FuncOp>();
+    if (!slot || !function || slot.getInt() < fixed.spillWord ||
+        uint64_t(slot.getInt()) + words > uint64_t(fixed.spillWord) + atlasSpillFrameWords(function) ||
         slot.getInt() % kAtlasRegisterWords)
       return op->emitOpError("spill slot is unaligned or outside the reserved VMEM frame");
   } else {
@@ -240,35 +242,33 @@ bool overlap(const Slot &a, const Slot &b) {
 }
 
 // Earliest aligned placement in the compiler-owned frame. Unlike textual
-// register reuse, a slot remains occupied through its last reload.
+// register reuse, a slot remains occupied through its last reload. The placed
+// slots stay sorted by address, so one sweep finds the lowest free address.
 LogicalResult placeSlots(func::FuncOp function, unsigned limit) {
   AtlasWorkBudget work(function, "spill-slot-placement");
   auto fixed = VirtualAllocationPlan().fixed();
   auto slots = slotsOf(function);
   llvm::stable_sort(slots, [](const Slot &a, const Slot &b) { return a.pinned > b.pinned; });
   Builder builder(function.getContext());
-  for (unsigned i = 0; i < slots.size(); ++i) {
-    Slot &slot = slots[i];
+  SmallVector<const Slot *> placed;
+  for (Slot &slot : slots) {
     uint64_t word = slot.pinned ? slot.word : fixed.spillWord;
-    while (word + slot.words <= uint64_t(fixed.spillWord) + limit) {
-      slot.word = word;
-      bool occupied = false;
-      for (unsigned j = 0; j < i; ++j) {
-        if (failed(work.charge())) return failure();
-        if (!liveTogether(slot, slots[j]) || !overlap(slot, slots[j]))
-          continue;
-        if (slot.pinned)
-          return slot.store->emitOpError("pinned VMEM allocations overlap");
-        word = (uint64_t(slots[j].word) + slots[j].words + slot.alignment - 1) /
-               slot.alignment * slot.alignment;
-        occupied = true;
+    for (const Slot *other : placed) {
+      if (failed(work.charge())) return failure();
+      if (other->word >= word + slot.words)
         break;
-      }
-      if (!occupied)
-        break;
+      uint64_t end = uint64_t(other->word) + other->words;
+      if (end <= word || !liveTogether(slot, *other))
+        continue;
+      if (slot.pinned)
+        return slot.store->emitOpError("pinned VMEM allocations overlap");
+      word = llvm::alignTo(end, slot.alignment);
     }
     if (word + slot.words > uint64_t(fixed.spillWord) + limit)
       return slot.store->emitOpError("VMEM spill frame exhausted (shared temporary pool)");
+    slot.word = word;
+    placed.insert(llvm::upper_bound(placed, &slot, [](const Slot *a, const Slot *b) { return a->word < b->word; }),
+                  &slot);
     slot.store->setAttr("slot_word", builder.getI32IntegerAttr(word));
   }
   return success();
@@ -461,10 +461,14 @@ llvm::DenseSet<Value> addressProofScalars(func::FuncOp function) {
       accesses.push_back(op);
       protect(index);
     }
-    if (!isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op,
+    if (auto row = dyn_cast<VirtualInputBF16RowOp>(op); row && row.getDramByte()) {
+      accesses.push_back(op);
+      protect(row.getDramByte());
+    }
+    if (!isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp,
              VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) return;
     accesses.push_back(op);
-    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op);
+    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp>(op);
     protect(op->getOperand(load ? 1 : 2));
     protect(op->getOperand(load ? 2 : 3));
   });
@@ -519,6 +523,14 @@ void spill(Value value, Operation *staged) {
     for (Operation &op : block)
       if (llvm::is_contained(op.getOperands(), value))
         consumers.push_back(&op);
+  // A single-use splat can issue at its consumer. Keep the immediate in
+  // the reaching register instead of spilling and reloading a whole tile.
+  if (auto splat = value.getDefiningOp<VirtualVPUSplatOp>();
+      splat && value.hasOneUse() && splat->getBlock() == consumers.front()->getBlock() &&
+      splat->getNextNode() != consumers.front()) {
+    splat->moveBefore(consumers.front());
+    return;
+  }
   // Proven address/size constants need no memory round trip. Recreate their
   // wrapping-i32 value at each use, retaining exact static DMA proofs.
   if (auto constant = provenI32(value)) {
@@ -641,8 +653,9 @@ struct SpillAtlasVirtualPass
     }
     auto function = *functions.begin();
     auto fixed = VirtualAllocationPlan().fixed();
-    unsigned limit = frameWords ? unsigned(frameWords) : fixed.spillWindowWords;
-    if (limit > fixed.spillWindowWords || limit % kAtlasRegisterWords) {
+    unsigned window = atlasSpillFrameWords(function);
+    unsigned limit = frameWords ? unsigned(frameWords) : window;
+    if (limit > window || limit % kAtlasRegisterWords) {
       function.emitError("spill budget must be aligned and fit the reserved VMEM frame");
       return signalPassFailure();
     }
@@ -836,7 +849,8 @@ LogicalResult mlir::atlas::verifyAtlasSpillSlots(func::FuncOp function) {
       return failure();
     Value handle = slot.store->getResult(mutableSlot ? 0 : 1);
     for (Operation *user : handle.getUsers()) {
-      if (mutableSlot ? !isAtlasSlotAccess(user) || failed(verifyAtlasSlotOperation(user)) :
+      if (mutableSlot ? !isa<VirtualDMALoadSlotOp>(user) &&
+                            (!isAtlasSlotAccess(user) || failed(verifyAtlasSlotOperation(user))) :
           !isAtlasSpillLoad(user) || failed(verifyAtlasSpillOperation(user)))
         return slot.store->emitOpError("spill identity has an invalid consumer");
       if (!dominance.properlyDominates(slot.store, user))
@@ -853,6 +867,7 @@ LogicalResult mlir::atlas::verifyAtlasSpillSlots(func::FuncOp function) {
   std::deque<Block *> work{&function.front()};
   auto transfer = [&](Block *block, Initialized &state, bool diagnose) -> LogicalResult {
     for (Operation &op : *block) {
+      if (auto load = dyn_cast<VirtualDMALoadSlotOp>(op)) state.insert(load.getSlot());
       if (!isAtlasSlotAccess(&op)) continue;
       if (failed(verifyAtlasSlotOperation(&op))) return failure();
       if (isa<VirtualRestoreOp, VirtualSlotCopyOp>(op) &&

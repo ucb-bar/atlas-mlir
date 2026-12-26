@@ -188,10 +188,10 @@ def execute_copies(program, inputs, visits=None, runtime=None):
             for i in range(size):
                 dst[end+i] = src[start+i]
         elif op == "atlas.vstore":
-            address = x[f["base"]]*4 + f["offset"]
+            address = (x[f["base"]] + 32*f["offset"])*4
             vmem.update((address+i, byte) for i, byte in enumerate(registers[f["src"]]))
         elif op == "atlas.vload":
-            address = x[f["base"]]*4 + f["offset"]
+            address = (x[f["base"]] + 32*f["offset"])*4
             registers[f["dst"]] = bytes(vmem[address+i] for i in range(1024))
         elif op == "atlas.scalar_store":
             assert f["kind"] == "sw"
@@ -216,6 +216,20 @@ def execute_copies(program, inputs, visits=None, runtime=None):
 
 
 class VirtualSpillingTest(unittest.TestCase):
+    def test_single_use_splats_sink_instead_of_spilling(self):
+        body = [f'%s0 = "atlas.virtual_start"() : () -> {STATE}']
+        for i in range(32):
+            body.append(f'%v{i} = "atlas.virtual_vpu_splat"() {{bits = {i} : i32}} : () -> {BF16}')
+        for i in range(32):
+            body.append(f'%s{i+1} = "atlas.virtual_output_bf16"(%s{i}, %v{i}) '
+                        f'{{index = {i} : i32}} : ({STATE}, {BF16}) -> {STATE}')
+        source = wrap([*body, f'return %s32 : {STATE}'])
+        self.assertNotEqual(run(source, '--lower-atlas-virtual-to-machine').returncode, 0)
+        result = run(source, '--spill-atlas-virtual', '--lower-atlas-virtual-to-machine')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count('"atlas.vli"'), 32)
+        self.assertIn('stores = 0 : i32', result.stdout)
+
     def test_pressure_in_one_loop_does_not_demote_an_unrelated_loop_phi(self):
         for choose_fast in (False,True):
             with self.subTest(choose_fast=choose_fast):
@@ -473,12 +487,12 @@ class VirtualSpillingTest(unittest.TestCase):
     def test_spills_do_not_bypass_the_final_program_size_limit(self):
         from test_virtual_scheduling import wide_return_block
 
-        source = wide_return_block(32).replace("attributes {", "attributes {atlas.program_size_limit_bytes = 8192 : i64, ", 1)
+        source = wide_return_block(32).replace("attributes {", "attributes {atlas.program_size_limit_bytes = 4096 : i64, ", 1)
         result = run(source, "--spill-atlas-virtual")
         self.assertEqual(result.returncode, 0, result.stderr)
         lowered = run(result.stdout, "--lower-atlas-virtual-to-machine")
         self.assertNotEqual(lowered.returncode, 0)
-        self.assertIn("2048-word policy limit", lowered.stderr)
+        self.assertIn("1024-word policy limit", lowered.stderr)
         self.assertEqual(lowered.stdout, "")
 
     def test_cfg_spill_writer_layout_and_dominance(self):
@@ -543,10 +557,32 @@ class VirtualSpillingTest(unittest.TestCase):
 
     def test_modified_physical_spill_address_is_caught(self):
         machine, _ = compile_program(raw_roundtrip())
-        changed = machine.replace("immediate = 33 : i32", "immediate = 34 : i32", 1)
+        changed = machine.replace("offset = 128 : i32", "offset = 136 : i32", 1)
         self.assertNotEqual(changed, machine)
         result = run(changed, "--verify-atlas-generated-schedule")
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("captured vector VMEM byte address mismatch", result.stderr)
+
+    def test_an_offset_reaches_to_the_end_of_a_bank_and_not_into_the_next_one(self):
+        # Bank 2 starts at word 131072. Its last tile takes the largest offsets, and the tile behind it a base of its own.
+        last, beyond = 131072 + 65536 - 512, 131072 + 65536
+        lines = ['%s0 = "atlas.virtual_start"() : () -> ' + STATE,
+                 f'%s1, %v = "atlas.virtual_input_bf16"(%s0) {{index = 0 : i32}} : ({STATE}) -> ({STATE}, {BF16})']
+        for n, word in enumerate((last, beyond)):
+            lines += [f'%s{2 * n + 2}, %saved{n} = "atlas.virtual_spill_bf16"(%s{2 * n + 1}, %v) {{slot_word = {word} : i32}} : ({STATE}, {BF16}) -> ({STATE}, {SAVED})',
+                      f'%s{2 * n + 3}, %v{n} = "atlas.virtual_reload_bf16"(%s{2 * n + 2}, %saved{n}) : ({STATE}, {SAVED}) -> ({STATE}, {BF16})']
+        lines += [f'%s{n + 6} = "atlas.virtual_output_bf16"(%s{n + 5}, %v{n}) {{index = {n} : i32}} : ({STATE}, {BF16}) -> {STATE}' for n in range(2)]
+        # The frame of a product loop goes on past the end of its bank.
+        source = wrap([*lines, f'return %s7 : {STATE}']).replace("attributes {", "attributes {atlas.product_loop, ", 1)
+        machine, program = compile_program(source, spill=False)
+        reached = [(kind, int(offset)) for kind, offset in re.findall(r'"atlas\.(vload|vstore)".*?offset = (-?\d+)', machine)]
+        for kind in ("vload", "vstore"):
+            self.assertLessEqual({(kind, 2032), (kind, 2040), (kind, 0), (kind, 8)}, set(reached))
+            self.assertLessEqual(max(offset for _, offset in reached), 2040)
+        data = bytes((i * 17 + i // 256) % 256 for i in range(2048))
+        memory = execute_copies(program, [(0x90000000, data)])
+        for output in (0x90020000, 0x90020800):
+            self.assertEqual(bytes(memory[output + i] for i in range(2048)), data)
 
     def test_completed_spill_slots_can_be_reused(self):
         source = raw_roundtrip()

@@ -1,7 +1,4 @@
 """Independent host arithmetic: source order and fail-closed math admission."""
-from pathlib import Path
-import json
-import os
 
 import numpy as np
 import pytest
@@ -177,53 +174,14 @@ def test_mask_and_shape_ops_do_not_interpret_raw_float_words_as_integers():
 
 
 def test_math_has_no_numpy_or_libm_fallback():
-    with pytest.raises(ValueError, match=r"expf requires .*binding_path/build_dir"):
+    with pytest.raises(ValueError, match="unsupported host math: expf"):
         host.call("aten.exp.default", [f32([0])], {})
-    with pytest.raises(ValueError, match=r"erff requires .*binding_path/build_dir"):
+    with pytest.raises(ValueError, match="unsupported host math"):
         host.call("aten.gelu.default", [f32([0])], {})
     with pytest.raises(ValueError, match="source square exponent"):
         host.call("aten.pow.Tensor_Scalar", [f32([2]), 0.5], {})
 
 
-def test_math_binding_rejects_symlinks_before_import(tmp_path):
-    alias = tmp_path / "binding.py"
-    alias.symlink_to(tmp_path / "missing.py")
-    with pytest.raises(ValueError, match="symlink"):
-        host.call("aten.sin.default", [f32([0])], {},
-                  {"host_math": {"binding_path": str(alias), "build_dir": str(tmp_path)}})
-
-
-def host_math_test_rules():
-    rules_path = os.environ.get("ATLAS_REFERENCE_TEST_RULES")
-    assert rules_path, (
-        "ATLAS_REFERENCE_TEST_RULES must name the rules JSON with the "
-        "merlin.runtime.host_math_supplier binding and build directory; qualification never skips"
-    )
-    return json.loads(Path(rules_path).read_text())
-
-
-def test_host_math_rules_require_explicit_configuration(monkeypatch):
-    monkeypatch.delenv("ATLAS_REFERENCE_TEST_RULES", raising=False)
-    with pytest.raises(AssertionError, match="ATLAS_REFERENCE_TEST_RULES must name the rules JSON"):
-        host_math_test_rules()
-
-
-def test_merlin_host_math_shared_policy_real_bit_abi():
-    rules = host_math_test_rules()
-    assert Path(rules["host_math"]["binding_path"]).is_file(), (
-        "merlin.runtime.host_math_supplier binding is required for host-math qualification"
-    )
-    result = host.call("aten.sin.default", [f32([0, -0.0, 1])], {}, rules)
-    np.testing.assert_array_equal(result.raw, [0, 0x80000000, 0x3f576aa4])
-    exp = host.call("aten.exp.default", [f32([0])], {}, rules)
-    np.testing.assert_array_equal(exp.raw, [0x3f800000])
-
-
-def test_silu_selects_exp_by_contract(monkeypatch):
-    monkeypatch.setattr(host, "_sleef_expf", lambda x: np.ones_like(x))
-    monkeypatch.setattr(host, "_host_math", lambda name, bits, rules: np.zeros_like(bits, dtype=np.float32))
-    rules = {"host_math": {"binding_path": "unused"}}
-    x = f32([2])
-    np.testing.assert_array_equal(values(host.call("aten.silu.default", [x], {}, rules)), [1])
-    np.testing.assert_array_equal(values(host.call("aten.silu.default", [x], {},
-                                                  {**rules, "silu": "merlin-host-math-v1"})), [2])
+def test_silu_refuses_an_unknown_contract():
+    with pytest.raises(ValueError, match="unsupported SiLU contract"):
+        host.call("aten.silu.default", [f32([2])], {}, {"silu": "unknown"})

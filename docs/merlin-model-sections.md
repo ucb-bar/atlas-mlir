@@ -23,11 +23,11 @@ transpose and the selected rectangle in the original matrix.
 ## Run
 
 Use a frontend Python with the versions from the model2MLIR checkout and TorchAO.
-Use a separate interpreter with the dependencies of the pinned instruction model.
+Use a separate interpreter with NumPy for the section check (`--model-python`).
 Set `ATLAS_TORCHAO_ROOT` to the checkout containing the upstream quantizer and
 integer-dot reference at commit `6400f1258dadc7c14ce623320062adda42cd826f`.
-The checker authenticates the imported npu-model sources at
-`b97b2f5a97e432141c4ef8504bec396651d77a8f`. Build the OOT native tools in
+The check runs the compiled section in penguin-perfmodel, whose clean checkout at
+the pin (`python/atlas_mlir/exactness/penguin_model.py`) `--model-root` names. Build the OOT native tools in
 `build/bin` or set `ATLAS_OOT_BIN_DIR` to their directory.
 
 ```sh
@@ -36,7 +36,7 @@ export ATLAS_TORCHAO_ROOT=/path/to/atlas-torchao
 "$FRONTEND_PYTHON" "$ATLAS_OOT/tools/model_section.py" \
   --spec "$MERLIN/examples/designs/atlas/spec" \
   --bundle "$CAPTURES/tiny_llama/fp32" --phase prefill --full-reduction \
-  --model-python "$NPU_PYTHON" --model-root "$NPU_MODEL_ROOT" \
+  --model-python "$CHECKER_PYTHON" --model-root "$ATLAS_PENGUIN_ROOT" \
   --out "$ATLAS_OOT/out/tiny-prefill"
 ```
 

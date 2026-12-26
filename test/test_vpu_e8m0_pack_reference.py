@@ -92,9 +92,6 @@ def _expected(source: bytes, scale_code: int) -> tuple[bytes, bytes, bytes]:
 
 class VpuE8M0PackReferenceTest(unittest.TestCase):
     def test_typed_stream_matches_selected_assembler_and_llvm_object(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
         words = _emitted()
         self.assertEqual(len(words), 65)
         self.assertEqual(words, tuple(assembler.assemble(ASSEMBLY.read_text())))
