@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Link a checked Merlin host object with selected Atlas tile or grid wrappers.
+"""Link a checked Merlin host object with selected Atlas tile wrappers.
 
 This diagnostic stage produces a relocatable RV64 object. It does not supply
 the C runtime, a platform entry point, a bitstream binding, or execution.
@@ -17,15 +17,9 @@ import sys
 from pathlib import Path
 
 if __package__:
-    from .atlas_model_tile_bridge import render_wrapper
-    from .atlas_source_mn_host_data import RUNTIME_FILES as SOURCE_RUNTIME_FILES
-    from .atlas_source_mn_model_bridge import prepare as prepare_source_grid_wrapper
     from .check_program_decode import audit_program, decode_binary
     from .check_variant_inventory import load_inventory
 else:
-    from atlas_model_tile_bridge import render_wrapper
-    from atlas_source_mn_host_data import RUNTIME_FILES as SOURCE_RUNTIME_FILES
-    from atlas_source_mn_model_bridge import prepare as prepare_source_grid_wrapper
     from check_program_decode import audit_program, decode_binary
     from check_variant_inventory import load_inventory
 
@@ -39,6 +33,123 @@ RUNTIME_UNDEFINED = {"calloc", "expf", "free", "malloc", "memcmp", "memcpy", "me
 
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _symbol_name(symbol: str) -> str:
+    if not isinstance(symbol, str) or not symbol or not symbol.isascii() or any(
+        not (character.isalnum() or character in "_$") for character in symbol
+    ):
+        raise ValueError("outlined symbol cannot be represented as a C linker name")
+    return symbol
+
+
+def render_wrapper(symbol: str, constant_operand: int,
+                   transpose_input: tuple[int, int],
+                   source_shape: tuple[int, int, int] | None = None) -> tuple[str, str, str]:
+    """Emit one typed C wrapper; all numerical and physical facts come from headers."""
+    symbol = _symbol_name(symbol)
+    if constant_operand not in (0, 1, 2):
+        raise ValueError("selected constant operand must be lhs, rhs, or absent")
+    if len(transpose_input) != 2 or any(value not in (0, 1) for value in transpose_input):
+        raise ValueError("selected input layouts must be identity or transpose")
+    if source_shape is not None and (
+        len(source_shape) != 3 or any(type(value) is not int or not 1 <= value <= 32
+                                      for value in source_shape)
+    ):
+        raise ValueError("selected source window must fit one physical tile")
+    suffix = hashlib.sha256(symbol.encode()).hexdigest()[:12]
+    binder = f"atlas_bind_tile_{suffix}"
+    map_name = f"atlas_tile_map_{suffix}"
+    checked = f"atlas_tile_run_checked_{suffix}"
+    callback = f"atlas_tile_ciface_{suffix}"
+    guard = f"ATLAS_MODEL_TILE_WRAPPER_{suffix.upper()}_H"
+    call = ("atlas_model_tile_run(&tile, lhs, rhs, result, device_result)"
+            if source_shape is None else
+            "atlas_model_tile_run_window(&tile, lhs, rhs, result, "
+            f"{source_shape[0]}u, {source_shape[1]}u, {source_shape[2]}u, device_result)")
+    if constant_operand == 2:
+        input_setup = """  tile.input_addresses[0] = ATLAS_CAPTURED_INPUT_ADDRESS_0;
+  tile.input_addresses[1] = ATLAS_CAPTURED_INPUT_ADDRESS_1;
+  tile.constant_operand = 2;"""
+    else:
+        input_setup = f"""  tile.input_addresses[{constant_operand}] = atlas_captured_constants[0].address;
+  tile.input_addresses[{1 - constant_operand}] = ATLAS_CAPTURED_INPUT_ADDRESS;
+  tile.constant_bytes = atlas_captured_constants[0].data;
+  tile.constant_bytes_length = atlas_captured_constants[0].size;
+  tile.constant_operand = {constant_operand};"""
+    header = f"""/* Generated from a verified Merlin-native tile. */
+#ifndef {guard}
+#define {guard}
+#include "atlas_model_tile.h"
+/* Returns nonzero if an earlier launch is still active or inputs are invalid. */
+int {binder}(atlas_host *host, atlas_tile_memory_io io, size_t max_polls);
+atlas_host_map {map_name}(void);
+/* Returns the tile failure status without entering the MLIR void callback. */
+atlas_model_tile_status {checked}(atlas_f32_memref2 *result,
+    const atlas_f32_memref2 *lhs, const atlas_f32_memref2 *rhs,
+    atlas_host_result *device_result);
+#endif
+"""
+    source = f"""/* Generated from a verified Merlin-native tile. */
+#include "atlas_model_tile_wrapper.h"
+#include <atlas_program.h>
+#include <atlas_captured_data.h>
+
+#if !ATLAS_PROGRAM_BITSTREAM_BOUND && !defined(ATLAS_DIAGNOSTIC_ALLOW_UNBOUND)
+#error "Bind the selected Atlas program to a bitstream before deployment"
+#endif
+#if !defined(ATLAS_PLATFORM_CACHE_SYNC) && !defined(ATLAS_DIAGNOSTIC_ASSUME_COHERENT)
+#error "Supply a qualified cache policy or select diagnostic coherence"
+#endif
+#ifndef ATLAS_DIAGNOSTIC_PRECISION_POLICY
+#error "This source-bound precision policy is diagnostic, not model-qualified"
+#endif
+
+static atlas_model_tile tile;
+static _Alignas(float) uint8_t scratch[ATLAS_MODEL_TILE_SCRATCH_BYTES];
+
+int {binder}(atlas_host *host, atlas_tile_memory_io io, size_t max_polls) {{
+  if (!host || host->active || (tile.host && tile.host->active) ||
+      !io.write || !io.read || !max_polls)
+    return 1;
+  tile = (atlas_model_tile){{0}};
+  tile.host = host;
+  tile.io = io;
+  tile.program_words = atlas_program_words;
+  tile.program_word_count = ATLAS_PROGRAM_WORD_COUNT;
+{input_setup}
+  tile.output_address = ATLAS_CAPTURED_OUTPUT_ADDRESS;
+  tile.transpose_input[0] = {transpose_input[0]};
+  tile.transpose_input[1] = {transpose_input[1]};
+  tile.pack[0] = atlas_pack_runtime_input_0_f32;
+  tile.pack[1] = atlas_pack_runtime_input_1_f32;
+  tile.unpack = atlas_unpack_output_bf16_f32;
+  tile.max_polls = max_polls;
+  tile.scratch = scratch;
+  tile.scratch_bytes = sizeof(scratch);
+  return 0;
+}}
+
+atlas_host_map {map_name}(void) {{ return atlas_program_map; }}
+
+atlas_model_tile_status {checked}(atlas_f32_memref2 *result,
+    const atlas_f32_memref2 *lhs, const atlas_f32_memref2 *rhs,
+    atlas_host_result *device_result) {{
+  return {call};
+}}
+
+void {callback}(atlas_f32_memref2 *result, const atlas_f32_memref2 *lhs,
+                const atlas_f32_memref2 *rhs)
+    __asm__("_mlir_ciface_{symbol}");
+void {callback}(atlas_f32_memref2 *result, const atlas_f32_memref2 *lhs,
+                const atlas_f32_memref2 *rhs) {{
+  atlas_host_result device_result;
+  atlas_model_tile_status status = {checked}(result, lhs, rhs, &device_result);
+  if (status != ATLAS_MODEL_TILE_OK)
+    atlas_model_tile_fail(status, device_result);
+}}
+"""
+    return header, source, binder
 
 
 def _symbols(output: str) -> dict[str, str]:
@@ -83,8 +194,7 @@ def _program_header_digest(text: str, *, bitstream_bound: bool) -> str:
 
 
 def _selection(probe: dict, host_check: dict, host_object: Path,
-               wrappers: list[tuple[Path, dict]], *, probe_path: Path | None = None,
-               source_bundles: list[Path] | None = None) -> list[dict]:
+               wrappers: list[tuple[Path, dict]]) -> list[dict]:
     if (probe.get("schema") != "merlin.native_model_region_probe.v1"
             or probe.get("engine") != "merlin_native"
             or probe.get("status") != "incomplete"):
@@ -160,21 +270,10 @@ def _selection(probe: dict, host_check: dict, host_object: Path,
     bindings = {row["symbol"]: row for row in bridge["bindings"]}
     rows = []
     seen = set()
-    bundles = {}
-    for directory in source_bundles or []:
-        manifest = directory / "manifest.json"
-        if directory.is_symlink() or manifest.is_symlink() or not manifest.is_file():
-            raise ValueError("selected source host bundle is missing or linked")
-        digest = _sha(manifest)
-        if digest in bundles:
-            raise ValueError("selected source host bundle is duplicated")
-        bundles[digest] = directory
     for directory, wrapper in wrappers:
         symbol = wrapper.get("outlined_symbol")
-        if (wrapper.get("schema") not in {
-            "atlas.diagnostic_model_tile_wrapper.v1",
-            "atlas.diagnostic_source_mn_model_wrapper.v1",
-        } or wrapper.get("engine") != "merlin_native"
+        if (wrapper.get("schema") != "atlas.diagnostic_model_tile_wrapper.v1"
+                or wrapper.get("engine") != "merlin_native"
                 or wrapper.get("linked") is not False or wrapper.get("executed") is not False
                 or not isinstance(symbol, str) or symbol not in selected or symbol in seen):
             raise ValueError("wrapper does not identify one selected native call")
@@ -185,36 +284,6 @@ def _selection(probe: dict, host_check: dict, host_object: Path,
                 or binding["operation_id"] != wrapper.get("source_operation_id")
                 or bridge["sha256"] != wrapper.get("host_bridge_sha256")):
             raise ValueError("wrapper differs from the selected native region")
-        if wrapper["schema"] == "atlas.diagnostic_source_mn_model_wrapper.v1":
-            bundle = bundles.get(wrapper.get("host_bundle_manifest_sha256"))
-            if (probe_path is None or bundle is None
-                    or binding.get("selected_route") != "tiled_native"):
-                raise ValueError("source grid wrapper has no selected host bundle")
-            if json.loads((probe_path / "manifest.json").read_text()) != probe:
-                raise ValueError("source grid wrapper differs from the model probe")
-            expected = prepare_source_grid_wrapper(probe_path, wrapper["region_id"], bundle)
-            expected_record = expected["record"]
-            if {key: value for key, value in wrapper.items() if key != "files"} != expected_record:
-                raise ValueError("source grid wrapper record differs from the selected renderer")
-            files = wrapper.get("files")
-            if (not isinstance(files, dict) or set(files) != set(expected["files"])
-                    or any((directory / name).is_symlink()
-                           or not (directory / name).is_file()
-                           or _sha(directory / name) != files[name]
-                           or (directory / name).read_text() != rendered
-                           for name, rendered in expected["files"].items())):
-                raise ValueError("source grid wrapper code differs from the selected renderer")
-            rows.append({
-                "region_id": wrapper["region_id"], "symbol": symbol,
-                "binder": wrapper["binding_function"],
-                "map_name": wrapper["binding_function"].replace(
-                    "atlas_bind_source_mn_", "atlas_source_mn_map_", 1,
-                ),
-                "kind": "source_grid", "bundle_dir": str(bundle.resolve()),
-                "wrapper_manifest_sha256": _sha(directory / "manifest.json"),
-                "wrapper_dir": str(directory.resolve()),
-            })
-            continue
         if (type(wrapper.get("bitstream_bound")) is not bool
                 or wrapper.get("status") != (
                     "diagnostic_unqualified" if wrapper["bitstream_bound"] else "diagnostic_unbound"
@@ -644,12 +713,7 @@ def build(args: argparse.Namespace) -> dict:
     wrapper_dirs = [Path(name).resolve(strict=True) for name in args.wrapper]
     wrappers = [(directory, json.loads((directory / "manifest.json").read_text()))
                 for directory in wrapper_dirs]
-    source_bundles = [Path(name).resolve(strict=True)
-                      for name in getattr(args, "source_bundle", [])]
-    rows = _selection(
-        probe, host_check, host_object, wrappers,
-        probe_path=probe_path, source_bundles=source_bundles,
-    )
+    rows = _selection(probe, host_check, host_object, wrappers)
     reset_words = _check_native_reset_words(probe_path, probe, host_check)
     if not (runtime_include / "finite_float_boundary.h").is_file():
         raise ValueError("selected Merlin runtime include lacks the precision boundary")
@@ -681,35 +745,19 @@ def build(args: argparse.Namespace) -> dict:
     objects.append(binder_object)
     commands.append(binder_command)
     for index, row in enumerate(rows):
-        grid = row["kind"] == "source_grid"
-        source = Path(row["wrapper_dir"]) / (
-            "atlas_source_mn_model_wrapper.c" if grid else "atlas_model_tile_wrapper.c"
-        )
+        source = Path(row["wrapper_dir"]) / "atlas_model_tile_wrapper.c"
         obj = out / f"wrapper-{index:04d}.o"
         command = [
             str(clang), *FLAGS, "-DATLAS_DIAGNOSTIC_ALLOW_UNBOUND=1",
             "-DATLAS_DIAGNOSTIC_ASSUME_COHERENT=1",
             "-DATLAS_DIAGNOSTIC_PRECISION_POLICY=1",
-            *(["-DATLAS_DIAGNOSTIC_SOURCE_MN=1", "-I", row["bundle_dir"]]
-              if grid else []),
             "-I", str(ROOT / "runtime"), "-I", str(runtime_include),
             "-I", row["wrapper_dir"], "-c", str(source), "-o", str(obj),
         ]
         _run(command, out / f"wrapper-{index:04d}.log")
         objects.append(obj)
         commands.append(command)
-    if any(row["kind"] == "source_grid" for row in rows):
-        for row in rows:
-            if row["kind"] != "source_grid":
-                continue
-            bundle = Path(row["bundle_dir"])
-            if any(_sha(bundle / name) != _sha(ROOT / "runtime" / name)
-                   for name in SOURCE_RUNTIME_FILES):
-                raise ValueError("source grid runtime differs from selected Atlas runtime")
     runtime_names = ["atlas_host", "atlas_model_tile"]
-    if any(row["kind"] == "source_grid" for row in rows):
-        runtime_names.extend(("atlas_ordered_k", "atlas_ordered_mn",
-                              "atlas_source_mn", "atlas_source_mn_memref"))
     for name in runtime_names:
         source = ROOT / "runtime" / f"{name}.c"
         obj = out / f"{name}.o"
@@ -769,8 +817,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host-check", required=True)
     parser.add_argument("--host-object", required=True)
     parser.add_argument("--wrapper", action="append", required=True)
-    parser.add_argument("--source-bundle", action="append", default=[],
-                        help="verified source-grid host bundle for a grid wrapper")
     parser.add_argument("--merlin-runtime-include", required=True)
     parser.add_argument("--clang", required=True)
     parser.add_argument("--nm", required=True)

@@ -167,9 +167,7 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
         gate.verify()
         step('link', lambda: stages.link(context))
         if allow_host_vector:
-            linked = [context.get('elf_record', {}), *(row.get('record', {}) for row in context.get('steps', {}).values())]
-            findings = (record.get('startup_qualification', {}).get('host_vector_diagnostic') for record in linked)
-            first = min(filter(None, findings), key=lambda row: row[:2], default=None)
+            first = context.get('elf_record', {}).get('startup_qualification', {}).get('host_vector_diagnostic')
             if first:
                 print(f'warning: {first[2]}. {HOST_VECTOR_UNCHECKED}', file=sys.stderr)
         gate.verify()
@@ -177,9 +175,6 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
         step('package', lambda: stages.package(context, **package_options))
         gate.verify()
         status['status'] = 'PACKAGED'
-        if context.get('blocked'):
-            # Blocked steps keep their step applications: the kit simulates, and live runs refuse.
-            status.update(status='PACKAGED_BLOCKED', blocked=context['blocked'])
     except Exception as error:
         status['error'] = str(error)
         raise

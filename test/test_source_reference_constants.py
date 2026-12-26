@@ -1,4 +1,4 @@
-"""Compile-time constants, the bool cast, integer indexing, and BF16 conv2d in the independent source reference.
+"""The bool cast, integer indexing, and BF16 conv2d in the independent source reference.
 
 torch is the oracle here only for expected bits; the evaluator under test never imports it.
 """
@@ -9,8 +9,6 @@ import numpy as np
 import torch
 
 from atlas_mlir_native.reference_eval import EvaluationError, evaluate
-from atlas_mlir_native.reference_eval.decisions import SelectedDecisions
-from atlas_mlir_native.reference_eval.evaluator import _unrepeatable, _writes
 
 _ORDER = {"default": "lexicographic-f32", "aten.conv2d.default": "lexicographic-f32",
           "aten.conv2d.padding": "lexicographic-f32"}
@@ -41,117 +39,6 @@ def _bits(tensor):
     if tensor.dtype == torch.float32:
         return tensor.view(torch.int32).numpy().view(np.uint32)
     return tensor.numpy()
-
-
-def _decisions(rows=None):
-    """SelectedDecisions with an already joined selection: no region computes any node unless ``rows`` names it."""
-    decisions = object.__new__(SelectedDecisions)
-    decisions._by_node, decisions._bindings, decisions._softmax = dict(rows or {}), {}, {}
-    decisions.record = {"applied": {}}
-    return decisions
-
-
-class CompileTimeConstantTest(TestCase):
-    def test_a_node_no_region_computes_passes_only_when_it_reads_no_input(self):
-        graph = [_input("x", "USER_INPUT", "float32", (4,)),
-                 _input("table", "CONSTANT_TENSOR", "int64", (4,)),
-                 _node("ones", "aten.ones.default", [[4]], "float32", (4,)),
-                 _node("mask", "aten.to.device", [_ref("ones"), "cpu", "torch.bool"], "bool", (4,)),
-                 _node("index", "aten.add.Tensor", [_ref("table"), 1], "int64", (4,)),
-                 _node("sum", "aten.add.Tensor", [_ref("x"), _ref("ones")], "float32", (4,)),
-                 _output("sum")]
-        decisions = _decisions()
-        x = np.arange(1, 5, dtype=np.float32).view(np.uint32)
-        with self.assertRaisesRegex(EvaluationError, "no authenticated arithmetic placement for source node sum"):
-            evaluate(graph, {"table": np.arange(4, dtype=np.int64)}, {"x": x}, _HOST, decisions=decisions)
-        self.assertEqual(sorted(decisions.record["applied"]), ["index", "mask", "ones"])
-        self.assertTrue(all(row == {"compile_time_constant": "reads no user input, parameter, or buffer"}
-                            for row in decisions.record["applied"].values()))
-        # A region that computes the user-input node keeps it on its authenticated placement.
-        placed = _decisions({"sum": [{"id": "r", "placement": "host", "implementation": "source_float_arithmetic"}]})
-        result = evaluate(graph, {"table": np.arange(4, dtype=np.int64)}, {"x": x}, _HOST, decisions=placed)
-        np.testing.assert_array_equal(result.outputs.raw.view(np.float32), np.arange(2, 6, dtype=np.float32))
-
-    def test_a_parameter_or_buffer_is_not_a_compile_time_constant(self):
-        for kind in ("PARAMETER", "BUFFER"):
-            graph = [_input("w", kind, "float32", (2,)),
-                     _node("scaled", "aten.mul.Tensor", [_ref("w"), 2.0], "float32", (2,)),
-                     _output("scaled")]
-            with self.subTest(kind=kind), self.assertRaisesRegex(EvaluationError, "no authenticated arithmetic"):
-                evaluate(graph, {"w": np.ones(2, np.float32).view(np.uint32)}, {}, _HOST, decisions=_decisions())
-
-    def buffer_chain(self, reader, *, source="x", destination="buf"):
-        """ones, empty_like(ones), an optional slice view, copy_ of ``source`` into ``destination``, then ``reader``."""
-        graph = [_input("x", "USER_INPUT", "float32", (4,)),
-                 _node("ones", "aten.ones.default", [[4]], "float32", (4,)),
-                 _node("buf", "aten.empty_like.default", [_ref("ones")], "float32", (4,)),
-                 _node("view", "aten.slice.Tensor", [_ref("buf"), 0, 0, 4], "float32", (4,)),
-                 _node("write", "aten.copy_.default", [_ref(destination), _ref(source)], "float32", (4,)),
-                 *reader, _output(reader[-1]["id"])]
-        x = np.arange(1, 5, dtype=np.float32).view(np.uint32)
-        return evaluate(graph, {}, {"x": x}, _HOST, decisions=_decisions())
-
-    def test_storage_written_in_place_is_never_a_compile_time_constant(self):
-        mask = _node("mask", "aten.to.device", [_ref("ones"), "cpu", "torch.bool"], "bool", (4,))
-        cases = {
-            "direct": dict(reader=[_node("y", "aten.mul.Tensor", [_ref("buf"), 2.0], "float32", (4,))]),
-            "through a view": dict(destination="view",
-                                   reader=[_node("y", "aten.add.Tensor", [_ref("buf"), 1.0], "float32", (4,))]),
-            "constant source": dict(source="ones",
-                                    reader=[_node("y", "aten.mul.Tensor", [_ref("buf"), 2.0], "float32", (4,))]),
-            "kwarg": dict(reader=[mask, _node("y", "aten.where.self", [_ref("mask"), _ref("ones")], "float32", (4,),
-                                              {"other": _ref("buf")})]),
-            "nested list": dict(reader=[_node("both", "aten.cat.default", [[_ref("ones"), _ref("buf")]], "float32", (8,)),
-                                        _node("y", "aten.mul.Tensor", [_ref("both"), 2.0], "float32", (8,))]),
-        }
-        for label, case in cases.items():
-            # Any write taints its storage, even one of constant bytes: the buffer path fails closed.
-            with self.subTest(label), self.assertRaisesRegex(EvaluationError,
-                                                             "no authenticated arithmetic placement for source node y"):
-                self.buffer_chain(**case)
-
-    def test_in_place_writes_refuse_and_detach_writes_nothing(self):
-        x = np.arange(1, 5, dtype=np.float32).view(np.uint32)
-        for label, other in (("user input", _ref("x")), ("constant", 1.0)):
-            graph = [_input("x", "USER_INPUT", "float32", (4,)),
-                     _node("ones", "aten.ones.default", [[4]], "float32", (4,)),
-                     _node("y", "aten.add_.Tensor", [_ref("ones"), other], "float32", (4,)), _output("y")]
-            with self.subTest(label), self.assertRaisesRegex(EvaluationError,
-                                                             "no authenticated arithmetic placement for source node y"):
-                evaluate(graph, {}, {"x": x}, _HOST, decisions=_decisions())
-        graph = [_input("table", "CONSTANT_TENSOR", "float32", (4,)),
-                 _node("fresh", "aten.lift_fresh_copy.default", [_ref("table")], "float32", (4,)),
-                 _node("held", "aten.detach_.default", [_ref("fresh")], "float32", (4,)),
-                 _node("y", "aten.mul.Tensor", [_ref("held"), 2.0], "float32", (4,)), _output("y")]
-        decisions = _decisions()
-        table = np.arange(1, 5, dtype=np.float32).view(np.uint32)
-        result = evaluate(graph, {"table": table}, {}, _HOST, decisions=decisions)
-        np.testing.assert_array_equal(result.outputs.raw.view(np.float32), 2 * np.arange(1, 5, dtype=np.float32))
-        self.assertIn("y", decisions.record["applied"])
-
-    def test_writes_are_named_by_what_they_change(self):
-        # Every value-changing write taints its storage; alias ops that change no value are not writes.
-        for target, writes in (("aten.copy_.default", True), ("aten.add_.Tensor", True), ("aten.mul_.Tensor", True),
-                               ("aten.masked_fill_.Scalar", True), ("aten.detach_.default", False),
-                               ("aten.add.Tensor", False), ("aten.empty_like.default", False)):
-            self.assertEqual(_writes(target), writes, target)
-
-    def test_random_and_uninitialized_sources_are_never_compile_time_constants(self):
-        for target in ("aten.rand.default", "aten.randn_like.default", "aten.bernoulli.p", "aten.normal_.default",
-                       "aten.uniform_.default", "aten.multinomial.default", "aten.poisson.default",
-                       "aten.empty.memory_format", "aten.empty_like.default"):
-            self.assertTrue(_unrepeatable(target), target)
-        for target in ("aten.ones.default", "aten.layer_norm.default", "aten.arange.default"):
-            self.assertFalse(_unrepeatable(target), target)
-
-    def test_a_region_keeps_its_placement_for_an_input_free_node(self):
-        graph = [_node("ones", "aten.ones.default", [[4]], "float32", (4,)),
-                 _node("y", "aten.mul.Tensor", [_ref("ones"), 2.0], "float32", (4,)), _output("y")]
-        decisions = _decisions({"y": [{"id": "r", "placement": "host", "implementation": "source_float_arithmetic"}]})
-        evaluate(graph, {}, {}, _HOST, decisions=decisions)
-        self.assertEqual(decisions.record["applied"]["y"]["placements"], ["host"])
-        self.assertNotIn("compile_time_constant", decisions.record["applied"]["y"])
-        self.assertEqual(decisions.record["applied"]["ones"], {"compile_time_constant": "reads no user input, parameter, or buffer"})
 
 
 class BoolCastTest(TestCase):

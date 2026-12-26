@@ -12,7 +12,7 @@ This native compiler accepts the model47 recipe. Merlin separately provides merl
 
 To inspect proposed admission after a specification change, run python global-opt/quantization/capture.py PATH_TO_SPEC with this repository's python directory and Merlin on PYTHONPATH. Compare the resulting scheme to schemes.json. Device admission depends on the committed digest.
 
-Nicolás's original precision declarations are in [the numerical contract definitions](../../python/atlas_mlir_native/numerical_contracts.py). The section path uses the BF16 model47 contraction and scalar scale subset. Per-row calibration, attention policies and full-model accuracy require separate evidence.
+See [the FP8 numerical contract](../../docs/fp8-numerical-contract.md). The section path uses the BF16 model47 contraction and scalar scale subset. Per-row calibration, attention policies and full-model accuracy require separate evidence.
 
 ## Complete reductions
 

@@ -16,7 +16,7 @@ live SPI DDR runs currently refuse. Omit `-o` to use `EXPORT-deployment`.
 `--simulate` runs the packaged positive and negative in Spike. Single-ELF
 simulation uses the packaged inputs.
 
-Use the refactor Merlin and model2MLIR source environment with xDSL 0.72,
+Use the refactor Merlin and model2MLIR source environment with xDSL 0.80,
 Torch 2.10, and `ml-dtypes`. Set `MERLIN_OOT_DESIGN` to Merlin's
 `examples/designs/atlas/spec` and `ATLAS_OOT_BIN_DIR` to the Atlas native
 build's `bin` directory. The authored K32 and K64 path binds the device tile
@@ -64,8 +64,7 @@ python OUT/kit/bench/run_kit.py OUT/kit --dry-run
 python OUT/kit/bench/check_rung.py kit --bundle OUT/kit --dry-run
 ```
 
-atlascc supplies the complete runner mapping for JTAG deployment; the compiler refuses JTAG packaging without it. Staged JTAG packages also require
-`composed_tcl.py` for the bench transport. Both checks must pass. A dry pass provides no execution evidence or transport permission.
+atlascc supplies the complete runner mapping for JTAG deployment; the compiler refuses JTAG packaging without it. Both checks must pass. A dry pass provides no execution evidence or transport permission.
 
 ## Board DDR package layout
 
@@ -82,7 +81,7 @@ Simulation uses the ELF pair under simulation/ with counters disabled.
 
 ## Existing staged packages
 
-A staged application (`mode: bench_staged`) is an ordered schedule of step packages, with the bench host holding every tensor. Each step package gets measured objects, and its sizing link must place them, its stack, and its heap inside its own host window; a step that does not fit is blocked, named in `deploy-status.json`, and the deployment's status is `PACKAGED_BLOCKED` instead of `PACKAGED`. The composed plan binds application inputs from the capture, step inputs, weights, and outputs as byte ranges of whole values, and references the application outputs with the independent source reference; every output reference must be nonzero. Before any link, the composed plan runs in simulation, each step as its generated application with every launch in the pinned functional model, and so does its declared negative, one byte change of the first application input that must fail at a referenced output. Bind chooses it with the independent reference: the first, middle, and last nonzero elements, each with bit 6 and then bit 7 of its most significant byte flipped, are evaluated in that order on the source inputs, and the first whose reference changes an application output is executed; `bundle/manifest.json` (`staged.negative`) records it and every candidate tried, and bind refuses if none changes an output (a trained model can absorb a single saturated pixel). Its receipt is `OUT/composed-check.json`. Each step is then linked with zero bytes in its input ranges (the runner writes inputs and weights before every start), and the package holds the step ELFs, values, ranges, references, negative, receipt, and runner. Simulation needs Spike, `dtc`, the pinned model, and `COMPOSED_MODEL_PYTHON`; each step runs with the checker's functional runtime in `python/atlas_mlir/exactness`.
+A staged application (`mode: bench_staged`) is an ordered schedule of step packages, with the bench host holding every tensor. Deploy no longer makes one. The package holds the step ELFs, values, ranges, references, negative, receipt, and runner. Simulation needs Spike, `dtc`, the pinned model, and `COMPOSED_MODEL_PYTHON`; each step runs with the checker's functional runtime in `python/atlas_mlir/exactness`.
 
 `atlascc run OUT --simulate` reruns the package with each linked ELF unchanged in Spike and the simulated Atlas devices, then its negative. A `PACKAGED_BLOCKED` package simulates each blocked step as its application, and `atlascc run OUT` refuses it. Intermediate step boundaries are not referenced: only application outputs are compared. Staged packages carry simulation evidence only; no staged deployment is qualified on silicon.
 

@@ -28,7 +28,6 @@ def program_array(symbol: str, binary: bytes) -> str:
 
 
 HOST_RUNTIME_HEADERS = ("atlas_host_layout.h", "atlas_host.h")
-RUNTIME_SHARED_FILES = tuple("runtime/" + name for name in (*HOST_RUNTIME_HEADERS, "atlas_host.c"))
 
 
 def runtime_headers(runtime):

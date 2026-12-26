@@ -240,11 +240,10 @@ class VirtualMXUExtendedTest(unittest.TestCase):
                                      for row in instructions(machine)), 4)
 
     def test_unrolled_prefetch_keeps_ordered_cfg_boundaries_and_verified_machine(self) -> None:
-        from atlas_mlir_native.looped_tiling import _virtual, prepare_plan
-        from test_looped_mnk import source_request
+        from atlas_test_fixtures.prefetch import TileShape, _virtual
 
         # Eighteen K tiles exercise the unrolled body and its one-tile tail.
-        plan = prepare_plan(source_request(33, 65, 545))
+        plan = TileShape((2, 3, 18), (1024, 1024, 2048), (2 * 18 * 1024, 3 * 18 * 1024, 2 * 3 * 2048))
         for factor in (4, 8):
             virtual = _virtual(plan, (0x90000000, 0x90010000), 0x90020000,
                                k_unroll=factor)

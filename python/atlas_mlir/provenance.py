@@ -44,7 +44,7 @@ def _requirements(extra="capture"):
 
 
 INSTALL_URLS = install_urls(_requirements())
-OOT_XDSL = "0.72.0"
+OOT_XDSL = "0.80.0"
 CAPTURE_XDSL = "0.68.0"
 OOT_EXPORTER = "eea3faeedf42bf48673a353e86424443fd7990f4"
 PINS = {
@@ -112,12 +112,10 @@ def dependency_record(name, *, required=True):
 
 
 def unique_plugins():
-    for group, name in (("merlin.native_target_compilers", "atlas"),
-                        ("m2m.quantization_adapters", "atlas_fp8")):
-        entries = [e for e in metadata.entry_points(group=group) if e.name == name]
-        if len(entries) != 1 or entries[0].dist.metadata["Name"] != "atlas-mlir":
-            raise toolchain.ToolchainError(f"expected one {group}:{name} owned by atlas-mlir; "
-                "remove the legacy atlas-mlir-native-support / atlas-m2m-adapter installations")
+    group = "m2m.quantization_adapters"
+    entries = [e for e in metadata.entry_points(group=group) if e.name == "atlas_fp8"]
+    if len(entries) != 1 or entries[0].dist.metadata["Name"] != "atlas-mlir":
+        raise toolchain.ToolchainError(f"expected one {group}:atlas_fp8 owned by atlas-mlir")
 
 
 def build_record():

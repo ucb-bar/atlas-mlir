@@ -161,7 +161,9 @@ class DMAContractVerificationTest(BoundaryChecks, unittest.TestCase):
                       "alu_imm": f'kind = "addi", dst = {register} : i32, src = 0 : i32, immediate = 1 : i32',
                       "upper": f'kind = "lui", dst = {register} : i32, immediate = 33 : i32'}[kind]
             with self.subTest(direction=direction, register=register, kind=kind):
-                self.accepted(insert_after(machine, launch(machine, direction), [(kind, fields)]))
+                # Later instructions read the load's constants again, so its registers get them back before the wait.
+                restored = constant(register, {4: 0x20000, 7: 0x80000000, 9: 2048}[register]) if direction == "load" else []
+                self.accepted(insert_after(machine, launch(machine, direction), [(kind, fields), *restored]))
         for register, field, value in ((4, "staging word", 1), (7, "DRAM byte address", 1), (9, "byte length", 32)):
             with self.subTest(before=register):
                 clobber = ("alu_imm", f'kind = "addi", dst = {register} : i32, src = 0 : i32, immediate = {value} : i32')

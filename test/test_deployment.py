@@ -1,14 +1,13 @@
 """Check dependency provenance and tool discovery."""
 import os
 from pathlib import Path
-import sys
 import tomllib
 import unittest
 from unittest.mock import patch
 
 import pytest
 
-from atlas_mlir import driver, provenance, toolchain
+from atlas_mlir import provenance, toolchain
 
 
 class DeploymentTest(unittest.TestCase):
@@ -29,6 +28,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(set(urls), {"merlin", "m2m"})
         self.assertIn("xdsl==0.68.0", requirements)
         self.assertIn(provenance.PINS["merlin"], urls["merlin"])
+        self.assertEqual(provenance.PINS["merlin"], "99066dad4d1a70d3df28721e37f6b897a848bbd9")
         self.assertTrue(urls["m2m"].endswith(provenance.PINS["m2m"]))
 
     def test_install_pins_parse_wheel_requirements(self):
@@ -55,34 +55,6 @@ def test_wheel_share_resolves_sibling_binaries(tmp_path):
         (package / "bin" / name).touch()
     with patch.dict(os.environ, {}, clear=True), patch.object(toolchain, "PACKAGE", package):
         assert toolchain.bin_dir(package / "share") == package / "bin"
-
-
-def test_export_mismatch_refused_before_worker_runs(tmp_path):
-    loader = tmp_path / "loader.py"
-    loader.touch()
-    contract = tmp_path / "manifest.json"
-    contract.write_text('{}')
-    with patch.object(driver, "_run") as run, pytest.raises(ValueError, match="SHA-256 differs"):
-        driver.capture(loader, out=tmp_path / "capture", contract=contract,
-                       expected_contract_sha256="0" * 64)
-    run.assert_not_called()
-    assert not (tmp_path / "capture").exists()
-
-
-def test_timeout_aborts_without_producing_a_success_artifact(tmp_path):
-    done = tmp_path / 'done'
-    command = [sys.executable, '-c',
-               'import time,pathlib; time.sleep(2); pathlib.Path(__import__("sys").argv[1]).touch()', str(done)]
-    with pytest.raises(toolchain.ToolFailure, match="made no progress"):
-        driver._run(command, log=tmp_path / 'compile.log', timeout=0.1)
-    assert not done.exists()
-
-
-def test_saved_export_is_not_live_intake(tmp_path):
-    pt2 = tmp_path / 'saved.pt2'
-    pt2.touch()
-    with pytest.raises(ValueError, match="live .py loader"):
-        driver.capture(pt2, out=tmp_path / 'capture')
 
 
 def test_build_record_detects_changed_packaged_runtime(tmp_path):

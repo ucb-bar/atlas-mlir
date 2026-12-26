@@ -117,9 +117,6 @@ if _DOCUMENT.get('schema') != 'merlin.soc_description.v1':
 SOC = SoC(tuple(Resource(**row) for row in _DOCUMENT['resources']),
           tuple(ClockDomain(**row) for row in _DOCUMENT['clocks']),
           tuple(MemoryRegion(**row) for row in _DOCUMENT['memory_regions']))
-# Upper bound on captured read-only state read for identity: no deployment of this SoC can hold more than its
-# declared off-chip memory. Bench-staged kits keep the state on the bench host; a resident deploy checks its own placement.
-CAPTURED_STATE_READ_BYTES = SOC.memory_region("ddr").capacity_bytes
 
 
 def board_program(document):

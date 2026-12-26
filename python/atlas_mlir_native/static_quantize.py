@@ -1,5 +1,4 @@
 """Exact fixed-exponent activation packing with authored exponent output."""
-from math import prod
 import numpy as np
 
 
@@ -18,45 +17,6 @@ def pack_bf16(values, exponent):
     code=np.where(final>8,sat,np.where(final< -6,0,code))
     code=np.where((e==255)&(mant==0),sat,code)
     return np.where((e==0)|((e==255)&(mant!=0)),0,code).astype(np.uint8)
-
-
-def _supports_storage_policy(type_):
-    # Parsed integer tensors retain the frontend's canonical policy names.
-    # The authored quantizer contract carries their code/exponent bytes as data.
-    policies={'bf16':('raw-bit-pattern',),'f32':('raw-bit-pattern',),
-              'i8':('raw-bit-pattern','signed-i8'),
-              'i32':('raw-bit-pattern','i32-wrap-k-ascending')}
-    return type_.numerical_policy in policies.get(type_.dtype,())
-
-
-def prepare_source(source):
-    if (len(source.outputs)!=2 or len(set(source.outputs))!=2 or source.physical_extents or
-        source.boundary_layouts or source.output_layouts):
-        raise ValueError('activation quantization requires exactly two distinct dense logical outputs')
-    pure=[node for node in source.nodes if node.effect=='pure']
-    if len(pure)!=2:
-        raise ValueError('static quantize_act requires both code and exponent projections')
-    codes=next((node for node in pure if node.op=='atlas.quantize_act.codes'),None)
-    exponent=next((node for node in pure if node.op=='atlas.quantize_act.exponent'),None)
-    if codes is None or exponent is None or codes.inputs!=exponent.inputs or len(codes.inputs)!=1 or codes.attrs!=exponent.attrs:
-        raise ValueError('static quantize_act projections or source metadata differ')
-    attrs=dict(codes.attrs); x=source.node(codes.inputs[0])
-    # Integer policies name parser storage carriers. Authored dtype attributes
-    # define data interpretation without casts or integer arithmetic.
-    if any(node.index_maps or not _supports_storage_policy(node.type) for node in (x,codes,exponent)):
-        raise ValueError('activation quantization requires unmapped storage with raw-bit-pattern or canonical integer policies')
-    required={'mode':'static','code_dtype':'uint8','weight_format':'atlas_e4m3','exponent_dtype':'int32',
-        'dequantization':'e4m3(code)*2^exponent','semantic_kind':'static_activation_quantizer'}
-    allowed={*required,'reduce','rule','static_exp','rows','tag'}
-    if any(attrs.get(k)!=v for k,v in required.items()) or any(k not in allowed and not k.startswith('prov.') for k in attrs):
-        raise ValueError('static quantize_act metadata is missing, unknown, or changed')
-    if (type(attrs.get('static_exp')) is not int or not -(1<<31)<=attrs['static_exp']<1<<31 or
-        attrs.get('reduce') not in ('tensor','token','head','block','head_block') or attrs.get('rule') not in ('ref','nc') or
-        type(attrs.get('rows')) is not int or not 1<=attrs['rows']<(1<<31) or x.type.dtype not in ('bf16','f32') or
-        codes.type.shape!=x.type.shape or codes.type.dtype!='i8' or exponent.type.dtype!='i32' or exponent.type.shape or
-        set(source.outputs)!={codes.id,exponent.id} or {node.id for node in source.nodes}!={x.id,codes.id,exponent.id}):
-        raise ValueError('static quantize_act source, outputs, or fixed exponent differ')
-    return x,codes,exponent,attrs['static_exp']
 
 
 def emit_pack(name, *, count, fixed, dtype, code_index=0, exponent_index=1, groups=1):
@@ -120,16 +80,3 @@ int {name}(void *context,const void *const *inputs,void *const *outputs) {{
   return 0;
 }}
 """
-
-
-def emit_c(source,name):
-    from merlin.compiler.lower.c.dispatch import c_source_pair
-
-    x, codes, exponent, fixed = prepare_source(source)
-    implementation = emit_pack(name, count=prod(x.type.shape), fixed=fixed, dtype=x.type.dtype,
-                               code_index=source.outputs.index(codes.id),
-                               exponent_index=source.outputs.index(exponent.id))
-    files={key:value.encode() for key,value in c_source_pair(name,public_headers={},private_headers={},
-        declarations=f'int {name}(void *,const void *const *,void *const *);',sources={'static_quantize.c':implementation}).items()}
-    return dict(kind='static_quantize',inputs=[x.id],outputs=list(source.outputs),static_exp=fixed,
-        weight_conversion='none',source_request_digest=source.digest(),packing='BF16 RNE then unchanged fixed-exponent Atlas E4M3'),files

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import replace
 import hashlib
 import importlib.metadata
 import json
@@ -9,12 +8,13 @@ from unittest.mock import patch
 
 import pytest
 import torch
-import algos
-import atlas_fx_ops
-import quant_export
-
+from atlas_mlir import provenance, toolchain
+from atlas_mlir.torchao import activate
 from atlas_m2m_adapter import atlas_fp8_adapter, load_program, tensor_record
-from m2m.capture.external_quantization import ExternalQuantizationConfig, apply_external_quantization
+
+activate()
+import algos
+import quant_export
 
 
 class RepeatedLinear(torch.nn.Module):
@@ -42,12 +42,12 @@ def replay(tmp_path):
                                            requires_grad=False)
     model.eval()
     model._atlas_export_dir = tmp_path
-    config = ExternalQuantizationConfig(
-        "atlas_fp8", tmp_path / "manifest.json", tmp_path / "policy.json",
-        hashlib.sha256((tmp_path / "manifest.json").read_bytes()).hexdigest(),
-        hashlib.sha256((tmp_path / "policy.json").read_bytes()).hexdigest(),
-    )
-    return model, inputs, expected, config
+    return model, inputs, expected, selection(tmp_path)
+
+
+def selection(root):
+    return {key: (root / name).read_bytes() for key, name in
+            (("contract_bytes", "manifest.json"), ("policy_bytes", "policy.json"))}
 
 
 def invoke(replay):
@@ -57,7 +57,7 @@ def invoke(replay):
          patch("quant_modes.quantize", side_effect=AssertionError("quantization")), \
          patch("pack_fold.fold_export_dir", side_effect=AssertionError("pack fold")), \
          patch("pack_fold.apply_folds", side_effect=AssertionError("pack fold")):
-        return apply_external_quantization(model, inputs, config)
+        return atlas_fp8_adapter(model, inputs, **config)
 
 
 def test_entry_point_is_unique_and_owned_by_atlas_mlir():
@@ -72,19 +72,20 @@ def test_entry_point_is_unique_and_owned_by_atlas_mlir():
 def test_repeated_calls_keep_bytes_roles_literals_and_node_ids(replay, tmp_path):
     model, inputs, expected, config = replay
     before = {name: tensor_record(value) for name, value in model.named_buffers()}
-    program = invoke(replay)
+    program, manifest = invoke(replay)
+    assert isinstance(program, torch.export.ExportedProgram)
     assert torch.equal(program.module()(*inputs), expected)
     assert "forward" not in model.proj.__dict__
     assert before == {name: tensor_record(value) for name, value in model.named_buffers()}
-    manifest = program._m2m_external_quantization_manifest
     assert manifest["schema"] == "m2m.quantization_manifest.v2"
-    assert manifest["contract_sha256"] == hashlib.sha256(Path(config.contract_path).read_bytes()).hexdigest()
-    assert manifest["policy_sha256"] == hashlib.sha256(Path(config.policy_path).read_bytes()).hexdigest()
+    assert manifest["contract_sha256"] == hashlib.sha256(config["contract_bytes"]).hexdigest()
+    assert manifest["policy_sha256"] == hashlib.sha256(config["policy_bytes"]).hexdigest()
     sites = {site["site_id"]: site for site in manifest["sites"]}
     assert sites["proj"]["status"] == "quantized"
     assert sites["proj"]["execution_route"] == "atlas.native_fp8"
     assert sites["head"]["status"] == "skipped"
     calls = manifest["atlas"]["calls"]
+    assert {call["node_id"] for call in calls} <= {node.name for node in program.graph.nodes}
     assert len(calls) == 4
     assert len({call["node_id"] for call in calls}) == 4
     linear = [call for call in calls if call["target"] == "atlas.qlinear.default"]
@@ -105,31 +106,39 @@ def test_repeated_calls_keep_bytes_roles_literals_and_node_ids(replay, tmp_path)
     assert torch.equal(load_program(archive).module()(*inputs), expected)
 
 
+def test_authored_conversion_keeps_quantized_calls(replay):
+    from m2m.api import _convert_exported_program
+    from atlas_mlir_native.model_import import decompositions
+
+    program, manifest = invoke(replay)
+    result = _convert_exported_program(program, replay[1], conv_lowering=None, decompositions=decompositions())
+    result.module.verify()
+    ops = [op.name for op in result.module.walk()]
+    assert "func.call" not in ops
+    assert [op for op in ops if op.startswith("atlas.")] == [
+        call["target"].removesuffix(".default") for call in manifest["atlas"]["calls"]
+    ]
+
+
 def test_selected_policy_bytes_must_be_exact(replay):
     model, inputs, _, config = replay
     with pytest.raises(ValueError, match="selected contract/policy bytes"):
-        atlas_fp8_adapter(model, inputs, contract_bytes=Path(config.contract_path).read_bytes(),
-                          policy_bytes=Path(config.policy_path).read_bytes() + b"\n")
+        atlas_fp8_adapter(model, inputs, contract_bytes=config["contract_bytes"],
+                          policy_bytes=config["policy_bytes"] + b"\n")
 
 
 def rewrite_policy(replay, update):
     model, _, _, config = replay
-    policy = json.loads(Path(config.policy_path).read_bytes())
+    policy = json.loads(config["policy_bytes"])
     update(policy)
     raw = json.dumps(policy).encode()
-    Path(config.policy_path).write_bytes(raw)
-    contract = json.loads(Path(config.contract_path).read_bytes())
+    root = model._atlas_export_dir
+    (root / "policy.json").write_bytes(raw)
+    contract = json.loads(config["contract_bytes"])
     contract["files"]["policy.json"].update(sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw))
     contract["policy_sha256"] = hashlib.sha256(raw).hexdigest()
-    Path(config.contract_path).write_text(json.dumps(contract))
-    # These tests exercise adapter policy validation, using an explicitly selected
-    # new source fixture. Hash-authentication tests retain the original config.
-    selected = replace(
-        config,
-        expected_contract_sha256=hashlib.sha256(Path(config.contract_path).read_bytes()).hexdigest(),
-        expected_policy_sha256=hashlib.sha256(raw).hexdigest(),
-    )
-    return (*replay[:3], selected)
+    (root / "manifest.json").write_text(json.dumps(contract))
+    return (*replay[:3], selection(root))
 
 
 @pytest.mark.parametrize("change,error", [
@@ -150,38 +159,14 @@ def test_training_is_refused(replay):
         invoke(replay)
 
 
-def test_conversion_normalizes_before_final_bundle(replay, tmp_path):
-    from m2m import convert
-    from m2m.capture.bundle import write_bundle
-    from atlas_mlir_native.source_normalize import normalize
-
-    model, inputs, _, config = replay
-    program = invoke(replay)
-    bundle = tmp_path / "bundle"
-    bundle.mkdir()
-    result = convert(program, inputs, quantization=config, quantization_preapplied=True,
-                     capture_trace=True, backend="fx_importer", normalize=normalize,
-                     weights_path=str(bundle / "weights.safetensors"))
-    assert result.ok, result.diagnostics
-    assert "func.call" not in result.mlir_text
-    assert "atlas.quantize_act" in result.mlir_text and "atlas.qlinear" in result.mlir_text
-    result.module.verify()
-    write_bundle(program, inputs, bundle, quant=config, capture_regions=False,
-                 capture_trace=True, quantization_preapplied=True, conversion_result=result)
-    assert (bundle / "model.mlir").read_text() == result.mlir_text
-    manifest = json.loads((bundle / "quantization-manifest.json").read_text())
-    assert manifest == program._m2m_external_quantization_manifest
-    assert (bundle / "capture_receipt.json").is_file()
-
-
-def test_duplicate_installed_adapter_fails_closed(replay, tmp_path, monkeypatch):
+def test_duplicate_installed_adapter_fails_closed(tmp_path, monkeypatch):
     duplicate = tmp_path / "duplicate-0.0.1.dist-info"
     duplicate.mkdir()
     (duplicate / "METADATA").write_text("Metadata-Version: 2.1\nName: duplicate\nVersion: 0.0.1\n")
     (duplicate / "entry_points.txt").write_text("[m2m.quantization_adapters]\natlas_fp8 = atlas_m2m_adapter:atlas_fp8_adapter\n")
     monkeypatch.syspath_prepend(str(tmp_path))
-    with pytest.raises(ValueError, match="found 2"):
-        invoke(replay)
+    with pytest.raises(toolchain.ToolchainError, match="expected one"):
+        provenance.unique_plugins()
 
 
 def test_explicit_wrapper_prefix_authenticates_exact_source_names(replay):
@@ -198,9 +183,9 @@ def test_explicit_wrapper_prefix_authenticates_exact_source_names(replay):
     boundary = Boundary(model).eval()
     boundary._atlas_export_dir = model._atlas_export_dir
     boundary._atlas_export_prefix = "model."
-    captured = apply_external_quantization(boundary, inputs, config)
+    captured, manifest = atlas_fp8_adapter(boundary, inputs, **config)
     assert torch.equal(captured.module()(*inputs), expected)
-    buffers = captured._m2m_external_quantization_manifest["atlas"]["buffers"]
+    buffers = manifest["atlas"]["buffers"]
     assert buffers["model.proj.weight_codes"]["source_name"] == "proj.weight_codes"
 
 
@@ -237,10 +222,9 @@ def test_decoder_attention_uses_policy_sites_and_uint8(tmp_path):
                                                requires_grad=False)
     boundary._atlas_export_dir = tmp_path
     boundary._atlas_export_prefix = "model."
-    selected = ExternalQuantizationConfig("atlas_fp8", tmp_path / "manifest.json", tmp_path / "policy.json")
-    captured = invoke((boundary, inputs, expected, selected))
+    captured, manifest = invoke((boundary, inputs, expected, selection(tmp_path)))
     assert torch.equal(captured.module()(*inputs), expected)
-    extension = captured._m2m_external_quantization_manifest["atlas"]
+    extension = manifest["atlas"]
     assert extension["graph_constants"]
     for name, record in extension["graph_constants"].items():
         assert name not in extension["buffers"]
@@ -254,13 +238,6 @@ def test_decoder_attention_uses_policy_sites_and_uint8(tmp_path):
         if call["target"] == "atlas.quantize_act.default":
             assert call["results"][0]["dtype"] == "uint8"
             assert call["results"][1]["dtype"] == "int32"
-    from m2m import convert
-    from atlas_mlir_native.source_normalize import normalize
-    converted = convert(captured, inputs, quantization=selected, quantization_preapplied=True,
-                        capture_trace=True, backend="fx_importer", normalize=normalize)
-    assert converted.ok, converted.diagnostics
-    assert "func.call" not in converted.mlir_text
-    assert "atlas.qk_matmul" in converted.mlir_text and "atlas.pv_matmul" in converted.mlir_text
 
 
 def test_layer_policy_identity_must_match_lifted_weights(replay):
@@ -282,24 +259,6 @@ def test_static_exponent_tensor_must_match_policy_literal(replay):
         invoke(replay)
 
 
-def test_target_prepare_model_returns_exact_stamped_program(replay):
-    from atlas_mlir_native.capture import prepare_model
-
-    model, inputs, expected, selected = replay
-    captured, forwarded_inputs = prepare_model(
-        model, inputs, selected.contract_path, selected.policy_path,
-        expected_contract_sha256=selected.expected_contract_sha256,
-        expected_policy_sha256=selected.expected_policy_sha256,
-    )
-    assert isinstance(captured, torch.export.ExportedProgram)
-    assert forwarded_inputs == inputs
-    assert all(left is right for left, right in zip(forwarded_inputs, inputs))
-    assert torch.equal(captured.module()(*inputs), expected)
-    manifest = captured._m2m_external_quantization_manifest
-    ids = {node.meta["_m2m_node_id"] for node in captured.graph.nodes}
-    assert {call["node_id"] for call in manifest["atlas"]["calls"]} <= ids
-
-
 def test_custom_quantized_forward_is_not_overwritten(replay):
     original = replay[0].proj.forward
     replay[0].proj.forward = original
@@ -309,25 +268,36 @@ def test_custom_quantized_forward_is_not_overwritten(replay):
 
 
 def saved_replay(replay, tmp_path):
-    program = invoke(replay)
+    program, _ = invoke(replay)
     path = tmp_path / "native.pt2"
     torch.export.save(program, path)
     selected = load_program(path)
-    selected._atlas_export_dir = replay[3].contract_path.parent
+    selected._atlas_export_dir = replay[0]._atlas_export_dir
     selected._atlas_saved_program_path = path
     selected._atlas_saved_program_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
     return selected
+
+
+def test_registration_precedes_load(tmp_path):
+    events = []
+    with patch("torch.export.load", side_effect=lambda path: events.append("load")), \
+            patch("atlas_m2m_adapter.adapter.importlib.import_module", side_effect=events.append):
+        load_program(tmp_path / "unused.pt2")
+    assert events == ["atlas_fx_ops", "load"]
 
 
 def test_saved_native_entry_preserves_graph_and_source_bytes(replay, tmp_path):
     selected = saved_replay(replay, tmp_path)
     graph = str(selected.graph)
     state = {k: tensor_record(v) for k, v in selected.state_dict.items() if v.device.type != "meta"}
-    captured = apply_external_quantization(selected, replay[1], replay[3])
+    captured, manifest = atlas_fp8_adapter(selected, replay[1], **replay[3])
+    for name in ("proj.weight_codes", "proj.weight_scale_exp"):
+        assert torch.equal(dict(captured.named_buffers())[name], dict(replay[0].named_buffers())[name])
+    assert torch.equal(captured.state_dict["head.weight"], replay[0].head.weight)
     assert captured is selected
     assert str(captured.graph) == graph
     assert state == {k: tensor_record(v) for k, v in captured.state_dict.items() if v.device.type != "meta"}
-    attestation = captured._m2m_external_quantization_manifest["atlas"]["saved_native_program"]
+    attestation = manifest["atlas"]["saved_native_program"]
     assert attestation["no_native_calls"] is False
     assert "host_only" not in attestation
 
@@ -345,29 +315,16 @@ def test_saved_host_head_authenticates_bf16_weight(replay, tmp_path):
     path = tmp_path / "host.pt2"
     torch.export.save(exported, path)
     selected = load_program(path)
-    selected._atlas_export_dir = config.contract_path.parent
+    selected._atlas_export_dir = original._atlas_export_dir
     selected._atlas_saved_program_path = path
     selected._atlas_saved_program_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
-    captured = apply_external_quantization(selected, inputs, config)
-    manifest = captured._m2m_external_quantization_manifest
-    assert not manifest["atlas"]["calls"]
-    assert "host_only" not in manifest["atlas"]["saved_native_program"]
-    assert manifest["atlas"]["saved_native_program"]["no_native_calls"] is True
-    assert tensor_record(captured.state_dict["head.weight"]) == tensor_record(original.head.weight)
-
-
-@pytest.mark.parametrize("role", ["contract", "policy"])
-@pytest.mark.parametrize("invalid", [None, "", "0" * 63, "G" * 64])
-def test_target_prepare_model_requires_source_digests_before_files(tmp_path, role, invalid):
-    from atlas_mlir_native.capture import prepare_model
-
-    hashes = {"expected_contract_sha256": "0" * 64, "expected_policy_sha256": "0" * 64}
-    hashes[f"expected_{role}_sha256"] = invalid
-    # Missing paths and a non-model sentinel prove validation happens before
-    # source file access, model mutation, or adapter entry-point selection.
-    with patch("m2m.capture.external_quantization._entry_point", side_effect=AssertionError("capture ran")):
-        with pytest.raises(ValueError, match="expected source SHA-256"):
-            prepare_model(object(), (), tmp_path / "missing-contract", tmp_path / "missing-policy", **hashes)
+    assert tensor_record(selected.state_dict["head.weight"]) == tensor_record(original.head.weight)
+    with pytest.raises(ValueError, match="no native Atlas calls"):
+        atlas_fp8_adapter(selected, inputs, **config)
+    with torch.no_grad():
+        selected.state_dict["head.weight"][0, 0] += 1
+    with pytest.raises(ValueError, match="state differs"):
+        atlas_fp8_adapter(selected, inputs, **config)
 
 
 @pytest.mark.parametrize("case,error", [
@@ -378,9 +335,9 @@ def test_target_prepare_model_requires_source_digests_before_files(tmp_path, rol
     ("saved_graph", "saved native graph differs"),
     ("saved_dtype", "saved native graph differs"),
     ("saved_shape", "saved native graph differs"),
-    ("contract", "selected contract sha256 differs"),
-    ("policy", "selected policy sha256 differs"),
-    ("replacement", "selected contract sha256 differs"),
+    ("contract", "selected contract/policy bytes"),
+    ("policy", "selected contract/policy bytes"),
+    ("replacement", "selected contract/policy bytes"),
     ("symlink", "export paths must not use symlinks"),
 ])
 def test_mutations_fail_closed(replay, tmp_path, case, error):
@@ -414,17 +371,7 @@ def test_mutations_fail_closed(replay, tmp_path, case, error):
         # Coherent replacement must still fail the originally selected receipt.
         rewrite_policy(replay, lambda policy: policy.update(replacement_marker=True))
 
+    if case in {"contract", "policy"}:
+        config[case + "_bytes"] += b" "
     with pytest.raises(ValueError, match=error):
-        if case in {"contract", "policy", "replacement"}:
-            from atlas_mlir_native.capture import prepare_model
-
-            hashes = {"expected_contract_sha256": config.expected_contract_sha256,
-                      "expected_policy_sha256": config.expected_policy_sha256}
-            if case != "replacement":
-                hashes[f"expected_{case}_sha256"] = "0" * 64
-            with patch("m2m.capture.external_quantization._entry_point", side_effect=AssertionError("capture ran")):
-                prepare_model(model, inputs, config.contract_path, config.policy_path, **hashes)
-        elif case.startswith("saved_"):
-            apply_external_quantization(model, inputs, config)
-        else:
-            invoke(replay)
+        invoke((model, inputs, None, config))

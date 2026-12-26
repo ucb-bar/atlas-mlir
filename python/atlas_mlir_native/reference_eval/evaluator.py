@@ -14,8 +14,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-import contextvars
-
 import numpy as np
 
 
@@ -127,7 +125,7 @@ _VIEW_OPS = frozenset({"aten.slice.Tensor", "aten.select.int", "aten.view.defaul
                        "aten.unsqueeze.default", "aten.transpose.int", "aten.permute.default", "aten.expand.default",
                        "aten.alias.default", "aten.detach.default", "aten._assert_tensor_metadata.default"})
 _FRESH_RESULT_OPS = frozenset({"aten.add.Tensor", "aten.clone.default", "aten.lift_fresh_copy.default",
-                               "atlas.qlinear.default"})
+                               "aten.mul.Tensor", "atlas.qlinear.default"})
 
 
 def _out_of_place(target):
@@ -358,68 +356,18 @@ def _pad(args, kwargs):
     return Tensor(np.pad(value.raw[tuple(crop)], widths, constant_values=fill), value.dtype)
 
 
-def _host_quantize_act(args, kwargs, rules):
-    """Evaluate the authored host quantizer with the shared raw encoding rules."""
-    from . import device
-    x, mode, reduce, rule, static_exp, code_dtype, tag, rows = device._arguments(
-        args, kwargs, ("x", "mode", "reduce", "rule", "static_exp", "code_dtype", "tag", "rows"), ("", 32))
-    if (not rules.get("authenticated_placement") or mode not in {"dynamic", "static"}
-            or rules.get("selected_routes") != ["source_" + mode + "_quantize"]):
-        raise ValueError("host activation quantizer requires its authenticated selected route")
-    if not isinstance(x, Tensor) or x.dtype not in {"bf16", "f32"}:
-        raise ValueError("activation quantizer requires BF16 or F32 source bytes")
-    if code_dtype != "uint8" or not isinstance(tag, str):
-        raise ValueError("activation quantizer requires uint8 codes and a string tag")
-    if (type(rows) is not int or not 1 <= rows < 1 << 31
-            or static_exp is not None and (type(static_exp) is not int or not -(1 << 31) <= static_exp < 1 << 31)):
-        raise ValueError("quantizer rows/static_exp must be bounded source integers")
-    if not x.raw.size or mode == "dynamic" and not x.raw.ndim:
-        raise ValueError("host activation quantizer requires nonempty logical storage")
-    values = x.raw if x.dtype == "bf16" else x.raw.view(np.float32)
-    codes, exponent = device.quantize_act(values, mode, reduce, rule, static_exp, rows)
-    return Tensor(codes, "u8"), Tensor(exponent, "i32")
-
-
-# A coverage audit (coverage.py) while one runs: it records the rule that evaluates each node and stands in for the
-# device contraction kernel. None during an ordinary evaluation.
-_AUDIT = contextvars.ContextVar("reference_coverage_audit", default=None)
-
-
-def _route(name):
-    audit = _AUDIT.get()
-    if audit is not None:
-        audit.route(name)
-
-
 def _call(target, args, kwargs, target_rules=None, *, capture_order=None, require_capture_order=False):
-    from . import host, device, placed_device
+    from . import host, device
     if capture_order is not None:
-        _route("host")
         return host.call(target, args, kwargs, target_rules, capture_order=capture_order)
-    if (target_rules or {}).get("numerical_stages") is not None:
-        from . import stages
-        _route("stages")
-        return stages.call(target, args, kwargs, target_rules)
-    if (target_rules or {}).get("execution") == "device" and placed_device.handles(target):
-        _route("placed_device")
-        return placed_device.call(target, args, kwargs, target_rules)
     if device.handles(target):
-        if ((target_rules or {}).get("execution") == "host" and
-                ((target_rules or {}).get("authenticated_placement") or "selected_routes" in (target_rules or {}))):
-            if target == "atlas.quantize_act.default":
-                _route("host_quantize_act")
-                return _host_quantize_act(args, kwargs, target_rules)
-            raise ValueError("no host source adapter for placed Atlas operation " + target)
-        _route("device")
         return device.call(target, args, kwargs, target_rules)
     if (target_rules or {}).get("execution") == "device" and target not in _HOST_OPS:
         raise ValueError("no placed-device source adapter for " + target)
     if host.handles(target):
         if require_capture_order and target in host.CAPTURE_ORDER_REQUIRED:
             raise ValueError(f"no authenticated captured host order for {target}")
-        _route("host")
         return host.call(target, args, kwargs, target_rules)
-    _route("evaluator")
     if target == "aten.embedding.default":
         _arity(args, kwargs, 2, 5)
         weight, indices = map(_tensor, args[:2])
@@ -542,18 +490,6 @@ def _resolve(value, env, owners):
     return value
 
 
-def _writes(target):
-    """copy_, or an in-place op whose out-of-place form changes values (detach_ and other alias ops write nothing)."""
-    target = str(target)
-    return target == "aten.copy_.default" or (_out_of_place(target) or "aten.detach.default") not in _VIEW_OPS
-
-
-def _unrepeatable(target):
-    """Random or uninitialized sources, which no compile-time constant may stand for."""
-    name = str(target).split(".")[1] if str(target).count(".") == 2 else str(target)
-    return any(word in name for word in ("rand", "bernoulli", "normal", "uniform", "multinomial", "poisson", "empty"))
-
-
 def _tensors(value):
     if isinstance(value, Tensor):
         yield value
@@ -623,13 +559,8 @@ def _input(node, constants, inputs):
 
 
 def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
-             target_rules: Mapping | None = None, *, observer=None, decisions=None, audit=None,
-             host_orders=None) -> EvaluationResult:
+             target_rules: Mapping | None = None, *, host_orders=None) -> EvaluationResult:
     """Evaluate in source list order, or raise at the first unsupported node.
-
-    With ``audit`` (a coverage.Audit), every node is checked as usual, but a refusal is recorded and the node is bound
-    to the audit's stand-in value so the walk continues; an audit returns no outputs. See coverage.py. Without one,
-    no audit is active, even inside another audit's walk.
 
     Bindings may use ``input_target``, placeholder ``target``, or node id.
     The source metadata controls the logical dtype; unsigned BF16/F32 inputs
@@ -638,31 +569,11 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
     """
     if not isinstance(constants, Mapping) or not isinstance(inputs, Mapping):
         raise TypeError("constants and inputs must be source binding mappings")
-    if audit is not None and observer is not None:
-        raise TypeError("an audit compares no values, so it takes no observer")
     env, owners, completed = {}, {}, []
     buffers, single_reader = _Buffers(), _single_reader(nodes)
-    # Nodes whose value every run shares: lifted constant tensors, and deterministic calls that read only such nodes
-    # and literals. A write into storage (copy_, or an in-place op that changes values) is never input-free, and it
-    # taints the written storage, so every alias of it and every later reader of it is not input-free either.
-    input_free, tainted = set(), set()
-    token = _AUDIT.set(audit)
-    try:
-        result = _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisions, audit, env, owners, completed,
-                       buffers, single_reader, input_free, tainted)
-    finally:
-        _AUDIT.reset(token)
-    # No stand-in value leaves an audit.
-    return EvaluationResult(None, {}, ()) if audit is not None else result
-
-
-def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisions, audit, env, owners, completed,
-          buffers, single_reader, input_free, tainted):
     output, seen_output = None, False
     fresh = set()
     for node in nodes:
-        if audit is not None:
-            audit.begin(node)
         try:
             if seen_output:
                 raise ValueError("source node appears after output")
@@ -671,23 +582,10 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                 raise ValueError(reason)
             op = node["op"]
             if op == "placeholder":
-                _route("input")
                 value = _input(node, constants, inputs)
-                if node.get("input_kind") == "CONSTANT_TENSOR":
-                    input_free.add(node["id"])
             else:
                 args = _resolve(node.get("args", []), env, owners)
                 kwargs = _resolve(node.get("kwargs", {}), env, owners)
-                writes = _writes(node.get("target"))
-                if (op == "call_function" and not writes and not _unrepeatable(node.get("target"))
-                        and all(owners.get(ref, ref) in input_free
-                                for ref in _references([node.get("args", []), node.get("kwargs", {})]))
-                        and not any(id(_root(value.raw)) in tainted for value in _tensors([args, kwargs]))):
-                    input_free.add(node["id"])
-                if writes and args and isinstance(args[0], Tensor):
-                    tainted.add(id(_root(args[0].raw)))
-                if audit is not None:
-                    audit.resolved(args, kwargs, target_rules or {})
                 if node.get("target") == "<built-in function getitem>" and node.get("args"):
                     source = node["args"][0]
                     if isinstance(source, Mapping) and "node_id" in source:
@@ -697,15 +595,12 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                 if node.get("target") not in _VIEW_OPS | _BUFFER_OPS:
                     buffers.read([args, kwargs])
                 if op == "output":
-                    _route("output")
                     _arity(args, kwargs, 1)
                     value = output = args[0]
                     seen_output = True
                 elif node["target"] == "aten.empty_like.default":
-                    _route("buffer")
                     value = buffers.empty_like(args, kwargs)
                 elif node["target"] == "aten.copy_.default":
-                    _route("buffer")
                     value = buffers.copy_(args, kwargs)
                 elif _out_of_place(node["target"]):
                     # In place on a value nothing else reads equals out of place under this node's own placement.
@@ -714,9 +609,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                     source = owners.get(key, key)
                     if source not in single_reader or key not in fresh:
                         raise ValueError("in-place source op is admitted only on a computed value with fresh storage that no other node reads")
-                    rules = (decisions.node_rules(node, target_rules or {}, input_free=node["id"] in input_free)
-                             if decisions else target_rules)
-                    value = _call(_out_of_place(node["target"]), args, kwargs, rules)
+                    value = _call(_out_of_place(node["target"]), args, kwargs, target_rules)
                     if not isinstance(value, Tensor) or value.raw.shape != args[0].raw.shape:
                         raise ValueError("in-place result differs from its destination's shape")
                     if value.dtype != args[0].dtype:
@@ -725,7 +618,6 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                             raise ValueError("in-place result dtype cannot be cast to its destination's")
                         value = _convert(value, args[0].dtype)
                 elif node["target"] in {"aten.cat.default", "aten.stack.default"}:
-                    _route("evaluator")
                     _arity(args, kwargs, 1, 2, ("dim",))
                     if len(args) == 2 and "dim" in kwargs:
                         raise ValueError("duplicate tensor sequence dimension")
@@ -747,8 +639,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                             raise ValueError("axis must be an integer")
                         value = Tensor(storage[0].copy(), dtype)
                 else:
-                    rules = (decisions.node_rules(node, target_rules or {}, input_free=node["id"] in input_free)
-                             if decisions else target_rules)
+                    rules = target_rules
                     if node["target"].startswith("aten._upsample_bilinear2d_aa."):
                         capability = node.get("source_cpu_capability")
                         override = (target_rules or {}).get("source_cpu_capability")
@@ -765,18 +656,8 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                                 for operand in _tensors((args, kwargs)))):
                 fresh.update([node["id"], *(result["id"] for result in node.get("results", ()))])
             completed.append(node["id"])
-            if observer is not None:
-                observer(node, value)
         except (ValueError, KeyError, TypeError, IndexError, OverflowError) as exc:
-            if audit is None:
-                raise EvaluationError(node, str(exc), completed) from exc
-            # Record the refusal and continue with the audit's stand-in for this node's declared result; a refused
-            # output is recorded and ends the graph with no stand-in output.
-            stand_in = audit.refused(node, str(exc))
-            if node.get("op") == "output":
-                seen_output = True
-            elif node.get("id") not in env:
-                _bind(node, stand_in, env, owners)
+            raise EvaluationError(node, str(exc), completed) from exc
     if not seen_output:
         raise EvaluationError({"id": "<end>", "target": "output"}, "source graph has no output node", completed)
     return EvaluationResult(output, env, tuple(completed))

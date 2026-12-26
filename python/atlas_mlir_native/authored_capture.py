@@ -228,7 +228,7 @@ def capture_authored(source, output):
     saved, inputs = load_saved_program(source)
     saved, receipt = atlas_fp8_adapter(
         saved, inputs, contract_bytes=(source.export_dir / "manifest.json").read_bytes(),
-        policy_bytes=(source.export_dir / "policy.json").read_bytes(), authored=True,
+        policy_bytes=(source.export_dir / "policy.json").read_bytes(),
     )
     calls = receipt["atlas"]["calls"]
     native_sites = {call["node_id"] for call in calls}

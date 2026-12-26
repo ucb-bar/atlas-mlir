@@ -13,7 +13,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 BASE = 0x90000000
 IMEM, START, STATUS = 0x20000, 0x40018, 0x40008
-PLAN = dict(output_addresses=[BASE + 64], output_bytes=4, input_addresses=[BASE], input_payload_bytes=[4])
+PLAN = dict(schema='atlas.oot.tile-abi.v1', output_addresses=[BASE + 64], output_bytes=4, input_addresses=[BASE],
+            input_payload_bytes=[4])
 
 
 def isa():

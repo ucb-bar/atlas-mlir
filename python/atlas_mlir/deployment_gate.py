@@ -12,9 +12,6 @@ import sys
 
 from .deploy import Gate, Refusal, check_hashes, digest, safe_path
 
-# Completion deadline of one composed step, in simulation and on the bench. The slowest staged step measured in
-# simulation takes under 30 s, so 300 s leaves a tenfold margin and bounds how long a hung step holds the bench.
-STEP_TIMEOUT_SECONDS = 300
 # The exactness checker this atlas-mlir ships (README.md there); qualified_native_dot.* are bound by its qualification.
 CHECKER = Path(__file__).resolve().with_name('exactness')
 CHECKER_FILES = ('check_model.py', 'functional_runtime.py', 'model_runtime.py', 'qualified_native_dot.py',
@@ -85,16 +82,10 @@ def prepare_binding(context):
     if session := context.get('session_invocation'):
         session.verify(manifest)
         inputs = session.inputs
-    elif source := context.get('authored_export'):
+    else:
+        source = context['authored_export']
         source.verify_unchanged()
         inputs = [(row.dtype.lower(), row.shape, row.read_bytes()) for row in source.fixtures[0].inputs]
-    else:
-        from atlas_mlir_native.reference_eval.source_io import capture_inputs, capture_sources
-
-        capture = out / 'capture'
-        capture_root, nodes, _ = capture_sources(capture, receipt_sha256=digest(capture / 'capture_receipt.json'))
-        inputs = [(tensor.dtype, tensor.raw.shape, tensor.raw.tobytes(order='C'))
-                  for tensor in capture_inputs(capture_root, nodes).values()]
     if sorted(row['index'] for row in deployment['inputs']) != list(range(len(inputs))):
         raise Refusal('source and deployment input indices differ')
     payloads = {}
@@ -153,19 +144,13 @@ def _reference(context, deployment):
             raise Refusal('session requires its bound independent checkpoint evaluator')
     elif record.get('ordinary_framework_kernels_called') is not False:
         raise Refusal('independent source reference authentication missing')
-    elif source := context.get('authored_export'):
+    else:
+        source = context['authored_export']
         if record.get('mode') != 'source_export' or record.get('inventory') != source.inventory:
             raise Refusal('reference authenticated export inventory differs')
         binding = str(context['authored_capture_binding'])
         if record.get('export_capture_binding_sha256') != context['authored_hashes'][binding]:
             raise Refusal('reference authenticated capture binding differs')
-    else:
-        if record.get('authentication', {}).get('receipt_sha256') != digest(context['out'] / 'capture/capture_receipt.json'):
-            raise Refusal('reference capture identity differs')
-        identities = record.get('compiler_decision_inputs', {}).get('identities', {})
-        app_manifest = context['out'] / 'compiled/application/manifest.json'
-        if identities.get(str(app_manifest)) != digest(app_manifest):
-            raise Refusal('reference selected application identity differs')
     values = _archive(root / 'expected.npz')
     rows = deployment['outputs']
     if not rows or set(values) != {f"output_{row['index']}" for row in rows}:
@@ -301,16 +286,11 @@ def bind(context):
         hashes[str(path)] = digest(path)
     if session:
         hashes.update(session.source_hashes)
-    elif source := context.get('authored_export'):
+    else:
+        source = context['authored_export']
         source.verify_unchanged()
         hashes.update({str(_member(source.root, name)): item['sha256'] for name, item in source.inventory.items()})
         hashes.update(context['authored_hashes'])
-    else:
-        for name in ('capture_receipt.json', 'frontend-trace.json', 'inputs.npz', 'weights.safetensors'):
-            path = context['out'] / 'capture' / name
-            hashes[str(path)] = digest(path)
-        policy = context['out'] / 'compiled' / 'precision-policy.json'
-        hashes[str(policy)] = digest(policy)
     rules = context['out'] / 'target-rules.json'
     hashes[str(rules)] = digest(rules)
     context.update(bundle=bundle, deployment=bundle, bound_hashes=hashes)
@@ -532,397 +512,5 @@ def exact(context):
     context['checker_qualification'] = qualification
     hashes[str(receipt)] = digest(receipt)
     gate = Gate(receipt=receipt, hashes=hashes)
-    gate.verify()
-    return gate
-
-
-class ComposedGate(Gate):
-    """Pre-link composed EXACT of a staged plan: every step executed, and the declared negative rejected."""
-
-    def verify(self):
-        check_hashes(self.hashes)
-        if str(self.receipt) not in self.hashes:
-            raise Refusal('composed EXACT receipt is not authenticated')
-        record = json.loads(self.receipt.read_text())
-        positive, negative = record.get('positive', {}), record.get('negative', {})
-        if (record.get('schema') != 'atlas.composed_check.v1' or record.get('status') != 'PASS'
-                or positive.get('result') != 'EXACT' or not positive.get('regions')
-                or positive.get('completed') != positive.get('regions') or not positive.get('referenced_values')
-                or negative.get('result') != 'MISMATCH' or not negative.get('errors')
-                or record.get('bundle_inventory_sha256') != self.hashes.get(record.get('bundle_inventory'))):
-            raise Refusal('bound composed EXACT and executed output-changing mutation required')
-
-
-NEGATIVE_MASKS = (0x40, 0x80)
-
-
-def _negative_candidates(data, width):
-    """Input mutations to try, in a fixed order: the first, middle, and last nonzero elements, each with bit 6 and
-    then bit 7 of its most significant byte flipped (for floats the top exponent bit, then the sign)."""
-    nonzero = [i for i in range(0, len(data), width) if any(data[i:i + width])]
-    if not nonzero:
-        return []
-    middle = (len(data) // width // 2) * width
-    elements = []
-    for element in (nonzero[0], next((i for i in nonzero if i >= middle), nonzero[-1]), nonzero[-1]):
-        if element not in elements:
-            elements.append(element)
-    return [(element + width - 1, mask) for element in elements for mask in NEGATIVE_MASKS]
-
-
-def _mutated_reference(context, inputs, destination):
-    """The independent source reference of this deployment on supplied inputs; its expected outputs."""
-    from .deployment_stages import _evaluate
-    _evaluate(context['out'], destination, destination.with_name(destination.name + '.log'), inputs)
-    return _archive(destination / 'expected.npz'), destination
-
-
-def _choose_negative(context, sources, index, value, data, width, expected, hashes):
-    """The first candidate input change whose independent reference changes an application output, recorded with
-    every candidate tried; refuse if none does."""
-    import hashlib
-    import numpy as np
-    storage = {'bf16': np.uint16, 'f32': np.float32}
-    root = context['out'] / 'negative-reference'
-    root.mkdir(exist_ok=False)
-    tried = []
-    for number, (offset, mask) in enumerate(_negative_candidates(data, width)):
-        changed = bytearray(data)
-        changed[offset] ^= mask
-        arrays = {}
-        for i, tensor in enumerate(sources):
-            raw = np.ascontiguousarray(tensor.raw)
-            if i == index:
-                raw = np.frombuffer(bytes(changed), dtype=raw.dtype).reshape(raw.shape)
-            arrays['input_%03d' % i] = raw.view(storage[tensor.dtype]) if tensor.dtype in storage else raw
-        inputs = root / ('candidate-%d.npz' % number)
-        np.savez(inputs, **arrays)
-        row = dict(candidate=number, byte_offset=offset, xor_mask=mask, before=data[offset], after=data[offset] ^ mask)
-        try:
-            outputs, destination = _mutated_reference(context, inputs, root / ('candidate-%d' % number))
-        except Refusal as error:
-            tried.append(dict(row, result='reference refused: ' + str(error)))
-            continue
-        if set(outputs) != set(expected):
-            raise Refusal('mutated reference outputs differ from the deployment outputs')
-        differs = [name for name in sorted(expected)
-                   if outputs[name].tobytes(order='C') != expected[name].tobytes(order='C')]
-        if not differs:
-            tried.append(dict(row, result='unchanged'))
-            continue
-        for path in (inputs, destination / 'reference.json', destination / 'expected.npz'):
-            hashes[str(path)] = digest(path)
-        reference = dict(inputs_sha256=digest(inputs), expected_sha256=digest(destination / 'expected.npz'),
-                         changed_outputs=differs)
-        return dict(value=value, byte_offset=offset, before=data[offset], after=data[offset] ^ mask, xor_mask=mask,
-                    candidate=number, reference=reference, tried=tried + [dict(row, result='changed')])
-    raise Refusal('no candidate input mutation changes an application output in the independent reference; tried '
-                  + '; '.join('byte %(byte_offset)d xor 0x%(xor_mask)02x: %(result)s' % row for row in tried)
-                  if tried else 'the first application input is all zero; no output-changing negative is declared')
-
-
-def bind_staged(context):
-    """Publish the composed plan of a staged application for its pre-link EXACT run.
-
-    Values are whole tensors the bench host holds; steps read and write byte ranges of
-    them in schedule order. Application inputs come from the authenticated capture,
-    application outputs are referenced by the independent source reference, and the
-    declared negative is the first candidate change of the first application input that the independent
-    reference shows changes an application output.
-    """
-    import hashlib
-    from math import prod
-    import numpy as np
-    from atlas_mlir_native.reference_eval.source_io import capture_inputs, capture_sources
-    from .chiprunner import composed
-    # Storage widths for the compiler's authenticated staged tensors.
-    dtypes = {'bf16': 'uint16', 'f32': 'float32', 'i64': 'int64', 'i32': 'int32',
-              'i8': 'int8', 'u8': 'uint8', 'bool': 'bool'}
-    from .deployment_link import RECORD_TAG
-
-    out = context['out']
-    application = out / 'compiled' / 'application'
-    artifacts = _json(application / 'manifest.json').get('stage_artifacts', {})
-    if 'deployment.json' not in artifacts or 'source-request.json' not in artifacts:
-        raise Refusal('verified application artifact inventory missing')
-    check_hashes({str(_member(application, name)): artifacts[name] for name in ('deployment.json', 'source-request.json')})
-    plan = _json(application / 'deployment.json')
-    if plan.get('schema') != 'merlin.onchip_deployment.v3' or plan.get('mode') != 'bench_staged':
-        raise Refusal('only bench staged onchip plans are composed')
-    request = _json(application / 'source-request.json')
-    types = {node['id']: node['type'] for node in request['nodes']}
-    size = lambda value: prod(types[value]['shape']) * np.dtype(dtypes[types[value]['dtype']]).itemsize
-    outputs = [row['value'] for row in plan['application_outputs']]
-    if outputs != request['outputs']:
-        raise Refusal('staged application outputs differ from the source outputs')
-    rows = [dict(index=i, id=value, role='public_output', type=types[value], bytes=size(value))
-            for i, value in enumerate(outputs)]
-    record, _ = _reference(context, dict(outputs=rows))
-    expected = _archive(context['reference'] / 'expected.npz')
-    capture = out / 'capture'
-    root, nodes, _ = capture_sources(capture, receipt_sha256=digest(capture / 'capture_receipt.json'))
-    captured = capture_inputs(root, nodes)
-    sources, source_ids = list(captured.values()), list(captured)
-
-    bundle = out / 'bundle'
-    bundle.mkdir(exist_ok=False)
-    hashes = dict(context.get('objects', {}).get('hashes', {}))
-    members = []
-
-    def write(name, data):
-        path = _member(bundle, name)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        hashes[str(path)] = hashlib.sha256(data).hexdigest()
-        members.append(name)
-        return name
-
-    def member(name):
-        # Only compiler-authenticated members; each is copied once.
-        if 'application/' + name in members:
-            return 'application/' + name
-        if name not in artifacts:
-            raise Refusal('staged member is not an authenticated application artifact: ' + name)
-        data = _member(application, name).read_bytes()
-        if hashlib.sha256(data).hexdigest() != artifacts[name]:
-            raise Refusal('application changed while binding')
-        return write('application/' + name, data)
-
-    def span(source):
-        return {key: source[key] for key in ('offset', 'bytes', 'count', 'stride')}
-
-    values, first = {}, None
-    for step in plan['steps']:
-        for load in step['loads']:
-            source = load['source']
-            if source['kind'] == 'parameter':
-                continue
-            if source['kind'] not in ('application_input', 'step_output'):
-                raise Refusal('unsupported staged load source: ' + str(source['kind']))
-            row = values.setdefault(source['value'], dict(id=source['value'], bytes=size(source['value'])))
-            if source['kind'] == 'application_input' and 'file' not in row:
-                if not 0 <= source['index'] < len(sources):
-                    raise Refusal('staged application input index is outside the source inputs')
-                tensor = sources[source['index']]
-                if (tensor.dtype != types[row['id']]['dtype'] or list(tensor.raw.shape) != types[row['id']]['shape']
-                        or tensor.raw.nbytes != row['bytes']):
-                    raise Refusal('source input type or size differs from the staged value: ' + row['id'])
-                row['file'] = write('inputs/%s.bin' % row['id'], tensor.raw.tobytes(order='C'))
-                if first is None:
-                    first, first_index = row, source['index']
-        for read in step['reads']:
-            values.setdefault(read['destination']['value'], dict(id=read['destination']['value'],
-                                                                 bytes=size(read['destination']['value'])))
-    loaded = [(load['source']['index'], load['source']['value']) for step in plan['steps'] for load in step['loads']
-              if load['source']['kind'] == 'application_input']
-    if first is None or not {index for index, _ in loaded} <= set(range(len(sources))):
-        raise Refusal('source and staged application input indices differ')
-    if {index for index, _ in loaded} != set(range(len(sources))):
-        _unconsumed_inputs(nodes, source_ids, request, loaded)
-    for index, value in enumerate(outputs):
-        if value not in values:
-            raise Refusal('staged application output is never written: ' + value)
-        if not np.any(expected[f'output_{index}']):
-            raise Refusal('all-zero application output reference refuses coverage: ' + value)
-        values[value]['reference'] = write('reference/%s.bin' % value, expected[f'output_{index}'].tobytes(order='C'))
-    # Only application outputs are referenced, so the negative must reach an output. A trained model can absorb a
-    # fixed mutation (a saturated corner pixel), so the independent reference decides: candidates in a fixed order
-    # (see _negative_candidates) are evaluated on the source inputs and the first that changes an application
-    # output is the one input change executed. Temporary rule; replacement: referenced step boundaries, where any
-    # one-bit flip is seen at its first consumer.
-    data = bytearray(_member(bundle, first['file']).read_bytes())
-    width = np.dtype(dtypes[types[first['id']]['dtype']]).itemsize
-    mutation = _choose_negative(context, sources, first_index, first['id'], bytes(data), width, expected, hashes)
-    offset = mutation['byte_offset']
-    data[offset] ^= mutation['xor_mask']
-    negative = dict(value=first['id'], file=write('negative/%s.bin' % first['id'], bytes(data)))
-
-    regions, blobs = [], {}
-    for step in plan['steps']:
-        package = step['package']
-        root = 'steps/%s/' % package
-        deployment = _json(_member(bundle, member(root + 'deployment.json')))
-        abi = _json(_member(application, root + 'handoff/abi.json'))
-        region = dict(id='step_%03d_%s' % (step['step'], package), kind='application', window=deployment['window'],
-                      deployment='application/' + root + 'deployment.json', launches=step['launches'],
-                      images=[dict(program=member(row['path']),
-                                   plan=member(str(Path(row['path']).parent / 'execution_plan.json')))
-                              for row in deployment['provider']['images']],
-                      sources=[member(root + 'handoff/' + name)
-                               for name in (abi['source'], abi['header'], 'deployment_adapter.h')],
-                      inputs=[], weights=[], outputs=[])
-        for load in step['loads']:
-            source, row = load['source'], dict(id=load['port'], address=load['address'], bytes=load['bytes'])
-            if source['kind'] == 'parameter':
-                if source['path'] not in blobs:
-                    blobs[source['path']] = _member(bundle, member(source['path'])).read_bytes()
-                if hashlib.sha256(composed.gather(blobs[source['path']], span(source), load['bytes'])).hexdigest() != source['sha256']:
-                    raise Refusal('staged parameter range differs from its digest: ' + load['port'])
-                region['weights'].append(dict(row, file=member(source['path']), range=span(source)))
-            else:
-                region['inputs'].append(dict(row, source=dict(value=source['value'], range=span(source))))
-        for read in step['reads']:
-            region['outputs'].append(dict(id=read['port'], address=read['address'], bytes=read['bytes'],
-                                          value=dict(id=read['destination']['value'], range=span(read['destination']))))
-        regions.append(region)
-    deployment_outputs = []
-    for index, item in enumerate(plan['application_outputs']):
-        producer = regions[item['producer_steps'][-1]]
-        match = [row for row in producer['outputs'] if row['value']['id'] == item['value']]
-        if len(match) != 1 or match[0]['bytes'] != values[item['value']]['bytes']:
-            raise Refusal('application output is not one whole step output: ' + item['value'])
-        deployment_outputs.append(dict(index=index, id=item['value'], address=match[0]['address'],
-                                       bytes=match[0]['bytes'], source=dict(region=producer['id'], output=match[0]['id'])))
-    manifest = dict(runner=dict(schema='atlas.kit.v1', record_tag=RECORD_TAG),
-                    composed=dict(values=list(values.values()), regions=regions, negative=negative,
-                                  timeout_seconds=STEP_TIMEOUT_SECONDS),
-                    deployment=dict(outputs=deployment_outputs),
-                    staged=dict(application_manifest_sha256=digest(application / 'manifest.json'),
-                                reference_sha256=digest(context['reference'] / 'reference.json'), negative=mutation))
-    write('manifest.json', (json.dumps(manifest, indent=1) + '\n').encode())
-    (bundle / 'SHA256SUMS').write_text(''.join(hashes[str(bundle / name)] + '  ' + name + '\n' for name in sorted(members)))
-    hashes[str(bundle / 'SHA256SUMS')] = digest(bundle / 'SHA256SUMS')
-    try:
-        composed.load_plan(bundle)
-    except (ValueError, KeyError) as error:
-        raise Refusal('composed plan refused: ' + str(error)) from error
-    for name in ('reference.json', 'expected.npz'):
-        hashes[str(context['reference'] / name)] = digest(context['reference'] / name)
-    for name in ('capture_receipt.json', 'frontend-trace.json', 'inputs.npz', 'weights.safetensors'):
-        hashes[str(capture / name)] = digest(capture / name)
-    rules = out / 'target-rules.json'
-    policy = out / 'compiled' / 'precision-policy.json'
-    hashes.update({str(rules): digest(rules), str(policy): digest(policy)})
-    context.update(bundle=bundle, bound_hashes=hashes)
-
-
-def _unconsumed_inputs(nodes, source_ids, request, loaded):
-    """A source input the staged plan never loads must be unconsumed in both the captured graph and the compiler's request.
-
-    `loaded` lists (source input index, staged value) for every staged load. Captured placeholders pair
-    in order with the request's input order, and every load must name its index's own request argument.
-    An unloaded input then has no consumer in either graph, so no output depends on it.
-    """
-    def strings(item, found):
-        # Dict keys count as well as values, since a section such as input_storages is keyed by value id.
-        if isinstance(item, dict):
-            for key, value in item.items():
-                strings(key, found)
-                strings(value, found)
-        elif isinstance(item, (list, tuple)):
-            for value in item:
-                strings(value, found)
-        elif isinstance(item, str):
-            found.add(item)
-        return found
-
-    differ = 'source and staged application input indices differ'
-    # A non-str or repeated id cannot be matched against uses, so the rule refuses rather than guess.
-    ids = [node.get('id') for node in nodes]
-    request_ids = [node.get('id') for node in request['nodes']]
-    if (any(not isinstance(node_id, str) for node_id in ids + request_ids)
-            or len(set(ids)) != len(ids) or len(set(request_ids)) != len(request_ids)):
-        raise Refusal(differ)
-    placeholders = [node['id'] for node in nodes if node.get('op') == 'placeholder']
-    order = request.get('input_order', [])
-    if len(placeholders) != len(order) or not set(source_ids) <= set(placeholders):
-        raise Refusal(differ)
-    argument = dict(zip(placeholders, order))
-    if any(argument[source_ids[index]] != value for index, value in loaded):
-        raise Refusal(differ)
-    # Any string outside a node's own id may name a value, so every other field of every node counts as a use,
-    # and so does every top-level request field except the input order and the inputs' own storages.
-    request_inputs = {node['id'] for node in request['nodes'] if node.get('op') == 'input'}
-    request_uses = strings([{key: value for key, value in node.items() if key != 'id'} for node in request['nodes']],
-                           strings({key: value for key, value in request.items()
-                                    if key not in ('nodes', 'input_order', 'input_storages')}, set()))
-    by_id = {node['id']: node for node in nodes}
-    used = {index for index, _ in loaded}
-    for index, node_id in enumerate(source_ids):
-        if index in used:
-            continue
-        name = argument[node_id]
-        # A reference names the node, one of its result value ids, or a node_id-prefixed value.
-        results = by_id[node_id].get('results') or []
-        if (not isinstance(name, str) or not isinstance(results, list)
-                or any(not isinstance(result, dict) or not isinstance(result.get('id'), str) for result in results)):
-            raise Refusal(differ)
-        names = {node_id} | {result['id'] for result in results}
-        # Every field of every other captured node, keys included, counts as a use.
-        captured_uses = strings([{key: value for key, value in node.items() if key != 'id'}
-                                 for node in nodes if node['id'] != node_id], set())
-        if (name not in request_inputs or name in request_uses
-                or any(use in names or use.startswith(node_id + ':') for use in captured_uses)):
-            raise Refusal(differ)
-
-def _qualify(bundle, logs, *, backend='sim', transport_factory=None):
-    """The runner's step_inputs.qualify verdicts, with the positive and negative simulated at once.
-
-    Each call is its own session with its own journal directory over the read-only bundle,
-    so running them together changes only when they finish. The positive's failure is
-    reported first, as in the sequential runner.
-    """
-    from concurrent.futures import ThreadPoolExecutor
-    from .chiprunner import composed
-
-    logs = safe_path(logs)
-
-    def negative():
-        try:
-            composed.execute(bundle, logs / 'negative', backend=backend, mutation=True,
-                             transport_factory=transport_factory)
-        except composed.BoundaryError:
-            return 'expected numerical failure'
-        raise ValueError('input mutation did not change an authenticated output')
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(negative)
-        positive = composed.execute(bundle, logs / 'positive', backend=backend,
-                                    transport_factory=transport_factory)
-        return {'positive': positive, 'negative': pending.result()}
-
-
-def exact_staged(context):
-    """Run the composed plan and its declared negative in simulation, then retain both journals."""
-    from .chiprunner import composed
-    from .deployment_kit import owned_tools
-
-    out, bundle = context['out'], context['bundle']
-    hashes = dict(context['bound_hashes'])
-    hashes.update({str(path): digest(path) for path in owned_tools().values()})
-    check_hashes(hashes)
-    receipt = out / 'composed-check.json'
-    if receipt.exists():
-        raise Refusal('composed EXACT receipt must be fresh')
-    logs = out / 'exact'
-    try:
-        _qualify(bundle, logs)
-    except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError) as error:
-        raise Refusal('composed EXACT refused: ' + str(error) + '; see ' + str(logs)) from error
-    check_hashes(hashes)
-    manifest = composed.load_plan(bundle)[0]
-    plan = manifest['composed']
-    positive, negative = (_json(logs / name / 'journal.json') for name in ('positive', 'negative'))
-    rejected = negative.get('rejected', {})
-    if (len(positive['completed']) != len(plan['regions']) or positive.get('active') is not None
-            or positive['identity']['values'].get(plan['negative']['value']) == plan['negative']['file']
-            or negative['identity']['values'].get(plan['negative']['value']) != plan['negative']['file']
-            or not rejected.get('errors') or any(not error.startswith('boundary mismatch: ')
-                                                 for error in rejected['errors'])):
-        raise Refusal('composed journals lack a complete positive and a numerically rejected negative')
-    for name in ('positive', 'negative'):
-        hashes[str(logs / name / 'journal.json')] = digest(logs / name / 'journal.json')
-    identity = {key: value for key, value in positive['identity'].items() if key not in ('inventory', 'values')}
-    _write(receipt, dict(
-        schema='atlas.composed_check.v1', status='PASS', bundle_inventory=str(bundle / 'SHA256SUMS'),
-        bundle_inventory_sha256=digest(bundle / 'SHA256SUMS'), runner=identity,
-        positive=dict(result='EXACT', regions=len(plan['regions']), completed=len(positive['completed']),
-                      referenced_values=sum('reference' in row for row in plan['values']),
-                      journal_sha256=digest(logs / 'positive' / 'journal.json')),
-        negative=dict(result='MISMATCH', value=plan['negative']['value'], region=rejected['id'],
-                      errors=rejected['errors'], journal_sha256=digest(logs / 'negative' / 'journal.json')),
-        scope='simulation: each step application natively with every launch in the pinned functional model '
-              '(numerics="rtl"); no linked ELF, RTL, or silicon execution'))
-    hashes[str(receipt)] = digest(receipt)
-    gate = ComposedGate(receipt=receipt, hashes=hashes)
     gate.verify()
     return gate

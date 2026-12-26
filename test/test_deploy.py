@@ -79,15 +79,6 @@ class DeployTests(unittest.TestCase):
                                       'link', 'package'])
         self.assertEqual(stub.arguments[-2:], ['--measured-host-bytes', '113552'])
 
-    def test_blocked_steps_package_with_their_own_status(self):
-        class Blocked(Stub):
-            def objects(self, context):
-                self.hit('objects')
-                context['blocked'] = {'region_083': 'host window exceeded'}
-        b.deploy(self.export, out=self.out, jtag=True, stages=Blocked())
-        status = json.loads((self.out / 'deploy-status.json').read_text())
-        self.assertEqual((status['status'], status['blocked']), ('PACKAGED_BLOCKED', {'region_083': 'host window exceeded'}))
-
     def test_every_missing_handoff_stops(self):
         stages = ['admit', 'build', 'measure', 'build', 'reference', 'objects', 'bind', 'exact', 'link', 'package']
         for stage in dict.fromkeys(stages):

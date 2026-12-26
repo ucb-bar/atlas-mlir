@@ -8,10 +8,6 @@ instructions or replace device execution.
 
 from __future__ import annotations
 
-ROUNDED_PACK_POLICY = "fp8-e4m3-scaled-e8m0-rtl-rne-flush-clamp-0-255-v1"
-ROUNDED_PACK_RANGE = (0, 255)
-ROUNDED_PACK_DOMAIN = "bf16-all-bits-rtl-pack-v1"
-
 
 def pack_bf16_lane(bits: int, scale_code: int) -> int:
     """Return the VPU pack byte for one BF16 word and E8M0 scale code.

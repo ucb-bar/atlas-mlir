@@ -5,7 +5,7 @@ import subprocess
 
 import numpy as np
 import pytest
-from atlas_mlir_native.binding import DRAM_BASE, NATIVE_CHECKS, NATIVE_PIPELINES
+from atlas_test_fixtures.native_support import DRAM_BASE, NATIVE_CHECKS, NATIVE_PIPELINES
 from test_virtual_scheduling import (
     S,
     T,
@@ -146,57 +146,3 @@ def test_rust_random_schedules_preserve_whole_memory(tmp_path):
         actual = b''.join((work / 'state' / f'dram_{a:016x}.bin').read_bytes()
                          for a in range(DRAM_BASE, DRAM_BASE + len(initial), 4096))
         assert actual == expected
-
-
-@pytest.mark.skipif(not os.environ.get('ATLAS_RUST_NPU_MODEL'), reason='select Rust simulator')
-@pytest.mark.parametrize('k', [2048, 5632])
-def test_bounded_operand_panels_keep_address_witnesses_and_restores_in_registers(tmp_path, k):
-    from atlas_mlir_native.already_quantized import prepare_source
-    from atlas_mlir_native.quantized_loop import execution_layout, virtual_source
-    from atlas_mlir_native.restoration_budget import instruction_bound
-    from atlas_mlir_native.options import CodegenOptions, codegen_options
-    from test_already_quantized import source_request
-    from test_exponent_restoration import compile_fixture
-    from test_quantized_prefix_reuse import memory_fixture
-
-    with codegen_options(CodegenOptions(io_memory_bytes=67108864, execution_instruction_limit=128000000)):
-        plan = prepare_source(source_request(m=64, n=65, k=k, batch=()))
-        layout = execution_layout(plan, operand_reuse='paired-cache')
-        original = virtual_source(plan, layout)
-        scheduled = schedule(original, "enhanced-virtual-scheduling=true")
-        assert scheduled.returncode == 0, scheduled.stderr
-        programs = []
-        for index, virtual in enumerate((original, scheduled.stdout)):
-            machine, physical = compile_fixture(virtual, pipeline="optimized")
-            assert instruction_bound(virtual, machine, physical)['admitted']
-            program = tmp_path / f'{index}.bin'
-            program.write_bytes(b''.join(row['word_u32'].to_bytes(4, 'little') for row in physical['instructions']))
-            assert program.stat().st_size <= 131072
-            programs.append(program)
-        initial = memory_fixture(plan, layout)
-        initial.extend(bytes([0xa5]) * (-len(initial) % 4096))
-        config = tmp_path / 'config.json'
-        config.write_text(json.dumps({'compute': 'cpu', 'pack_layout': 'register_rows',
-                                      'dram_base': DRAM_BASE, 'dram_size': len(initial)}))
-        for rejected in (False, True):
-            if rejected:
-                at = layout['exponent_addresses'][1] - DRAM_BASE
-                initial[at:at + 4] = (1000).to_bytes(4, 'little')
-            memory = tmp_path / 'memory.bin'
-            memory.write_bytes(initial)
-            outputs = []
-            for index, program in enumerate(programs):
-                state = tmp_path / f'state-{index}-{rejected}'
-                subprocess.run([os.environ['ATLAS_RUST_NPU_MODEL'], str(program), '--config', str(config),
-                    '--load', f'{DRAM_BASE}:{memory}', '--dump-state', str(state)],
-                    check=True, capture_output=True)
-                actual = b''.join((state / f'dram_{a:016x}.bin').read_bytes()
-                                 for a in range(DRAM_BASE, DRAM_BASE + len(initial), 4096))
-                start = layout['output_addresses'][0] - DRAM_BASE
-                status = layout['status_address'] - DRAM_BASE
-                end = status + layout['status_bytes']
-                assert actual[:start] == initial[:start]
-                assert actual[end:] == initial[end:]
-                assert bool(int.from_bytes(actual[status:status + 4], 'little')) == rejected
-                outputs.append(actual)
-            assert outputs[0] == outputs[1]

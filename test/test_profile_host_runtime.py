@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_looped_mnk import ROOT
+ROOT = Path(__file__).resolve().parents[1]
 from tools.profile_host_runtime import HostRuntimeProfile
 
 

@@ -113,6 +113,37 @@ class LinkBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(Refusal, 'differs from the measured sizing link'):
                 d.link(self.context)
 
+    def test_board_link_enforces_fixed_window_bounds(self):
+        from atlas_mlir_native.soc import SOC
+
+        ddr = SOC.memory_region("ddr")
+        self.context["transport"] = "spi"
+        start = ddr.base + 0x7000
+        self.context["objects"]["host_linked"] = {"__stack_end": start}
+        path = self.bundle / "application/deployment.json"
+        for base, size in [(start, ddr.end - start), (start - 32, 32), (start, ddr.end - start + 32), (start, 0)]:
+            window = dict(address=base, bytes=size)
+            path.write_text(json.dumps(dict(placement="oot_fixed_window", window=window)))
+            record = dict(host_reservations={"__stack_end": start}, window_zero=[])
+            with self.subTest(base=base, size=size), patch.object(d, "_run"), \
+                    patch.object(d, "_elf_record", return_value=record), patch.object(d, "window_zero_spans", return_value=[]):
+                if base == start and size == ddr.end - start:
+                    d.link(self.context)
+                    self.assertEqual(record["memory_budget"], dict(free_ranges=[[start, ddr.end]], window=[start, ddr.end]))
+                else:
+                    with self.assertRaisesRegex(Refusal, "overlaps the OOT device window or exceeds DDR"):
+                        d.link(self.context)
+
+    def test_board_link_rejects_other_placement(self):
+        self.context["transport"] = "spi"
+        self.context["objects"]["host_linked"] = {"__stack_end": 32}
+        (self.bundle / "application/deployment.json").write_text(json.dumps(dict(placement="other")))
+        record = dict(host_reservations={"__stack_end": 32}, window_zero=[])
+        with patch.object(d, "_run"), patch.object(d, "_elf_record", return_value=record), \
+                patch.object(d, "window_zero_spans", return_value=[]), \
+                self.assertRaisesRegex(Refusal, "requires oot_fixed_window"):
+            d.link(self.context)
+
     def test_object_drift_during_link_blocks_publication(self):
         with patch.object(d.shutil, 'which', return_value='/usr/bin/cmake'), \
              patch.object(d, '_run', side_effect=lambda *args, **kwargs: self.obj.write_bytes(b'changed')), \
@@ -329,10 +360,6 @@ int run(int x) { volatile char b[64]; b[0] = (char)x; return table[x & 1](b[0]) 
         load is address-taken, so that indirect call may reach it and the bound refuses a cycle; called directly,
         the bound accepts it.
         """
-        from atlas_mlir_native.quantized_loop_c import _resident_dispatch_helpers
-        helpers = _resident_dispatch_helpers()
-        self.assertIn('void *const *outputs,atlas_host_result loaded) {', helpers)
-        self.assertNotIn('(*load)', helpers)
         common = ('typedef int (*transport)(int);\n'
                   '__attribute__((noinline)) int host_write(int x) { volatile char b[16]; b[0] = (char)x; return b[0]; }\n'
                   '__attribute__((noinline)) int host_read(int x) { volatile char b[8]; b[0] = (char)x; return b[0]; }\n'
@@ -496,90 +523,6 @@ def _host_elf(root, host, stack_end):
 
 
 class HostArchiveTests(unittest.TestCase):
-    def measured(self, host, stack_end):
-        from atlas_mlir_native.soc import SOC
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        out = Path(temporary.name) / 'deploy'
-        (out / 'compiled/application').mkdir(parents=True)
-        (out / 'objects').mkdir()
-        (out / 'compiled/application/deployment.json').write_text(json.dumps(dict(host_allocation=dict(address=host))))
-        _host_elf(out / 'objects', host, stack_end)
-        context = dict(out=out)
-        def objects(context):
-            context['objects'] = dict(root=out / 'objects', host_linked=dict(__stack_end=stack_end, bytes=stack_end - host))
-            return context['objects']
-        return SOC.memory_region('ddr'), out, context, objects
-
-    def test_measured_host_binds_the_window_after_it_through_merlins_budget(self):
-        # The measuring link puts the host after the window data; Merlin measures its code, runtime, and stack from
-        # the ELF's symbols, and the window starts at the first page after that host moved to the DDR base.
-        from merlin.compiler.build.memory_budget import budget_window
-        ddr, out, context, objects = self.measured(0x80005000, 0x80005000 + 0x6a20)
-        arguments = ['-o', out / 'compiled']
-        with patch.object(d, 'objects', side_effect=objects):
-            bound = d.measure_host(context, arguments)
-        self.assertEqual(bound, ['-o', str(out / 'compiled'), '--memory-budget', str(out / 'measure/budget.json')])
-        self.assertEqual(sorted(p.name for p in (out / 'measure').iterdir()), ['budget.json', 'compiled', 'host.json', 'objects'])
-        self.assertFalse((out / 'compiled').exists() or 'objects' in context)
-        record = json.loads((out / 'measure/budget.json').read_text())
-        self.assertEqual(budget_window(record), (ddr.base + 0x7000, ddr.capacity_bytes - 0x7000))
-        self.assertEqual({(row['kind'], row['base'], row['size_bytes']) for row in record['reservations'] if row['size_bytes']},
-                         {('code', ddr.base, 0x44e0), ('runtime', ddr.base + 0x44e0, 0x6a20 - 8192 - 0x44e0),
-                          ('stack', ddr.base + 0x6a20 - 8192, 8192)})
-        self.assertTrue(all('ELF sha256:' in row['evidence'] for row in record['reservations'] if row['size_bytes']))
-        host = json.loads((out / 'measure/host.json').read_text())
-        self.assertEqual((host['reserved_bytes'], host['window_base']), (0x7000, ddr.base + 0x7000))
-        # The final link is measured again: the window must lie in the free range its linked host leaves.
-        final = _host_elf(out / 'measure', ddr.base, ddr.base + 0x6a20)
-        window = dict(address=ddr.base + 0x7000, bytes=0x1000)
-        self.assertEqual(d.final_budget_check(final, dict(window=window))['free_ranges'], [[ddr.base + 0x7000, ddr.end]])
-        with self.assertRaisesRegex(Refusal, 'overlaps the device window'):
-            d.final_budget_check(final, dict(window=dict(window, address=ddr.base + 0x6000)))
-
-    def test_measured_host_over_the_declared_ddr_refuses_before_moving_outputs(self):
-        ddr, out, context, objects = self.measured(0x80005000, 0x80005000 + (1 << 30))
-        with patch.object(d, 'objects', side_effect=objects):
-            with self.assertRaisesRegex(Refusal, 'measured host does not fit the declared DDR'):
-                d.measure_host(context, [])
-        self.assertTrue((out / 'compiled').is_dir())
-        self.assertFalse((out / 'measure').exists())
-
-    def onchip(self, host, staged=False):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        out = Path(temporary.name)
-        (out / 'compiled/application').mkdir(parents=True)
-        (out / 'objects').mkdir()
-        deployment = dict(mode='bench_staged') if staged else dict(host_allocation=dict(usable_bytes=65536))
-        (out / 'compiled/application/deployment.json').write_text(json.dumps(deployment))
-        context = dict(out=out)
-        def objects(context):
-            context['objects'] = dict(host_linked=dict(__stack_end=0x08000000 + host, bytes=host))
-            return context['objects']
-        with patch.object(d, 'objects', side_effect=objects) as measured:
-            bound = d.measure_onchip(context, ['-o', out / 'compiled'])
-        return out, context, bound, measured
-
-    def test_an_onchip_host_that_fits_keeps_its_measured_objects(self):
-        out, context, bound, _ = self.onchip(65536)
-        self.assertIsNone(bound)
-        self.assertEqual(context['objects']['host_linked']['bytes'], 65536)
-        self.assertTrue((out / 'compiled').is_dir() and not (out / 'measure').exists())
-
-    def test_an_onchip_host_over_the_declared_host_compiles_again_with_its_size(self):
-        out, context, bound, _ = self.onchip(113552)
-        self.assertEqual(bound, ['-o', str(out / 'compiled'), '--measured-host-bytes', '113552'])
-        self.assertEqual(sorted(p.name for p in (out / 'measure').iterdir()), ['compiled', 'host.json', 'objects'])
-        self.assertFalse((out / 'compiled').exists() or 'objects' in context)
-        record = json.loads((out / 'measure/host.json').read_text())
-        self.assertEqual((record['host_linked']['bytes'], record['usable_bytes']), (113552, 65536))
-
-    def test_a_staged_onchip_plan_is_not_measured_whole(self):
-        _, context, bound, measured = self.onchip(113552, staged=True)
-        self.assertIsNone(bound)
-        measured.assert_not_called()
-
     def test_declared_archive_must_be_supplied_by_hash_before_any_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
@@ -1104,21 +1047,19 @@ fromhost: .dword 0
                     Refusal, r'^ELF executable load file spans overlap\Z'):
                 self.record(elf, self.deployment(), allow_host_vector=opted_in)
 
-    def test_staged_warns_once_about_lowest_address_vector(self):
+    def test_deploy_warns_once_about_lowest_address_vector(self):
         from atlas_mlir import deploy
         from test_deploy import Stub
 
-        steps = {}
-        # After the status-only step, put the higher-address vector before the lower-address one.
-        for index, body in enumerate(('csrs mstatus,a0', 'nop\nnop\nvsub.vv v1,v2,v3', '.word 0x023100d7')):
-            record = self.record(self.link(bind_body=body), self.deployment(), allow_host_vector=True)
-            steps[str(index)] = dict(record=record)
-        check = steps['0']['record']['startup_qualification']
+        check = self.record(self.link(bind_body='csrs mstatus,a0'), self.deployment(),
+                            allow_host_vector=True)['startup_qualification']
         self.assertIn('csrrs mstatus register write', check['host_vector_diagnostic'][2])
+        record = self.record(self.link(bind_body='.word 0x023100d7\nvsub.vv v1,v2,v3'), self.deployment(),
+                             allow_host_vector=True)
         export, out = self.root / 'export', self.root / 'out'
         export.mkdir()
         stages = Stub()
-        stages.link = lambda context: context.update(steps=steps)
+        stages.link = lambda context: context.update(elf_record=record)
         with contextlib.redirect_stderr(io.StringIO()) as error:
             deploy.deploy(export, out=out, jtag=True, allow_host_vector=True, stages=stages)
         warning, = error.getvalue().splitlines()
@@ -1162,28 +1103,13 @@ class ResidentPlatformFileTests(unittest.TestCase):
         with self.assertRaisesRegex(NativeCompilationError, 'resident section must differ'):
             platform_files(record)
 
-class StepLinkTests(unittest.TestCase):
-    """Step packages: zero-input binding, per-step host fit, and which refusals block a step."""
+class HostFitTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
-    def test_step_binding_uses_zero_inputs_and_the_packaging_clock(self):
-        (self.root / 'deployment.json').write_text(json.dumps(dict(schema='merlin.onchip_deployment.v1', parameters=None,
-            provider=dict(sys_clk_freq_hz=1), inputs=[dict(path='inputs/input_000.bin', bytes=3)])))
-        with patch('atlas_mlir_native.deployment_platform.bind_deployment_payloads', lambda d, p: (d, p)):
-            bound = d.step_binding(self.root, dict(clock_hz=100000000))
-        platform, payloads = bound['generated']
-        self.assertEqual((platform['provider']['sys_clk_freq_hz'], payloads), (100000000, {'inputs/input_000.bin': bytes(3)}))
-        self.assertEqual(bound['deployment']['provider']['sys_clk_freq_hz'], 1)
-
-    def test_step_binding_refuses_a_parameter_blob(self):
-        (self.root / 'deployment.json').write_text(json.dumps(dict(schema='merlin.onchip_deployment.v1', parameters=dict(path='p'))))
-        with self.assertRaisesRegex(Refusal, 'parameter blob'):
-            d.step_binding(self.root, {})
-
-    def test_host_fit_is_judged_by_the_step_sizing_link(self):
+    def test_host_fit_is_judged_by_the_sizing_link(self):
         deployment = dict(host_allocation=dict(measurement='measured_sections', usable_bytes=65536))
         objects = lambda linked: dict(host_linked=dict(bytes=linked), window_allocated_bytes=8)
         self.assertEqual(d.host_fit(objects(65536), deployment, bytes(8))['host_linked_bytes'], 65536)
@@ -1195,59 +1121,6 @@ class StepLinkTests(unittest.TestCase):
             d.host_fit(objects(4096), deployment, bytes(4))
         with self.assertRaisesRegex(Refusal, 'measured host sections'):
             d.host_fit(objects(4096), dict(host_allocation=dict(usable_bytes=65536)), bytes(8))
-
-    def test_only_a_host_fit_refusal_blocks_a_step(self):
-        out = self.root / 'out'
-        (out / 'compiled/application').mkdir(parents=True)
-        (out / 'compiled/application/deployment.json').write_text(json.dumps(dict(mode='bench_staged', steps=[
-            dict(package='region_000'), dict(package='region_001'), dict(package='region_000')])))
-        for package in ('region_000', 'region_001'):
-            (out / 'compiled/application/steps' / package).mkdir(parents=True)
-            (out / 'compiled/application/steps' / package / 'deployment.json').write_text('{}')
-        context = dict(out=out, transport='jtag', settings={})
-        deployment = dict(host_allocation={})
-        binding = dict(deployment=deployment, generated={'handoff/window.bin': b''})
-        fits = {'region_000': Refusal('linked host sections plus stack/heap exceed backed host capacity')}
-
-        def fit(objects, *args):
-            if objects['package'] in fits:
-                raise fits[objects['package']]
-            return {}
-        with patch.object(d, 'step_binding', return_value=binding), patch.object(d, 'host_fit', fit), \
-                patch.object(d, 'objects', lambda step: dict(package=step['application'].name, hashes={'h': step['application'].name})):
-            self.assertTrue(d.staged(context))
-            d.step_objects(context)
-            self.assertEqual(context['blocked'], {'region_000': 'linked host sections plus stack/heap exceed backed host capacity'})
-            self.assertEqual(list(context['steps']), ['region_000', 'region_001'])
-        shutil.rmtree(out / 'steps')
-        with patch.object(d, 'step_binding', return_value=binding), \
-                patch.object(d, 'objects', side_effect=Refusal('platform build failed')):
-            with self.assertRaisesRegex(Refusal, 'platform build failed'):
-                d.step_objects(context)
-
-    def test_each_step_link_checks_the_gate_over_its_own_objects(self):
-        receipt = self.root / 'check.json'
-        receipt.write_text(json.dumps(dict(bundle_inventory='SHA256SUMS')))
-
-        class Gate:
-            def __init__(self, receipt, hashes): self.receipt, self.hashes = receipt, hashes
-            def verify(self): pass
-        gate = Gate(receipt, {'a.o': '1', 'b.o': '2', str(receipt): '3', 'SHA256SUMS': '4'})
-        steps = {'a': dict(objects=dict(hashes={'a.o': '1'}), bundle='a'), 'b': dict(objects=dict(hashes={'b.o': '2'}), bundle='b'),
-                 'c': dict(blocked='code reservation exceeded')}
-        seen = {}
-
-        def link(step):
-            # Each step links with the deploy's transport, which decides the board budget check.
-            seen[step['bundle']] = (step['transport'], set(step['gate'].hashes))
-            step['elf_record'] = {}
-            return step['bundle'] + '.elf'
-        with patch.object(d, 'link', link):
-            self.assertEqual(d.link_steps(dict(out=self.root, transport='jtag', settings={}, gate=gate, steps=steps)),
-                             {'a': 'a.elf', 'b': 'b.elf'})
-        self.assertEqual(seen, {'a': ('jtag', {'a.o', str(receipt), 'SHA256SUMS'}),
-                                'b': ('jtag', {'b.o', str(receipt), 'SHA256SUMS'})})
-        self.assertNotIn('elf', steps['c'])
 
 
 if __name__ == '__main__':

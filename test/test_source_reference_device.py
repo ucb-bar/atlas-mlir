@@ -9,7 +9,6 @@ import pytest
 
 from atlas_mlir_native.reference_eval import Tensor
 from atlas_mlir_native.reference_eval import device
-from atlas_mlir_native.reference_eval.evaluator import _call
 
 
 def tensor(raw, dtype):
@@ -102,19 +101,9 @@ class DeviceReferenceTest(TestCase):
         args[4] = tensor([0x3f00, 0xbf80], "bf16")
         # Readouts 33, 16.5 / 66, 33, then bias 0.5, -1: channel 0 is 33.5, 66.5; channel 1 is 15.5, 32.
         expected = np.array([[[[0x4206, 0x4285]], [[0x4178, 0x4200]]]], np.uint16)
-        binding = {"operands": ["x", "x_exp", "w", "w_exp", "bias"], "results": ["out"],
-                   "target": "atlas.qconv2d.default", "bias_order": "after_output_cast"}
-        split = [{"id": "readout", "implementation": "source_already_quantized", "placement": "accelerator",
-                  "inputs": ["x", "x_exp", "w", "w_exp"], "buffers": ["readout"]},
-                 {"id": "bias", "implementation": "source_layout", "placement": "host",
-                  "inputs": ["bias"], "buffers": ["bias-copy"]},
-                 {"id": "add", "implementation": "source_float_arithmetic", "placement": "host",
-                  "inputs": ["readout", "bias-copy"], "buffers": ["out"]}]
         for unit in ("mxu0", "mxu1"):
             with self.subTest(unit=unit):
                 np.testing.assert_array_equal(device.call("atlas.qconv2d.default", args, {}, rules(unit)).raw, expected)
-                staged = {**rules(unit), "numerical_stages": {"stages": split, "binding": binding}}
-                np.testing.assert_array_equal(_call("atlas.qconv2d.default", args, {}, staged).raw, expected)
         with self.assertRaisesRegex(ValueError, "qconv2d requires unfolded"):
             device.call("atlas.qconv2d.default", args[:7] + [1, 2, 2], {}, rules())
 
