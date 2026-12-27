@@ -3,6 +3,7 @@
 from collections import Counter
 from functools import lru_cache
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -13,7 +14,7 @@ import tracemalloc
 from types import SimpleNamespace
 
 import pytest
-from atlas_mlir.image_graph import BLOCK_WORDS, HELD_LINES, TOO_LARGE
+from atlas_mlir.image_graph import HELD_LINES, TOO_LARGE
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir_native.launch_link import SLOT_BYTES, _can_move, join_images, move_ports, port_addresses, port_moves
 from merlin.contracts import isa, load_design
@@ -279,7 +280,7 @@ def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias
     # Each held line keeps its K tiles, a partial, and its bias in the VMEM slots, and a round has a product for each
     # held tile. The planner (`_held` in atlas_mlir.image_graph) takes up to 12 held lines, and this is that edge.
     limits = json.loads(subprocess.check_output([bin_dir(ROOT) / "atlas-emit", "--tile-abi"]))
-    steps = BLOCK_WORDS // (11 * held + 6)
+    steps = math.isqrt(limits["max_work"]) // (11 * held + 6)
     assert held <= HELD_LINES and held * (steps + 5) * limits["register_bytes"] <= limits["loop_spill_window_bytes"]
     virtual, abi = lower(tmp_path, rectangle(held + 1, held, steps, bias=bias, relu=True))
     assert (abi["loop"]["held_lines"], abi["loop"]["steps"]) == (held, steps) and image(tmp_path, virtual)
@@ -364,7 +365,7 @@ def test_a_loop_holds_its_tiles_past_bank_2_and_its_ports_past_one_frame(tmp_pat
         (tmp_path / "loop.mlir").write_text(program)
         refused = subprocess.run([bin_dir(ROOT) / "atlas-opt", "loop.mlir", "--atlas-compile"], cwd=tmp_path,
                                  capture_output=True, text=True)
-        assert refused.returncode and "VMEM spill frame exhausted" in refused.stderr
+        assert refused.returncode and "budget=spill-frame-words" in TOO_LARGE.search(refused.stderr)[0]
 
 
 def test_the_ports_and_the_guard_of_a_loop_end_below_4_gib(tmp_path):
@@ -648,7 +649,7 @@ def test_a_loop_without_registers_for_the_addresses_is_cut_again(tmp_path):
     (tmp_path / "loop.mlir").write_text(virtual)
     refused = subprocess.run([bin_dir(ROOT) / "atlas-opt", "loop.mlir", "--atlas-compile=mxu-pack-relayout=false"],
                              cwd=tmp_path, capture_output=True, text=True)
-    assert "loop" in abi and refused.returncode and "working registers" in TOO_LARGE.search(refused.stderr)[0]
+    assert "loop" in abi and refused.returncode and "budget=working-registers" in TOO_LARGE.search(refused.stderr)[0]
     tile_ir = rectangle(6, 7, 10, **options)
     virtual, abi = lower(tmp_path, tile_ir)
     assert "loop" in abi

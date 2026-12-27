@@ -547,11 +547,12 @@ def check_loop(tile_ir, image, abi):
             return timing
     n = min(hidden)
     does = "computes" if abi["outputs"][n]["dtype"] == "bf16" else "packs"
-    raise ValueError(f"no operands show whether the looped image {does} its result {n} right")
+    raise ValueError(f"no operands show whether the looped image {does} its result {n} right "
+                     f"(budget=loop-check-operand-sets, limit={run + 1}, used={run + 1})")
 
 
 def check_calls(design, before, after, abi):
-    """Refuse an image that strict Penguin refuses, BEFORE or AFTER its transfers became calls, or whose results changed.
+    """Refuse an image that strict Penguin refuses, BEFORE or AFTER its transfers became calls, or whose results or moves changed.
 
     A wait behind a call no longer stalls. So strict Penguin runs AFTER with a NOP for each transfer and each wait first,
     and the scheduler has allowed for every longer wait, and `call_blocks` for the link that a call writes. Then it runs
@@ -573,11 +574,17 @@ def check_calls(design, before, after, abi):
                          ("before the calls", before), ("with calls", after)):
         try:
             found.append(_execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600,
-                                          strict=True)[0])
+                                          strict=True))
         except Refused as error:
             raise ValueError(f"the words {which}: {error}") from None
-    if found[1] != found[2]:
+    _, (results, old), (called, new) = found
+    if results != called:
         raise ValueError("the image with calls computes something else")
+    # Random bytes are often NaN, which can hide a wrong address from the results.
+    moves = [Counter((row["op"], row["addr"] + at, row["vmem"] + at) for row in timing["dma"] for at in range(0, row["bytes"], HALF))
+             for timing in (old, new)]
+    if moves[0] != moves[1]:
+        raise ValueError("the image with calls moves other bytes")
 
 
 def check_gather(image, abi, window, scale):
@@ -683,7 +690,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             debug_info = ["--mlir-print-debuginfo"] if pack_scales or binary_sites or transposes else []
             run = subprocess.run([opt, *flags, *debug_info, *(f"--{name}" for name in names),
                                   src, "-o", dest], cwd=work, stderr=subprocess.PIPE, text=True)
-            if run.returncode not in handled:  # The planner reads every error in this text as a refusal of the image.
+            if run.returncode not in handled:  # An answered refusal stays out, since the planner reads its code.
                 sys.stderr.write(run.stderr)
             run.check_returncode()
             passes.extend(name.partition("=")[0] for name in names)
@@ -767,7 +774,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         )
         # The size comes before the run of a loop, which would end past the memory with another text.
         if len(image) > geometry.imem_bytes:
-            raise ValueError("emitted image exceeds selected instruction memory capacity")
+            raise ValueError("emitted image exceeds selected instruction memory capacity "
+                             f"(budget=imem-bytes, limit={geometry.imem_bytes}, used={len(image)})")
         # A transfer of a block becomes a call of a routine with short commands. The lines of DRAM make it
         # pay, so an image whose tiles never leave the chip keeps its words.
         called = places = None

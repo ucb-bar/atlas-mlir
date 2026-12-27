@@ -83,7 +83,7 @@ class LowerAtlasProgramTest(unittest.TestCase):
             report = json.loads((done / "3-allocation.json").read_text())
             self.assertTrue(report["fits"])
             self.assertLess(report["untimed_words"]["words"], 2048)
-            self.assertIn("2048-word policy limit", result.stderr)
+            self.assertIn("(budget=program-words, limit=2048, used=", result.stderr)
             self.assertFalse((done / "4-timed.mlir").exists())
             self.assertFalse((done / "5-words.hex").exists())
 

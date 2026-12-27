@@ -265,7 +265,8 @@ LogicalResult placeSlots(func::FuncOp function, unsigned limit) {
       word = llvm::alignTo(end, slot.alignment);
     }
     if (word + slot.words > uint64_t(fixed.spillWord) + limit)
-      return slot.store->emitOpError("VMEM spill frame exhausted (shared temporary pool)");
+      return slot.store->emitOpError("VMEM spill frame exhausted (shared temporary pool)")
+             << atlasLimit("spill-frame-words", limit, word - fixed.spillWord, slot.words);
     slot.word = word;
     placed.insert(llvm::upper_bound(placed, &slot, [](const Slot *a, const Slot *b) { return a->word < b->word; }),
                   &slot);
@@ -675,8 +676,7 @@ struct SpillAtlasVirtualPass
     unsigned count = mxuSpills + spillBlockArguments(function, RegisterKind::FP8);
     if (count > maxSpills) {
       function.emitError("FP8 edge spill work limit exceeded")
-          << " (budget=spill-atlas-virtual.max-spills, limit=" << unsigned(maxSpills)
-          << ", used=" << count << ")";
+          << atlasLimit("spill-atlas-virtual.max-spills", maxSpills, count);
       return signalPassFailure();
     }
     if (failed(placeSlots(function, limit))) {
@@ -692,7 +692,8 @@ struct SpillAtlasVirtualPass
         fits = plan.allocate(function);
       }
       if (plan.workBudgetExhausted()) {
-        function.emitError("register-allocation work budget exhausted during spill recovery");
+        function.emitError("register-allocation work budget exhausted during spill recovery")
+            << AtlasWorkBudget::lastExhausted();
         return signalPassFailure();
       }
       if (succeeded(fits)) {
@@ -733,8 +734,7 @@ struct SpillAtlasVirtualPass
           function.emitError("allocation failure is not recoverable by tensor spilling");
         else
           function.emitError("spill rewrite work limit reached")
-              << " (budget=spill-atlas-virtual.max-spills, limit=" << unsigned(maxSpills)
-              << ", used=" << count << ", requested=1)";
+              << atlasLimit("spill-atlas-virtual.max-spills", maxSpills, count, 1);
         return signalPassFailure();
       }
       if (scalar && !function->hasAttr("atlas.memory_controls") &&
@@ -742,12 +742,10 @@ struct SpillAtlasVirtualPass
         if (function.getNumArguments() > 256 || count + function.getNumArguments() > maxSpills) {
           if (function.getNumArguments() > 256)
             function.emitError("entry control buffer limit exceeded")
-                << " (budget=entry-control-arguments, limit=256, used="
-                << function.getNumArguments() << ")";
+                << atlasLimit("entry-control-arguments", 256, function.getNumArguments());
           else
             function.emitError("entry control spill work limit exceeded")
-                << " (budget=spill-atlas-virtual.max-spills, limit=" << unsigned(maxSpills)
-                << ", used=" << count << ", requested=" << function.getNumArguments() << ")";
+                << atlasLimit("spill-atlas-virtual.max-spills", maxSpills, count, function.getNumArguments());
           return signalPassFailure();
         }
         spillEntryArguments(function);
@@ -765,8 +763,7 @@ struct SpillAtlasVirtualPass
         count += demoted;
         if (count > maxSpills) {
           function.emitError("spill rewrite work limit reached")
-              << " (budget=spill-atlas-virtual.max-spills, limit=" << unsigned(maxSpills)
-              << ", used=" << count << ")";
+              << atlasLimit("spill-atlas-virtual.max-spills", maxSpills, count);
           return signalPassFailure();
         }
         if (failed(placeSlots(function, limit))) {
@@ -816,7 +813,9 @@ struct SpillAtlasVirtualPass
         }
       }
       if (!victim || longest < 2) {
-        function.emitError("insufficient non-spillable working registers");
+        const RegisterPressure &need = plan.registerPressure(pressured);
+        function.emitError("insufficient non-spillable working registers")
+            << atlasLimit("working-registers", need.capacity, need.peak);
         return signalPassFailure();
       }
       saved.insert(victim);

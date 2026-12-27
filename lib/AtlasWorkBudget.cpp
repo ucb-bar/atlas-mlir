@@ -2,6 +2,7 @@
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Diagnostics.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
@@ -15,13 +16,12 @@ using namespace mlir;
 using namespace mlir::atlas;
 namespace {
 llvm::cl::opt<uint64_t> maxWork(
-    "atlas-max-work", llvm::cl::init(100000000),
+    "atlas-max-work", llvm::cl::init(kAtlasMaxWork),
     llvm::cl::desc("Maximum counted work per named Atlas algorithm invocation"));
 llvm::cl::opt<uint64_t> maxTotalWork(
     "atlas-max-total-work", llvm::cl::init(1000000000),
     llvm::cl::desc("Maximum total counted Atlas work in this process"));
 std::atomic<uint64_t> totalWork{0};
-std::atomic<bool> workExhausted{false};
 llvm::cl::opt<bool> reportWork(
     "atlas-report-work", llvm::cl::init(false),
     llvm::cl::desc("Report deterministic Atlas algorithm work as JSON on stderr"));
@@ -32,6 +32,7 @@ struct Counts {
 struct Report {
   std::mutex mutex;
   std::map<std::string, Counts> counts;
+  std::string lastExhausted;
 };
 Report &report() { static auto *r = new Report; return *r; }
 void emitReport() {
@@ -85,15 +86,23 @@ LogicalResult AtlasWorkBudget::charge(uint64_t count) {
     }
   }
   exceeded = true;
-  workExhausted.store(true, std::memory_order_relaxed);
+  std::string code = processLimit ? atlasLimit("atlas-max-total-work", maxTotalWork, total, count)
+                                  : atlasLimit(name, limit, consumed, count);
+  {
+    std::lock_guard<std::mutex> lock(report().mutex);
+    report().lastExhausted = code;
+  }
   if (failureFlag) *failureFlag = true;
   operation->emitError() << (processLimit ? "Atlas process work budget exhausted: "
-                                         : "Atlas work budget exhausted: ") << name
-                         << " (used=" << (processLimit ? total : consumed)
-                         << ", requested=" << count
-                         << ", limit=" << (processLimit ? uint64_t(maxTotalWork) : limit) << ")";
+                                         : "Atlas work budget exhausted: ") << name << code;
   return failure();
 }
-bool AtlasWorkBudget::anyExhausted() {
-  return workExhausted.load(std::memory_order_relaxed);
+bool AtlasWorkBudget::anyExhausted() { return !lastExhausted().empty(); }
+std::string AtlasWorkBudget::lastExhausted() {
+  std::lock_guard<std::mutex> lock(report().mutex);
+  return report().lastExhausted;
+}
+std::string mlir::atlas::atlasLimit(llvm::StringRef budget, uint64_t limit, uint64_t used, uint64_t requested) {
+  std::string code = llvm::formatv(" (budget={0}, limit={1}, used={2}", budget, limit, used);
+  return code + (requested ? llvm::formatv(", requested={0})", requested).str() : ")");
 }

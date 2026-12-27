@@ -75,6 +75,25 @@ def test_compiled_image_matches_independent_scalar_lanes(executor, m, n, k, segm
     assert call["reference_model_binary_sha256"] and call["model_driver_sha256"]
 
 
+@pytest.mark.parametrize("fault", ["words behind the last routine", "a jump in the body"])
+def test_an_image_with_words_or_jumps_that_no_call_explains_is_refused(executor, tmp_path, monkeypatch, fault):
+    a = torch.full((3, 45), 0x38, dtype=torch.uint8)
+    executor.contract(a, a)
+    source, = map(Path, executor.receipt()["calls"][-1]["image_directories"])
+    code, compiled = (source / "program.bin").read_bytes(), tmp_path / "build/compiled"
+    # The jump goes on at the second word after it, behind its delay slot.
+    code = code + b"\x13\0\0\0" if "behind" in fault else (0x40006F).to_bytes(4, "little") + code[4:]
+    compiled.mkdir(parents=True)
+    (compiled / "program.bin").write_bytes(code)
+    (compiled / "abi.json").write_bytes(abi := (source / "abi.json").read_bytes())
+    (tmp_path / "ready.json").write_text(json.dumps(
+        {"build": "build", "image": sha256(code).hexdigest(), "abi": sha256(abi).hexdigest()}))
+    monkeypatch.setattr(executor, "_image", lambda *_: compiled)
+    word = len(code) // 4 - 1 if "behind" in fault else 0
+    with pytest.raises(RuntimeError, match=f"word {word}: a jump of a straight-line image, or a word that no call"):
+        executor.contract(a, a)
+
+
 def test_invalid_codes_do_not_launch_or_create_receipts(executor):
     before = executor.receipt()["contractions"]
     for code in (0x01, 0x7F, 0x80, 0x81, 0xFF):

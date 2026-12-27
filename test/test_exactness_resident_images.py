@@ -254,6 +254,14 @@ def test_a_kit_without_residency_keeps_the_word_zero_rule(make):
     assert all("imem_entry" not in row for row in runtime.launches)
 
 
+def test_a_program_loaded_before_the_last_one_halts_is_refused(make):
+    runtime, host, words, _ = make()
+    host.put(0, words["a0"])
+    runtime.write(None, START, 1)
+    host.put(0, words["a1"])
+    assert set(runtime.errors) == {"instruction memory write while the device runs"}
+
+
 def deployment(images, starts, regions, calls, imem_bytes=256):
     """A provider record whose images are published at path "p/<digest>" and whose calls name those paths."""
     return dict(provider=dict(host_map=dict(imem_bytes=imem_bytes),

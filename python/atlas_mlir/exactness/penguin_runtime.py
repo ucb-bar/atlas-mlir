@@ -233,11 +233,12 @@ class PenguinFunctionalRuntime:
                 self.errors.append("unaligned instruction memory write")
                 return
             index = (address - 0x20000) // 4
+            if self.running:
+                self.errors.append("instruction memory write while the device runs")
+                return
             if self.residency is not None:
                 resident = self.residency
-                if self.running:
-                    self.errors.append("instruction memory write while the device runs")
-                elif index >= resident["imem_words"]:
+                if index >= resident["imem_words"]:
                     self.errors.append("instruction memory write beyond the declared IMEM")
                 else:
                     resident["imem"][index] = word

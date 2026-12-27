@@ -5,6 +5,7 @@
 #include "Atlas/AtlasStream.h"
 #include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasVerificationContext.h"
+#include "Atlas/AtlasWorkBudget.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -302,7 +303,8 @@ LogicalResult mlir::atlas::encodeAtlasWords(
     return failure();
   }
   if (collected.size() > *limit)
-    return module.emitOpError("encoded program exceeds the ") << *limit << "-word policy limit";
+    return module.emitOpError("encoded program exceeds the ") << *limit << "-word policy limit"
+           << atlasLimit("program-words", *limit, collected.size());
   words.append(collected.begin(), collected.end());
   return success();
 }

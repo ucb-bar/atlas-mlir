@@ -105,7 +105,8 @@ LogicalResult mlir::atlas::relaxAtlasBranches(ModuleOp module) {
   auto limit = atlasProgramWordLimit(module);
   if (failed(limit)) return failure();
   if (ops.size() > *limit)
-    return module.emitOpError("program exceeds the ") << *limit << "-word policy limit after branch relaxation";
+    return module.emitOpError("program exceeds the ") << *limit << "-word policy limit after branch relaxation"
+           << atlasLimit("program-words", *limit, ops.size());
   return verifyAtlasRelaxedBranches(module);
 }
 

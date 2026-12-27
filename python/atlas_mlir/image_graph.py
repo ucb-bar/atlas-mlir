@@ -13,6 +13,7 @@ native loader builds the verification library.
 """
 
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from functools import cache
 from itertools import accumulate, chain, count, islice, zip_longest
 import json
@@ -40,6 +41,7 @@ from merlin.verification import native
 from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
 from xdsl.dialects.builtin import StringAttr, TensorType, UnitAttr, bf16
+from xdsl.ir import Operation
 
 from atlas_mlir_native.authored_host import (compile_static_host, constant_results, joined_rows, keep_roundings, source_rows,
                                              turned_rows, without_zero_rows)
@@ -49,22 +51,13 @@ from .deployment_link import _parallel, step_workers, worker_pool
 from .toolchain import bin_dir, data_root
 
 ROOT = data_root()
-# The words with which the OOT compiler refuses an image that smaller ones can replace: for its size, or for a loop
-# with a result that no run can check. Any other failure ends a deploy.
-TOO_LARGE = re.compile("VMEM spill frame exhausted|spill rewrite work limit reached|spill work limit exceeded"
-                       "|register-allocation work budget exhausted"
-                       "|entry control buffer limit exceeded|emitted image exceeds selected instruction memory"
-                       "|program exceeds the [0-9]+-word policy limit"
-                       "|insufficient non-spillable working registers"
-                       "|input or output tile index exceeds its VMEM bank"
-                       "|Atlas work budget exhausted: stream-timing-verification"
-                       "|no operands show whether the looped image")
-# The most held lines that a loop is planned with, and the most words of its two long blocks, the loads of the held tiles
-# and one round. A held line keeps a partial and a bias in the VMEM slots that hold its tiles, and the compiler checks
-# the timing of a block pair by pair within a work limit. These and the bounds of `_held` are fitted to what the native
-# compiler took, and they only save compiles: an image that it refuses is cut again.
+# The code that ends the line of a refusal of the OOT compiler that smaller images can avoid (`atlasLimit` in its C++).
+# Merlin joins the lines of an error with " | ". Any other failure ends a deploy, also one that quotes a path like a code.
+TOO_LARGE = re.compile(r"\(budget=[\w.-]+, limit=\d+, used=\d+(, requested=\d+)?\)(?= \| |$)", re.MULTILINE)
+# The most held lines that a loop is planned with. It is fitted to the 256 spills of the native compiler. It and the bounds
+# of `_held` only save compiles: an image that the compiler refuses is cut again.
 # LOOP_CALLS bounds the calls of a loop, since its compile runs it three times or more.
-HELD_LINES, BLOCK_WORDS, LOOP_CALLS = 12, 10000, 80000
+HELD_LINES, LOOP_CALLS = 12, 80000
 # What an instruction word costs in port bytes. On the board the host loads a word in about 80 cycles, and Atlas loads a
 # byte in about 9.5.
 WORD_BYTES = 8
@@ -94,6 +87,8 @@ def image_capacity(design, onchip=False):
             "pack_input_slots": abi["pack_input_window_bytes"] // capacity["slot_bytes"],
             "tile_bytes": abi["register_bytes"], "spill_bytes": abi["spill_window_bytes"],
             "held_bytes": abi["register_bytes"] * abi["fp8_register_count"],
+            # An estimate of the planner and no limit of the compiler, whose timing check shares its work among all blocks.
+            "block_words": math.isqrt(abi["max_work"]),
             "separate_port_types": programming["separate_port_types"], **loop}
 
 
@@ -319,7 +314,7 @@ def _held(program, rows, chains, capacity):
             and not any(v.owner in inside for c in chains for v in (*c["column"], *_read([c])))
             and len(outputs) == len(chains)
             and held <= HELD_LINES and held * (steps + 5) * capacity["tile_bytes"] <= capacity["loop_spill_bytes"]
-            and (11 * held + 6) * steps <= BLOCK_WORDS and len(rows) <= LOOP_CALLS
+            and (11 * held + 6) * steps <= capacity["block_words"] and len(rows) <= LOOP_CALLS
             and (not capacity["imem_bytes"] or 4 * _loop_words(rows, chains, capacity) <= capacity["imem_bytes"])
             and biases <= capacity["pack_input_slots" if packed else "row_input_slots"]
             and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["loop_frame_bytes"]
@@ -775,11 +770,33 @@ def order_by_plan(module, plan):
     return order != calls
 
 
+def _reads(module):
+    """What each operation reads. An allocation or a scalar stands for its content, since host regions get copies of it."""
+    def content(value):
+        op = value.owner
+        if (not isinstance(op, Operation) or ir.op_name(op) not in ("arith.constant", "tensor.empty", "tensor.splat")
+                or ir.op_name(op) == "arith.constant" and isinstance(value.type, TensorType)):
+            return value
+        return op.name, value.type, dict(op.attributes), dict(op.properties), *map(content, op.operands)
+
+    return {op: [content(value) for value in op.operands] for op in module.walk()}
+
+
+@contextmanager
+def _same_reads(module):
+    """Refuse a step that moves the operations of a module and leaves one with other operands."""
+    before = _reads(module)
+    yield
+    if any(before.get(op, reads) != reads for op, reads in _reads(module).items()):
+        raise ValueError("an operation reads other values than in the lowered program")
+
+
 def _ordered(program, plan, design):
     """The program with its calls in the order of a plan, and the images of the plan by their new places."""
     if list(chain.from_iterable(plan)) != list(range(len(program.dispatches))):
         # The program is replaced here, so its own module takes the order. The new program checks a copy of it.
-        order_by_plan(program.module, plan)
+        with _same_reads(program.module):
+            order_by_plan(program.module, plan)
         program = PlacedProgram(program.module, design)
     place = count()
     return program, {tuple(islice(place, len(image))): symbol for image, symbol in plan.items()}
@@ -788,7 +805,8 @@ def _ordered(program, plan, design):
 def _recut(program, selection, refused, capacity):
     """Cut each refused image in two at the chain end nearest its middle. A loop loses its packs first, and then the lanes
     behind its chains. One without them becomes straight-line images. These can list their dispatches in another order, as
-    the images of plan_images do."""
+    the images of plan_images do. A planned image of several dispatches is cut again for every counted budget, in at most 2N - R
+    groups for N dispatches in R images."""
     groups = []
     for indices, symbol in sorted(selection.items()):
         if symbol not in refused:
@@ -1038,11 +1056,12 @@ def _to_plan(source, capacity=None):
 
     Without a capacity its calls keep their own order, which the indices of given images name."""
     module = ir.parse(Path(source).read_text())
-    for edit in (order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows):
-        edit(module)
-    if capacity:
-        for order in order_by_kind, order_by_product:
-            order_by_plan(module, [order(dispatches(module), capacity)])
+    with _same_reads(module):
+        for edit in (order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows):
+            edit(module)
+        if capacity:
+            for order in order_by_kind, order_by_product:
+                order_by_plan(module, [order(dispatches(module), capacity)])
     return module
 
 
@@ -1072,7 +1091,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
                 compile_oot(ROOT, folder / "slice.mlir", folder / "compiled", context=context, design=design_path,
                             timeout_s=timeout)
             except RuntimeError as refusal:
-                if not planned or not TOO_LARGE.search(str(refusal)):
+                if not planned or not TOO_LARGE.search(str(refusal).replace(str(folder), "")):
                     raise
                 return refusal
             return folder

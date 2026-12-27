@@ -193,16 +193,39 @@ def _registers(row, operands, access):
     return found
 
 
+def vmem_span(configuration, name, operands, value):
+    """Return the VMEM bytes (start, end) that an instruction accesses, () if it accesses none, or None if VALUE, which
+    returns what a scalar register holds, does not know them.
+
+    Scalar addresses name bytes. Vector and DMA addresses name words, and vector transfers align the start to a line.
+    """
+    line_bytes = configuration["vmem_line_bytes"]
+    if name in ("VLOAD", "VSTORE"):
+        if (address := value(operands["rs1"])) is None:
+            return None
+        start = ((address + _signed12(operands["immediate"]) * configuration["tile"] >> 3) & 0xFFFF) * line_bytes
+        return start, start + configuration["tile"] * line_bytes
+    if name in ("DMA_STORE_ANY", "DMA_LOAD_ANY"):
+        start, size = value(operands["local_address_register"]), value(operands["size_register"])
+        return None if None in (start, size) else (start * 4, start * 4 + (size & 0x1FFF))
+    if name in _SCALAR_ACCESSES:
+        if (address := value(operands["rs1"])) is None:
+            return None
+        immediate = (operands["immediate_high"] << 5 | operands["immediate_low"] if name in _SCALAR_STORES
+                     else operands["immediate"])
+        width = _SCALAR_STORES.get(name, 4)
+        start = address + _signed12(immediate) & 0x1FFFFF & -width
+        return start, start + width
+    return ()
+
+
 def _vmem_ranges(design, words, block=None):
     """Return VMEM byte ranges, with None for ranges that may alias anywhere.
 
-    Scalar addresses name bytes. Vector and DMA addresses name words, and
-    vector transfers align the start to a line. If the words are the block that starts at word BLOCK, a DMA is refused
-    where the registers that the block itself sets show that it leaves the VMEM.
+    If the words are the block that starts at word BLOCK, a DMA is refused where the registers that the block itself sets
+    show that it leaves the VMEM.
     """
     configuration = design.software["configuration"]
-    line_bytes = configuration["vmem_line_bytes"]
-    register_bytes = configuration["tile"] * line_bytes
     scalars, ranges = {0: 0}, []
     for at, (name, operands) in enumerate(words):
         rd = operands.get("rd")
@@ -213,28 +236,13 @@ def _vmem_ranges(design, words, block=None):
             value = scalars[operands["rs1"]] + _signed12(operands["immediate"])
         elif name == "ADD" and operands["rs1"] in scalars and operands["rs2"] in scalars:
             value = scalars[operands["rs1"]] + scalars[operands["rs2"]]
-        span = None
-        if name in ("VLOAD", "VSTORE") and operands["rs1"] in scalars:
-            address = scalars[operands["rs1"]] + _signed12(operands["immediate"]) * configuration["tile"]
-            start = ((address >> 3) & 0xFFFF) * line_bytes
-            span = (start, start + register_bytes)
-        elif name in ("DMA_STORE_ANY", "DMA_LOAD_ANY") and operands["local_address_register"] in scalars:
-            start, size = scalars[operands["local_address_register"]] * 4, scalars.get(operands["size_register"])
-            span = None if size is None else (start, start + (size & 0x1FFF))
+        span = vmem_span(configuration, name, operands, scalars.get) or None
+        if block is not None and name in ("DMA_STORE_ANY", "DMA_LOAD_ANY") and operands["local_address_register"] in scalars:
             # AtlasCore.scala cuts the address to the bits of the VMEM, so a larger one would reach other lines. This sees
             # only the registers that the block itself sets. The native timing check follows them across blocks.
-            end = span[1] if span else start + 1
-            if block is not None and end > configuration["vmem_banks"] * configuration["vmem_bank_bytes"]:
+            end = span[1] if span else scalars[operands["local_address_register"]] * 4 + 1
+            if end > configuration["vmem_banks"] * configuration["vmem_bank_bytes"]:
                 raise ValueError(f"word {block + at}: {name} leaves the VMEM")
-        elif name in _SCALAR_ACCESSES and operands["rs1"] in scalars:
-            if name in _SCALAR_STORES:
-                immediate = (operands["immediate_high"] << 5) | operands["immediate_low"]
-            else:
-                immediate = operands["immediate"]
-            width = _SCALAR_STORES.get(name, 4)
-            address = scalars[operands["rs1"]] + _signed12(immediate)
-            start = address & (0x1FFFFF & -width)
-            span = (start, start + width)
         ranges.append(span)
         if rd is not None and rd != 0:
             if value is None:

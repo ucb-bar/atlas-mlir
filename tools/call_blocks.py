@@ -1,14 +1,18 @@
 """Replace each eligible DMA command of 1 KiB or more by a call of the routine of transfer_calls.py.
 
-Every other word stays, also the DELAY before a command and the wait behind it. So two instructions without a call between
-them keep their distance, and a call takes longer than any instruction is at work. The routine first waits for its four
-channels and ends when its own transfers have ended, so each wait of the program still stands behind all that it is for.
+Every other word stays, also the DELAY before a command and the wait behind it, and a call right behind a VSTORE to its
+bank gets a DELAY. So two instructions without a call between them keep their distance, and a call takes longer than any
+instruction is at work. The routine first waits for its four channels and ends when its own transfers have ended, so each
+wait of the program still stands behind all that it is for.
 """
 from __future__ import annotations
 
 import struct
 
-from check_delay_floors import _HALTS, _SCALAR_LOADS, _SCALAR_STORES, _registers, _signed12, branch_targets, decode_image
+from atlas_issue_rules_table import read_table
+from check_delay_floors import (
+    _HALTS, _SCALAR_LOADS, _SCALAR_STORES, _registers, _signed12, branch_targets, decode_image, floors, vmem_span)
+from merlin.contracts import isa
 from transfer_calls import GROUP, LOAD, SLOT, STORE, aimed, call, routine, written_out
 
 LEAST = 1024
@@ -73,6 +77,16 @@ class _Program:
         return live
 
 
+def _behind_store(design, words, numbers, pc):
+    """Whether the word before a command is a VSTORE to the bank of the command, or one of them has an unknown address."""
+    if pc == 0 or words[pc - 1][0] != "VSTORE" or numbers[pc - 1] is None:
+        return False
+    configuration = design.software["configuration"]
+    stored, moved = (vmem_span(configuration, *words[at], numbers[at].get) for at in (pc - 1, pc))
+    bank = configuration["vmem_bank_bytes"]
+    return None in (stored, moved) or moved[0] // bank <= stored[0] // bank <= (moved[1] - 1) // bank
+
+
 def call_blocks(design, image):
     """Replace commands by calls. Return the new image, the place of each call and of each routine, and the new place of
     each word. An image that keeps its words comes back with the reason and None.
@@ -115,8 +129,14 @@ def call_blocks(design, image):
     free = [r for r in range(1, 32) if r not in block and not any(r in live[pc + 1] for pc in sites)][:6]
     if len(free) < 6:
         return kept("no six registers are free at every call")
+    # A VSTORE takes its bank only some cycles after its issue, so a command right behind it still goes before. The first
+    # command of a routine comes later and would meet it. So such a call waits until the bank is free again, less the cycles in
+    # which the VSTORE and the DELAY issue.
+    clear = isa.encode(design.isa["instructions"], "DELAY", {"cycles": floors(read_table(), design).banks["VSTORE"] - 2})
     code, places, calls, routines = [], [], [], {}
     for pc, (word,) in enumerate(struct.iter_unpack("<I", image)):
+        if pc in sites and _behind_store(design, words, numbers, pc):
+            code.append(clear)
         places.append(len(code))
         code += [word, SLOT] if pc in sites else [word]
     for name in sorted({words[pc][0] for pc in sites}):

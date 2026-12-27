@@ -2,6 +2,7 @@
 #include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasVirtualAllocation.h"
 #include "Atlas/AtlasVirtualVerification.h"
+#include "Atlas/AtlasWorkBudget.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/Pass/Pass.h"
@@ -59,8 +60,7 @@ LogicalResult materializeMXUEdges(func::FuncOp function, unsigned limit,
   }
   if (spills > limit || work > limit - spills)
     return function.emitOpError("MXU CFG materialization work limit exceeded")
-           << " (budget=" << budgetName << ", limit=" << limit
-           << ", used=" << spills << ", requested=" << work << ")";
+           << atlasLimit(budgetName, limit, spills, work);
   spills += work;
   for (Block &block : function.getBody()) {
     if (&block == &function.front()) continue;
@@ -246,8 +246,7 @@ private:
              << ", used=" << live.size() << ")";
     if (spills >= limit)
       return before->emitOpError("MXU spill rewrite work limit reached")
-             << " (budget=" << budgetName << ", limit=" << limit
-             << ", used=" << spills << ", requested=1)";
+             << atlasLimit(budgetName, limit, spills, 1);
     Resource &resource = resources[victim];
     Value tile = resource.source;
     OpBuilder builder(before);

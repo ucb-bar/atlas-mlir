@@ -90,7 +90,8 @@ LogicalResult retainBF16Accumulators(ModuleOp module, func::FuncOp function) {
       fits = allocation.verify();
   }
   if (allocation.workBudgetExhausted() || AtlasWorkBudget::anyExhausted())
-    return function.emitOpError("register-allocation work budget exhausted during accumulator retention trial");
+    return function.emitOpError("register-allocation work budget exhausted during accumulator retention trial")
+           << AtlasWorkBudget::lastExhausted();
   if (failed(fits))
     return success();
   function.getBody().takeBody(candidate.getBody());
@@ -185,7 +186,8 @@ public:
     }
     loweredWords = planned.size();
     if (planned.size() > wordLimit)
-      return function.emitOpError("lowered program exceeds the ") << wordLimit << "-word policy limit";
+      return function.emitOpError("lowered program exceeds the ") << wordLimit << "-word policy limit"
+             << atlasLimit("program-words", wordLimit, planned.size());
     return resolveTargets();
   }
 
@@ -482,7 +484,9 @@ private:
     function.walk([&](Operation *op) { hasPack |= isa<VirtualPackFP8Op>(op); });
     if (abi.inputSlots > fixed().inputWindowWords / kAtlasBF16TileWords ||
         abi.outputSlots > fixed().outputWindowWords / kAtlasBF16TileWords)
-      return function.emitOpError("input or output tile index exceeds its VMEM bank");
+      return function.emitOpError("input or output tile index exceeds its VMEM bank")
+             << atlasLimit("window-slots", fixed().inputWindowWords / kAtlasBF16TileWords,
+                           std::max(abi.inputSlots, abi.outputSlots));
     if (hasPack &&
         abi.inputSlots > (fixed().packWord - fixed().inputWord) / kAtlasBF16TileWords)
       return function.emitOpError(

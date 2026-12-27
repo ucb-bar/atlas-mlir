@@ -10,6 +10,7 @@
 #include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasStream.h"
 #include "Atlas/AtlasVerificationContext.h"
+#include "Atlas/AtlasWorkBudget.h"
 #include "mlir/Pass/Pass.h"
 
 using namespace mlir;
@@ -36,8 +37,8 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedSchedule(
   if (failed(limit)) return failure();
   if (ctx.words.size() > *limit)
     return module.emitOpError("generated program exceeds the ")
-           << *limit << "-word policy limit ("
-           << ctx.words.size() << " words, including inserted delays)";
+           << *limit << "-word policy limit, including inserted delays"
+           << atlasLimit("program-words", *limit, ctx.words.size());
   if (failed(verifyAtlasTimingState(module)) || failed(requireAtlasGeneratedArtifact(module)) ||
       failed(verifyAtlasBoundedDMAAddresses(ctx)) ||
       failed(verifyAtlasGeneratedDMAMemory(ctx)) || failed(verifyAtlasGeneratedDMAContract(ctx)) ||

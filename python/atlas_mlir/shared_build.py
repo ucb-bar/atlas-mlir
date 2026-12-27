@@ -44,8 +44,10 @@ def build_inputs(bundle, design, jtag):
                                              for name in sorted(program['files']) if name not in values}))
     tools = [data_root() / 'merlin-oot.json', bin_dir() / 'atlas-opt', bin_dir() / 'atlas-emit',
              *(llvm_tool(name) for name in ('mlir-opt', 'mlir-translate', 'opt', 'llc', 'clang'))]
-    root = data_root()
-    sources = [Path(__file__).parent, Path(atlas_mlir_native.__file__).parent, Path(merlin.__file__).parent,
+    root, package = data_root(), Path(merlin.__file__).parent
+    sources = [Path(__file__).parent, Path(atlas_mlir_native.__file__).parent, package,
+               # In a checkout Merlin's package has links to folders, and the digest of a folder does not follow them.
+               *(path.resolve() for path in sorted(package.rglob('*')) if path.is_symlink() and path.is_dir()),
                *(root / name for name in ('adapter', 'tools', 'runtime', 'global-opt', 'dialect'))]
     ignore = shutil.ignore_patterns('__pycache__')
     return dict(bundle=manifest, recipe=digest(bundle / 'recipe.json'), programs=programs, design=design.sha256,

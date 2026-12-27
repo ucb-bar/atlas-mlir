@@ -179,7 +179,8 @@ LogicalResult mlir::atlas::reuseAtlasImmutableWeights(func::FuncOp function) {
       fits = plan.verify();
   }
   if (plan.workBudgetExhausted() || AtlasWorkBudget::anyExhausted())
-    return function.emitOpError("register-allocation work budget exhausted during immutable reuse trial");
+    return function.emitOpError("register-allocation work budget exhausted during immutable reuse trial")
+           << AtlasWorkBudget::lastExhausted();
   if (failed(fits))
     return success();
   function.getBody().takeBody(trial->getBody());

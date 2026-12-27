@@ -428,7 +428,7 @@ _PORTS = [dict(bytes=1024, layout="row_major"), dict(bytes=2048, layout="bf16_co
 def test_a_launch_moves_each_operand_in_order_with_its_own_size(tmp_path, unread, fill):
     """The host leaves out the last bytes of a result, by whole rows of column halves. The check can fill them."""
     launch = _launch(_PORTS * 3)
-    run = _library(tmp_path, "#define ATLAS_FILL_UNREAD 1\nint atlas_join_copies = 1;\n" * fill + """#include "atlas_host.h"
+    run = _library(tmp_path, "#define ATLAS_FILL_UNREAD 1\n" * fill + """#include "atlas_host.h"
 #include <string.h>
 """ + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32, [0] * len(launch.inputs), unread) + """
 static uint64_t (*trace)[3], (*begun)[3];
@@ -910,8 +910,7 @@ func.func @forward({", ".join(f"%r{i}: {row}" for i in range(4))}) -> ({all_}, {
     assert np.array_equal(rows, [[0, 1, -1, -1], [0, 1, 2, 3], [0, 1, -1, 0]])
 
 
-@pytest.mark.parametrize("check", [False, True])
-def test_the_output_is_joined_from_the_ports_on_the_board_and_from_the_tiles_in_the_check(tmp_path, check):
+def test_the_output_is_joined_from_the_ports(tmp_path):
     """Each place holds other bytes, so that the join shows where it reads. One tile has no port, one has rank 3, and two are
     not whole, of which one is narrower than half a row. The last one has rows of 33 bytes."""
     base, random = 0x90000000, np.random.default_rng(0)
@@ -922,7 +921,7 @@ def test_the_output_is_joined_from_the_ports_on_the_board_and_from_the_tiles_in_
     step = 2 * 64 + 40  # two whole tiles beside one with 20 of 32 columns in 32 rows, and with 10 in the 13 rows below
     parts = [(top * step + left, step, rows, cols) for top, rows, end in ((0, 32, 40), (32, 13, 20))
              for left, cols in ((0, 64), (64, 64), (128, end))] + [(45 * step, step, 2, 33)]
-    library = _library(tmp_path, "#define ATLAS_FILL_UNREAD 1\nint atlas_join_copies = 1;\n" * check + f"""#define _GNU_SOURCE
+    library = _library(tmp_path, f"""#define _GNU_SOURCE
 #include <sys/mman.h>
 #include "atlas_host.c"
 {_TRANSFER % 2048}{_join_source(kinds, parts)}
@@ -942,7 +941,7 @@ int run(const uint8_t *ports, void *const *list) {{
     assert library.run(ports.ctypes.data_as(ctypes.c_void_p), pointers) == 0
     grid = out[:47 * step].reshape(47, step)
     for (port, _), tile, (first, _, rows, cols) in zip(kinds, tiles, parts, strict=True):
-        if port and not check:
+        if port:
             tile = ports[port["address"] - base:][:2048]
             tile = tile.reshape(2, 32, 32).transpose(1, 0, 2).reshape(32, 64) if port["layout"] == "bf16_column_halves" else tile.reshape(32, 64)
         assert np.array_equal(grid[first // step:][:rows, first % step:][:, :cols], tile[:rows, :cols])
@@ -1025,13 +1024,12 @@ func.func @forward(%a: tensor<2x5xbf16>) -> tensor<5x2xbf16> {
     assert turned_rows(shifted) is None  # A zero stands before the first column, where a column of its own would stand.
 
 
-@pytest.mark.parametrize("check", [False, True])
-def test_the_output_is_turned_from_the_ports_on_the_board_and_from_the_tiles_in_the_check(tmp_path, check):
+def test_the_output_is_turned_from_the_ports(tmp_path):
     """Each place holds other bytes, so that the planes show where they come from. Two tiles have no port."""
     base, random = 0x90000000, np.random.default_rng(0)
     layouts = ["bf16_column_halves", "row_major", None, "bf16_column_halves", "row_major", "bf16_column_halves", None, "row_major"]
     kinds = [(layout and dict(address=base + 512 * n, layout=layout), Param("", "bf16", (6, 32))) for n, layout in enumerate(layouts)]
-    library = _library(tmp_path, "#define ATLAS_FILL_UNREAD 1\nint atlas_join_copies = 1;\n" * check + f"""#define _GNU_SOURCE
+    library = _library(tmp_path, f"""#define _GNU_SOURCE
 #include <sys/mman.h>
 #include "atlas_host.c"
 {_TRANSFER % 2048}{_turn_source(kinds, *turned_rows(_planes()))}
@@ -1048,7 +1046,7 @@ int run(const uint8_t *ports, void *const *list) {{
     out = np.full(40 * 15 + 32, 0xA5A5, np.uint16)
     pointers = (ctypes.c_void_p * 9)(*(tile.ctypes.data for tile in tiles), out.ctypes.data)
     assert library.run(ports.ctypes.data_as(ctypes.c_void_p), pointers) == 0
-    read = [tile if check or layout is None else port[:192].reshape(6, 32) if layout == "row_major"
+    read = [tile if layout is None else port[:192].reshape(6, 32) if layout == "row_major"
             else port[:192].reshape(2, 6, 16).transpose(1, 0, 2).reshape(6, 32) for layout, port, tile in zip(layouts, ports, tiles)]
     grid = np.concatenate([np.concatenate(read[n:n + 2], 1)[:, :40] for n in range(0, 8, 2)]).reshape(2, 2, 2, 3, 40)
     assert np.array_equal(out[:600].reshape(40, 3, 5), grid.transpose(4, 2, 0, 3, 1).reshape(40, 4, 6)[:, :3, :5])
@@ -1059,9 +1057,7 @@ def test_a_launch_leaves_the_tiles_of_the_join_in_their_ports():
     launch = _launch(_PORTS)
     plain, left = (_placed_source("phase", launch, 32, [0] * 4, (0, 0), left=which) for which in ((), (0,)))
     table = plain.split("writes[] = {{")[1].split("}};")[0].split("}, {")
-    assert f"writes[] = {{{{{table[1]}}}, {{{table[0]}}}}};" in left
-    board, check = left.split("if (atlas_join_copies && ")
-    assert "move(ctx, ports, writes, 1, outputs, 0)" in board and "move(ctx, ports, writes + 1, 1, outputs, 0)" in check
+    assert f"writes[] = {{{{{table[1]}}}}};" in left and "move(ctx, ports, writes, 1, outputs, 0)" in left
 
 
 def test_a_tile_that_another_step_or_the_output_reads_leaves_its_port():

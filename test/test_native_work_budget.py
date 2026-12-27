@@ -69,7 +69,7 @@ class NativeWorkBudgetTest(unittest.TestCase):
                     result = run(repeated(), 1, *flags, owner)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
-                    self.assertIn("register-allocation work budget exhausted during immutable reuse trial",
+                    self.assertIn("register-allocation work budget exhausted during immutable reuse trial (budget=",
                                   result.stderr)
                     allocation = work_report(result)["algorithms"]["register-allocation"]
                     self.assertGreater(allocation["exhaustions"], 0)
@@ -97,7 +97,7 @@ class NativeWorkBudgetTest(unittest.TestCase):
                 self.assertEqual(work_report(exact),work_report(repeated))
                 refused = run(source,count-1,flag)
                 self.assertNotEqual(refused.returncode,0)
-                self.assertIn(f"Atlas work budget exhausted: {algorithm}",refused.stderr)
+                self.assertIn(f"{algorithm} (budget={algorithm}, limit={count-1}, used=",refused.stderr)
                 if algorithm == "virtual-scheduling":
                     self.assertEqual(work_report(refused)["algorithms"][algorithm]["exhaustions"],1)
                 else:
@@ -126,7 +126,7 @@ class NativeWorkBudgetTest(unittest.TestCase):
         # must never cause spill retries.
         result = run(pressure(count=1), 1, "--spill-atlas-virtual")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("register-allocation work budget exhausted during spill recovery", result.stderr)
+        self.assertIn("during spill recovery (budget=register-allocation, limit=1, used=", result.stderr)
         report = work_report(result)
         allocation = report["algorithms"]["register-allocation"]
         self.assertEqual(allocation["invocations"], 3)

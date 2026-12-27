@@ -595,10 +595,8 @@ def _publish(out, runtime, public, returns, constants, types, inputs, driver, im
 # buffer or fence of its own. The fence that atlas_host_start makes before the start write and the one that
 # atlas_host_poll makes after the halt order these copies. Other callbacks get the same halves from a buffer.
 _TRANSFER = """
-#ifdef ATLAS_FILL_UNREAD
-extern int atlas_join_copies;
-#else
-enum { ATLAS_FILL_UNREAD, atlas_join_copies = 0 };
+#ifndef ATLAS_FILL_UNREAD
+#define ATLAS_FILL_UNREAD 0
 #endif
 typedef struct { atlas_host *host; atlas_tile_memory_io io; size_t polls; } atlas_authored_context;
 typedef uint64_t __attribute__((may_alias)) atlas_tile_word;
@@ -673,16 +671,15 @@ static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, 
 """
 
 
-# The output is joined from the ports of the last launch. With callbacks that are not direct, the launch copies these
-# tiles too, and the join takes them.
+# The output is joined from the ports of the last launch, and a launch does not copy these tiles.
 _JOIN = """
 typedef struct { uint32_t port, whole, row, all, first, step, rows, bytes; } atlas_joined;
 static void join(uint8_t *out, void *const *tiles, const atlas_joined *part, size_t count) {
   for (size_t i = 0; i < count; ++i, ++part) {
     const uint8_t *from = tiles[i];
     size_t row = part->row, half = row / 2, apart = half;
-    if (!atlas_join_copies && part->port) from = (const uint8_t *)(uintptr_t)part->port;
-    if (!atlas_join_copies && part->port && !part->whole) row = half, apart = part->all * half;
+    if (part->port) from = (const uint8_t *)(uintptr_t)part->port;
+    if (part->port && !part->whole) row = half, apart = part->all * half;
     if (part->bytes == 2 * half) copy_rows(out + part->first, part->step, half, from, row, apart, part->rows, half);
     else for (size_t at = 0, left = part->bytes < half ? part->bytes : half; at < part->rows; ++at) {
       memcpy(out + part->first + at * part->step, from + at * row, left);
@@ -703,8 +700,8 @@ static void turn(uint16_t *out, size_t size, void *const *tiles, const atlas_tur
     const atlas_turned_tile *t = tile + run->tile;
     const uint16_t *from = tiles[run->tile];
     size_t half = t->row / 2, row = t->row, apart = half;
-    if (!atlas_join_copies && t->port) from = (const uint16_t *)(uintptr_t)t->port;
-    if (!atlas_join_copies && t->port && !t->whole) row = half, apart = t->all * half;
+    if (t->port) from = (const uint16_t *)(uintptr_t)t->port;
+    if (t->port && !t->whole) row = half, apart = t->all * half;
     for (size_t column = 0; column < run->columns; ++column) {
       const uint16_t *in = from + run->row * row + (column < half ? column : apart + column - half);
       uint16_t *to = out + (run->plane + column) * size + run->place;
@@ -807,13 +804,13 @@ def _placed_source(entry, launch, rows, cleared, unread, sources=None, left=()):
     results, alone = [port for _, port in launch.outputs], lambda ports: [[(i, 0, None, None)] for i in range(len(ports))]
     writes = list(operands(results, [place[port["address"]] for port in results], unread, alone(results)))
     moved = list(operands(reads, range(len(reads)), cleared, sources or alone(reads)))
-    writes, held = [w for i, w in enumerate(writes) if i not in left], [writes[i] for i in left]
+    writes = [w for i, w in enumerate(writes) if i not in left]
     symbol = f"{entry}_image"
     return program_array(symbol, launch.code) + f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   static const atlas_host_buffer ports[] = {{{', '.join(access)}}};
   static const atlas_operand reads[] = {{{', '.join(moved)}}};
-  static const atlas_operand writes[] = {{{', '.join(writes + held)}}};
+  static const atlas_operand writes[] = {{{', '.join(writes) or '{0}'}}};
   atlas_authored_context *ctx = context;
   uint64_t begin = atlas_host_now(ctx->host);
   if (move(ctx, ports, reads, {len(moved)}, (void *const *)inputs, 1)) return -2;
@@ -821,8 +818,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   if (!status) status = atlas_host_start(ctx->host, ports, sizeof(ports) / sizeof(ports[0]));
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
   if (status) return status;
-  if (move(ctx, ports, writes, {len(writes)}, outputs, 0)) return -2;{held and f"""
-  if (atlas_join_copies && move(ctx, ports, writes + {len(writes)}, {len(held)}, outputs, 0)) return -2;""" or ""}
+  if (move(ctx, ports, writes, {len(writes)}, outputs, 0)) return -2;
   ctx->host->timings.call_ticks += atlas_host_now(ctx->host) - begin;
   return 0;
 }}

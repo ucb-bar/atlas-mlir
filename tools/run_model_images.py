@@ -25,6 +25,7 @@ from sources import bind
 bind(EXACT, ROOT, modules=("penguin_model",))
 import penguin_model
 from tools.check_program_decode import decode_binary
+from tools.transfer_calls import written_out
 
 
 @lru_cache()
@@ -58,6 +59,11 @@ def image(path):
         raise ValueError("physical MXU1 instruction count differs from the per-panel ABI")
     if len(rows) * 4 != len(raw):
         raise ValueError("decoded program differs from the emitted bytes")
+    # With the routine of each call written out once in its place, no jump is left and nothing stands behind the ECALL.
+    flat, origin = written_out([row["word_u32"] for row in rows], once=True)
+    end = flat.index(0x73)
+    if wrong := [n for n, word in enumerate(flat) if n > end or word & 0x7F in (0x63, 0x6F)]:
+        raise ValueError(f"word {origin[wrong[0]]}: a jump of a straight-line image, or a word that no call reaches")
     return raw, abi, ready["image"], ready["abi"]
 
 

@@ -234,6 +234,18 @@ def test_calls_that_compute_something_else_stop_the_build(design, pair):
         check_calls(design, pair.old, pack(design, words), ports(4, 4))
 
 
+@pytest.mark.parametrize("place, word", ((-3, lui(4, 9)), (-2, lui(7, (DRAM >> 12) + 1)), (3, addi(22, 0, 32))), ids=("VMEM", "DRAM", "size"))
+def test_calls_that_move_other_bytes_stop_the_build(design, place, word):
+    """No result shows the last block and the 64 bytes behind it."""
+    new = called(design, straight(last=[lui(4, 8), lui(7, DRAM >> 12), delay(8), move(LOAD, 0), wait(0),
+                                        addi(22, 0, 64), delay(8), move(LOAD, 1, size=22), wait(1)]))
+    assert check_calls(design, new.old, new.new, ports(4, 4)) is None
+    words = list(new.words)
+    words[new.calls[-1] + place] = word
+    with pytest.raises(ValueError, match="moves other bytes"):
+        check_calls(design, new.old, pack(design, words), ports(4, 4))
+
+
 def test_calls_that_pass_the_cycle_limit_are_refused(design, pair, monkeypatch):
     from atlas_mlir_native.reference_eval.device import penguin
 
@@ -423,13 +435,20 @@ def test_an_image_that_needs_a_stall_is_refused(design, first, then, small, take
     assert taken in refusal(design, old, new, ports(1, 1))
 
 
-def test_a_call_that_starts_while_a_store_holds_its_bank_is_refused(design):
-    """The command takes the bank of its block before the store in front of it writes, and a call would come in its middle."""
-    unit = lui(15, 16), ("VSTORE", dict(source=2, rs1=15, immediate=0)), lui(4, 16), addi(4, 4, 1024), lui(7, DRAM >> 12)
-    words = straight(blocks=1, last=[unit[0], *unit[2:], *[NOP] * 20, unit[1], move(LOAD, 1), wait(1), delay(140)])
-    old = pack(design, words)
-    new, record, _ = call_blocks(design, old)
-    assert len(record["calls"]) == 3 and "VmemBank(1) taken" in refusal(design, old, new, ports(1, 1))
+@pytest.mark.parametrize("kind", (LOAD, STORE))
+def test_a_call_right_behind_a_store_waits_until_the_bank_is_free(design, kind):
+    """The VSTORE takes its bank in the third cycle behind it. The command goes before that, and a routine would not."""
+    # Offsets of 32 KiB and 128 KiB, so the same bank and the next one. The ADD copies the address, and the step does not follow it.
+    for immediate, base, waits in ((256, 4, True), (1024, 4, False), (256, 15, True)):
+        words = straight(blocks=1, last=[delay(40)], before=[("ADD", dict(rd=15, rs1=4, rs2=0)), delay(8)])
+        at = next(pc for pc, (name, _) in enumerate(words) if name == kind)
+        words.insert(at, ("VSTORE", dict(source=1, rs1=base, immediate=immediate)))
+        old = pack(design, words)
+        new, record, places = call_blocks(design, old)
+        assert places[at + 1] in record["calls"] and len(record["calls"]) == 2
+        between = unpack(new)[places[at] + 1:places[at + 1]]
+        assert between == unpack(pack(design, [delay(32)] * waits))
+        assert check_calls(design, old, new, ports(1, 1)) is None
 
 
 @pytest.mark.parametrize("between, taken", [

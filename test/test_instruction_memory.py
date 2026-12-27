@@ -96,7 +96,7 @@ class InstructionMemoryTest(unittest.TestCase):
                 result = run(stream([NOP] * (count - 1) + [HALT]), "--verify-atlas-machine-stream")
                 self.assertEqual(result.returncode == 0, accepted, result.stderr[-1000:])
                 if not accepted:
-                    self.assertIn("32768-word policy limit", result.stderr)
+                    self.assertIn("(budget=program-words, limit=32768, used=32769)", result.stderr)
                     self.assertFalse(result.stdout)
 
     def test_timing_expansion_relaxes_forward_and_backward_branches(self):

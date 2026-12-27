@@ -492,7 +492,7 @@ class VirtualSpillingTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         lowered = run(result.stdout, "--lower-atlas-virtual-to-machine")
         self.assertNotEqual(lowered.returncode, 0)
-        self.assertIn("1024-word policy limit", lowered.stderr)
+        self.assertIn("(budget=program-words, limit=1024, used=", lowered.stderr)
         self.assertEqual(lowered.stdout, "")
 
     def test_cfg_spill_writer_layout_and_dominance(self):
