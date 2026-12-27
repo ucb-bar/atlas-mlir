@@ -674,12 +674,14 @@ class PlacedStages:
             path = directory / 'verification.json'
             return summary, (label, str(path), digest(path))
 
-        def joined(label, launch, calls, stored):
+        def joined(label, launch, calls, stored, names):
             """Run one launch without interlocks and compare every tensor and transfer with its images run alone.
 
             The host must write each tensor whole that no earlier image stores and the loader does not place. The packaged
             run checks its values. STORED holds {(address, bytes): data} of what earlier launches stored and nothing has
-            written since, and a tensor that this launch reads in place must be there.
+            written since, and a tensor that this launch reads in place must be there. NAMES has the value that the host or a
+            launch last wrote at each port start, and the first one recorded at each place that the loader wrote. A launch that
+            reads another one there is refused, whatever its bytes.
             """
             from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
             from .exactness.model_runtime import constant_spans
@@ -695,7 +697,11 @@ class PlacedStages:
                     del stored[at, size]
 
             overwrite(host)
-            for abi, (image, _, args, results, run) in zip(launch.ports, calls, strict=True):
+            names.update((port['address'], value) for value, port in launch.inputs)
+            for value, port in launch.constants:  # The loader writes each place once, so its first name stays.
+                names.setdefault(port['address'], value)
+            for abi, values, (image, _, args, results, run) in zip(launch.ports, launch.values, calls, strict=True):
+                reads = len(abi['inputs'])
                 preloads, stores, _ = grader['_frame'](image.abi, args, results)
                 moves = port_moves(image.abi, port_addresses(abi))
                 place = {old: new for old, _, new in moves}
@@ -711,6 +717,9 @@ class PlacedStages:
                         raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
                     if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
                         raise Refusal(f'placed {label} launch reads a tensor that differs from the stored one')
+                if any(names.get(port['address']) is not value for port, value in zip(abi['inputs'], values[:reads], strict=True)):
+                    raise Refusal(f'placed {label} launch reads a tensor where another one lies')
+                names.update((port['address'], value) for port, value in zip(abi['outputs'], values[reads:], strict=True))
                 for address, data in stores:
                     expected[place[address]] = data
                     initial[place[address]] = bytes(byte ^ 255 for byte in data)
@@ -841,9 +850,9 @@ class PlacedStages:
                     checks.setdefault(name, []).append(sha)
             if label == 'positive':
                 original = [call[3] for call in trace]
-            calls, events, device = iter(trace), [], {}
+            calls, events, device, names = iter(trace), [], {}, {}
             for i, launch in enumerate(self.launches):
-                cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols], device)
+                cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols], device, names)
                 if cycles != runtime['launches'][i]['cycles']:
                     raise Refusal(f'placed {label} launch took other cycles than in the application')
                 strict.setdefault(i, []).append(memory)

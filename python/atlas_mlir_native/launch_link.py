@@ -34,6 +34,7 @@ class Launch:
     outputs: tuple  # The (value, port) pairs that the host reads.
     constants: tuple = ()  # The (value, port) pairs that the loader writes.
     relayed: tuple = ()  # The (value, port) pairs that an earlier launch stored in place.
+    values: tuple = ()  # The values that the call of each image reads and then those that it makes, in port order.
 
     @property
     def stored(self):
@@ -509,7 +510,8 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
     code = join_images([(name, image.code, image.abi) for name, image in zip(names, members, strict=True)],
                        list(map(port_addresses, ports)), design)
     return Launch(names, code, tuple(ports), tuple(inputs.values()), tuple(outputs), tuple(constants.values()),
-                  tuple(relayed.values()))
+                  tuple(relayed.values()),
+                  values=tuple((*call.arguments, *call.results) for call in calls))
 
 
 def _addresses(calls, members, fixed, base, whole=False):

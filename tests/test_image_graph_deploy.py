@@ -886,6 +886,42 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
 
 
+class _Twins(torch.nn.Module):
+    """Two later launches read one product each, where an earlier launch stored it. All weights have the same bytes."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.twin, self.second = (torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+        for twin in self.twin, self.second:
+            twin.load_state_dict(self.linear.state_dict())
+
+    def forward(self, z, x, y):
+        x, y = self.linear(x), self.twin(y)
+        z = (x * y).cumsum(0) + self.second(z)
+        return x, y, (z.cumsum(0) + x).cumsum(0) * y
+
+
+@pytest.mark.parametrize("kind", ("product", "weight"))
+def test_a_launch_that_reads_another_tensor_with_the_same_bytes_is_refused(tmp_path, monkeypatch, kind):
+    place = authored_application.place_launches
+
+    def placed(groups, images, moves, slots):
+        places, relayed = place(groups, images, moves, slots)
+        reads = [(number, value, ports, i) for number, launch in places.items()
+                 for call, ports in zip(groups[number], launch, strict=True) for i, value in enumerate(call.arguments)
+                 if (value in slots.constants if kind == "weight" else (value, call) in relayed)]
+        (one, first, ports, i), (two, second, others, k) = reads[-2:]
+        assert one != two and first is not second and ports[i] != others[k]
+        ports[i] = others[k]
+        return places, relayed
+
+    monkeypatch.setattr(authored_application, "place_launches", placed)
+    # Equal calibration inputs keep the copied weights' GPTQ codes identical.
+    inputs = [torch.randn(32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)) for seed in (0, 1)]
+    with pytest.raises(Refusal, match="placed positive launch reads a tensor where another one lies"):
+        _deploy_first(tmp_path, module=_Twins, cases=[(x, x.clone(), x.clone()) for x in inputs])
+
+
 class _Modulate(torch.nn.Module):
     """The graph and the sizes of the modulate case of the roster."""
 
