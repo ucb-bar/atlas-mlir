@@ -18,9 +18,9 @@ Exports that are already quantized keep their codes and exponents unchanged ([al
 
 ## Who decides what
 
-Merlin owns the target-neutral parts, which are matching and placement, the checks of the placed program, the split into host regions, and the link between images. Its Atlas design declares the tiles, the lanes and their arithmetic, and the memory capacities.
+Merlin owns the target-neutral parts, which are matching and placement, the checks of the placed program, the split into host regions, their compilation to RISC-V, and the link between images. Its Atlas design declares the tiles, the lanes and their arithmetic, and the memory capacities.
 
-This repository owns the capture rules, the cut into images and launches, the lowering of each image, every instruction word, and the compilation of the host regions.
+This repository owns the capture rules, the cut into images and launches, the lowering of each image, every instruction word, and the buffers of the host regions.
 
 ## Numerics
 

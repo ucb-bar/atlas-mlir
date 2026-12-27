@@ -66,7 +66,7 @@ With an older compiler the link of `atlas-opt` can fail. In an atlascc install, 
 Set `CC` and `CXX` to its `bin/x86_64-conda-linux-gnu-cc` and `bin/x86_64-conda-linux-gnu-c++`.
 The build also needs CMake and Ninja (or `-G "Unix Makefiles"` in place of `-G Ninja`).
 
-The tests need a [penguin-perfmodel](https://github.com/ucb-ee194-tapeout/penguin-perfmodel) checkout at `PENGUIN_PIN` and Rust (`cargo`) to build it.
+The tests need a [penguin-perfmodel](https://github.com/ucb-ee194-tapeout/penguin-perfmodel) checkout at `PENGUIN_PIN` and Rust (`cargo`) to build it, and a Merlin checkout at the pin of `pyproject.toml`.
 The one for `tools/compile_memref_dma.py` also needs the CIRCT facts of the Atlas RTL ([how to make them](docs/merlin-oot.md#python-environments)) and is left out without them.
 To build only `atlas-opt` and `atlas-emit`, run just the two `cmake` commands, with `-DATLAS_ENABLE_TESTS=OFF` in the first.
 
@@ -75,6 +75,10 @@ python -m pip install -e '.[oot,test]' -r tools/requirements-virtual-evaluator.t
 python -c 'from atlas_mlir.torchao import setup; setup()'
 export ATLAS_TORCHAO_ROOT="$(python -c 'from atlas_mlir.torchao import source_root; print(source_root())')"
 export ATLAS_PENGUIN_ROOT=/path/to/penguin-perfmodel
+export MERLIN_NATIVE_ROOT=/path/to/merlin
+export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export MERLIN_OOT_DESIGN="$MERLIN_NATIVE_ROOT/examples/designs/atlas/spec"
+export ATLAS_MERLIN_SPEC="$MERLIN_OOT_DESIGN"
 python -m atlas_mlir.exactness.penguin_model "$ATLAS_PENGUIN_ROOT"
 cmake -S . -B build -G Ninja \
   -DMLIR_DIR=/path/to/llvm-install/lib/cmake/mlir -DCMAKE_BUILD_TYPE=Release \
@@ -95,17 +99,12 @@ from the system runtime; check with `build/bin/atlas-opt --version`.
 the checkout, the recorded release digest, and the executable's RTL numerics.
 The [Merlin OOT guide](docs/merlin-oot.md) describes the compiler tests and their inputs.
 
+The full CTest also needs `ATLAS_BAREMETAL_IDE`, `MERLIN_EXT_CHIPYARD` with RISC-V GCC, Spike, and riscv-tests, and that GCC on `PATH`, all as [package.yml](.github/workflows/package.yml) sets them up. Without them, `ctest --test-dir build -E 'atlas-(python|required)-'` runs the C++ tests alone.
+
 CTest runs the portable tests with no hardware. Tests that run the RTL need
 `ATLAS_RTL_ROOT`, `ATLAS_ARC_MODEL`, `ATLAS_ARC_STATE`, `ATLAS_MODELIR_ROOT`, and `ATLAS_LLVM_BIN`; without them they
 skip. To run the Python tests against another build, set `ATLAS_OOT_BIN_DIR` to
 its `bin` directory.
-
-The full native suite also needs the selected Merlin source:
-
-```sh
-export MERLIN_NATIVE_ROOT=/path/to/merlin
-export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
-```
 
 Hardware tests remain opt-in.
 

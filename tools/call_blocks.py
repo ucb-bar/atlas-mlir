@@ -1,9 +1,9 @@
 """Replace each eligible DMA command of 1 KiB or more by a call of the routine of transfer_calls.py.
 
 Every other word stays, also the DELAY before a command and the wait behind it, and a call right behind a VSTORE to its
-bank gets a DELAY. So two instructions without a call between them keep their distance, and a call takes longer than any
-instruction is at work. The routine first waits for its four channels and ends when its own transfers have ended, so each
-wait of the program still stands behind all that it is for.
+bank, or when one of the two addresses is not known, gets a DELAY. So two instructions without a call between them keep
+their distance, and a call takes longer than any instruction is at work. The routine first waits for its four channels
+and ends when its own transfers have ended, so each wait of the program still stands behind all that it is for.
 """
 from __future__ import annotations
 

@@ -20,8 +20,9 @@ bytes, also in a loop, by `JAL link, routine` with a `DELAY` of 3 in the delay s
 before the call ends. The routine stands behind the last word of the image, one for loads and one for stores, moves
 the block by commands of 32 bytes on four DRAM lines, waits for them, and returns by `JALR x0, link, 1`. The link
 names the delay slot of the call, so the return adds one. Every other word stays, also the `DELAY` before a command
-and the wait behind it. A call right behind a `VSTORE` to the bank of its block gets a `DELAY`, since its first transfer
-would come while the store holds the bank. An image may grow, since a block pays for the words by its time.
+and the wait behind it. A call right behind a `VSTORE` to the bank of its block, or when one of the two
+addresses is not known, gets a `DELAY`, since its first transfer could come while the store holds the bank. An image may
+grow, since a block pays for the words by its time.
 
 Strict Penguin then runs the new words, first with a NOP for each transfer and each wait, so that no stall hides two
 instructions that are too close, and then as they are, on random operands and against the words before. A refusal,
