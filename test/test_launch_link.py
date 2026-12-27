@@ -743,6 +743,35 @@ def test_a_range_takes_as_many_slots_as_it_needs(design):
         BASE, BASE + SIZE, BASE + 8192, BASE + 8192 + SLOT_BYTES]
 
 
+LINK = 24
+MOVED = "ADD", dict(rd=4, rs1=4, rs2=LINK)
+
+
+@pytest.mark.parametrize("early, reader", [
+    # The link was zero before the call, and with zero the branch would skip a second address of the store.
+    ([("BEQ", dict(branch(3)[1], rs1=LINK, rs2=0)), NOP, UPPER], "BEQ"),
+    # The store takes its tile from another place in VMEM.
+    ([MOVED], "ADD"),
+    ([("AUIPC", dict(rd=LINK, upper_immediate=0)), MOVED], "ADD"),
+    # The same, unless the bytes that the image loaded are zero and the link gets another value.
+    ([*constant(5, 0), *constant(10, 0x80000), ("LHU", dict(rd=5, rs1=10, immediate=0)), *[NOP] * 4, on_data(3), NOP,
+      *constant(LINK, 0), MOVED], "ADD"),
+])
+def test_an_image_that_uses_its_own_place_as_a_value_runs_alone(design, linked, capsys, early, reader):
+    """What a call and an AUIPC write depends on where the image stands, and a launch moves the image."""
+    calls, images, _ = linked
+    tool = launch_link._tool("transfer_calls")
+    image = program(design, 2, first=[("ADDI", dict(rd=LINK, rs1=0, immediate=0))], early=early)
+    names, words = [name for name, _ in decoded(design, image.code)], [word for word, in struct.iter_unpack("<I", image.code)]
+    load = names.index("DMA_LOAD_ANY")
+    words[load:load + 2] = tool.call(LINK, len(words) - load), tool.SLOT
+    words += tool.routine(tool.LOAD, (7, 4, 9, LINK, 25, 26, 27, 28, 29))
+    images["b"] = SimpleNamespace(code=struct.pack(f"<{len(words)}I", *words), abi=image.abi), None
+    assert launch_groups(calls, images, 1 << 17, design)[:2] == [[calls[0]], [calls[1]]]
+    line, = capsys.readouterr().out.splitlines()
+    assert line.startswith("image b runs alone, word ") and line.endswith(f"{reader} reads its own place or a DRAM address")
+
+
 def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
     """The routines of an image stand behind its last word, and the launch jumps over them to the next image."""
     from atlas_mlir.exactness.penguin_model import run_at
