@@ -21,7 +21,7 @@ import merlin
 import numpy as np
 import pytest
 import torch
-from atlas_mlir.deploy_placed import moved_exponents, moves_its_ports, PlacedStages, third_inputs
+from atlas_mlir.deploy_placed import moved_exponents, moves_its_ports, PlacedStages, scaled_inputs
 from merlin.compiler.frontend import ir
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository.dispatch_checks import verify_image_graph
@@ -137,6 +137,7 @@ def test_a_cumsum_along_the_rows_joins_both_images(tmp_path):
     out = deploy(_cumsum(tmp_path / "source", -1).root, out=tmp_path / "deployment")
     for record in exact(out, out / "fixtures/1"):
         assert not record["placed"]["host_ops"] and record["positive"]["launch_count"] == 1
+        assert record["random"]["result"] == "EXACT"
 
 
 @pytest.mark.parametrize("fault", (None, "overwritten"))
@@ -941,6 +942,58 @@ def test_a_case_of_the_roster_loads_its_tiles_line_by_line(tmp_path):
     assert "transfer_calls_kept" not in record and record["transfer_calls"]["calls"]
 
 
+class _Alike(torch.nn.Module):
+    """The flipped byte of x reaches neither of the products of y and z, which have the same weights."""
+
+    def __init__(self, combine):
+        super().__init__()
+        self.linear, self.second, self.third = (torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+        self.third.weight.data, self.combine = self.second.weight.data.clone(), combine
+
+    def forward(self, x, y, z):
+        return self.combine(self.linear(x), self.second(y), self.third(z))
+
+
+@pytest.mark.parametrize("fault, module, inputs", [
+    ("cut", partial(_Products, 64), lambda draw: [draw(1, 1, 64).expand(1, 40, 64) for _ in range(2)]),
+    # Every number up to 2 is zero at the scale of these inputs.
+    ("cut", partial(_Products, 64), lambda draw: [draw(1, 1, 64).expand(1, 40, 64) * 2 ** 20 for _ in range(2)]),
+    ("join", partial(_Alike, lambda *parts: torch.cat(parts)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
+    ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
+    ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(1, 1).expand(32, 32)] * 3)],
+    ids=["cut", "large scale", "join", "order", "one value"])
+def test_a_fault_that_equal_numbers_hide_is_refused(tmp_path, monkeypatch, fault, module, inputs):
+    """The outputs of the fixture and of its flipped byte are right, since rows, inputs, or all numbers are equal."""
+    name = dict(cut="publish_placed", join="_join_source", order="launch_groups")[fault]
+    right, planted = getattr(authored_application, name), []
+
+    def cut(out, linked, images, regions, *args, **more):
+        for region in regions.values():
+            for pieces in filter(None, region["source_rows"]):
+                planted.extend(at for _, at, size, _ in pieces if at >= size)
+                pieces[:] = [(i, at - size if at >= size else at, size, count) for i, at, size, count in pieces]
+        return right(out, linked, images, regions, *args, **more)
+
+    def join(tiles, *parts):
+        planted.append(ports := [port for port, _ in tiles])
+        return right([(port, tile) for port, (_, tile) in zip((ports[0], ports[2], ports[1]), tiles, strict=True)], *parts)
+
+    def order(program, *args):
+        (call,) = program
+        one, two = [i for i, value in enumerate(call.arguments) if value.type == call.results[0].type][1:]
+        planted.append(values := list(call.arguments))
+        values[one], values[two] = values[two], values[one]
+        call.operands = values
+        return right(program, *args)
+
+    monkeypatch.setattr(authored_application, name, locals()[fault])
+    draw = partial(torch.rand, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(41))
+    cases = [tuple(value.clone() for value in inputs(draw)) for _ in range(2)]
+    with pytest.raises(Refusal, match="placed random disagrees with the deployed application or independent replay"):
+        _deploy_first(tmp_path, module=module, cases=cases)
+    assert planted
+
+
 class _CutAttention(torch.nn.Module):
     """The keys and values are 12 rows from the middle of a tile, and the rows after them hold larger numbers."""
 
@@ -1143,11 +1196,11 @@ def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
     assert [lowered.count(f'mapping = "{name}"') for name in ("peak_exponent", "pack_scaled")] == [4, 4]
     for root in (out, out / "fixtures/1"):
         record, = exact(root)
-        third = record["placed"]["scaled_input"]
-        assert third["result"] == "EXACT" and third["moved"] > 0
-        assert third["moved"] + len(third["unmoved"]) == third["lane_results"] == 4
+        scaled = record["placed"]["scaled_input"]
+        assert scaled["result"] == "EXACT" and scaled["moved"] > 0
+        assert scaled["moved"] + len(scaled["unmoved"]) == scaled["lane_results"] == 4
         calls = json.loads((root / "capture/source.json").read_text())["occurrences"]
-        assert all(calls[row["call"]]["site"] == row["site"] for row in third["unmoved"])
+        assert all(calls[row["call"]]["site"] == row["site"] for row in scaled["unmoved"])
         names = [name for name, call in calls.items() if call["target"] == "atlas_contract.peak_exponent.default"]
         first = dict.fromkeys(names, b"7")
         with pytest.raises(Refusal, match=r"moved no exponent .* so quantize_act.* could hold a fixed one"):
@@ -1163,7 +1216,7 @@ def _fixtures(path, *cases):
 
 
 @pytest.mark.parametrize("source", ("tokens", "norm"))
-def test_the_third_input_moves_exponents_that_a_scale_cannot(tmp_path, source):
+def test_the_scaled_input_moves_exponents_that_a_scale_cannot(tmp_path, source):
     """Token ids have no scale, and a norm undoes one."""
     if source == "tokens":
         first = torch.nn.Embedding(32, 64, dtype=torch.bfloat16)
@@ -1187,14 +1240,14 @@ def test_the_third_input_moves_exponents_that_a_scale_cannot(tmp_path, source):
     fixtures = _fixtures(tmp_path / "fixtures.safetensors", *cases)
     for i, case in enumerate(fixtures):
         exponent = engine.run(*load_inputs(case))
-        assert not torch.equal(engine.run(*third_inputs(fixtures, i)), exponent)
-        assert torch.equal(engine.run(*third_inputs(fixtures[i:i + 1], 0)), exponent)
+        assert not torch.equal(engine.run(*scaled_inputs(fixtures, i)), exponent)
+        assert torch.equal(engine.run(*scaled_inputs(fixtures[i:i + 1], 0)), exponent)
 
 
-def test_the_third_input_keeps_a_mask_finite(tmp_path):
+def test_the_scaled_input_keeps_a_mask_finite(tmp_path):
     scores = torch.randn((32, 32), generator=torch.Generator().manual_seed(3)).bfloat16()
     mask = torch.full((32, 32), torch.finfo(torch.bfloat16).min, dtype=torch.bfloat16).triu()  # masks all of row 0
-    scaled, kept = third_inputs(_fixtures(tmp_path / "fixtures.safetensors", (scores, mask)), 0)
+    scaled, kept = scaled_inputs(_fixtures(tmp_path / "fixtures.safetensors", (scores, mask)), 0)
     assert torch.equal(scaled, scores * 4) and torch.equal(kept, mask)
     assert (scaled + kept).softmax(-1).isfinite().all()
 

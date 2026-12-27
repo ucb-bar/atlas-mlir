@@ -284,7 +284,7 @@ def moves_its_ports(abi, dma):
             and all(ports[piece] <= n <= ports[piece] * most[piece[0]] for piece, n in moved.items()))
 
 
-def third_inputs(fixtures, index):
+def scaled_inputs(fixtures, index):
     """Return other inputs than those of one fixture, which move the exponents computed at run time.
 
     They are the inputs of the fixture before it, or its own when there is no other, with the floating ones times four.
@@ -297,11 +297,11 @@ def third_inputs(fixtures, index):
 
 
 def moved_exponents(first, now, calls):
-    """Count the live exponents, by call, that the third input moved, and name the others. At least one must move."""
+    """Count the live exponents, by call, that the scaled input moved, and name the others. At least one must move."""
     unmoved = [dict(site=calls[name]['site'], call=name) for name, value in now.items() if first.get(name) == value]
     if now and len(unmoved) == len(now):
         sites = sorted({row['site'] for row in unmoved})
-        raise Refusal(f'the third input moved no exponent computed at run time, so {", ".join(sites)} could hold a '
+        raise Refusal(f'the scaled input moved no exponent computed at run time, so {", ".join(sites)} could hold a '
                       'fixed one; the fixtures must differ in the magnitudes that these sites read')
     return dict(result='EXACT', lane_results=len(now), moved=len(now) - len(unmoved), unmoved=unmoved)
 
@@ -631,9 +631,10 @@ class PlacedStages:
 
     def _check_placed(self, context, gate):
         import torch
+        from .exactness.check_model import random_input
         from .exactness.goldens import hardware, replay, select_units
         from .exactness.penguin_model import verify_runner
-        from .export_intake import load_saved_program
+        from .export_intake import load_inputs, load_saved_program
 
         gate.verify()
         record = _read(gate.receipt)
@@ -767,22 +768,29 @@ class PlacedStages:
 
         runs, scaled, exponents, now, deployed = {}, None, {}, {}, None
         arguments = list(self.arguments)
-        # The third input is compared with its own replay only.
-        for label in ('positive', 'negative', *(['scaled'] if self.lane_ports else [])):
+        # No fixture holds what the random and the scaled inputs give, so their own replays decide.
+        for label in ('positive', 'negative', *(['random'] if 'random' in record else []),
+                      *(['scaled'] if self.lane_ports else [])):
             if label != 'positive':
                 if label == 'negative':
                     index = flip['input_index']
                     inputs[index].view(torch.uint8).reshape(-1)[flip['input_byte_offset']] ^= flip['xor_mask']
                     if sha256(raw(inputs[index])).hexdigest() != flip['input_after_sha256']:
                         raise Refusal('model checker and placed invocation mutated different inputs')
+                elif label == 'random':
+                    inputs = [torch.from_numpy(random_input(t.view(torch.uint16).numpy().ravel(), i)).view(t.dtype).view(t.shape)
+                              if t.dtype == torch.bfloat16 else t for i, t in enumerate(load_inputs(fixture))]
                 else:
-                    inputs = third_inputs(self.source.fixtures, self.fixture)
+                    inputs = scaled_inputs(self.source.fixtures, self.fixture)
                 changed = tuple(map(raw, inputs))
                 for port, panel in zip(self.live, _panels(changed, fixture.inputs, self.inputs), strict=True):
                     arguments[port] = panel
             engine = replay(hw, graph, units)
-            expected = tuple(map(raw, torch.utils._pytree.tree_leaves(engine.run(*inputs))))
-            if label != 'scaled' and (expected == self.expected) != (label == 'positive'):
+            try:
+                expected = tuple(map(raw, torch.utils._pytree.tree_leaves(engine.run(*inputs))))
+            except Exception as error:
+                raise Refusal(f'placed {label} hardware replay failed: {error!r}') from error
+            if label in ('positive', 'negative') and (expected == self.expected) != (label == 'positive'):
                 raise Refusal(f'placed {label} hardware replay disagrees with the fixture or mutation')
             trace, hosts = [], []
             actual = self.invoke(arguments, (trace, hosts))
@@ -835,6 +843,10 @@ class PlacedStages:
                     or [r['image_sha256'] for r in runtime['launches']] != programs
                     or case['launch_count'] != len(programs) or case['host_counters']['image_loads'] != loads):
                 raise Refusal(f'placed {label} disagrees with the deployed application or independent replay')
+            if label == 'random':
+                record[label] = dict(result='EXACT', reference='replay', runtime_sha256=case['runtime_sha256'],
+                                     outputs={o['name']: o['sha256'] for o in case['outputs']})
+                continue
             timings, sequence = [], sha256()
             for i, (image, call) in enumerate(zip(images, trace, strict=True)):
                 bound, _, _, _, run = call

@@ -399,7 +399,7 @@ def checker_inputs():
 
 
 def exact(context):
-    """Run both cases and retain the checker PASS plus all bound identities."""
+    """Run all cases and retain the checker PASS plus all bound identities. Only a placed deploy has a random one."""
     checker, atlas, inputs = checker_inputs()
     hashes = {**context['bound_hashes'], **inputs}
     check_hashes(hashes)
@@ -438,8 +438,9 @@ def exact(context):
     if record.get('checker_sha256') != hashes[str(checker)] or record.get('bundle_manifest_sha256') != digest(context['bundle'] / 'manifest.json'):
         raise Refusal('checker or bundle identity differs from execution receipt')
     checked_files = []
-    for label in ('positive', 'negative'):
-        checked_files += _case(context['bundle'], output, label, record[label], deployment)
+    random = context.get('placed') and any(row['type']['dtype'] == 'bf16' for row in deployment['inputs'])
+    for label in ('positive', 'negative', *(['random'] if random else [])):
+        checked_files += _case(context['bundle'], output, label, record.get(label, {}), deployment)
     if groups := manifest.get('phases'):
         mismatches = {row['index'] for row in record['negative']['outputs'] if not row['exact']}
         if not mismatches or not mismatches <= set(groups['decode']):
