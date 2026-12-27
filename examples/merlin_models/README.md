@@ -1,6 +1,6 @@
 # Full-model Atlas execution
 
-Each example executes a complete pretrained workload on one captured input. Live model values flow through every phase, including the inter-layer state, KV cache or denoising loop. The host executes the partition's remaining operations. Atlas contractions run emitted machine images on the pinned penguin-perfmodel reference, built with its RTL numerics, one launch per image (`tools/run_model_images.py`).
+Each example executes a complete pretrained workload on one captured input. Live model values flow through every phase, including the inter-layer state, KV cache or denoising loop. The host executes the partition's remaining operations. Atlas contractions run emitted machine images on the pinned penguin-perfmodel reference, built with its RTL numerics, one launch per image and output tile (`tools/run_model_images.py`).
 
 | Workload | Computation | Source and independent check |
 |---|---|---|

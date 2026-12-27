@@ -1,4 +1,4 @@
-"""Whole-operator ABI and reduction continuity on penguin-perfmodel, one launch per physical image."""
+"""Whole-operator ABI and reduction continuity on penguin-perfmodel, one launch per physical image and output tile."""
 
 from hashlib import sha256
 import json
@@ -11,6 +11,7 @@ import torch
 
 from atlas_mlir_native.model_executor import ModelExecutor
 from atlas_mlir_native.mxu1_lane import mxu1_cap448_lane
+from examples.merlin_models.check_results import executed, machine
 
 REQUIRED = ("MERLIN_OOT_DESIGN", "ATLAS_PENGUIN_ROOT", "ATLAS_MODEL_CHECKER_PYTHON")
 pytestmark = pytest.mark.skipif(
@@ -65,7 +66,8 @@ def test_compiled_image_matches_independent_scalar_lanes(executor, m, n, k, segm
     ):
         path = Path(path)
         assert record["launches"] == launches
-        assert record["instructions_executed"] == launches * record["words"]
+        # More than the image stores, since the routine that moves a tile runs in each call.
+        assert record["instructions_executed"] == launches * executed(path / "program.bin") > launches * record["words"]
         assert record["program_sha256"] == sha256((path / "program.bin").read_bytes()).hexdigest()
         assert record["abi_sha256"] == sha256((path / "abi.json").read_bytes()).hexdigest()
         ports = json.loads((path / "abi.json").read_text())["inputs"]
@@ -92,6 +94,20 @@ def test_an_image_with_words_or_jumps_that_no_call_explains_is_refused(executor,
     word = len(code) // 4 - 1 if "behind" in fault else 0
     with pytest.raises(RuntimeError, match=f"word {word}: a jump of a straight-line image, or a word that no call"):
         executor.contract(a, a)
+
+
+def test_the_check_of_a_whole_model_refuses_another_count_of_words(executor, tmp_path):
+    executor.contract(*[torch.full((3, 45), 0x38, dtype=torch.uint8)] * 2)
+    receipt = json.loads(json.dumps(executor.receipt()))
+    record = receipt["calls"][-1]["programs"][0]
+    assert machine(receipt, None)["physical_instructions"] > record["words"]
+    for wrong in record["words"], record["instructions_executed"] + 1:
+        record["instructions_executed"] = wrong
+        with pytest.raises(ValueError, match="physical instruction count"):
+            machine(receipt, None)
+    (tmp_path / "program.bin").write_bytes(bytes(8))  # Not an instruction, so the run stops before an ECALL.
+    with pytest.raises(ValueError, match="does not end at an ECALL"):
+        executed(tmp_path / "program.bin")
 
 
 def test_invalid_codes_do_not_launch_or_create_receipts(executor):

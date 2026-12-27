@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run groups of identical physical images on the pinned penguin-perfmodel, one launch per image.
+"""Run groups of identical physical images on the pinned penguin-perfmodel, one launch per image and output tile.
 
 Each launch is one penguin-perfmodel run (atlas_mlir/exactness/penguin_model.py): its input panels are preloaded into
 DRAM and the result window is read back, with the model's own RTL numerics (rtl-numerics). The continuation seed of
@@ -68,7 +68,7 @@ def image(path):
 
 
 def launch(raw, ports, values, address, result_bytes):
-    """One penguin-perfmodel run of a straight-line image: preload its ports, read back its result window."""
+    """Preload the ports of a straight-line image, run it once, and return its result window and the words that it ran."""
     preload = {"dram": [], "vmem": []}
     for port, value in zip(ports, values, strict=True):
         data = np.ascontiguousarray(value, np.uint8).tobytes()
@@ -99,7 +99,7 @@ def launch(raw, ports, values, address, result_bytes):
         for _, data in rows:
             if read[kind].pop(0) != data:
                 raise ValueError("device wrote outside its return buffers")
-    return np.frombuffer(read[out_kind].pop(0), np.uint8)
+    return np.frombuffer(read[out_kind].pop(0), np.uint8), run.instructions + 1
 
 
 def execute(request, metadata):
@@ -163,11 +163,12 @@ def execute(request, metadata):
             address = abi["outputs"][0]["address"]
             outputs = []
             for index in range(len(ids)):
-                outputs.append(launch(raw, ports, [value[index] for value in inputs], address, geom.result_bytes))
+                output, executed = launch(raw, ports, [value[index] for value in inputs], address, geom.result_bytes)
+                outputs.append(output)
+                record["instructions_executed"] += executed
             seed = np.stack(outputs)
             k0 += count
             record["launches"] += len(ids)
-            record["instructions_executed"] += len(ids) * (len(raw) // 4)
         if k0 != tk:
             raise ValueError("launch sequence did not cover the reduction")
         logical = (

@@ -11,6 +11,9 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python/atlas_mlir/exactness"))
+import penguin_model
+
 
 @lru_cache()
 def digest(path):
@@ -25,6 +28,14 @@ def read(path):
 @lru_cache()
 def image_abi(path):
     return read(path)
+
+
+@lru_cache()
+def executed(path):
+    """The words that one launch of an image runs, with its ECALL. No data changes them."""
+    run = penguin_model.run_program(path.read_bytes(), interlocked=True)
+    verify(run.halted and run.halt == "ecall", f"the run of {path} does not end at an ECALL")
+    return run.instructions + 1
 
 
 def verify(condition, message):
@@ -73,10 +84,6 @@ def mixed_phase(root, plan_path, source, mlir, design_sha, runs):
 
 def machine(receipt, evidence):
     """Check every image-service reply (tools/run_model_images.py) against the pinned penguin-perfmodel reference."""
-    oot = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(oot / "python/atlas_mlir/exactness"))
-    import penguin_model
-
     calls = receipt["calls"]
     verify(len(calls) == receipt["contractions"] > 0, "missing physical calls")
     instructions = launches = tile_ops = 0
@@ -86,7 +93,7 @@ def machine(receipt, evidence):
     geometry = receipt["tile_abi"]
     # The reference binary must be the clean, pinned, rtl-numerics build in this environment (ATLAS_PENGUIN_ROOT).
     binary = penguin_model.penguin_identity()["binary_sha256"]
-    driver = digest(oot / "tools/run_model_images.py")
+    driver = digest(Path(__file__).resolve().parents[2] / "tools/run_model_images.py")
     for call in calls:
         verify(call.get("reference_model") == "penguin-perfmodel", "unrecognized device execution engine")
         revisions.add(call["reference_model_revision"])
@@ -118,7 +125,7 @@ def machine(receipt, evidence):
             panels += count
             verify(image_hash == program["program_sha256"] and program["words"] * 4 == path.stat().st_size,
                    f"physical image hash or size mismatch in {directory}")
-            verify(program["instructions_executed"] == program["words"] * program["launches"] > 0,
+            verify(program["instructions_executed"] == executed(path) * program["launches"] > 0,
                    f"physical instruction count disagrees with issued image in {directory}")
             images.add(image_hash)
             instructions += program["instructions_executed"]

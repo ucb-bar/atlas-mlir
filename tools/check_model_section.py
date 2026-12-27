@@ -90,7 +90,7 @@ def check(oot, model_root, compiled, capsule, out):
               "k_panels": int(lhs.shape[0]), "logical_k_capacity": int(lhs.shape[0]) * 32,
               "model_cycles": run.cycles, "watchdog_cycles": max_cycles,
               "nonzero_magnitudes": int(np.count_nonzero(result & 0x7fff)),
-              "guard_and_input_bytes_checked": len(initial) - len(expected), "instructions": len(raw) // 4}
+              "guard_and_input_bytes_checked": len(initial) - len(expected), "instructions": run.instructions + 1}
     (out / "check.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

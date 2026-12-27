@@ -4,6 +4,7 @@ from collections import defaultdict
 import json
 import math
 from pathlib import Path
+import sys
 
 from safetensors.torch import load_file
 import torch
@@ -11,6 +12,8 @@ import torch
 from merlin.compiler.frontend.ir import float_contraction, parse
 from m2m.bundle import validate_bundle
 from run_smolvla import digest, tensor_digest, write
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check_results import executed
 
 
 def read(path):
@@ -163,10 +166,12 @@ def verify(args):
             if call["k32_instructions"] != math.ceil(m/32)*math.ceil(lk/32)*math.ceil(n/32):
                 raise ValueError(f"physical tile count differs at {phase}/{idx}")
             lanes += call["k32_instructions"]
-            for image in call["programs"]:
+            for directory, image in zip(call["image_directories"], call["programs"], strict=True):
                 launches += image["launches"]
                 retired += image["instructions_executed"]
-                if image["instructions_executed"] != image["words"] * image["launches"]:
+                program = Path(directory) / "program.bin"
+                if (digest(program) != image["program_sha256"]
+                        or image["instructions_executed"] != executed(program) * image["launches"]):
                     raise ValueError("incomplete physical model program")
         phases[phase].append({"index": idx, "source_region": source["region"], "site": row["site"],
                               "role": row["role"], "physical_start": pos, "physical_count": batch})
