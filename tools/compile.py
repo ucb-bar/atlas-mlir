@@ -15,7 +15,7 @@ import sys
 import tempfile
 import traceback
 
-from call_blocks import call_blocks
+from call_blocks import call_blocks, check_blocks
 from check_compiled_tile import Refused, mxu0_operand_domain
 from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, decode_image, require_floors
 from check_dma_ring import check_binary
@@ -784,6 +784,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             if len(after) > geometry.imem_bytes:
                 called, places = "the words with calls exceed the instruction memory", None
             elif places is not None:
+                check_blocks(design, image, after)
                 check_calls(design, image, after, abi)
         if places is not None:
             called, image = {**called, "calls": len(called["calls"]), "words_before": len(image) // 4}, after

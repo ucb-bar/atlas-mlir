@@ -2444,7 +2444,8 @@ exec '{bin_dir()}/atlas-opt' "$@"
 @pytest.mark.parametrize("trouble, reason", [
     (None, None), ("loop", None), ("onchip", None), ("room", "exceed the instruction memory"),
     ("before", "the words before the calls: a refusal"), ("after", "the words with calls: a refusal"),
-    ("result", "computes something else"), ("memory", r"\(budget=imem-bytes, limit=4, used=\d+\)$"),
+    ("result", "computes something else"), ("word", "another word than the program had"),
+    ("memory", r"\(budget=imem-bytes, limit=4, used=\d+\)$"),
 ])
 def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, trouble, reason):
     """An image keeps its words where the calls do not fit, and its record says why. A refused run stops the build."""
@@ -2458,6 +2459,8 @@ def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, t
     call_blocks = image_compiler.call_blocks
     if trouble == "room":
         monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes((1 << 17) + 4), *call_blocks(*args)[1:]))
+    elif trouble == "word":
+        monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes(4) + (new := call_blocks(*args))[0][4:], *new[1:]))
     elif trouble == "memory":
         monkeypatch.setattr(image_compiler.TileABI, "imem_bytes", property(lambda _: 4, lambda *_: None), raising=False)
     elif trouble in ("before", "after", "result"):
@@ -2474,7 +2477,7 @@ def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, t
     (tmp_path / "slice.mlir").write_text(slices["atlas_image_0"])
     build = partial(image_compiler.compile_image, tmp_path / "slice.mlir", tmp_path / "context.json", tmp_path / "image",
                     bin_dir())
-    if trouble in ("before", "after", "result", "memory"):
+    if trouble in ("before", "after", "result", "word", "memory"):
         with pytest.raises(ValueError, match=reason):
             build()
         assert not (tmp_path / "image").exists()

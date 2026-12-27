@@ -10,11 +10,11 @@ from merlin.contracts import isa, load_design
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from call_blocks import LEAST, _Program, call_blocks  # noqa: E402
+from call_blocks import LEAST, _Program, call_blocks, check_blocks  # noqa: E402
 from check_delay_floors import _signed12, check_floors, decode_image  # noqa: E402
 from compile import check_calls  # noqa: E402
 from check_dma_ring import check_binary  # noqa: E402
-from transfer_calls import SIZE as ROUTINE, _distance, aimed, written_out  # noqa: E402
+from transfer_calls import SIZE as ROUTINE, _distance, aimed, routine, written_out  # noqa: E402
 
 DRAM, SIZE, VMEM = 0x90000000, 2048, 0x8000  # the first block, its bytes, and its VMEM word
 LOAD, STORE, WAIT = "DMA_LOAD_ANY", "DMA_STORE_ANY", "DMA_WAIT_ANY"
@@ -246,6 +246,53 @@ def test_calls_that_move_other_bytes_stop_the_build(design, place, word):
         check_calls(design, new.old, pack(design, words), ports(4, 4))
 
 
+@pytest.mark.parametrize("fault", ("two loads exchanged", "a lost wait", "a lost DELAY", "a jump one word off", "a word more"))
+def test_a_changed_word_beside_the_calls_stops_the_build(design, fault):
+    """The run on random operands accepts each of these images."""
+    first, second = (("VLOAD", dict(destination=register, rs1=0, immediate=0)) for register in (2, 3))
+    new = called(design, straight(last=[first, delay(40), second, delay(40), delay(9), jump("BEQ", 3, rs1=0, rs2=0), *[NOP] * 4]))
+    check_blocks(design, new.old, new.new)
+    words, at = list(new.words), new.words.index(unpack(pack(design, [first]))[0])
+    if fault == "two loads exchanged":
+        words[at], words[at + 2] = words[at + 2], words[at]
+    elif fault == "a jump one word off":
+        words[at + 5] = aimed(words[at + 5], 4)
+    elif fault == "a word more":
+        words.append(0x13)
+    else:
+        words[at + 4 if fault == "a lost DELAY" else new.calls[-1] + 2] = 0x13
+    assert check_calls(design, new.old, pack(design, words), ports(4, 4)) is None
+    with pytest.raises(ValueError, match="more or fewer words" if fault == "a word more" else "another word than the program had"):
+        check_blocks(design, new.old, pack(design, words))
+
+
+def test_a_call_stands_only_for_a_transfer_and_an_image_has_whole_words(design, pair):
+    was = unpack(pair.old)
+    was[pair.sites[0]] = 0x13
+    with pytest.raises(ValueError, match=f"word {pair.calls[0]}: another word than the program had"):
+        check_blocks(design, pack(design, was), pair.new)
+    with pytest.raises(ValueError, match="more or fewer words"):
+        check_blocks(design, pair.old, pair.new + bytes(2))
+
+
+def test_a_call_that_writes_a_register_in_use_stops_the_build(design, monkeypatch):
+    """No result shows the word that the program stores from the register, so the run accepts both images."""
+    old = pack(design, straight(first=[addi(1, 0, 5)], last=[("SW", dict(rs1=0, rs2=1, immediate_high=0, immediate_low=4))]))
+    with monkeypatch.context() as patch:  # The step takes the register for its link.
+        patch.setattr(_Program, "live", lambda program: [set()] * (len(program.words) + 1))
+        blind, _, _ = call_blocks(design, old)
+    new, record, _ = call_blocks(design, old)
+    check_blocks(design, old, new)
+    words, start = unpack(new), record["routines"][0]
+    half, host, local, _, left = (word >> 7 & 31 for word in words[start:start + 5])
+    link = words[record["calls"][0]] >> 7 & 31
+    words[start:start + ROUTINE] = routine(words[start + 6] & 0x200007B, (7, 4, 9, link, half, host, local, left, 1))
+    for image in blind, pack(design, words):
+        assert check_calls(design, old, image, ports(4, 4)) is None
+        with pytest.raises(ValueError, match="a register that the program reads"):
+            check_blocks(design, old, image)
+
+
 def test_calls_that_pass_the_cycle_limit_are_refused(design, pair, monkeypatch):
     from atlas_mlir_native.reference_eval.device import penguin
 
@@ -448,6 +495,7 @@ def test_a_call_right_behind_a_store_waits_until_the_bank_is_free(design, kind):
         assert places[at + 1] in record["calls"] and len(record["calls"]) == 2
         between = unpack(new)[places[at] + 1:places[at + 1]]
         assert between == unpack(pack(design, [delay(32)] * waits))
+        check_blocks(design, old, new)
         assert check_calls(design, old, new, ports(1, 1)) is None
 
 
