@@ -16,7 +16,8 @@ from types import SimpleNamespace
 import pytest
 from atlas_mlir.image_graph import HELD_LINES, TOO_LARGE
 from atlas_mlir.toolchain import bin_dir
-from atlas_mlir_native.launch_link import SLOT_BYTES, _can_move, join_images, move_ports, port_addresses, port_moves
+from atlas_mlir_native.launch_link import _can_move, _keep, join_images, move_ports, port_addresses, port_moves
+from merlin.compiler.frontend import ir
 from merlin.contracts import isa, load_design
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,9 +156,11 @@ def test_rectangle_runs_as_one_loop_equal_to_its_tiles(tmp_path, shape, options,
     assert len(tiles) - len(walked) == held * steps
     assert loop["streamed_base"] + loop["streamed_bytes"] <= loop["bias_base"]
     assert walked[-1] < loop["bias_base"] + loop["bias_bytes"] == loop["output_base"] == min(
-        port["address"] for port in abi["outputs"]) and loop["output_bytes"] == SLOT_BYTES * rows * columns
-    # A later image of the launch may state the place of any result with one LUI.
-    assert not any((port["address"] - loop["output_base"]) % SLOT_BYTES for port in abi["outputs"])
+        port["address"] for port in abi["outputs"]) and loop["output_bytes"] == 2048 * rows * columns
+    # The results of a round lie side by side in the order of the held lines.
+    places = [(port["address"] - loop["output_base"]) // 2048 for port in abi["outputs"]]
+    assert places == [column * rows + row if rows == held else row * columns + column
+                      for column in range(columns) for row in range(rows)]
     assert len(abi["inputs"]) > 128 and len(abi["outputs"]) == rows * columns
     timing = native.check_loop(tile_ir, image(tmp_path, virtual), abi)
     slotted = "virtual_dma_load_slot" in virtual
@@ -373,11 +376,11 @@ def test_the_ports_and_the_guard_of_a_loop_end_below_4_gib(tmp_path):
     _, abi = lower(tmp_path, tile_ir)
     ports = [*abi["inputs"], *abi["outputs"]]
     size = max(slot["address"] + slot["bytes"] for slot in ports) - min(slot["address"] for slot in ports)
-    _, highest = lower(tmp_path, tile_ir, f" window-base={(1 << 32) - size - SLOT_BYTES}")
-    assert "loop" in highest and max(slot["address"] for slot in highest["outputs"]) == (1 << 32) - 2048 - SLOT_BYTES
+    _, highest = lower(tmp_path, tile_ir, f" window-base={(1 << 32) - size - 2048}")
+    assert "loop" in highest and max(slot["address"] for slot in highest["outputs"]) == (1 << 32) - 2 * 2048
     # The guard behind the last output does not fit there.
     refused = subprocess.run([bin_dir(ROOT) / "atlas-opt", "tile.mlir", "-o", "virtual.mlir",
-                              f"--lower-atlas-tile-to-virtual=share-inputs=true window-base={(1 << 32) - size - 2048}"],
+                              f"--lower-atlas-tile-to-virtual=share-inputs=true window-base={(1 << 32) - size}"],
                              cwd=tmp_path, capture_output=True, text=True)
     assert refused.returncode
 
@@ -656,12 +659,31 @@ def test_a_loop_without_registers_for_the_addresses_is_cut_again(tmp_path):
     native.check_loop(tile_ir, image(tmp_path, virtual), abi)
 
 
-@pytest.mark.parametrize("steps", [31, 32])
+@pytest.mark.parametrize("steps", [30, 31, 32])
 def test_a_loop_whose_rounds_state_a_bias_tile_can_move(tmp_path, steps):
-    # With 31 steps the FP8 tiles end between two multiples of 4 KiB, and 7 rounds have an odd number of bias tiles.
+    # With 30 or 31 steps the FP8 tiles end between two multiples of 4 KiB, and 7 rounds have an odd number of bias tiles.
     virtual, abi = lower(tmp_path, rectangle(2, 7, steps, bias="tile"))
     abi["geometry"] = {"input_base": min(port_addresses(abi))}
     assert _can_move("loop", SimpleNamespace(code=image(tmp_path, virtual), abi=abi), design()) is not None
+
+
+def test_the_results_of_a_loop_wait_as_one_range_for_the_next_loop(tmp_path):
+    # The second product adds each result of the first one, from a port of its own.
+    images = {}
+    for name, options in (("first", {}), ("second", {"bias": "residual"})):
+        virtual, abi = lower(tmp_path, rectangle(2, 3, 30, **options))
+        abi["geometry"] = {"input_base": min(port_addresses(abi))}
+        images[name] = SimpleNamespace(code=image(tmp_path, virtual), abi=abi), None
+    tiles, results = ", ".join([F8] * 150), ", ".join([BF16] * 6)
+    ports, sums = (", ".join(f"%{name}#{i}" for i in range(count)) for name, count in (("p", 150), ("r", 6)))
+    _, *calls, _ = ir.entry_function(ir.parse(f"""func.func @forward() -> ({results}) {{
+  %p:150 = "builtin.unrealized_conversion_cast"() : () -> ({tiles})
+  %r:6 = func.call @first({ports}) : ({tiles}) -> ({results})
+  %s:6 = func.call @second({ports}, {sums}) : ({tiles}, {results}) -> ({results})
+  func.return {sums.replace("r", "s")} : {results}
+}}""")).body.block.ops
+    kept = _keep([calls], images, {name: _can_move(name, loop, design()) for name, (loop, _) in images.items()})
+    assert set(kept) == set(calls[0].results) and max(kept.values()) - min(kept.values()) == 5 * 2048
 
 
 def test_a_launch_moves_both_halves_of_each_bias_row(tmp_path):

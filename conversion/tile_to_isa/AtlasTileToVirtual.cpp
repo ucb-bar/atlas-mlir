@@ -18,9 +18,6 @@ using namespace mlir::atlas;
 using namespace mlir::atlas_tile;
 
 namespace {
-// The linker moves a port by multiples of 4,096 bytes, which one LUI can state. A loop that keeps its results this far
-// apart leaves each one where any later image of the launch can read it.
-constexpr uint64_t kResultStep = 4096;
 // From this many steps on, a round loads its streamed tiles together into slots, where they can be loaded line by line.
 // The loop that does it takes about 45 words and then 2 for each tile, against 7 to 9 for a tile of its own.
 constexpr unsigned kSlotLoadSteps = 12;
@@ -591,7 +588,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     at.streamedBase = llvm::alignTo(at.heldBase + at.heldTiles.size() * at.heldBytes, at.streamedBytes);
     // The linker moves an address that a LUI alone states only by multiples of 4 KiB, so the bias tiles start at one.
     at.biasBase = llvm::alignTo(at.streamedBase + at.streamedTiles.size() * at.streamedBytes,
-                                at.tileSlot.empty() ? kAtlasBF16TileBytes : kResultStep);
+                                at.tileSlot.empty() ? kAtlasBF16TileBytes : 4096);
     at.outputBase = at.biasBase + at.tileSlot.size() * uint64_t(kAtlasBF16TileBytes);
     for (auto [tile, slot] : at.tileSlot)
       at.address[cast<BlockArgument>(tile).getArgNumber()] = at.biasBase + slot * uint64_t(kAtlasBF16TileBytes);
@@ -605,7 +602,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
                          uint64_t(kAtlasRegisterBytes / kAtlasRegisterWords) / kAtlasBF16TileBytes;
     return !llvm::is_contained(at.address, 0) && at.rowSlot.size() <= rowWindow &&
            windowBase % kAtlasBF16TileBytes == 0 &&
-           at.outputBase + chains.size() * kResultStep + kAtlasFrameGuardBytes <= (uint64_t(1) << 32);
+           at.outputBase + chains.size() * kAtlasBF16TileBytes + kAtlasFrameGuardBytes <= (uint64_t(1) << 32);
   }
 
   // One round: each K step loads its streamed tile once and advances the partial of every held line.
@@ -735,18 +732,18 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   // streamed, one tile at a time, along the loop. Each streamed tile meets every held line before the next one
   // loads, so each port is loaded once. Every chain keeps its own BF16 partial, read out and seeded again at
   // each K step in ascending order, as its placed tiles are. Ports take contiguous addresses: bias rows in
-  // indexed slots, then the held tiles, the streamed tiles, the bias tiles, and the results, kResultStep apart.
+  // indexed slots, then the held tiles, the streamed tiles, the bias tiles, and the results round by round.
   LogicalResult lowerLoop(ModuleOp module, func::FuncOp source, ArrayRef<Chain> chains,
                           const llvm::DenseMap<Value, unsigned> &chainOf, const LoopLayout &at) {
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
-    uint64_t outputBytes = chains.size() * kResultStep;
+    uint64_t outputBytes = chains.size() * kAtlasBF16TileBytes;
     llvm::json::Array inputs, outputs;
     for (auto [i, arg] : llvm::enumerate(source.getArguments()))
       inputs.push_back(abiSlot(i, at.address[i], arg.getType(), holdsDenseRows(arg)));
     for (auto [i, operand] : llvm::enumerate(ret.getOperands())) {
       const Chain &chain = chains[chainOf.lookup(operand)];
       unsigned h = at.holdRows ? chain.row : chain.column, s = at.holdRows ? chain.column : chain.row;
-      outputs.push_back(abiSlot(i, at.outputBase + (uint64_t(h) * at.streamed + s) * kResultStep,
+      outputs.push_back(abiSlot(i, at.outputBase + (uint64_t(s) * at.held + h) * kAtlasBF16TileBytes,
                                 operand.getType()));
     }
 
@@ -837,7 +834,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       llvm::DenseMap<Value, Value> ports = fixedPorts;
       for (unsigned h = 0; h < at.held; ++h) {
         Value value = emitTail(c, at, *at.grid[h * at.streamed + s], partials[h], factors, ports);
-        Value to = c.offset(resultAt, uint64_t(h) * at.streamed * kResultStep);
+        Value to = c.offset(resultAt, uint64_t(h) * kAtlasBF16TileBytes);
         c.state = value.getType() == c.fp8
                       ? VirtualDMAStoreFP8Op::create(b, loc, token, c.state, value, to, c.constant(kAtlasRegisterBytes))
                             .getNext()
@@ -882,7 +879,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     Value one = arith::AddIOp::create(b, loc, round, c.constant(1));
     cf::BranchOp::create(b, loc, header,
                          ValueRange{next->getArgument(0), one, c.offset(streamedAt, at.steps * at.streamedBytes),
-                                    c.offset(resultAt, kResultStep)});
+                                    c.offset(resultAt, uint64_t(at.held) * kAtlasBF16TileBytes)});
     b.setInsertionPointToStart(done);
     func::ReturnOp::create(b, loc, ValueRange(done->getArgument(0)));
     source.erase();

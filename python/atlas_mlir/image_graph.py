@@ -305,8 +305,8 @@ def _held(program, rows, chains, capacity):
     inputs, outputs = program.image_ports(rows)
     biases = sum(len(v.type.get_shape()) == 1 for v in inputs)
     packed = any(row.mapping == "pack_fp8" for row in rows)
-    # An FP8 tile takes 1 KiB. A BF16 tile and a bias row take a slot each, and each range may start a new slot. Results
-    # stand two slots apart.
+    # An FP8 tile takes 1 KiB. A BF16 tile and a bias row take a slot each, and each range may start a new slot. A
+    # result counts as two, though it takes one.
     tiles = sum(v.type.element_type.bitwidth == 8 for v in inputs)
     slots = len(inputs) - tiles + tiles // 2 + 2 + 2 * len(outputs)
     return (all(inside.get(v.owner, True) for c in chains for v in c["row"])

@@ -435,7 +435,7 @@ def test_a_loop_in_ddr_takes_more_tiles_and_ports_than_straight_code():
     assert looped(2, 2, 150) and not looped(2, 2, 150, loop_spill_bytes=ddr["spill_bytes"])
     # Ten lines of 110 tiles are more than one frame, of which two lines are held.
     assert looped(2, 8, 110) and not looped(2, 8, 110, loop_frame_bytes=ddr["frame_bytes"])
-    # Two FP8 tiles share a slot, the two ranges of tiles may start one, and each of the 16 results takes two.
+    # Two FP8 tiles share a slot, the two ranges of tiles may start one, and the planner counts two slots for each result.
     frame = (550 + 2 + 2 * 16) * ddr["slot_bytes"] + ddr["frame_guard_bytes"]
     assert looped(2, 8, 110, loop_frame_bytes=frame) and not looped(2, 8, 110, loop_frame_bytes=frame - 1)
     # The words of the loop fit one launch, and its blocks the work limit of the timing check.
