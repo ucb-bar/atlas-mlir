@@ -85,16 +85,20 @@ class _Places:
     def __init__(self, end=0):
         self.end, self.pieces, self.places = end, {}, {}
 
-    def add(self, call, image, bare=(), fixed=()):
+    def add(self, call, image, bare=(), fixed=(), ranges=False):
         """Return the addresses of the image's ports, or None if a tensor already has its place in another piece.
 
-        A port that is no part of a range can use a place inside an earlier one. A piece in BARE has no ADDI, so it
-        needs a multiple of a slot. FIXED has the place of each piece that already has one, by its address in the image.
+        A port that is no part of a range can use a place inside one. A piece in BARE has no ADDI, so it needs a multiple
+        of a slot. FIXED has the place of each piece that already has one, by its address in the image. With RANGES only
+        a range of several tiles gets a place, but not one that holds a tile twice, since an image stores it only once,
+        and every other port has None.
         """
         values, addresses = [*call.arguments, *call.results], {}
         ports = [port for role in ("inputs", "outputs") for port in image.abi[role]]
         for start, size, members in _pieces(image.abi):
             piece = tuple((values[i], ports[i]["address"] - start) for i in members)
+            if ranges and (len(piece) == 1 or len(dict(piece)) < len(piece)):
+                continue
             if start in fixed:
                 place = fixed[start]
             elif len(piece) == 1 and piece[0][0] in self.places:
@@ -110,7 +114,19 @@ class _Places:
                 self.end += -(-size // SLOT_BYTES) * SLOT_BYTES
                 self.places.update((value, place + offset) for value, offset in piece)
             addresses.update((i, place + offset) for i, (_, offset) in zip(members, piece, strict=True))
-        return [addresses[i] for i in range(len(ports))]
+        return [addresses.get(i) for i in range(len(ports))]
+
+
+def _placed(rows, end=0):
+    """Return what `_Places.add` returns for each image of a launch. ROWS has its arguments.
+
+    A loop needs the tiles of a range side by side, also where an earlier image makes or reads one of them alone. So the
+    ranges get their places first.
+    """
+    places = _Places(end)
+    for ranges in (True, False):
+        found = [places.add(*row, ranges=ranges) for row in rows]
+    return found
 
 
 def _pieces(abi):
@@ -321,9 +337,10 @@ def _relayed(groups, images, moves):
             reads.update((value, call) for value in relayed)
             last.update(dict.fromkeys(relayed, number))
             ports = [*abi["inputs"], *abi["outputs"]]
-            # A launch that moves has its pieces at whole slots.
+            # Free DRAM pieces start at whole slots. A result read in a range in this launch takes its offset from that range.
             stored.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start)))
-                          for start, _, members in _pieces(abi) for i in members if i >= len(abi["inputs"]))
+                          for start, _, members in _pieces(abi) for i in members
+                          if i >= len(abi["inputs"]) or len(members) > 1 and values[i].owner in calls)
     return reads, last
 
 
@@ -380,7 +397,7 @@ def launch_groups(calls, images, capacity, design, moves=None, slots=None):
     long, stay below the cycles that a launch may take. MOVES takes what `_can_move` returns for each image. A constant in
     SLOTS ends no launch, since each of its layouts has a place of its own.
     """
-    groups, room, cycles, forms, places = [], 0, 0, {}, _Places()
+    groups, room, cycles, forms, placed = [], 0, 0, {}, []
     moves, walked = {} if moves is None else moves, {}
     for call in calls:
         if symbol(call) not in images:
@@ -399,14 +416,16 @@ def launch_groups(calls, images, capacity, design, moves=None, slots=None):
         fixed, held = {start: 0 for start, *_ in own}, {i for *_, members in own for i in members}
         rows = [row for i, row in enumerate(_forms(call, image)) if i not in held]
         alone = len(set(rows)) != len(dict(rows)) or bare is None
+        row = call, image, bare, fixed
         cycles += (own_cycles := image.abi.get("loop", {}).get("cycles", 0))
         if (not alone and len(image.code) <= room and cycles < IMAGE_MAX_CYCLES
-                and all(forms.get(value, form) == form for value, form in rows) and places.add(call, image, bare, fixed)):
+                and all(forms.get(value, form) == form for value, form in rows) and None not in _placed([*placed, row])):
             groups[-1].append(call)
         else:
             groups.append([call])
-            forms, places, cycles = {}, _Places(), own_cycles
-            room = 0 if alone or not places.add(call, image, bare, fixed) else capacity
+            forms, placed, cycles = {}, [], own_cycles
+            room = 0 if alone else capacity
+        placed.append(row)
         forms.update(rows)
         room -= len(image.code)
     return groups
@@ -676,11 +695,9 @@ def _addresses(calls, members, fixed, base, whole=False):
             addresses.update((i, place + ports[i]["address"] - start) for i in piece)
             base += 0 if start in still else -(-size // SLOT_BYTES) * SLOT_BYTES
         return [[addresses[i] for i in range(len(ports))]]
-    places, found = _Places(base), []
-    for call, image, still in zip(calls, members, fixed, strict=True):
-        found.append(places.add(call, image, fixed=still))
-        if found[-1] is None:
-            raise ValueError(f"image {symbol(call)} needs a tensor of the launch in another place")
+    found = _placed([(call, image, (), still) for call, image, still in zip(calls, members, fixed, strict=True)], base)
+    if None in found:
+        raise ValueError(f"image {symbol(calls[found.index(None)])} needs a tensor of the launch in another place")
     return found
 
 

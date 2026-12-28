@@ -955,7 +955,8 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     (first, _), *between, (last, left) = launches
     places = lambda ports: {port["address"] for port in ports}
     assert bool(first.kept) == (waits == "in VMEM")
-    waiting = first.kept & last.kept or places(first.stored) & places(port for _, port in last.relayed)
+    waiting = first.kept & last.kept or places(first.stored) & places(
+        port for value, port in last.relayed if any(value in values for values in first.values))
     assert between and waiting and not any(
         waiting & places(port for abi in launch.ports for port in abi["outputs"]) for launch, _ in between)
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
