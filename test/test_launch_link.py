@@ -459,9 +459,8 @@ def constant(register, value):
             ("ADDI", dict(rd=register, rs1=register, immediate=value & 0xFFF))][:1 + bool(value & 0xFFF)]
 
 
-def looped(design, *, streamed=BASE, output=BASE + 3 * SIZE, bases=None, step=SIZE, extra=()):
-    """Copy two tiles in a loop of two rounds. Its completion comes before its body, and its results stand a slot of a
-    launch apart."""
+def looped(design, *, streamed=BASE, output=BASE + 3 * SIZE, bases=None, step=SIZE, apart=SLOT_BYTES, extra=()):
+    """Copy two tiles in a loop of two rounds. Its completion comes before its body, and its results stand APART."""
     first, last = bases or (constant(18, streamed), constant(19, output))
     transfer = dict(host_address_register=7, local_address_register=4, size_register=9)
     body = [("ADDI", dict(rd=7, rs1=18, immediate=0)), ("DMA_LOAD_ANY", dict(channel=0, **transfer)),
@@ -470,13 +469,13 @@ def looped(design, *, streamed=BASE, output=BASE + 3 * SIZE, bases=None, step=SI
             ("ADD", dict(rd=18, rs1=18, rs2=22)), ("ADD", dict(rd=19, rs1=19, rs2=23)),
             ("ADDI", dict(rd=20, rs1=20, immediate=1))]
     words = [*constant(9, SIZE), ("DMA_CONFIG_ANY", dict(channel=0, host_base_register=0)), *constant(4, 0x20000), *first, *last,
-             *constant(22, step), *constant(23, SLOT_BYTES), ("ADDI", dict(rd=20, rs1=0, immediate=0)),
+             *constant(22, step), *constant(23, apart), ("ADDI", dict(rd=20, rs1=0, immediate=0)),
              ("SLTIU", dict(rd=21, rs1=20, immediate=2)), ("BNE", dict(branch(5)[1], rs1=21, rs2=0)), NOP,
              ("ADDI", dict(rd=1, rs1=0, immediate=1)), *COMPLETION, *body, jump(-len(body) - 6), NOP]
     code = b"".join(struct.pack("<I", isa.encode(design.isa["instructions"], *word)) for word in words)
-    ports = [[dict(index=i, address=base + apart * i, bytes=SIZE, dtype="bf16", layout="bf16_column_halves") for i in (0, 1)]
-             for base, apart in ((streamed, SIZE), (output, SLOT_BYTES))]
-    ranges = dict(streamed_base=streamed, streamed_bytes=2 * SIZE, output_base=output, output_bytes=2 * SLOT_BYTES)
+    ports = [[dict(index=i, address=base + away * i, bytes=SIZE, dtype="bf16", layout="bf16_column_halves") for i in (0, 1)]
+             for base, away in ((streamed, step), (output, apart))]
+    ranges = dict(streamed_base=streamed, streamed_bytes=2 * step, output_base=output, output_bytes=2 * apart)
     return SimpleNamespace(code=code, abi=dict(geometry=dict(input_base=BASE), inputs=ports[0], outputs=ports[1], loop=ranges))
 
 
@@ -560,7 +559,8 @@ FIXED = [("SW", dict(rs1=0, rs2=7, immediate_low=0, immediate_high=0))]  # An im
 
 
 @pytest.mark.parametrize("late, following, relayed", [
-    ((), ones, [0, 1, 1]), (FIXED, ones, [0, 0, 1]), (FIXED, lambda name: both(f"{name}, %c"), [0, 1, 1])])
+    ((), ones, [0, 1, 1]), (FIXED, ones, [0, 0, 1]), (FIXED, lambda name: both(f"{name}, %c"), [0, 1, 1]),
+    ((), lambda name: both("%c, %c"), [0, 1, 1])])
 def test_one_lui_reads_a_tensor_that_an_earlier_launch_stored(design, late, following, relayed):
     # Alone, an image stores half a slot after its base, where a LUI without an ADDI does not reach.
     rows = ones("%x").replace("@one", "@first", 1).splitlines()[:1] + [
@@ -1044,3 +1044,87 @@ def test_the_walk_finds_the_vmem_that_an_image_uses(design):
     assert used([], early=[("ADDI", dict(rd=4, rs1=4, immediate=SIZE // 2 // 4))]) == 0b11 << 256
     # An address from data can be anywhere.
     assert used(data) == ALL_USED
+
+
+@pytest.mark.parametrize("before, tiles, form, relayed", [
+    # The third port of @next is no part of its range.
+    ("", "%a, %b, %a", {}, 2),
+    # The tiles stand at another distance or in another layout.
+    ("", "%a, %b, %z", dict(apart=SIZE), 0),
+    ("", "%a, %b, %z", dict(layout="bf16_row_halves"), 0),
+    # The range of @next starts below the DRAM of the program, where only its one LUI points.
+    ("", "%a, %b, %z", dict(pad=3 * SLOT_BYTES), 2),
+    # The one LUI of the range, or of the third port, does not reach the middle of a slot. Then the host copies both tiles.
+    ("", "%a, %b, %z", dict(shift=SIZE), 0),
+    ("", "%a, %b, %z", dict(shift=SIZE, pad=SIZE), 2),
+    ("", "%a, %b, %a", dict(shift=SIZE, pad=SIZE), 0),
+    # A range with an ADDI does reach it, but not if another image of the launch has one LUI for %a.
+    ("", "%a, %b, %z", dict(shift=SIZE, low=SIZE), 2),
+    (f"%e = func.call @one(%a) : ({PANEL}) -> {PANEL}", "%a, %b, %z", dict(shift=SIZE, low=SIZE), 0),
+    # The tiles wait over a launch between, but one that cannot move may lie on them.
+    (f"%e = func.call @one(%z) : ({PANEL}) -> {PANEL}", "%a, %b, %z", {}, 2),
+    (f"%e = func.call @busy(%z) : ({PANEL}) -> {PANEL}", "%a, %b, %z", {}, 0),
+    # The tiles come from two launches, from two ranges of one launch, or from two pieces of one image.
+    (f"%e = func.call @one(%z) : ({PANEL}) -> {PANEL}", "%a, %e, %z", {}, 0),
+    (then("%x, %y").replace("%c, %d", "%e, %f"), "%a, %f, %z", {}, 0),
+    (f"%e, %f = func.call @split(%z) : ({PANEL}) -> ({PANEL}, {PANEL})", "%e, %f, %z", {}, 0)])
+def test_a_loop_reads_a_range_that_an_earlier_launch_stored(design, before, tiles, form, relayed):
+    """The results of @loop stand APART in a range that starts SHIFT bytes before them, and @next reads tiles a slot apart in
+    a range that starts PAD bytes before them, and LOW bytes after a slot of the image."""
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    pad, shift, start = form.get("pad", 0), form.get("shift", 0), BASE + form.get("low", 0)
+    third, last, output = BASE + 8 * SLOT_BYTES, BASE + 3 * SLOT_BYTES, BASE + 6 * SLOT_BYTES
+    more = lambda name, address: [*constant(8, address), (name, dict(LOAD[1], channel=2, host_address_register=8)),
+                                  ("DMA_WAIT_ANY", dict(channel=2))]
+    first = [*constant(18, start), *constant(24, pad), ("ADD", dict(rd=18, rs1=18, rs2=24))]
+    reader = looped(design, streamed=start + pad, step=SLOT_BYTES, output=output, bases=(first, constant(19, output)),
+                    extra=more(LOAD[0], third))
+    reader.abi["inputs"].append(dict(reader.abi["inputs"][1], index=2, address=third))
+    reader.abi["loop"].update(streamed_base=start, streamed_bytes=pad + 2 * SLOT_BYTES)
+    for port in reader.abi["inputs"]:
+        port["layout"] = form.get("layout", port["layout"])
+    split = program(design, 1, late=more("DMA_STORE_ANY", last))
+    split.abi["outputs"].append(dict(split.abi["outputs"][0], index=1, address=last))
+    split.abi["loop"] = dict(output_base=last - SLOT_BYTES, output_bytes=SLOT_BYTES + SIZE)
+    calls, images = loops(design, f"{before}\n  %c, %d = func.call @next({tiles}) : ({', '.join([PANEL] * 3)}) -> ({PANEL}, {PANEL})",
+                          output=BASE + 2 * SLOT_BYTES + shift, apart=form.get("apart", SLOT_BYTES))
+    images["loop"][0].abi["loop"].update(output_base=BASE + 2 * SLOT_BYTES, output_bytes=shift + 2 * SLOT_BYTES)
+    images |= {"next": (reader, None), "busy": (program(design, 1, late=FIXED), None), "split": (split, None)}
+    moves = {}
+    launch_groups(calls, images, 1 << 17, design, moves)
+    groups = [[call] for call in calls]
+    if "@loop" in before or "(%a)" in before:
+        groups = [calls[:-1], calls[-1:]] if "@loop" in before else [calls[:1], calls[1:]]
+    moves = {name: move and (move[0], ALL_USED) for name, move in moves.items()}  # Nothing waits in VMEM.
+    places, reads = place_launches(groups, images, moves)
+    launches = [link_launch(group, images, design, None, places.get(n), reads) for n, group in enumerate(groups)]
+    assert len(launches[-1].relayed) == relayed
+    held, memory = {value: bytes([n]) * SIZE for n, value in enumerate(calls[0].parent.args, 1)}, bytes(1 << 17)
+    for call in calls:  # Each image copies its tiles, and @split its one tile twice.
+        held.update(zip(call.results, map(held.get, [*call.arguments] * 2)))
+    for launch in launches:
+        for value, port in launch.inputs:
+            at = port["address"] - BASE
+            memory = memory[:at] + held[value] + memory[at + SIZE:]
+        memory = run_at(launch.code, BASE, memory, max_cycles=100_000)[1]
+        assert all(memory[port["address"] - BASE:][:SIZE] == held[value] for value, port in launch.outputs)
+    assert [value for value, _ in launch.outputs] == list(calls[-1].results)
+
+
+def test_a_tile_that_the_host_copies_takes_all_ranges_with_it():
+    port = lambda number: dict(address=BASE + number * SIZE, bytes=SIZE, dtype="bf16", layout="bf16_column_halves")
+    abi = lambda inputs, outputs, **loop: SimpleNamespace(abi=dict(inputs=[*map(port, inputs)], outputs=[*map(port, outputs)], loop=loop))
+    calls = list(ir.entry_function(ir.parse(f"""
+func.func private @store({PANEL}) -> ({PANEL}, {PANEL}, {PANEL})
+func.func private @read({', '.join([PANEL] * 5)}) -> {PANEL}
+func.func @main(%x: {PANEL}) -> {PANEL} {{
+  %a, %b, %c = func.call @store(%x) : ({PANEL}) -> ({PANEL}, {PANEL}, {PANEL})
+  %d = func.call @read(%b, %c, %a, %b, %a) : ({', '.join([PANEL] * 5)}) -> {PANEL}
+  func.return %d : {PANEL}
+}}""")).body.block.ops)[:-1]
+    # The three tiles are stored from the middle of a slot on, where the last port of @read, one LUI, does not reach %a.
+    images = {"store": (abi([0], [3, 4, 5], output_base=BASE + 2 * SIZE, output_bytes=4 * SIZE), None),
+              "read": (abi([0, 1, 2, 3, 4], [6], lhs_base=BASE, lhs_bytes=2 * SIZE, rhs_base=BASE + 2 * SIZE, rhs_bytes=2 * SIZE), None)}
+    relayed = lambda bare: launch_link._relayed([[call] for call in calls], images, {"store": (set(), 0), "read": (bare, 0)})[0]
+    assert {value.name_hint for value, _ in relayed(set())} == {"a", "b", "c"} and not relayed({BASE + 4 * SIZE})

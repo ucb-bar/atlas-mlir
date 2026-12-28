@@ -1344,10 +1344,11 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
         for run in range(2):
             for call, launch in zip(calls, launches, strict=True):
                 for value, given in launch.inputs:
-                    write(given["address"], (run, value))
+                    write(given["address"], (run, value, given["layout"]))
                 for value, given in zip(call.arguments, launch.ports[0]["inputs"], strict=True):
-                    assert memory.get(given["address"]) == (run, value)
-                write(launch.ports[0]["outputs"][0]["address"], (run, call.results[0]))
+                    assert memory.get(given["address"]) == (run, value, given["layout"])
+                stored, = launch.ports[0]["outputs"]
+                write(stored["address"], (run, call.results[0], stored["layout"]))
         return launches
 
     address = lambda launch, role="outputs": [port["address"] for port in launch.ports[0][role]]
@@ -1372,10 +1373,12 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
     assert copies(link(*chain[:2], returns=["%0"])) == [(2, 0, 1), (1, 1, 1)]
     launches = link(("plain", "%x", "%y"), ("plain", "%x", "%0"), ("other", "%1", "%0"))
     assert copies(launches) == [(2, 0, 1), (1, 1, 0), (1, 1, 1)]
-    # In another layout, and in the range of a loop, the host carries the tensor.
+    # In another layout, or in a range with a tile that no launch stored, the host carries the tensor.
     assert copies(link(*chain[:2], ("other", "%0", "%1"))) == [(2, 0, 0), (1, 1, 1), (1, 1, 1)]
-    for name in "ranged", "inner":
-        assert not link(*chain[:2], (name, "%x", "%1"))[-1].relayed
+    # Its copy does not lie on the stored tensor, which a later launch still reads.
+    assert copies(link(chain[0], ("other", "%x", "%0"), ("plain", "%0", "%1"))) == [(2, 0, 1), (2, 0, 0), (0, 2, 1)]
+    for name, relayed in ("ranged", 0), ("inner", 1):
+        assert len(link(*chain[:2], (name, "%x", "%1"))[-1].relayed) == relayed
     # A launch that keeps its addresses can lie on every place, so no tensor stays in place across it.
     launches = link(*chain[:1], ("stuck", "%y", "%0"), ("plain", "%0", "%1"))
     assert copies(launches) == [(2, 0, 1), (2, 0, 0), (1, 1, 1)]
