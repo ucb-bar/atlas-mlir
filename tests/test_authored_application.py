@@ -1212,7 +1212,7 @@ def test_the_loops_of_a_launch_stay_below_the_cycles_that_it_may_take(monkeypatc
     abi = dict(inputs=[port(base)], outputs=[port(base + 4096)], geometry=dict(input_base=base))
     third = dict(abi, loop=dict(cycles=IMAGE_MAX_CYCLES // 3))
     images = dict(loop=(SimpleNamespace(code=b"code", abi=third), None), image=(SimpleNamespace(code=b"code", abi=abi), None))
-    monkeypatch.setattr(launch_link, "_can_move", lambda *_: set())
+    monkeypatch.setattr(launch_link, "_can_move", lambda *_: (set(), 0))
     names = "loop", "image", "loop", "loop", "loop", "image"
     calls = "\n".join(f"  %{n + 1} = func.call @{name}(%{n}) : ({tile}) -> {tile}" for n, name in enumerate(names))
     block = ir.entry_function(ir.parse(f"""
@@ -1251,7 +1251,7 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
   func.return %4 : {tile}
 }}""")).body.block
     walked, moves = [], {}
-    monkeypatch.setattr(launch_link, "_can_move", lambda name, *_: walked.append(name) or (None if name == "stuck" else set()))
+    monkeypatch.setattr(launch_link, "_can_move", lambda name, *_: walked.append(name) or (None if name == "stuck" else (set(), 0)))
     calls = list(entry.ops)[:-1]
     slots = launch_link.ConstantSlots(entry.args[1:], 0xC0000000, moves)
     # Only the image that cannot move has a launch of its own. Without the slots another layout or another range ends one.
@@ -1317,7 +1317,8 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
                   inner=abi(0, 5120, 8192, rhs_base=base + 4096, rhs_bytes=2048))
     images = {name: (SimpleNamespace(code=b"", abi=dict(abi, geometry=dict(input_base=base))), None)
               for name, abi in images.items()}
-    moves = {name: None if name == "stuck" else set() for name in images}
+    # The images use all of the VMEM, so every tensor goes over DRAM.
+    moves = {name: None if name == "stuck" else (set(), launch_link.KEPT.end) for name in images}
     monkeypatch.setattr(launch_link, "join_images", lambda *_: bytes(4))
 
     def link(*rows, returns=()):

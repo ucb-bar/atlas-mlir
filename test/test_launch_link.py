@@ -10,7 +10,7 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    SLOT_BYTES, join_images, launch_groups, link_launch, moved_transfers, place_launches)
+    KEPT, SLOT_BYTES, join_images, launch_groups, link_launch, moved_transfers, place_launches)
 
 BASE = 0x90000000
 GRAPH = """
@@ -796,3 +796,123 @@ def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
         found.append((after, [sorted((row["op"], row["addr"] + at) for row in run.dma[start:start + 2048 // size]
                                      for at in range(0, size, 32)) for start in range(0, len(run.dma), 2048 // size)]))
     assert found[0] == found[1]
+
+
+def chain(design, *swap):
+    """Six images and a host step. %1 has three readers, one of them behind the host step, and %2 and %3 have one each."""
+    calls = list(ir.entry_function(ir.parse(f"""
+func.func private @one({PANEL}) -> {PANEL}
+func.func private @other({PANEL}) -> {PANEL}
+func.func private @two({PANEL}, {PANEL}) -> {PANEL}
+func.func private @host({PANEL}) -> {PANEL}
+func.func @main(%x: {PANEL}) -> {PANEL} {{
+  %0 = func.call @one(%x) : ({PANEL}) -> {PANEL}
+  %1 = func.call @one(%0) : ({PANEL}) -> {PANEL}
+  %2 = func.call @one(%1) : ({PANEL}) -> {PANEL}
+  %3 = func.call @two(%1, %2) : ({PANEL}, {PANEL}) -> {PANEL}
+  %4 = func.call @other(%3) : ({PANEL}) -> {PANEL}
+  %5 = func.call @host(%4) : ({PANEL}) -> {PANEL}
+  %6 = func.call @two(%5, %1) : ({PANEL}, {PANEL}) -> {PANEL}
+  func.return %6 : {PANEL}
+}}""".replace(*swap or ("", "")))).body.block.ops)[:-1]
+    return calls, {name: (program(design, inputs), None) for name, inputs in (("one", 1), ("other", 1), ("two", 2))}
+
+
+def link_chain(design, room=None):
+    """Link the images before and after the host step. With ROOM they leave only that many bytes at the end of the VMEM."""
+    calls, images = chain(design)
+    moves = {}
+    groups = launch_groups(calls, images, 1 << 17, design, moves)
+    assert groups == [calls[:5], calls[5:6], calls[6:]]
+    if room is not None:
+        moves = {name: (bare, KEPT.end - room) for name, (bare, _) in moves.items()}
+    places, reads = place_launches(groups, images, moves)
+    return calls, [link_launch(groups[number], images, design, None, places[number], reads) for number in (0, 2)]
+
+
+def test_tiles_that_only_images_read_wait_in_vmem_for_a_later_launch(design):
+    from atlas_mlir.exactness.penguin_model import run_at, VMEM_BUS_BASE
+
+    calls, (first, last) = link_chain(design)
+    tile, vmem, window = bytes(range(256)) * 8, b"\xcd" * KEPT.capacity_bytes, KEPT.base - VMEM_BUS_BASE
+    made = []
+    for launch, given in (first, tile), (last, bytes(SIZE)):
+        run, after = run_at(launch.code, BASE, given.ljust(1 << 15, b"\0"), max_cycles=100_000,
+                            vmem=[(window, vmem)], dump_vmem=[(window, len(vmem))])
+        (_, port), = launch.outputs
+        vmem, at = run.vmem[0], port["address"] - BASE
+        made.append(after[at:at + SIZE])
+        # The host, which names the ports in DRAM, hears nothing of a tile in VMEM.
+        dram = {row["addr"] for row in run.dma if row["mem"] == "dram"}
+        assert dram == {port["address"] for port in [*(port for _, port in launch.inputs), *launch.stored]}
+    # Each image stores the last tile that it loaded, and the second launch loads %1 from where the first one stored it.
+    assert made == [tile, tile] and not last.relayed and first.kept > last.kept and len(last.kept) == 1
+
+
+@pytest.mark.parametrize("room, waiting", [
+    # Every port of %2 has an ADDI, so it shares a slot with %3, and %1 needs one more.
+    (2 * SLOT_BYTES, {1, 2, 3}), (SLOT_BYTES, {2, 3}), (0, set())])
+def test_a_place_in_vmem_has_one_tile_until_its_last_reader(design, room, waiting):
+    calls, launches = link_chain(design, room)
+    lives = {}
+    for call, abi in zip([*calls[:5], calls[6]], [abi for launch in launches for abi in launch.ports], strict=True):
+        for value, port in zip([*call.arguments, *call.results], [*abi["inputs"], *abi["outputs"]], strict=True):
+            if port["address"] < BASE:
+                lives.setdefault((calls.index(value.owner), port["address"]), []).append(calls.index(call))
+    assert {number for number, _ in lives} == waiting and all(address >= KEPT.end - room for _, address in lives)
+    for (one, place), ours in lives.items():
+        for (other, taken), theirs in lives.items():
+            assert one == other or abs(place - taken) >= SIZE or ours[-1] < theirs[0] or theirs[-1] < ours[0]
+
+
+def sized(images, size):
+    for image, _ in images.values():
+        for i, port in enumerate([*image.abi["inputs"], *image.abi["outputs"]]):
+            port.update(address=BASE + size * i, bytes=size)
+
+
+def ranged(images, tile):
+    """Let the second port of an image be the first or the second tile, 0 or 1, of a range that has no other port."""
+    sized(images, SIZE // 2)
+    two = images["two"][0].abi
+    two["inputs"][1]["address"] = BASE + SLOT_BYTES
+    two["loop"] = dict(streamed_base=BASE + SLOT_BYTES - tile * SIZE // 2, streamed_bytes=SIZE)
+
+
+@pytest.mark.parametrize("change, waiting", [
+    (lambda images, moves: None, {1, 2, 3}),
+    # The host writes %x, which two images read.
+    (("@one(%0)", "@one(%x)"), {1, 2, 3}),
+    # The host reads %3 too.
+    (("@host(%4)", "@host(%3)"), {1, 2}),
+    # %1 is stored in another layout than one image reads.
+    (lambda images, moves: images["two"][0].abi["inputs"][0].update(layout="bf16_row_halves"), {2, 3}),
+    # One image reads %1 in one call and %2 in another as the first or second tile of a loop's range, which moves as a
+    # whole.
+    (lambda images, moves: ranged(images, 0), {3}),
+    (lambda images, moves: ranged(images, 1), {3}),
+    # %3 is small, so %1 gets its place first, and it is taken between the first and the last call too.
+    (lambda images, moves: [port.update(bytes=SIZE // 4) for port in (
+        images["two"][0].abi["outputs"][0], images["other"][0].abi["inputs"][0])], {1, 2, 3}),
+    # The tiles need more than half a slot.
+    (lambda images, moves: sized(images, SLOT_BYTES), set()),
+    # The image cannot move, so the linker takes it as using all of the VMEM.
+    (lambda images, moves: moves.update(two=None), set())])
+def test_a_tile_waits_in_vmem_only_with_one_form_and_a_port_of_its_own(design, change, waiting):
+    calls, images = chain(design, *(change if isinstance(change, tuple) else ()))
+    moves = dict.fromkeys(images, (set(), KEPT.base))
+    if callable(change):
+        change(images, moves)
+    kept = launch_link._keep([calls[:5], calls[5:6], calls[6:]], images, moves)
+    # The image that reads %2 also reads %1 and stores %3.
+    assert {calls.index(value.owner) for value in kept} == waiting and len(set(kept.values())) == len(waiting)
+
+
+def test_the_walk_finds_the_end_of_the_vmem_that_an_image_uses(design):
+    store = [("LUI", dict(rd=8, upper_immediate=0xC1)), ("SW", dict(rs1=8, rs2=0, immediate_low=4, immediate_high=0))]
+    data = [*store, ("LW", dict(rd=10, rs1=8, immediate=0)), ("SW", dict(rs1=10, rs2=0, immediate_low=0, immediate_high=0))]
+    end = lambda words: launch_link._can_move("image", program(design, 1, first=words), design)[1]
+    shifted = [("ADDI", dict(rd=8, rs1=0, immediate=0xC1)), ("SLLI", dict(rd=8, rs1=8, shift=12)), store[1]]
+    assert end([]) < KEPT.base and end(store) == end(shifted) == KEPT.base + SLOT_BYTES + 8
+    # An address from data can be anywhere.
+    assert end(data) == KEPT.end

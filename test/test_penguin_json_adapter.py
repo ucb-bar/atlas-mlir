@@ -113,6 +113,9 @@ def test_in_window_transfers_pass_and_are_recorded():
     (dict(op="load", mem="dram", addr=BASE, vmem=penguin_model.VMEM_BYTES - 32, bytes=64, cycle=7), "DMA load leaves VMEM"),
     (dict(op="load", mem="vmem", addr=0, vmem=0x400, bytes=64, cycle=7), "DMA load reaches vmem through the bus"),
     (dict(op="store", mem="vmem", addr=BASE, vmem=0, bytes=64, cycle=7), "DMA store reaches vmem through the bus"),
+    # Only VMEM banks 3 to 5 keep tiles for a later launch.
+    (dict(op="load", mem="vmem", addr=VMEM_BASE - 32, vmem=0, bytes=64, cycle=7), "DMA load reaches vmem through the bus"),
+    (dict(op="store", mem="vmem", addr=0x2018_0000 - 32, vmem=0, bytes=64, cycle=7), "DMA store reaches vmem through the bus"),
 ])
 def test_out_of_bounds_transfer_fails(row, message):
     with pytest.raises(AssertionError, match=message):
@@ -159,7 +162,7 @@ def test_repeat_launch_rejects_an_omitted_transfer(monkeypatch):
     rt.memory = bytearray(WINDOW)
     rt.max_cycles = rt.max_instructions = 100
     rt.binary = rt.output = None
-    rt.launches, rt._instructions = [], 0
+    rt.launches, rt._instructions, rt.kept = [], 0, b""
     monkeypatch.setattr(rt, "_program", lambda: (b"program", "image", None))
 
     reports = iter([REPORT["dma"], REPORT["dma"][:1]])
@@ -167,7 +170,7 @@ def test_repeat_launch_rejects_an_omitted_transfer(monkeypatch):
     def run_program(*args, **options):
         return penguin_model.PenguinRun(
             10, 4, "halt", "ebreak", None, 12, units={"DMA0": {"instructions": 2, "busy_cycles": 5}},
-            dma=next(reports), dram=[bytes(WINDOW)], trace=trace if options.get("trace") else None,
+            dma=next(reports), dram=[bytes(WINDOW)], vmem=[b""], trace=trace if options.get("trace") else None,
         )
 
     monkeypatch.setattr(penguin_model, "run_program", run_program)

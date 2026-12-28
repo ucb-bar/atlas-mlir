@@ -545,7 +545,7 @@ func.func @forward({', '.join(f'{name}: {kind}' for name, kind in zip(names, ent
   %b:{count} = {call}
   func.return
 }}""")).body.block.ops)[:-1]
-    monkeypatch.setattr(launch_link, "_can_move", lambda *_: set())
+    monkeypatch.setattr(launch_link, "_can_move", lambda *_: (set(), 0))
     for limit, sizes in ((2 * abi["loop"]["cycles"] + 1, [2]), (2 * abi["loop"]["cycles"], [1, 1])):
         monkeypatch.setattr(launch_link, "IMAGE_MAX_CYCLES", limit)
         assert [len(group) for group in launch_link.launch_groups(calls, images, 1 << 17, None)] == sizes

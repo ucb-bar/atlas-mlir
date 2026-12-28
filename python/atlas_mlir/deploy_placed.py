@@ -691,21 +691,23 @@ class PlacedStages:
             return summary, (label, str(path), digest(path))
 
         def joined(label, launch, calls, stored, names):
-            """Run one launch without interlocks and compare every tensor and transfer with its images run alone.
+            """Run one launch without interlocks and compare every transfer, and what it leaves, with its images run alone.
 
             The host must write each tensor whole that no earlier image stores and the loader does not place. The packaged
             run checks its values. STORED holds {(address, bytes): data} of what earlier launches stored and nothing has
-            written since, and a tensor that this launch reads in place must be there. NAMES has the value that the host or a
+            written since, and a tensor that this launch reads in place must be there. A tile in VMEM leaves STORED once a
+            launch writes over it, for example with tiles of its own. NAMES has the value that the host or a
             launch last wrote at each port start, and the first one recorded at each place that the loader wrote. A launch that
             reads another one there is refused, whatever its bytes.
             """
             from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
             from .exactness.model_runtime import constant_spans
-            from .exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_FILL, run_at
+            from .exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_BUS_BASE, VMEM_FILL, run_at
 
             initial, expected, moved = {}, {}, []
             host = {(port['address'], port['bytes']) for _, port in launch.inputs}
             relayed = {(port['address'], port['bytes']) for _, port in launch.relayed}
+            in_vmem = set().union(*(launch.kept for launch in self.launches))
 
             def overwrite(spans):
                 for at, size in [(at, size) for at, size in stored if any(
@@ -726,7 +728,7 @@ class PlacedStages:
                         if constants[at:at + len(data)] != data:
                             raise Refusal(f'placed {label} launch reads another constant than the loader writes')
                         continue
-                    if (place[address], len(data)) in relayed:
+                    if ((place[address], len(data)) in relayed or place[address] in in_vmem) and place[address] not in expected:
                         if stored.get((place[address], len(data))) != data:
                             raise Refusal(f'placed {label} launch reads a place where no earlier launch stored this tensor')
                     elif (place[address], len(data)) not in host and place[address] not in expected:
@@ -738,22 +740,27 @@ class PlacedStages:
                 names.update((port['address'], value) for port, value in zip(abi['outputs'], values[reads:], strict=True))
                 for address, data in stores:
                     expected[place[address]] = data
-                    initial[place[address]] = bytes(byte ^ 255 for byte in data)
+                    initial.setdefault(place[address], bytes(byte ^ 255 for byte in data))
                 moved += moved_transfers(run['dma'], moves)
+            kept = {at: data for (at, _), data in stored.items() if at in in_vmem}
+            kept |= {at: initial.pop(at) for at in in_vmem & initial.keys()}
             base = min(initial)
             before = bytearray(b'\x5a') * (max(at + len(data) for at, data in initial.items()) - base)
             after = bytearray(before)
-            for memory, tensors in ((before, initial), (after, initial | expected)):
+            for memory, tensors in ((before, initial), (after, {at: expected.get(at, data) for at, data in initial.items()})):
                 for at, data in tensors.items():
                     memory[at - base:at - base + len(data)] = data
             ports = [port for _, port in launch.constants]
             spans = constant_spans(dict(input_addresses=[port['address'] for port in ports],
                                         input_payload_bytes=[port['bytes'] for port in ports]), arena, arena + len(constants))
-            # Each image alone starts with a VMEM of zeros, and the application's launches with VMEM_FILL. Its complement here
-            # gives each bit that nothing wrote both values.
+            # On chip the ports themselves lie in VMEM, and nothing is kept.
+            tiles = dict(vmem=[(at - VMEM_BUS_BASE, data) for at, data in kept.items()],
+                         dump_vmem=[(at - VMEM_BUS_BASE, len(expected.get(at, data))) for at, data in kept.items()]) if kept else {}
+            # Each image alone starts with a VMEM of zeros, and the application with VMEM_FILL. Its complement here gives each
+            # bit that nothing wrote both values.
             run, actual = run_at(launch.code, base, bytes(before), max_cycles=IMAGE_MAX_CYCLES, binary=self.runner,
                                  vmem_fill=VMEM_FILL ^ 0xFF, scratch=root,
-                                 constants=[(at, constants[at - arena:end - arena]) for at, end in spans])
+                                 constants=[(at, constants[at - arena:end - arena]) for at, end in spans], **tiles)
             if run.cycles >= IMAGE_MAX_CYCLES:
                 raise Refusal(f'placed {label} launch of {", ".join(launch.symbols)} ran for {run.cycles} cycles, '
                               f'and a launch may take fewer than {IMAGE_MAX_CYCLES}')
@@ -762,6 +769,9 @@ class PlacedStages:
                 raise Refusal(f'placed {label} launch differs from its images run alone')
             overwrite([(at, len(data)) for at, data in expected.items()])
             stored.update(((at, len(data)), data) for at, data in expected.items())
+            left = dict(zip(kept, run.vmem, strict=True)) if kept else {}
+            for place in [place for place, data in stored.items() if left.get(place[0], data) != data]:
+                del stored[place]
             return (run.cycles, sha256(actual).hexdigest(),
                     [dict(op=op, addr=address, bytes=size) for op, address, _, size in moved])
 

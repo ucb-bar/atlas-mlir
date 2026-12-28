@@ -58,7 +58,7 @@ from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.repository import hooks
 from merlin.runtime.device_image import image_binder, link_image_calls, link_runtime_calls, load_image
 from placed_text import rewrite
-from test_frozen_units import _export, _Fp32Head
+from test_frozen_units import _export, _Fp32Head, _SharedAttention
 from test_loop_image import image, lower
 from tools.check_penguin_image import check
 from transformers import LlamaConfig
@@ -926,6 +926,53 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     waiting = places(first.stored) & places(port for _, port in last.relayed)
     assert between and waiting and not any(waiting & places(launch.stored) for launch, _ in between)
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
+
+
+class _Attends(_SharedAttention):
+    """The last launch reads a tile that an earlier one stored, across two cumsums on the host and a launch between them."""
+
+    def forward(self, x, y):
+        q, k, v = (state.view(1, 32, 1, 32) for state in (self.linear(x), y, x))
+        values = self.attn.eager_attention_forward(None, 1, 32, q, k, v)
+        return torch.relu(self.second(values).cumsum(1)).cumsum(1) + values
+
+
+@pytest.mark.parametrize("lost", (False, True))
+def test_a_later_launch_reads_a_tile_that_waits_in_vmem(tmp_path, monkeypatch, lost):
+    place, run_at, sizes, last = authored_application.place_launches, penguin_model.run_at, {}, []
+
+    def placed(groups, images, *rest):
+        places, reads = place(groups, images, *rest)
+        for number, rows in places.items():
+            for call, at in zip(groups[number], rows, strict=True):
+                abi = images[launch_link.symbol(call)][0].abi
+                for port, address in zip([*abi["inputs"], *abi["outputs"]], at, strict=True):
+                    sizes.setdefault(address, []).append(port["bytes"])
+        last.extend(address for address in places[max(places)][0] if address < penguin_model.DRAM_BASE)
+        return places, reads
+
+    def forgets(*args, **kwargs):  # The launch in between, which reads no tile in VMEM, writes over the one that waits.
+        run, memory = run_at(*args, **kwargs)
+        return replace(run, vmem=run.vmem if any(row["mem"] == "vmem" for row in run.dma) else
+                       [bytes(len(tile)) for tile in run.vmem]), memory
+
+    monkeypatch.setattr(authored_application, "place_launches", placed)
+    if lost:
+        monkeypatch.setattr(penguin_model, "run_at", forgets)
+        with pytest.raises(Refusal, match="reads a place where no earlier launch stored this tensor"):
+            _deploy_first(tmp_path, module=_Attends, shapes=[(1, 32, 32)] * 2)
+    else:
+        exact(_deploy_first(tmp_path, module=_Attends, shapes=[(1, 32, 32)] * 2))
+    # A tile of half the size has this place before.
+    assert [sizes[address] for address in last] == [[1024, 1024, 2048, 2048]]
+
+
+def test_a_launch_on_chip_keeps_nothing_in_vmem_beside_its_ports(tmp_path):
+    source = load_export(_source(tmp_path).root)
+    stages = PlacedStages(design, replace(source, fixtures=source.fixtures[:1]), True)
+    # Deploy packages the kit after all checks, and this test has no tools for the board.
+    with pytest.raises(Refusal, match="JTAG requires runner tools"):
+        deploy(source.root, out=tmp_path / "deployment", jtag=True, stages=stages)
 
 
 class _Twins(torch.nn.Module):
