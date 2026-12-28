@@ -18,14 +18,3 @@ def ordered_fp8_tile(lhs, rhs, seed=None):
         term = left[:, k:k + 1] * right[:, k:k + 1].T
         acc = torch.where(term == 0, acc, (acc.float() + term).bfloat16())
     return acc
-
-
-def register_tile(recipe, reference):
-    from merlin.testgen.workload.tile_references import bind_reference, tile_result
-
-    if reference["kind"] == "atlas_anchored_fp8_bf16":
-        from atlas_mlir_native.mxu1_capture import abstract_tile, reference_tile
-
-        return bind_reference(recipe, reference, reference_tile, abstract_tile)
-    shape = tuple(reference.get("output_shape", (32, 32)))
-    return bind_reference(recipe, reference, ordered_fp8_tile, tile_result(shape, torch.bfloat16))

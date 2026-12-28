@@ -12,7 +12,7 @@ from atlas_mlir.exactness.goldens import hardware
 from atlas_mlir.exactness.penguin_model import IMAGE_MAX_CYCLES, verify_runner
 from atlas_mlir_native.mxu1_capture import abstract_tile, reference_tile
 from atlas_mlir_native.pack_lane import pack_bf16_lane
-from atlas_mlir_native.row_capture import design_rows, expand_rows, register_rows
+from atlas_mlir_native.row_capture import expand_rows, register_rows
 from atlas_mlir_native.source_ops import RowOp, SpanOp
 from atlas_mlir_native.tile_reference import ordered_fp8_tile
 from atlas_mlir_native.vector_capture import bf16_word, decompositions, pack_fp8
@@ -624,7 +624,7 @@ def compile_lanes(root, design, spec, names, *, fault=None):
     entry.update_function_type()
     converted = SimpleNamespace(module=builtin.ModuleOp([entry]), mlir_text=None)
     converted.module.verify()
-    register_rows(design, design_rows())  # as capture does before it spells a row
+    register_rows(design)  # as capture does before it spells a row
     expand_rows(converted, design)
     if fault:
         fault(converted.module)

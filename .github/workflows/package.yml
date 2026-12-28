@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   ATEN_CPU_CAPABILITY: default
-  MERLIN_REVISION: 004226fe128fecafa5d54b9a4f9a93f9746c3367
+  MERLIN_REVISION: d270e8266ff4fe938b50aaa7983bcc4dd8cb8177
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -36,7 +36,7 @@ jobs:
           PYCODE
       - uses: actions/checkout@v4
         with:
-          repository: reed-nicolas/merlin
+          repository: ucb-bar/merlin
           ref: ${{ env.MERLIN_REVISION }}
           path: out/package-merlin
       - name: Save compiler interpreter
@@ -108,6 +108,7 @@ jobs:
           export MERLIN_NATIVE_ROOT="$GITHUB_WORKSPACE/out/package-merlin"
           export MERLIN_OOT_DESIGN="$MERLIN_NATIVE_ROOT/examples/designs/atlas/spec"
           export ATLAS_MERLIN_SPEC="$MERLIN_OOT_DESIGN"
+          PYTHONPATH="$MERLIN_NATIVE_ROOT/src" "$COMPILER_PYTHON" -m merlin.cli design import-numerics "$MERLIN_OOT_DESIGN" out/package-penguin/rtl-math/src/tables
           export SPIKE="$GITHUB_WORKSPACE/out/spike-install/bin/spike"
           export ATLAS_BAREMETAL_IDE="$GITHUB_WORKSPACE/out/Baremetal-IDE"
           export COMPOSED_MODEL_PYTHON="$COMPILER_PYTHON"
@@ -143,7 +144,7 @@ jobs:
           "$RUNNER_TEMP/oot-env/bin/python" -c 'from atlas_mlir.torchao import setup; setup()'
       - uses: actions/checkout@v4
         with:
-          repository: reed-nicolas/merlin
+          repository: ucb-bar/merlin
           ref: ${{ env.MERLIN_REVISION }}
           path: out/package-merlin
       - name: Admit an authored FX export outside the checkout

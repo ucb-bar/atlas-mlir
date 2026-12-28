@@ -2,9 +2,12 @@
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
+from merlin.contracts import load_design
+from merlin.verification.row_programs import RowPrograms
 import pytest
 from safetensors.torch import load_file, save_file
 import torch
@@ -269,8 +272,7 @@ def test_a_timestep_measures_its_finite_pairs(fixed):
 
 
 def test_sine_and_cosine_goldens_are_the_words_of_penguin():
-    from examples.designs.atlas.spec import rows
-
+    rows = RowPrograms(load_design(os.environ['MERLIN_OOT_DESIGN']))
     words = torch.arange(1 << 16).to(torch.uint16).view(torch.bfloat16).reshape(-1, 32)
     for name in ('sin', 'cos'):
         golden = goldens._row(getattr(torch.ops.aten, name).default, (words,), {}).view(torch.uint16)
@@ -565,8 +567,7 @@ def test_each_site_replays_on_its_authorized_unit(tmp_path):
 @pytest.mark.parametrize("width", [1, 24, 32, 64, 227, 1025])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_softmax_preserves_head_boundaries_and_reduction_order(width, dtype):
-    from examples.designs.atlas.spec import rows
-
+    rows = RowPrograms(load_design(os.environ['MERLIN_OOT_DESIGN']))
     x = torch.randn((2, 3, 4, width), generator=torch.Generator().manual_seed(81)).to(dtype)
     x[:, 0, 0] = -torch.inf
     x[:, 1, 1, ::2] = -torch.inf

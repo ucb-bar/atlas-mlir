@@ -26,18 +26,20 @@ from atlas_mlir_native.export_capture import (_crop, _matrix, _Reference, _signa
                                               discharge_metadata_checks, lineage, panels, pure_program)
 from atlas_mlir_native.export_loader import load_export
 from atlas_mlir_native.window_panels import _MASKED, _PEAK, _blocks
-from atlas_mlir_native.row_capture import design_rows, spelled
+from atlas_mlir_native.row_capture import spelled
 from merlin.contracts import load_design
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository import hooks
 from merlin.verification.numerical import load_program
+from merlin.verification.row_programs import RowPrograms
 from test_mixed_matrix_image import ROOT, check_pair
 from atlas_mlir.exactness.goldens import difference
 from hashlib import sha256
 from torch.export import ExportGraphSignature
 
-rows, design = design_rows(), load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+rows = RowPrograms(design)
 
 
 def output_ports(value, authored):
@@ -852,7 +854,7 @@ def test_consecutive_spelled_rows_keep_their_panels(tmp_path):
             check(records)
     first, *stages = rows.span("rms_norm", 20)["stages"]
     changed = {**rows.span("rms_norm", 20), "stages": [[*first[:-1], 0], *stages]}
-    with patch.object(rows, "span", lambda *_: changed), pytest.raises(Refusal, match="generated row programs differ"):
+    with patch.object(RowPrograms, "span", lambda *_: changed), pytest.raises(Refusal, match="generated row programs differ"):
         check([layer, rms])
     other = {k: v for k, v in design.software["row_programs"].items() if k != "silu"}
     with pytest.raises(Refusal, match="design mismatch"):
@@ -1481,7 +1483,7 @@ class _Tail(torch.nn.Module):
     def __init__(self, use, design):
         super().__init__()
 
-        self.use, self.pin = use, row_capture.register_rows(design, rows)
+        self.use, self.pin = use, row_capture.register_rows(design)
         self.identity = mxu1_capture.register_tile(design)
 
     def forward(self, x, y, scale):
@@ -2408,7 +2410,7 @@ def _beside_rotary(step, x, y, z, cos, sin):
 def _beside_joined(step, x, y):
     """The host joins a tile from halves of two panels. Under the permute the product would still wait for the host,
     and the softmax would wait for the product."""
-    pin = row_capture.register_rows(design, rows)
+    pin = row_capture.register_rows(design)
     halves = step(lambda b, c: torch.cat([b[:16], c[:16]]), step(_double, x), step(_double, y))
     total = step(export_capture._product, step(_turned, halves), y)
     return step(lambda v: _call.softmax(v, pin), total), *_waited(step, x, y, 1)
@@ -2550,7 +2552,7 @@ def _flattened_beside_few(step, x, y):
 
 def _flattened_beside_steps(step, x, y):
     """On the panels of its other operand the sum would wait for the host, and the softmax after it for the sum."""
-    pin = row_capture.register_rows(design, rows)
+    pin = row_capture.register_rows(design)
     first, second = step(_double, step(torch.exp, y)), step(_double, y)
     total = step(export_capture._sum, step(_turned, first), second)
     return _flattened(step, x, y), first, second, step(lambda v: _call.softmax(v, pin), total)
@@ -2598,7 +2600,7 @@ def _wide_rows(cut, tall=37, wide=50, whole=False, program="softmax", lanes=50):
     also returns the packed tiles with the rows of padding at their end.
     """
     def use(step, x):
-        pin, identity = row_capture.register_rows(design, rows), mxu1_capture.register_tile(design)
+        pin, identity = row_capture.register_rows(design), mxu1_capture.register_tile(design)
         spell, size = row_capture.Spell(program, pin, lanes), 4 * tall
         # Nobody may read the last rows of a head, so they hold NaN.
         made = step(_double, step(lambda v: torch.where(torch.arange(64)[:, None] < 48, v, torch.nan)[..., :wide], x))
@@ -2671,7 +2673,7 @@ def test_a_softmax_of_whole_panels_keeps_its_calls_in_order():
 
 def _two_constants(step, x, *lanes):
     """The two rows of tiles of one site read the same program with another constant."""
-    pin = row_capture.register_rows(design, rows)
+    pin = row_capture.register_rows(design)
 
     def spans(v, *lanes):
         tiles = export_capture._split(v)
@@ -2759,7 +2761,7 @@ def _scaled(step, x, y):
 
 def _softened(step, x, y):
     """A softmax reads a whole row, so it is no lane."""
-    made, pin = step(_double, x), row_capture.register_rows(design, rows)
+    made, pin = step(_double, x), row_capture.register_rows(design)
     return made, step(lambda v: _call.softmax(v, pin), step(_turned, made))
 
 

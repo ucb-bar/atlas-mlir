@@ -100,17 +100,23 @@ def take(first, out, name):
     return digest(out / f'shared-{name}.json')
 
 
-def check_values(bundle, lowered, design):
-    """Run a lowered program that was taken on this fixture's own inputs, against its own saved outputs."""
+def load_values(bundle, lowered):
+    """Load the arguments, outputs, and layouts of a capture, each stored tensor in the order that its program reads."""
     from merlin.compiler.normalize import WeightLayout, bind_layouts
     from merlin.verification.numerical import load_program
-    from merlin.verification.reference import evaluate, parse
-    from merlin.verification.tile import evaluator, exact_words
 
     saved = load_program(bundle, 'forward', io_only=True)
     layouts = _read(lowered / 'forward/lowering.json')['normalized']['weight_layouts']
-    arguments = bind_layouts(list(map(WeightLayout.from_record, layouts)), saved.arguments)
+    return bind_layouts(list(map(WeightLayout.from_record, layouts)), saved.arguments), saved.goldens, layouts
+
+
+def check_values(bundle, lowered, design):
+    """Run a lowered program that was taken on this fixture's own inputs, against its own saved outputs."""
+    from merlin.verification.reference import evaluate, parse
+    from merlin.verification.tile import evaluator, exact_words
+
+    arguments, goldens, _ = load_values(bundle, lowered)
     results = evaluate(parse((lowered / 'forward/interface.mlir').read_text()), arguments,
                        evaluate_bound=evaluator([design]), share_runs=True)
-    if len(results) != len(saved.goldens) or not all(map(exact_words, results, saved.goldens)):
+    if len(results) != len(goldens) or not all(map(exact_words, results, goldens)):
         raise Refusal('the lowered program of the first fixture gives other values on this fixture')

@@ -80,6 +80,7 @@ export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT${PYTHONPATH:+:$PY
 export MERLIN_OOT_DESIGN="$MERLIN_NATIVE_ROOT/examples/designs/atlas/spec"
 export ATLAS_MERLIN_SPEC="$MERLIN_OOT_DESIGN"
 python -m atlas_mlir.exactness.penguin_model "$ATLAS_PENGUIN_ROOT"
+merlin design import-numerics "$MERLIN_OOT_DESIGN" "$ATLAS_PENGUIN_ROOT/rtl-math/src/tables"
 cmake -S . -B build -G Ninja \
   -DMLIR_DIR=/path/to/llvm-install/lib/cmake/mlir -DCMAKE_BUILD_TYPE=Release \
   -DPython3_EXECUTABLE="$(command -v python)" \

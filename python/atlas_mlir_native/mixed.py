@@ -93,8 +93,7 @@ def _describe(adapter):
 def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, policy_sha=None, program=None,
                   authored=False):
     """Write a reusable mixed program. Floating source matmuls require explicit precision authorization."""
-    from .tile_abi import MAPPING
-    from merlin.oot.repository.quantization import QuantizationProvider
+    from .mxu1_capture import admitted_recipe
 
     source, output = Path(source), Path(output)
     if output.exists() and any(output.iterdir()):
@@ -111,7 +110,7 @@ def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, polic
     if authored and (not bundle or not policy_sha):
         raise ValueError("authored Atlas compilation requires an authenticated bundle and policy")
     if recipe is not None or native or authored:
-        expected = QuantizationProvider(OOT_ROOT, design).recipe(MAPPING)
+        expected = admitted_recipe(OOT_ROOT, design)
         if recipe is not None and recipe != expected:
             raise ValueError("precision authorization does not match the target's live contract")
         recipe = expected

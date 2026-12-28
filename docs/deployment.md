@@ -45,7 +45,7 @@ build's `bin` directory. The authored K32 and K64 path binds the device tile
 images and uses the original authenticated archive for the independent
 reference.
 
-Put Merlin's `src` folder and its root on `PYTHONPATH`, and set `ATLAS_PENGUIN_ROOT` to the built penguin-perfmodel checkout, as the [Merlin guide](merlin-oot.md) shows. An install by atlascc's `setup.sh` needs neither step.
+Put Merlin's `src` folder and its root on `PYTHONPATH`, set `ATLAS_PENGUIN_ROOT` to the built penguin-perfmodel checkout, and import the unary tables, as the [Merlin guide](merlin-oot.md) shows. An install by atlascc's `setup.sh` needs none of these steps.
 Deploy first replays the export's saved outputs in PyTorch and stops if they differ. The tests set `ATEN_CPU_CAPABILITY=default`, but the saved outputs of `gelu_tanh` do not replay with it, so leave it unset for that export.
 
 ## Host ELF checks

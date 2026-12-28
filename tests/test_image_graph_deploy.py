@@ -47,7 +47,7 @@ from atlas_mlir.image_graph import (DENSE_ROWS, ROOT as DEPLOY, _ends, _launches
                                     native_host_binder, order_by_plan, order_by_product, pack_dense_rows, plan_images)
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir.torchao import activate
-from atlas_mlir_native import authored_application, export_loader, launch_link
+from atlas_mlir_native import authored_application, export_capture, export_loader, launch_link
 from atlas_mlir_native.export_capture import capture, panels
 from atlas_mlir_native.export_loader import load_export
 from atlas_mlir_native.launch_link import launch_groups
@@ -597,6 +597,47 @@ def test_large_fp32_constants_keep_their_words(tmp_path):
     source = _source(tmp_path, module=_LargeLimits, cases=cases)
     out = deploy(source.root, out=tmp_path / "deployment")
     exact(out, out / "fixtures/1")
+
+
+class _TurnedConstants(torch.nn.Module):
+    """Merlin stores all constants but the weight in the order in which the sums read them."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 32, bias=False)
+        self.whole = torch.nn.Parameter(torch.randn(32, 32))
+        self.parts = torch.nn.Parameter(torch.randn(2, 16, 32))
+        self.unseen = torch.nn.Parameter(torch.randn(32, 32))
+        self.empty = torch.empty(2, 0, 32, dtype=torch.bfloat16)
+        self.single = torch.randn(2, 16, 32, dtype=torch.bfloat16)[:1, :1, :1]
+
+    def forward(self, x):
+        parts, empty, single = (t.flatten(0, 1).transpose(0, 1) for t in (self.parts, self.empty, self.single))
+        unseen = self.unseen.transpose(0, 1)
+        return self.linear(x) + self.whole.transpose(0, 1) + parts + (unseen - unseen) + empty.sum(1) + single
+
+
+@pytest.mark.parametrize("fault", (False, True))
+def test_the_loader_writes_constants_in_the_order_that_merlin_records(tmp_path, monkeypatch, fault):
+    write = export_capture.write_program
+
+    def changed(path, *, arguments, **more):
+        """Change one stored byte that only Atlas reads and that no output shows."""
+        at, = (i for i, a in enumerate(arguments) if a.target == "unseen")
+        value = arguments[at].value.contiguous().clone()
+        value.view(torch.uint8).flatten()[4] ^= 1
+        return write(path, arguments=[*arguments[:at], replace(arguments[at], value=value), *arguments[at + 1:]], **more)
+
+    source = _source(tmp_path, module=_TurnedConstants, shapes=[(32, 32)])
+    if fault:
+        monkeypatch.setattr(export_capture, "write_program", changed)
+        with pytest.raises(Refusal, match="the loader writes other bytes for unseen"):
+            deploy(source.root, out=tmp_path / "deployment")
+        return
+    out = deploy(source.root, out=tmp_path / "deployment")
+    exact(out, out / "fixtures/1")
+    layouts = json.loads((out / "lowered/forward/lowering.json").read_text())["normalized"]["weight_layouts"]
+    assert sorted(row["permutation"] for row in layouts) == [[1, 0]] * 2 + [[1, 2, 0]] + [[2, 0, 1]] * 2
 
 
 class _Buffers(torch.nn.Module):
@@ -1711,6 +1752,8 @@ def test_chains_over_one_image_run_as_one_loop_or_share_their_panels_across_cuts
     options = dict(context=interface.with_name("context.json"))
 
     program = PlacedProgram(interface.read_text(), design)
+    tiles = [row for row in program.dispatches if row.is_tile]
+    assert (len(tiles), len({row.function for row in tiles})) == (130, 2)  # equal tiles share one body
     whole = tuple(range(len(program.dispatches)))
     entry = ir.entry_function(program.module).body.block.args
     assert len({v for row in program.dispatches for v in row.call.arguments} & set(entry)) > capacity["row_input_slots"]

@@ -232,15 +232,21 @@ def _restore(raw, exponent_sum):
     return np.where(nz, (raw_words & 0x807f) | (exp.astype(np.uint16) << 7), 0).astype(np.uint16)
 
 
-def capture(oot, design, lhs, rhs, directory, *, full_reduction=False):
-    """Create a complete post-quantization source and independent expected words."""
+def admitted_recipe(oot, design):
+    """Return the recipe of the design if schemes.json admits it."""
     from merlin.oot.repository.hooks import admit_recipe
+    from merlin.oot.repository.quantization import schemes_for
 
     body = recipe(design)
-    schemes = json.loads((Path(oot) / "global-opt/quantization/schemes.json").read_text())
-    reasons = admit_recipe(schemes, body)
+    reasons = admit_recipe(schemes_for(oot, design), body)
     if reasons:
         raise ValueError("; ".join(reasons))
+    return body
+
+
+def capture(oot, design, lhs, rhs, directory, *, full_reduction=False):
+    """Create a complete post-quantization source and independent expected words."""
+    body = admitted_recipe(oot, design)
     directory = Path(directory)
     if directory.exists() and any(directory.iterdir()):
         raise FileExistsError(directory)
@@ -248,7 +254,9 @@ def capture(oot, design, lhs, rhs, directory, *, full_reduction=False):
     with tempfile.TemporaryDirectory(dir=directory.parent) as staging:
         destination = Path(staging) / "capsule"
         destination.mkdir()
-        report = _capture(design, body, lhs, rhs, destination, full_reduction)
+        report = _capture(design, dict(body), lhs, rhs, destination, full_reduction)
+        if json.loads((destination / "recipe.json").read_text()) != body:
+            raise ValueError("the section capture used a different numerical recipe")
         destination.rename(directory)
     return report
 

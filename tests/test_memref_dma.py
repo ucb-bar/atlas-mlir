@@ -39,7 +39,7 @@ class AtlasMemRefDMA(unittest.TestCase):
         image = self.work / name
         output_base = DRAM + OUTPUT_OFFSET if output is None else output
         args = [sys.executable, ROOT / "tools/compile_memref_dma.py", path, "--design", DESIGN,
-                "--facts", FACTS, "--commands", Path(DESIGN).parent / "cca.json", "--native-bin", BIN,
+                "--facts", FACTS, "--commands", DESIGN, "--native-bin", BIN,
                 "--bind", f"0={DRAM:#x}", f"1={output_base:#x}", "--out", image]
         return subprocess.run(args, capture_output=True, text=True), image
 

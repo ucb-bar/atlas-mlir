@@ -20,7 +20,7 @@ from atlas_mlir.exactness.penguin_model import IMAGE_MAX_CYCLES
 from atlas_mlir.image_graph import compile_host_region, native_host_binder
 from atlas_mlir.toolchain import data_root
 from atlas_mlir_native import launch_link
-from atlas_mlir_native.authored_host import (_ARGUMENT, _places, _row_steps, compile_static_host, constant_results,
+from atlas_mlir_native.authored_host import (_ARGUMENT, _places, _row_steps, compile_region, compile_static_host, constant_results,
                                              constant_values, joined_rows, keep_roundings, source_rows, static_host_ir,
                                              turned_rows, without_zero_rows)
 from atlas_mlir_native.launch_link import Launch, only_launched, symbol
@@ -110,7 +110,7 @@ def test_fused_host_operations_round_each_bf16_result(tmp_path):
       } -> tensor<4xbf16>
       return %r : tensor<4xbf16>
     }""")
-    buffered, _ = static_host_ir(source)
+    buffered, _ = static_host_ir(source, HostProfile.load(data_root()))
     run([llvm_tool("mlir-opt"), buffered, "--canonicalize", "-o", output], timeout=60, log=tmp_path / "opt.log")
     assert output.read_text().count("arith.truncf") == 2
 
@@ -167,7 +167,7 @@ def test_a_property_that_promises_more_stops_every_host_region(tmp_path, cast, s
       return %r : tensor<4x{result}>
     }}""")
     with pytest.raises(VerifyException, match="must have the default"):
-        static_host_ir(region)
+        static_host_ir(region, HostProfile.load(data_root()))
 
 
 def _converting(*casts, narrow="bf16"):
@@ -792,7 +792,7 @@ def test_the_rows_of_a_tile_are_steps_only_if_every_word_after_them_is_zero():
     assert [_row_steps(tile, 2) for tile in (late, gap, back, other, np.full((4, 8), -1))] == [None] * 5
 
 
-def test_a_region_that_only_joins_tiles_tells_where_their_rows_go():
+def test_a_region_that_only_joins_tiles_tells_where_their_rows_go(tmp_path):
     tile = "tensor<32x32xbf16>"
 
     def region(result, body, shape="1x40x64"):
@@ -815,8 +815,10 @@ func.func @forward(%a: {tile}, %b: {tile}, %c: {tile}, %d: {tile}) -> tensor<{sh
     text = region("%out", cut + view.format("cut"))
     block = ir.entry_function(ir.parse(text)).body.block
     *steps, last = block.ops
-    outlined = outline_host(block.args, last.operands, steps)
+    outlined = outline_host(block.args, last.operands, steps, join_in_place=True)
     assert "bufferization.materialize_in_destination" in outlined and joined_rows(outlined) == joined_rows(text)
+    _, _, temporary = compile_region(tmp_path / "region", block.args, last.operands, steps, HostProfile.load(Path(__file__).parents[1]))
+    assert not temporary  # The host writes each tile straight into the result.
     # Its other form writes into a buffer and returns nothing.
     into = ("  %m = \"memref.alloc\"() : () -> memref<40x64xbf16>\n"
             "  \"bufferization.materialize_in_destination\"(%cut, %m) : (tensor<40x64xbf16>, memref<40x64xbf16>) -> ()\n")
@@ -1101,7 +1103,7 @@ func.func @forward({", ".join(f"%{name}: {tile}" for name in names)}) -> (tensor
 }}""")
     block, seen = ir.entry_function(module).body.block, {}
     *steps, last = block.ops
-    region = ir.parse(outline_host(block.args, last.operands, steps))  # with the joins as Merlin writes them
+    region = ir.parse(outline_host(block.args, last.operands, steps, join_in_place=True))  # with the joins as Merlin writes them
     used = [_used_rows(value, seen) for value in ir.entry_function(region).body.block.args]
     # The four rows of the tall one are the last row of its first tile and the first three of its second.
     assert dict(zip(names, used)) == dict(left=24, right=24, top=32, bottom=3, whole=32, strided=32, dropped=32,

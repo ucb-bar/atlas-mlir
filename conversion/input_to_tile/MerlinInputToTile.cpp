@@ -10,14 +10,12 @@ using namespace mlir;
 using namespace mlir::atlas_tile;
 
 namespace {
-// Contract identities cover arithmetic, the bound ISA and the memory layout.
+// Contract identities cover arithmetic, the bound ISA and the register layout.
 // Merlin separately checks that every incoming tile matches its selected design.
 constexpr llvm::StringLiteral mxu0Contract =
-    "024efa6903d966d8b1ddda76c2e7b7f016a8a38ce1a761d442d97e6b9b0942db";
+    "58e2fc809e321520445a7af7f86fec09a398a680544e1f83c7a00bca9044ec32";
 constexpr llvm::StringLiteral mxu1Contract =
-    "0b3c2d0146e2d0949599ff0e55bc6413c0570b521d74fe429f34af0c81f71624";
-constexpr llvm::StringLiteral mxu1PreviousContract =
-    "66ff436c64dfdf7f218ecee308a595c3c6ef2c62c3a82ed1202dc0e00b93f155";
+    "db66f7880516c5fc85558c66009ab689465fd2e536881d5c6ddb04df292c1d42";
 
 struct MerlinInputToTile : PassWrapper<MerlinInputToTile, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MerlinInputToTile)
@@ -44,14 +42,12 @@ struct MerlinInputToTile : PassWrapper<MerlinInputToTile, OperationPass<ModuleOp
       bool mxu1 = mapping && mapping.getValue() == "mxu1_matmul";
       bool admitted = contract &&
                       (mxu0 ? contract.getValue() == mxu0Contract
-                            : mxu1 && (contract.getValue() == mxu1Contract ||
-                                       contract.getValue() == mxu1PreviousContract));
+                            : mxu1 && contract.getValue() == mxu1Contract);
       if (!admitted) {
         op.emitError("unimplemented Atlas arithmetic or hardware binding contract");
         return signalPassFailure();
       }
-      if (mxu0 || contract.getValue() == mxu1Contract)
-        module->setAttr("atlas.explicit_partial_residency", UnitAttr::get(module.getContext()));
+      module->setAttr("atlas.explicit_partial_residency", UnitAttr::get(module.getContext()));
       if (op.getName().getStringRef() != "merlin_iface.tile" || !unit ||
           unit.getValue() != "atlas" || (op.getNumOperands() != 2 && op.getNumOperands() != 3) ||
           op.getNumResults() != 1 || op.getNumRegions() || op.getNumSuccessors()) {

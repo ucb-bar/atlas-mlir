@@ -1,18 +1,14 @@
 """Authored row recognition on exported FX, before decomposition."""
 
 import os
-import subprocess
-import sys
-from pathlib import Path
 
 import pytest
 import torch
 from m2m.quantize.authored import AuthoredRule, rewrite
 
-from atlas_mlir_native import export_capture, vector_capture
-from atlas_mlir_native.row_capture import decompositions, design_rows, quantizer, register_rows, Spell
+from atlas_mlir_native import export_capture, row_capture, vector_capture
+from atlas_mlir_native.row_capture import decompositions, quantizer, register_rows, Spell
 from merlin.contracts import load_design
-from merlin.oot import designs
 from atlas_mlir.exactness.goldens import _rms_chains as sealed, _row
 from atlas_mlir.torchao import activate
 from atlas_mlir_native.export_capture import _HostPanels, _rms_chains, CaptureRefusal, discharge_metadata_checks
@@ -20,24 +16,7 @@ from atlas_mlir_native.source_ops import RowOp
 from atlas_mlir_native.vector_capture import bf16_word
 from xdsl.utils.exceptions import VerifyException
 
-rows = design_rows()
 design = load_design(os.environ["MERLIN_OOT_DESIGN"])
-
-
-def test_design_rows_load_without_the_merlin_checkout_on_the_path(tmp_path):
-    (tmp_path / "examples").mkdir()
-    (tmp_path / "examples/__init__.py").write_text("")
-    checkout = designs.root().parents[1]
-    path = [str(tmp_path), *(p for p in dict.fromkeys(sys.path) if p and Path(p).resolve() != checkout.resolve())]
-    script = """import examples, os
-from atlas_mlir_native.row_capture import design_rows, register_rows
-from merlin.contracts import load_design
-rows = design_rows()
-register_rows(load_design(os.environ["MERLIN_OOT_DESIGN"]), rows)
-assert not hasattr(examples, "designs") and rows.span("rms_norm", 50)["stages"]
-"""
-    subprocess.run([sys.executable, "-c", script], cwd=tmp_path, check=True,
-                   env={**os.environ, "PYTHONPATH": os.pathsep.join(path)})
 
 
 def _bf16(words):
@@ -45,7 +24,7 @@ def _bf16(words):
 
 
 def _capture(model, x):
-    graph, sites = rewrite(torch.export.export(model, (x,)), quantizer(design, rows))
+    graph, sites = rewrite(torch.export.export(model, (x,)), quantizer(design))
     assert any(site["status"] == "replaced" for site in sites)
     return torch.export.export(graph, (x,))
 
@@ -58,11 +37,24 @@ def _checked(tmp_path, model, inputs, expected):
     return program
 
 
-def test_rows_refuse_a_design_that_differs_from_their_folder():
+def test_a_row_refuses_another_design_and_a_missing_or_changed_table(tmp_path, monkeypatch):
+    model, x = torch.nn.Softmax(dim=-1), torch.randn((4, 32), generator=torch.Generator().manual_seed(3))
     other = load_design(os.environ["MERLIN_OOT_DESIGN"])
-    other.reduction_policy("mxu1_matmul")["scale"]["exponent"] = [-10, 10]
-    with pytest.raises(ValueError, match="design mismatch"):
-        quantizer(other, rows)
+    pin = register_rows(other)
+    other.software["row_programs"]["softmax"]["stages"].pop()
+    result = row_capture.softmax(x.bfloat16(), pin)  # of the design as it was registered
+    register_rows(design)
+    assert torch.equal(result, row_capture.softmax(x.bfloat16(), pin))
+    with pytest.raises(ValueError, match="softmax design mismatch"):
+        row_capture.softmax(x, other.sha256)
+    monkeypatch.setenv("MERLIN_NUMERICS_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="missing unary reference .* Run merlin design import-numerics"):
+        _capture(model, x).module()(x)
+    for row in design.numerics["elementwise"].values():
+        if row["rounding"] == "table":
+            (tmp_path / row["sha256"]).write_bytes(bytes(1 << 17))
+    with pytest.raises(ValueError, match="unary table length or digest mismatch"):
+        _capture(model, x).module()(x)
 
 
 def test_softmax_is_one_authored_call_before_decomposition(tmp_path):
@@ -226,7 +218,7 @@ def test_deployment_panels_rows_or_refuses_them(op, shape, dtype):
     x = (4 * torch.randn(shape, generator=torch.Generator().manual_seed(3))).to(dtype)
     x[..., 0, 0], x[..., 1, -1], x[..., 2, :] = float("nan"), float("inf"), float("-inf")
     program = torch.export.export(op, (x,))
-    q = quantizer(design, rows)
+    q = quantizer(design)
     if shape != (32, 1):  # a row takes padded panels and one entry cast, and a softmax needs two lanes
         graph, _ = rewrite(program, q)
         if dtype == torch.float32 and isinstance(op, torch.nn.Softmax):  # equal to the Penguin rows on every word
@@ -324,7 +316,7 @@ def _pair(tmp_path):
     # The two answers are identical, so a byte comparison alone cannot detect a swap.
     inputs = tuple(torch.ones((32, 32), dtype=torch.bfloat16) for _ in range(2))
     source = torch.export.export(_Pair(), inputs)
-    model, sites = rewrite(source, quantizer(design, rows))
+    model, sites = rewrite(source, quantizer(design))
     path = tmp_path / "pair.pt2"
     torch.export.save(torch.export.export(model, inputs), path)
     return design, inputs, source, torch.export.load(path), sites
@@ -362,7 +354,7 @@ def test_refused_softmax_cannot_hide_behind_an_admitted_activation():
 
     source = torch.export.export(Mixed(), (torch.zeros((2, 2)),))
     with pytest.raises(export_capture.CaptureRefusal, match="softmax.*last axis"):
-        rewrite(source, quantizer(design, rows))
+        rewrite(source, quantizer(design))
 
 
 @pytest.mark.parametrize("fault", ["opaque", "invalid", "provenance", "operands"])
@@ -396,7 +388,7 @@ def test_conversion_checks_each_row(tmp_path, monkeypatch, fault):
 
 def _spelled(design, x):
     """Run a spelled softmax over the padded panels of BF16 rows."""
-    digest = register_rows(design, rows)
+    digest = register_rows(design)
     return _HostPanels(Spell("softmax", digest, x.shape[-1]), x, True, True)(x)
 
 
@@ -418,7 +410,7 @@ def test_spelled_softmax_reduces_only_its_logical_row(width):
 
 @pytest.mark.parametrize("width", [1, 2, 24, 31, 32])
 def test_spelled_cumsum_matches_the_golden_on_special_words(width):
-    digest = register_rows(design, rows)
+    digest = register_rows(design)
     rng = torch.Generator().manual_seed(7)
     words = torch.tensor([0, 0x8000, 1, 0x8001, 0x7f7f, 0xff7f, 0x7f80, 0xff80, 0x3f80, 0xbf80, 0x7fc0, 0xffc0],
                          dtype=torch.uint16)

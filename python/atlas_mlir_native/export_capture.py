@@ -982,7 +982,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
     from atlas_mlir.image_graph import image_capacity
     from . import row_capture
 
-    return row_capture.quantizer(design, row_capture.design_rows(), extra_rules=[
+    return row_capture.quantizer(design, extra_rules=[
         # The tiles that one image reads are the row window of the native compiler.
         pack_rule(scale, -design.software["programming"]["scaled_pack_headroom"],
                   image_capacity(design)["row_input_slots"]),

@@ -1,8 +1,8 @@
 # Numerical contracts and section capture
 
-[Capture a section](capture.py) with the loaded design, selected mapping, logical float32 A[M,K] and B[K,N], and an empty output directory. Set ATLAS_TORCHAO_ROOT to the exporter checkout prepared with `python -c 'from atlas_mlir.torchao import setup; setup()'`. The model47 route reads src/reference/ref_numerics.py and src/mxu/accum_torch.py and verifies the digest of each. A pinned checkout containing those two files is sufficient.
+[Capture a section](../../python/atlas_mlir_native/mxu1_capture.py) with the loaded design, logical float32 A[M,K] and B[K,N], and an empty output directory. Set ATLAS_TORCHAO_ROOT to the exporter checkout prepared with `python -c 'from atlas_mlir.torchao import setup; setup()'`. The model47 route reads src/reference/ref_numerics.py and src/mxu/accum_torch.py and verifies the digest of each. A pinned checkout containing those two files is sufficient.
 
-With Atlas and its pinned exporter on the Python path, `merlin design recipe SPEC --oot . --mapping mxu1_matmul` inspects the policy admitted by this checkout. `merlin design quant-section SPEC --oot . --mapping mxu1_matmul --inputs operands.npz --out SECTION` applies it to logical float32 matrices named `lhs` and `rhs`. Section capture and mixed-program compilation use Merlin's OOT provider to check the same policy against [schemes.json](schemes.json).
+Section capture and mixed-program compilation check the policy against [schemes.json](schemes.json).
 
 For mxu1_matmul the pinned exporter's default reference rule rounds each panel to BF16, then chooses floor(log2(max(abs(x)))) − 8, or zero for an all-zero panel. Both scale exponents are constant over K. The reference encoder produces normal cap448 E4M3 or positive zero. TorchAO and an executed model2MLIR quantizer must match every exported byte and the RTL pack oracle. The source for an entire layer can choose different exponents from a section's tensors. These section scales do not qualify a model for deployment.
 
@@ -16,7 +16,7 @@ See [the FP8 numerical contract](../../docs/fp8-numerical-contract.md). The sect
 
 ## Complete reductions
 
-`capture_full_reduction` accepts the complete logical activation and weight operands from the bound source operation. It selects one exponent for the full activation and one for the full weight. It then selects the leading 32 activation and weight rows, retains all K columns, and pads a final short instruction with positive zero. The report binds both observed parents by type, shape, SHA-256, maximum and selected exponent.
+With `full_reduction=True`, `capture` accepts the complete logical activation and weight operands from the bound source operation. It selects one exponent for the full activation and one for the full weight. It then selects the leading 32 activation and weight rows, retains all K columns, and pads a final short instruction with positive zero. The report binds both observed parents by type, shape, SHA-256, maximum and selected exponent.
 
 The exported product consumes consecutive (activation, weight) FP8 instruction arguments. Every continuation consumes the preceding BF16 SSA result. Host exponent restoration follows the final readout. The integer reference evaluates the entire K reduction independently. The export covers the contraction. A source bias or output cast belongs to a subsequent operation.
 
