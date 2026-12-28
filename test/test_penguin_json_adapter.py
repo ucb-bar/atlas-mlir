@@ -97,9 +97,11 @@ def test_run_program_passes_the_seed_and_reads_the_report(tmp_path):
 
 def test_in_window_transfers_pass_and_are_recorded():
     rt = runtime()
-    rt.check_dma(REPORT["dma"] + [dict(op="load", mem="dram", addr=BASE + WINDOW, vmem=0, bytes=ARENA, cycle=20)], active=0x200)
+    rt.check_dma(REPORT["dma"] + [dict(op="load", mem="dram", addr=BASE + WINDOW, vmem=0, bytes=ARENA, cycle=20),
+                                  dict(op="store", mem="vmem", addr=penguin_model.VMEM_BUS_BASE, vmem=0, bytes=64, cycle=21)],
+                 active=0x200)
     record = rt.dma_record()
-    assert record["transfers"] == 3 and record["bytes"] == dict(load=64 + ARENA, store=64)
+    assert record["transfers"] == 4 and record["bytes"] == dict(load=64 + ARENA, store=128)
     assert record["spans"]["load"] == dict(first=BASE, end=BASE + WINDOW + ARENA)
     assert record["transfers_beyond_active_prefix"] == 1
 
@@ -113,8 +115,8 @@ def test_in_window_transfers_pass_and_are_recorded():
     (dict(op="load", mem="dram", addr=BASE, vmem=penguin_model.VMEM_BYTES - 32, bytes=64, cycle=7), "DMA load leaves VMEM"),
     (dict(op="load", mem="vmem", addr=0, vmem=0x400, bytes=64, cycle=7), "DMA load reaches vmem through the bus"),
     (dict(op="store", mem="vmem", addr=BASE, vmem=0, bytes=64, cycle=7), "DMA store reaches vmem through the bus"),
-    # Only VMEM banks 3 to 5 keep tiles for a later launch.
-    (dict(op="load", mem="vmem", addr=VMEM_BASE - 32, vmem=0, bytes=64, cycle=7), "DMA load reaches vmem through the bus"),
+    # Only the six banks of VMEM keep tiles for a later launch.
+    (dict(op="load", mem="vmem", addr=penguin_model.VMEM_BUS_BASE - 32, vmem=0, bytes=64, cycle=7), "DMA load reaches vmem through the bus"),
     (dict(op="store", mem="vmem", addr=0x2018_0000 - 32, vmem=0, bytes=64, cycle=7), "DMA store reaches vmem through the bus"),
 ])
 def test_out_of_bounds_transfer_fails(row, message):

@@ -13,14 +13,13 @@ import operator
 import struct
 import sys
 
-from atlas_mlir.exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_BUS_BASE
+from atlas_mlir.exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_BUS_BASE, VMEM_BYTES
 from atlas_mlir.toolchain import data_root
 from xdsl.dialects.func import CallOp
 
-from .soc import SOC
-
 SLOT_BYTES = 4096  # One LUI states any multiple of this, so a move never adds a word.
-KEPT = SOC.memory_region("atlas_data")  # VMEM banks 3 to 5, which a DMA also reaches as memory.
+HALF_SLOT = SLOT_BYTES // 2
+KEPT = range(VMEM_BUS_BASE, VMEM_BUS_BASE + VMEM_BYTES)  # The VMEM, which a DMA also reaches as memory.
 WALK_WORDS = 1 << 24  # The most words that an image may execute, 34 seconds of walking.
 COMPLETION_CSR = 0xC10  # The design lists this register as writable and gives it no name.
 _DMA = "DMA_LOAD", "DMA_STORE"
@@ -238,40 +237,55 @@ class ConstantSlots:
 def _keep(groups, images, moves):
     """Return {value: address} of the tiles that wait in VMEM for their last reader.
 
-    Only images may read such a tile, all in the form in which it is stored and through a port of its own. Its half slot
-    holds no other tile from the image that stores it to the last one that reads it, and these images and those between
-    them do not use the bytes themselves.
+    Only images may read such a tile, all in the form in which it is stored. The tiles of a loop's range wait together at
+    their distances, and every other port of one is its own. The half slots of a tile hold no other one from the image that
+    stores it to the last one that reads it, and these images and those between them do not use the bytes themselves.
     """
     calls = [call for group in groups for call in group]
-    places = range(KEPT.base, KEPT.end, SLOT_BYTES // 2)
-    # The free places at each call as the bits of a number, and (call, form, whether it has no ADDI) of each port of a value.
+    places = KEPT[::HALF_SLOT]
+    every = (1 << len(places)) - 1
+    # The free places at each call as the bits of a number, and (call, form, whether it has no ADDI, piece) of each port of a
+    # value. A piece has the (value, offset) of its tiles.
     free, uses = [], {}
     for number, call in enumerate(calls):
         if symbol(call) not in images:
-            free.append((1 << len(places)) - 1)
+            free.append(every)
             continue
-        abi, (bare, end) = images[symbol(call)][0].abi, moves[symbol(call)] or ((), KEPT.end)
-        free.append(sum(1 << bit for bit, place in enumerate(places) if place >= end))
+        abi, (bare, used) = images[symbol(call)][0].abi, moves[symbol(call)] or ((), every)
+        free.append(every & ~used)
         values, ports = [*call.arguments, *call.results], [*abi["inputs"], *abi["outputs"]]
-        for start, size, members in _pieces(abi):
+        for start, _, members in _pieces(abi):
+            piece = tuple((values[i], ports[i]["address"] - start) for i in members)
             for i in members:
-                own = (start, size) == (ports[i]["address"], ports[i]["bytes"]) and size <= SLOT_BYTES // 2
-                uses.setdefault(values[i], []).append((number, _form(ports[i]) if own else None, start in bare))
-    # The published launch names an output in DRAM, so its first result stays there.
-    stay = {group[0].results[0] for group in groups if symbol(group[0]) in images}
-    waiting = [(value, rows) for value, rows in uses.items() if calls[rows[0][0]] is value.owner and len(rows) > 1
-               and value not in stay and only_launched(value, images) and rows[0][1] and len({form for _, form, _ in rows}) == 1]
+                uses.setdefault(values[i], []).append((number, _form(ports[i]), start in bare, piece))
+    # The published launch names an output in DRAM, so its last result stays there.
+    stay = {group[-1].results[-1] for group in groups if symbol(group[0]) in images}
+
+    def waits(value, offset, piece):
+        rows = uses[value]
+        return (calls[rows[0][0]] is value.owner and len(rows) > 1 and value not in stay and only_launched(value, images)
+                and len({form for _, form, *_ in rows}) == 1 and all(
+                    other == piece or other == ((value, 0),) and not (bare and offset % SLOT_BYTES) for *_, bare, other in rows))
+
+    def cost(piece):
+        rows = uses[piece[0][0]]
+        return (rows[-1][0] - rows[0][0]) / len(rows) / rows[0][1][2]
+
+    pieces = dict.fromkeys(max((piece for *_, piece in rows), key=len) for rows in uses.values())
+    waiting = [piece for piece in pieces if len(dict(piece)) == len(piece) and all(waits(*tile, piece) for tile in piece)]
     kept, whole = {}, sum(1 << bit for bit in range(0, len(places), 2))
     # First the tiles that save the most bytes for the calls that they wait.
-    for value, rows in sorted(waiting, key=lambda row: (row[1][-1][0] - row[1][0][0]) / len(row[1]) / row[1][0][1][2]):
-        wait = range(rows[0][0], rows[-1][0] + 1)
-        room = reduce(operator.and_, (free[number] for number in wait))
-        # One LUI without an ADDI reaches only a whole slot. The other tiles leave these places free if they can.
-        if room := room & whole if any(bare for *_, bare in rows) else room & ~whole or room:
+    for piece in sorted(waiting, key=cost):
+        held = [(number, half) for value, offset in piece for rows in [uses[value]]
+                for number in range(rows[0][0], rows[-1][0] + 1)
+                for half in range(offset // HALF_SLOT, -(-(offset + rows[0][1][2]) // HALF_SLOT))]
+        room = reduce(operator.and_, (free[number] >> half for number, half in held))
+        # One LUI without an ADDI reaches only a whole slot.
+        if room := room & whole if any(bare for value, _ in piece for *_, bare, _ in uses[value]) else room:
             bit = room.bit_length() - 1
-            kept[value] = places[bit]
-            for number in wait:
-                free[number] ^= 1 << bit
+            kept.update((value, places[bit] + offset) for value, offset in piece)
+            for number, half in held:
+                free[number] &= ~(1 << bit + half)
     return kept
 
 
@@ -332,9 +346,9 @@ def place_launches(groups, images, moves, slots=None):
         for call, image, still in zip(calls, members, fixed, strict=True):
             still.update((port["address"], live[value][0]) for value, port in
                          zip(call.arguments, image.abi["inputs"], strict=True) if (value, call) in reads)
-            still.update((port["address"], kept[value]) for value, port in
-                         zip([*call.arguments, *call.results], [*image.abi["inputs"], *image.abi["outputs"]], strict=True)
-                         if value in kept)
+            values, ports = [*call.arguments, *call.results], [*image.abi["inputs"], *image.abi["outputs"]]
+            still.update((start, kept[values[i]] - ports[i]["address"] + start) for start, _, (i, *_) in _pieces(image.abi)
+                         if values[i] in kept)
         base = members[0].abi["geometry"]["input_base"]
         # Only pieces at whole slots serve every reader, so one image alone does not keep its addresses for a relay.
         whole = moves[symbol(calls[0])] is not None and any(value in last for call in calls for value in call.results)
@@ -399,8 +413,8 @@ def launch_groups(calls, images, capacity, design, moves=None, slots=None):
 
 
 def _can_move(name, image, design):
-    """Return the ports and ranges that a LUI without an ADDI reaches, and the end of the VMEM that the image uses, or None
-    if the image cannot move."""
+    """Return the ports and ranges that a LUI without an ADDI reaches, and the half slots of the VMEM that the image uses as
+    the bits of a number, or None if the image cannot move."""
     pieces, constants, bare = [(start, start + size) for start, size, _ in _pieces(image.abi)], {}, set()
     used = set()
     try:
@@ -417,7 +431,9 @@ def _can_move(name, image, design):
         print(f"image {name} runs alone, {error}", flush=True)
         return None
     # An access at an address from data can be anywhere.
-    return bare, KEPT.end if None in used else VMEM_BUS_BASE + max((span[1] for span in used if span), default=0)
+    halves = range(len(KEPT) // HALF_SLOT) if None in used else {
+        half for start, end in filter(None, used) for half in range(start // HALF_SLOT, -(-end // HALF_SLOT))}
+    return bare, sum(1 << half for half in halves)
 
 
 def _walk(code, abi, design, used=None, moves=None):
@@ -472,7 +488,7 @@ def _walk(code, abi, design, used=None, moves=None):
         result, target = nothing, None
         if name == "LUI":
             value = row["upper_immediate"] << 12
-            result = value, ((origin[pc],), value) if value >= base or KEPT.base <= value <= KEPT.end else (), True
+            result = value, ((origin[pc],), value) if value >= base or KEPT.start <= value <= KEPT.stop else (), True
         elif name == "ADDI" and a is not None:
             whole = first and fresh and row["rd"] == row["rs1"]
             value = a + _signed(row["immediate"], 12) & 0xFFFFFFFF
@@ -612,7 +628,7 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
     """
     names, members = tuple(map(symbol, calls)), [images[symbol(call)][0] for call in calls]
     fixed = slots.places(calls, images) if slots else [{}] * len(calls)
-    kept = {address for places in addresses or () for address in places if KEPT.base <= address < KEPT.end}
+    kept = {address for places in addresses or () for address in places if address in KEPT}
     if addresses is None:
         addresses = _addresses(calls, members, fixed, members[0].abi["geometry"]["input_base"])
     taken, ports, inputs, constants, relayed, outputs = {}, [], {}, {}, {}, []
@@ -633,7 +649,7 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
                                   constants if i in held else inputs)
                         source.setdefault(port["address"], (value, port))
             else:
-                outputs += [(value, port) for value, port in rows if any(
+                outputs += [(value, port) for value, port in rows if port["address"] not in kept and any(
                     use.operation not in calls and (value, use.operation) not in reads for use in value.uses)]
         ports.append(abi)
     spans = sorted((address, size) for (_, address), size in taken.items())

@@ -35,7 +35,6 @@ DRAM_BASE = 0x8000_0000
 DRAM_BYTES = 64 << 30
 VMEM_BYTES = 6 * (256 << 10)
 VMEM_BUS_BASE = 0x2000_0000
-KEPT_VMEM = VMEM_BYTES // 2  # In banks 3 to 5 a program in DRAM can leave tiles for its later launches.
 IMEM_BYTES = 128 << 10
 VMEM_FILL = 0xCD  # VMEM's default contents before a launch, nonzero so a read of unwritten VMEM changes results
 REGISTER_SEED = 217

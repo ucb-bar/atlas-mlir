@@ -6,10 +6,10 @@ and executes every launch in the pinned penguin-perfmodel binary (penguin_model.
 gets the host's device memory as its DRAM (or as VMEM, when the device window is the VMEM bus window
 [0x2000_0000, 0x2018_0000)), VMEM filled with 0xCD, and the launched IMEM image; afterwards the device memory is read
 back with --dump-dram or --dump-vmem and checked against the image's declared outputs. With the device memory in DRAM, VMEM
-banks 3 to 5 keep what the launch before left there.
+keeps what the launch before left there.
 
 Each DMA transfer must stay inside the declared bus window and VMEM, with DDR loads also allowed in the resident
-arena, and with DDR also transfers to and from VMEM banks 3 to 5. A violation fails the launch before its memory is taken back.
+arena, and with DDR also transfers to and from VMEM. A violation fails the launch before its memory is taken back.
 
 What penguin-perfmodel computes is what the gate checks.
 """
@@ -47,8 +47,8 @@ def check_dma_bounds(rows, window, launch):
     for row in rows:
         operation, address, length, vmem = row["op"], row["addr"], row["bytes"], row["vmem"]
         location = f"(launch {launch}, cycle {row['cycle']})"
-        kept = window["mem"] == "dram" and (penguin_model.VMEM_BUS_BASE + penguin_model.KEPT_VMEM <= address
-                                            < address + length <= penguin_model.VMEM_BUS_BASE + penguin_model.VMEM_BYTES)
+        kept = window["mem"] == "dram" and (penguin_model.VMEM_BUS_BASE <= address < address + length
+                                            <= penguin_model.VMEM_BUS_BASE + penguin_model.VMEM_BYTES)
         if row["mem"] != ("vmem" if kept else window["mem"]):
             raise AssertionError(f"DMA {operation} reaches {row['mem']} through the bus, not the published window: "
                                  f"{address:#x}+{length} {location}")
@@ -180,7 +180,7 @@ class PenguinFunctionalRuntime:
         self.constants = {d: constant_spans(plan, self.base + store, self.base + len(self.memory))
                           for d, plan in self.image_plans.items()}
         self.max_instructions = max_instructions
-        self.kept = bytes([penguin_model.VMEM_FILL]) * (penguin_model.VMEM_BYTES - penguin_model.KEPT_VMEM)
+        self.kept = bytes([penguin_model.VMEM_FILL]) * penguin_model.VMEM_BYTES
         self.imem = {}
         self.starts, self.polls, self.running = 0, 0, False
         self.errors, self.launches, self.transfers = [], [], []
@@ -318,8 +318,8 @@ class PenguinFunctionalRuntime:
         if constants and kind != "dram":
             raise AssertionError("constants of their own need DRAM")
         preload += [(first, bytes(memoryview(self.memory)[first - self.base:end - self.base])) for first, end in constants]
-        memory = ({"dram": preload, "dump_dram": [(at, active)], "vmem": [(penguin_model.KEPT_VMEM, self.kept)],
-                   "dump_vmem": [(penguin_model.KEPT_VMEM, len(self.kept))]} if kind == "dram"
+        memory = ({"dram": preload, "dump_dram": [(at, active)], "vmem": [(0, self.kept)],
+                   "dump_vmem": [(0, len(self.kept))]} if kind == "dram"
                   else {"vmem": preload, "dump_vmem": [(at, active)]})
         run = penguin_model.run_program(raw, max_cycles=self.max_cycles, interlocked=True,
                                         trace=True, binary=self.binary, scratch=self.output,

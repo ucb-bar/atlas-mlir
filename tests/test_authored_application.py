@@ -1318,7 +1318,7 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
     images = {name: (SimpleNamespace(code=b"", abi=dict(abi, geometry=dict(input_base=base))), None)
               for name, abi in images.items()}
     # The images use all of the VMEM, so every tensor goes over DRAM.
-    moves = {name: None if name == "stuck" else (set(), launch_link.KEPT.end) for name in images}
+    moves = {name: None if name == "stuck" else (set(), -1) for name in images}
     monkeypatch.setattr(launch_link, "join_images", lambda *_: bytes(4))
 
     def link(*rows, returns=()):

@@ -911,28 +911,53 @@ def _deploy_first(path, **export):
         design, replace(source, fixtures=source.fixtures[:1]), False))
 
 
-def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_through(tmp_path, monkeypatch):
+@pytest.mark.parametrize("waits", ("in DDR", "in VMEM", "without a row", "where images work"))
+def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_through(tmp_path, monkeypatch, waits):
     capacity, groups = image_graph.image_capacity, authored_application.launch_groups
+    follow, run_at = launch_link._can_move, penguin_model.run_at
     write, launches = authored_application._placed_source, []
 
     def kept(entry, launch, *args, left):
         launches.append((launch, left))
         return write(entry, launch, *args, left=left)
 
-    # Straight code has ports for 5 tiles, and each image has a launch of its own.
+    def follows(*args):  # Every image has its first tiles from half slot 264 on, in bank 2.
+        bare, used = follow(*args)
+        return bare, {"in DDR": -1, "where images work": ~((1 << 16) - 1 << 264)}.get(waits, used)
+
+    def loses_a_row(*args, vmem=(), dump_vmem=(), **kwargs):  # A launch writes over one row of a tile that waits meanwhile.
+        run, memory = run_at(*args, vmem=vmem, dump_vmem=dump_vmem, **kwargs)
+        moved = {row["addr"] - penguin_model.VMEM_BUS_BASE for row in run.dma if row["mem"] == "vmem"}
+        waiting = [i for i, (at, size) in enumerate(dump_vmem) if not any(at <= place < at + size for place in moved)]
+        return replace(run, vmem=[bytes(64) + tile[64:] if i in waiting[:1] else tile for i, tile in enumerate(run.vmem)]), memory
+
+    monkeypatch.setattr(launch_link, "_can_move", follows)
+    if waits == "without a row":
+        monkeypatch.setattr(penguin_model, "run_at", loses_a_row)
+    def split(calls, images, capacity, *rest):
+        first, second, *others = groups(calls, images, 0, *rest)
+        return [first + second, *others]
+
+    # Straight code has ports for 5 tiles, and each image has a launch of its own but for the first two.
     monkeypatch.setattr(image_graph, "image_capacity", lambda *args: dict(
         capacity(*args), frame_bytes=_framed(capacity(*args), 5)["frame_bytes"]))
-    monkeypatch.setattr(authored_application, "launch_groups",
-                        lambda calls, images, capacity, *rest: groups(calls, images, 0, *rest))
+    monkeypatch.setattr(authored_application, "launch_groups", split)
     monkeypatch.setattr(authored_application, "_placed_source", kept)
+    if waits in ("without a row", "where images work"):
+        with pytest.raises(Refusal, match={
+                "without a row": "reads a place where no earlier launch stored this tensor", "where images work": "bound model"}[waits]):
+            _deploy_first(tmp_path, module=_Kept, shapes=[(33, 33 * 32)])
+        return
     out = _deploy_first(tmp_path, module=_Kept, shapes=[(33, 33 * 32)])
     exact(out)
     loop = json.loads((out / "kit/application/tiles/0/0/abi.json").read_text())["loop"]
     assert loop["streamed_transfer_bytes"] == 32
     (first, _), *between, (last, left) = launches
     places = lambda ports: {port["address"] for port in ports}
-    waiting = places(first.stored) & places(port for _, port in last.relayed)
-    assert between and waiting and not any(waiting & places(launch.stored) for launch, _ in between)
+    assert bool(first.kept) == (waits == "in VMEM")
+    waiting = first.kept & last.kept or places(first.stored) & places(port for _, port in last.relayed)
+    assert between and waiting and not any(
+        waiting & places(port for abi in launch.ports for port in abi["outputs"]) for launch, _ in between)
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
 
 
@@ -945,9 +970,17 @@ class _Attends(_SharedAttention):
         return torch.relu(self.second(values).cumsum(1)).cumsum(1) + values
 
 
-@pytest.mark.parametrize("lost", (False, True))
-def test_a_later_launch_reads_a_tile_that_waits_in_vmem(tmp_path, monkeypatch, lost):
+@pytest.mark.parametrize("case", ("waits", "lost", "overlaps"))
+def test_a_later_launch_reads_a_tile_that_waits_in_vmem(tmp_path, monkeypatch, case):
     place, run_at, sizes, last = authored_application.place_launches, penguin_model.run_at, {}, []
+    keep = launch_link._keep
+
+    def around(groups, *rest):  # A launch stores a tile around the place of one that it read before.
+        kept = keep(groups, *rest)
+        old, new = next((old, new) for group in groups for i, call in enumerate(group) for old in call.arguments
+                        for later in group[i + 1:] for new in later.results
+                        if old in kept and new in kept and old.owner not in group)
+        return kept | {new: kept[old] - 1024}
 
     def placed(groups, images, *rest):
         sizes.clear(), last.clear()  # The last placement counts.
@@ -966,14 +999,17 @@ def test_a_later_launch_reads_a_tile_that_waits_in_vmem(tmp_path, monkeypatch, l
                        [bytes(len(tile)) for tile in run.vmem]), memory
 
     monkeypatch.setattr(authored_application, "place_launches", placed)
-    if lost:
+    if case == "lost":
         monkeypatch.setattr(penguin_model, "run_at", forgets)
         with pytest.raises(Refusal, match="reads a place where no earlier launch stored this tensor"):
             _deploy_first(tmp_path, module=_Attends, shapes=[(1, 32, 32)] * 2)
     else:
+        if case == "overlaps":
+            monkeypatch.setattr(launch_link, "_keep", around)
         exact(_deploy_first(tmp_path, module=_Attends, shapes=[(1, 32, 32)] * 2))
-    # A tile of half the size has this place before.
-    assert [sizes[address] for address in last] == [[1024, 1024, 2048, 2048]]
+    if case != "overlaps":  # A smaller tile has this place before.
+        (before, *_, stored, read), = (sizes[address] for address in last)
+        assert before < stored == read == 2048
 
 
 def test_a_launch_on_chip_keeps_nothing_in_vmem_beside_its_ports(tmp_path):

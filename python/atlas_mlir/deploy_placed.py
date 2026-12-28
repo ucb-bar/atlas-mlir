@@ -757,8 +757,9 @@ class PlacedStages:
                     expected[place[address]] = data
                     initial.setdefault(place[address], bytes(byte ^ 255 for byte in data))
                 moved += moved_transfers(run['dma'], moves)
-            kept = {at: data for (at, _), data in stored.items() if at in in_vmem}
-            kept |= {at: initial.pop(at) for at in in_vmem & initial.keys()}
+            kept = {at: data for (at, _), data in stored.items() if at in in_vmem - initial.keys()}
+            # A tile can take the place of one that the launch read before, so what comes first in the launch lies on top.
+            kept |= {at: initial.pop(at) for at in reversed([*initial]) if at in in_vmem}
             base = min(initial)
             before = bytearray(b'\x5a') * (max(at + len(data) for at, data in initial.items()) - base)
             after = bytearray(before)
