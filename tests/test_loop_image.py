@@ -686,6 +686,28 @@ def test_the_results_of_a_loop_wait_as_one_range_for_the_next_loop(tmp_path):
     assert set(kept) == set(calls[0].results) and max(kept.values()) - min(kept.values()) == 5 * 2048
 
 
+def test_no_result_stays_in_dram_beside_one_that_has_to(tmp_path):
+    # The second launch packs the rows of %b, so the host carries %b there in another layout, and %a can wait in VMEM.
+    images = {}
+    for name, operation, result in (("relu", "relu", BF16), ("pack", "pack_fp8", F8)):
+        (tmp_path / name).mkdir()
+        virtual, abi = lower(tmp_path / name, f"""func.func @forward(%x: {BF16}) -> {result} {{
+  %0 = "atlas_tile.{operation}"(%x) {"{scale_code = 127 : i32, dense_rows}" if name == "pack" else ""} : ({BF16}) -> {result}
+  func.return %0 : {result}
+}}""")
+        abi["geometry"] = {"input_base": min(port_addresses(abi))}
+        images[name] = SimpleNamespace(code=image(tmp_path / name, virtual), abi=abi), None
+    *calls, _ = ir.entry_function(ir.parse(f"""func.func @forward(%x: {BF16}, %y: {BF16}) -> ({BF16}, {F8}) {{
+  %a = func.call @relu(%x) : ({BF16}) -> {BF16}
+  %b = func.call @relu(%y) : ({BF16}) -> {BF16}
+  %c = func.call @relu(%a) : ({BF16}) -> {BF16}
+  %d = func.call @pack(%b) : ({BF16}) -> {F8}
+  func.return %c, %d : {BF16}, {F8}
+}}""")).body.block.ops
+    moves = {name: _can_move(name, tile, design()) for name, (tile, _) in images.items()}
+    assert [*_keep([calls[:2], calls[2:]], images, moves)] == [*calls[0].results]
+
+
 def test_a_launch_moves_both_halves_of_each_bias_row(tmp_path):
     tile_ir = rectangle(2, 6, 30, bias=True)
     virtual, abi = lower(tmp_path, tile_ir)

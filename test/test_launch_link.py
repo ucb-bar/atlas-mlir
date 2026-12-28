@@ -11,7 +11,7 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import authored_application, launch_link
 from atlas_mlir_native.launch_link import (
-    HALF_SLOT, KEPT, SLOT_BYTES, join_images, launch_groups, link_launch, moved_transfers, place_launches)
+    KEPT, PLACE, SLOT_BYTES, join_images, launch_groups, link_launch, moved_transfers, place_launches)
 
 BASE = 0x90000000
 GRAPH = """
@@ -829,7 +829,7 @@ def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
         code, record, _ = call_blocks(design, image.code)
         assert len(record["calls"]) == len(image.abi["inputs"]) + 1
         called[name] = SimpleNamespace(code=code, abi=image.abi), group
-        # Each call has the ADDI of its address, so every port reaches any half slot.
+        # Each call has the ADDI of its address, so every port reaches any place.
         assert launch_link._can_move(name, called[name][0], design) == (set(), launch_link._can_move(name, image, design)[1])
     assert launch_groups(calls, called, 1 << 17, design) == launch_groups(calls, images, 1 << 17, design)
     launch = link_launch(calls[:2], called, design)
@@ -845,12 +845,12 @@ def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
     assert found[0] == found[1]
 
 
-ALL_USED = (1 << len(KEPT) // HALF_SLOT) - 1  # A bit for each half slot of the VMEM.
+ALL_USED = (1 << len(KEPT) // PLACE) - 1  # A bit for each place in the VMEM.
 
 
 def chain(design, *swap):
     """Six images and a host step. %1 has three readers, one of them behind the host step, and %2 and %3 have one each."""
-    calls = list(ir.entry_function(ir.parse(f"""
+    text = f"""
 func.func private @one({PANEL}) -> {PANEL}
 func.func private @other({PANEL}) -> {PANEL}
 func.func private @two({PANEL}, {PANEL}) -> {PANEL}
@@ -864,7 +864,10 @@ func.func @main(%x: {PANEL}) -> {PANEL} {{
   %5 = func.call @host(%4) : ({PANEL}) -> {PANEL}
   %6 = func.call @two(%5, %1) : ({PANEL}, {PANEL}) -> {PANEL}
   func.return %6 : {PANEL}
-}}""".replace(*swap or ("", "")))).body.block.ops)[:-1]
+}}"""
+    for old, new in zip(swap[::2], swap[1::2], strict=True):
+        text = text.replace(old, new)
+    calls = list(ir.entry_function(ir.parse(text)).body.block.ops)[:-1]
     return calls, {name: (program(design, inputs), None) for name, inputs in (("one", 1), ("other", 1), ("two", 2))}
 
 
@@ -875,7 +878,7 @@ def link_chain(design, room=None):
     groups = launch_groups(calls, images, 1 << 17, design, moves)
     assert groups == [calls[:5], calls[5:6], calls[6:]]
     if room is not None:
-        moves = {name: (bare, ALL_USED >> room // HALF_SLOT) for name, (bare, _) in moves.items()}
+        moves = {name: (bare, ALL_USED >> room // PLACE) for name, (bare, _) in moves.items()}
     places, reads = place_launches(groups, images, moves)
     return calls, [link_launch(groups[number], images, design, None, places[number], reads) for number in (0, 2)]
 
@@ -899,9 +902,39 @@ def test_tiles_that_only_images_read_wait_in_vmem_for_a_later_launch(design):
     assert made == [tile, tile] and not last.relayed and first.kept > last.kept and len(last.kept) == 1
 
 
+def test_a_tile_of_2_kib_waits_at_an_odd_kib(design):
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    # Two tiles take the lowest place in turn, also where it starts a whole slot.
+    assert link_chain(design, SLOT_BYTES)[1][0].kept == {KEPT.stop - SLOT_BYTES}
+    _, (launch, _) = link_chain(design, SIZE + PLACE)
+    assert launch.kept == {KEPT.stop - SIZE - PLACE}
+    tile, (_, port), = bytes(range(256)) * 8, *launch.outputs
+    _, after = run_at(launch.code, BASE, tile.ljust(1 << 15, b"\0"), max_cycles=100_000, vmem=[(0, b"\xcd" * len(KEPT))])
+    assert after[port["address"] - BASE:][:SIZE] == tile
+
+
+def test_tiles_wait_at_the_first_place_for_a_lui_that_points_below_it(design):
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    calls, images = loops(design, then("%a, %b").replace("@loop", "@next"), apart=SIZE)
+    first = [*constant(18, BASE), *constant(24, SLOT_BYTES), ("ADD", dict(rd=18, rs1=18, rs2=24))]
+    images["next"] = looped(design, streamed=BASE + SLOT_BYTES, bases=(first, constant(19, BASE + 3 * SIZE + SLOT_BYTES)),
+                            output=BASE + 3 * SIZE + SLOT_BYTES), None
+    moves = {}
+    groups = launch_groups(calls, images, 1 << 17, design, moves)
+    assert groups == [calls]
+    places, reads = place_launches(groups, images, moves)
+    launch = link_launch(calls, images, design, None, places[0], reads)
+    assert launch.kept == {KEPT.start, KEPT.start + SIZE}
+    memory = b"\1" * SIZE + b"\2" * SIZE  # The loop loads both tiles, wherever the range of its inputs stands.
+    _, after = run_at(launch.code, BASE, memory.ljust(1 << 16, b"\0"), max_cycles=100_000)
+    assert [after[port["address"] - BASE:][:SIZE] for _, port in launch.outputs] == [memory[:SIZE], memory[SIZE:]]
+
+
 @pytest.mark.parametrize("room, waiting", [
-    # Every port of %2 has an ADDI, so it shares a slot with %3 and before that with %0, and %1 needs one more.
-    (2 * SLOT_BYTES, {0, 1, 2, 3}), (SLOT_BYTES, {0, 2, 3}), (HALF_SLOT, {2}), (0, set())])
+    # %0 and then %2 take the first place, and %3 and %1 have ports without an ADDI, so each needs a slot of its own.
+    (3 * SLOT_BYTES, {0, 1, 2, 3}), (2 * SLOT_BYTES, {0, 2, 3}), (SLOT_BYTES, {0, 2}), (SIZE, {2}), (0, set())])
 def test_a_place_in_vmem_has_one_tile_until_its_last_reader(design, room, waiting):
     calls, launches = link_chain(design, room)
     lives = {}
@@ -949,18 +982,23 @@ def small(images):
     (lambda images, moves: ranged(images, 1), {0, 3}),
     # %1 is the first tile of a range in one call and the second one in another.
     (lambda images, moves: images["two"][0].abi.update(loop=dict(streamed_base=BASE, streamed_bytes=2 * SIZE)), {0, 3}),
-    # Without the last reader of %1, it and %2 are a range of two tiles in one half slot, which %3 does not get too. The last
-    # half slot is no place for them, since the image that reads the range and stores %3 uses it.
+    # Without the last reader of %1, it and %2 are a range of two tiles, whose places %3 does not get too. The last place of
+    # all is none for them, since the image that reads the range and stores %3 uses it.
     (("@two(%5, %1)", "@two(%5, %5)", lambda images, moves: [
         sized(images, SIZE // 2), small(images), moves.update(two=(set(), ALL_USED + 1 >> 1)),
         images["two"][0].abi.update(loop=dict(streamed_base=BASE, streamed_bytes=SIZE))]), {0, 1, 2, 3}),
-    # All three half slots of %1 are taken, between the first and the last call too.
+    # All six places of %1 are taken, between the first and the last call too.
     (lambda images, moves: [sized(images, 3 * SIZE), small(images)], {0, 1, 2, 3}),
-    # Two half slots are free, and only the second one starts a whole slot, which %3 needs. So %2 takes the first one.
+    # Two places of a tile are free, and only the second one starts a whole slot, which %3 needs. So %2 takes the first one.
     (lambda images, moves: moves.update(
-        dict.fromkeys(moves, (set(), ALL_USED & ~0b110)), other=({BASE}, ALL_USED & ~0b110)), {0, 2, 3}),
-    # Only the start of a whole slot is free, and no tile needs one, so the tiles take it.
-    (lambda images, moves: moves.update(dict.fromkeys(moves, (set(), ALL_USED & ~0b100))), {0, 2}),
+        dict.fromkeys(moves, (set(), ALL_USED & ~0b111100)), other=({BASE}, ALL_USED & ~0b111100)), {0, 2, 3}),
+    # Two tiles of 1 KiB share the last 2 KiB.
+    (lambda images, moves: [sized(images, SIZE // 2), moves.update(
+        dict.fromkeys(moves, (set(), ALL_USED >> SIZE // PLACE)))], {0, 2, 3}),
+    # The host reads %3 from DRAM, so %4, the last result of the launch, waits for a later one.
+    (("@host(%4)", "@host(%3)", "@two(%5, %1)", "@two(%5, %4)"), {0, 1, 2, 4}),
+    # All results of the launch could wait, so the smallest one, %3, stays in DRAM.
+    (("@host(%4)", "@host(%x)", "@two(%5, %1)", "@two(%4, %1)", lambda images, moves: small(images)), {0, 1, 2, 4}),
     # The image cannot move, so the linker takes it as using all of the VMEM.
     (lambda images, moves: moves.update(two=None), {0})])
 def test_a_tile_waits_in_vmem_only_with_one_form_and_one_place(design, change, waiting):
@@ -973,41 +1011,68 @@ def test_a_tile_waits_in_vmem_only_with_one_form_and_one_place(design, change, w
     assert {calls.index(value.owner) for value in kept} == waiting
     # The image that reads %2 also reads %1 and stores %3.
     spans = sorted((at, at + images[launch_link.symbol(value.owner)][0].abi["outputs"][0]["bytes"])
-                   for value, at in kept.items() if calls.index(value.owner))
+                   for value, at in kept.items() if 0 < calls.index(value.owner) < 4)
     assert all(end <= start for (_, end), (start, _) in itertools.pairwise(spans))
 
 
-@pytest.mark.parametrize("known", (True, False))
-def test_the_tiles_of_a_range_wait_together_on_bytes_that_no_image_uses(design, known):
-    """A loop stores %a and %b, and two launches later an image reads them. Between them one writes a word into bank 0."""
+ONES = "\n  ".join(f"%{name} = func.call @one(%z) : ({PANEL}) -> {PANEL}" for name in "efgh")
+
+
+@pytest.mark.parametrize("sizes, following, waiting", [
+    # Two launches make two tiles each, and each keeps its first one in DRAM.
+    ((1, 2, 2, 2), f"""{ONES}
+  %c = func.call @two(%e, %f) : ({PANEL}, {PANEL}) -> {PANEL}
+  %d = func.call @two(%g, %h) : ({PANEL}, {PANEL}) -> {PANEL}""", {"f", "h"}),
+    # The only tile of the first launch is the second one of a range, so the whole range stays there. The next launch may
+    # make only the other tile.
+    ((1, 1, 3, 1), f"{ONES}\n  {then('%f, %e')}", set()), ((1, 1, 1, 2, 1), f"{ONES}\n  {then('%f, %e')}", set()),
+    # A host step without results has nothing to keep.
+    ((1, 1, 1, 1), f"func.call @host(%z) : ({PANEL}) -> ()\n  {both('%a, %b')}", set()),
+    # Two ranges have as many bytes, and the first one, which stays, has a gap.
+    ((2, 2), f"""%e, %f = func.call @next(%x, %y) : ({PANEL}, {PANEL}) -> ({PANEL}, {PANEL})
+  %c = func.call @two(%a, %b) : ({PANEL}, {PANEL}) -> {PANEL}
+  %d = func.call @two(%e, %f) : ({PANEL}, {PANEL}) -> {PANEL}""", {"e", "f"})])
+def test_each_launch_keeps_a_result_of_its_own_in_dram(design, sizes, following, waiting):
+    calls, images = loops(design, following)
+    images["next"] = looped(design, apart=SIZE), None
+    rest = iter(calls)
+    groups = [[*itertools.islice(rest, size)] for size in sizes]
+    kept = launch_link._keep(groups, images, dict.fromkeys(images, (set(), 0)))
+    assert {value.name_hint for value in kept} == waiting
+
+
+@pytest.mark.parametrize("word, known, start", [
+    # The word lies where the second tile would, or between the two tiles.
+    (SLOT_BYTES, True, 2 * SLOT_BYTES), (SLOT_BYTES, False, 0), (SIZE, True, 0)])
+def test_the_tiles_of_a_range_wait_together_on_bytes_that_no_image_uses(design, word, known, start):
+    """A loop stores %a and %b, and two launches later an image reads them. Between them one writes a WORD into bank 0."""
     from atlas_mlir.exactness.penguin_model import run_at
 
     calls, images = loops(design, f"""%e = func.call @one(%z) : ({PANEL}) -> {PANEL}
   %f = func.call @busy(%e) : ({PANEL}) -> {PANEL}
   {both("%b, %a")}""")
     images["loop"][0].abi["outputs"].reverse()  # The first result, %a, is the second tile of the range.
-    word = [("LUI", dict(rd=8, upper_immediate=2 * SLOT_BYTES >> 12)),
-            ("SW", dict(rs1=8, rs2=0, immediate_low=4, immediate_high=0))]
-    images["busy"] = program(design, 1, first=word), None
+    images["busy"] = program(design, 1, first=[
+        *constant(8, word), ("SW", dict(rs1=8, rs2=0, immediate_low=4, immediate_high=0))]), None
     groups, moves = [calls[:2], calls[2:3], calls[3:]], {}
     launch_groups(calls, images, 1 << 17, design, moves)
-    # Only the first three slots are free, and the range needs one and a half.
-    others = ALL_USED & ~0b111111
+    # Only the first four slots are free, and the range needs one and a half.
+    others = ALL_USED & ~0xFFFF
     moves = {name: (bare, others | (used if known else 0)) for name, (bare, used) in moves.items()}
     places, reads = place_launches(groups, images, moves)
-    tiles, vmem = [bytes([n]) * SIZE for n in (1, 2)], b"\xcd" * len(KEPT)
+    tiles, vmem = [bytes([n]) * SIZE for n in (1, 2, 3)], b"\xcd" * len(KEPT)
+    memory, stored = b"".join(tiles).ljust(1 << 16, b"\0"), []
     for number, group in enumerate(groups):
         launch = link_launch(group, images, design, None, places[number], reads)
-        # The next launch reads %e, which stays in DRAM as the last result of its launch.
+        # The next launch reads %e, which stays in DRAM, since the two tiles of the range are more bytes.
         assert (len(launch.relayed), len(launch.kept)) == ((1, 0) if number == 1 else (0, 2))
-        given = b"".join(tiles) if number == 0 else b""
-        run, after = run_at(launch.code, BASE, given.ljust(1 << 16, b"\0"), max_cycles=100_000,
-                            vmem=[(0, vmem)], dump_vmem=[(0, len(vmem))])
+        run, memory = run_at(launch.code, BASE, memory, max_cycles=100_000, vmem=[(0, vmem)], dump_vmem=[(0, len(vmem))])
         vmem, = run.vmem
+        stored.append(memory[launch.stored[-1]["address"] - BASE:][:SIZE])
     first, second = sorted(launch.kept)
-    assert (first - KEPT.start, second - first) == (0 if known else SLOT_BYTES, SLOT_BYTES)
-    # The last image stores the tile that it loaded last, %a.
-    assert (after[launch.stored[-1]["address"] - BASE:][:SIZE] == tiles[1]) == known
+    assert (first - KEPT.start, second - first) == (start, SLOT_BYTES)
+    # The last image stores the tile that it loaded last, %a, and the others store %z.
+    assert stored[:2] == [tiles[2]] * 2 and (stored[2] == tiles[1]) == known
 
 
 @pytest.mark.parametrize("names, waiting", [
@@ -1039,9 +1104,9 @@ def test_the_walk_finds_the_vmem_that_an_image_uses(design):
     used = lambda words, **more: launch_link._can_move("image", program(design, 1, first=words, **more), design)[1]
     shifted = [("ADDI", dict(rd=8, rs1=0, immediate=0xC1)), ("SLLI", dict(rd=8, rs1=8, shift=12)), store[1]]
     # The image itself holds one tile at the start of bank 2.
-    assert used([]) == 1 << 256 and used(store) == used(shifted) == 1 << 256 | 1 << 0xC1000 // HALF_SLOT
-    # Its store takes the last KiB of one half slot and the first of the next.
-    assert used([], early=[("ADDI", dict(rd=4, rs1=4, immediate=SIZE // 2 // 4))]) == 0b11 << 256
+    assert used([]) == 0b11 << 512 and used(store) == used(shifted) == 0b11 << 512 | 1 << 0xC1000 // PLACE
+    # It loads the tile, and stores one a KiB behind.
+    assert used([], early=[("ADDI", dict(rd=4, rs1=4, immediate=SIZE // 2 // 4))]) == 0b111 << 512
     # An address from data can be anywhere.
     assert used(data) == ALL_USED
 

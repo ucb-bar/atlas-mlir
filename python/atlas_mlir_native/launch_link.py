@@ -18,7 +18,7 @@ from atlas_mlir.toolchain import data_root
 from xdsl.dialects.func import CallOp
 
 SLOT_BYTES = 4096  # One LUI states any multiple of this, so a move never adds a word.
-HALF_SLOT = SLOT_BYTES // 2
+PLACE = 1024  # A tile or a range waits in VMEM from a multiple of the size of an FP8 tile on.
 KEPT = range(VMEM_BUS_BASE, VMEM_BUS_BASE + VMEM_BYTES)  # The VMEM, which a DMA also reaches as memory.
 WALK_WORDS = 1 << 24  # The most words that an image may execute, 34 seconds of walking.
 COMPLETION_CSR = 0xC10  # The design lists this register as writable and gives it no name.
@@ -254,11 +254,11 @@ def _keep(groups, images, moves):
     """Return {value: address} of the tiles that wait in VMEM for their last reader.
 
     Only images may read such a tile, all in the form in which it is stored. The tiles of a loop's range wait together at
-    their distances, and every other port of one is its own. The half slots of a tile hold no other one from the image that
+    their distances, and every other port of one is its own. The places of a tile hold no other one from the image that
     stores it to the last one that reads it, and these images and those between them do not use the bytes themselves.
     """
     calls = [call for group in groups for call in group]
-    places = KEPT[::HALF_SLOT]
+    places = KEPT[::PLACE]
     every = (1 << len(places)) - 1
     # The free places at each call as the bits of a number, and (call, form, whether it has no ADDI, piece) of each port of a
     # value. A piece has the (value, offset) of its tiles.
@@ -274,12 +274,10 @@ def _keep(groups, images, moves):
             piece = tuple((values[i], ports[i]["address"] - start) for i in members)
             for i in members:
                 uses.setdefault(values[i], []).append((number, _form(ports[i]), start in bare, piece))
-    # The published launch names an output in DRAM, so its last result stays there.
-    stay = {group[-1].results[-1] for group in groups if symbol(group[0]) in images}
 
     def waits(value, offset, piece):
         rows = uses[value]
-        return (calls[rows[0][0]] is value.owner and len(rows) > 1 and value not in stay and only_launched(value, images)
+        return (calls[rows[0][0]] is value.owner and len(rows) > 1 and only_launched(value, images)
                 and len({form for _, form, *_ in rows}) == 1 and all(
                     other == piece or other == ((value, 0),) and not (bare and offset % SLOT_BYTES) for *_, bare, other in rows))
 
@@ -289,19 +287,25 @@ def _keep(groups, images, moves):
 
     pieces = dict.fromkeys(max((piece for *_, piece in rows), key=len) for rows in uses.values())
     waiting = [piece for piece in pieces if len(dict(piece)) == len(piece) and all(waits(*tile, piece) for tile in piece)]
-    kept, whole = {}, sum(1 << bit for bit in range(0, len(places), 2))
+    # The published launch names a result in DRAM, so if all of its results could wait, the smallest piece stays there.
+    for group in groups:
+        results = {value for call in group for value in call.results}
+        ready = [piece for piece in waiting if any(value in results for value, _ in piece)]
+        if results and results <= {value for piece in ready for value, _ in piece}:
+            waiting.remove(min(ready, key=lambda piece: sum(uses[value][0][1][2] for value, _ in piece)))
+    kept, whole = {}, sum(1 << bit for bit in range(0, len(places), SLOT_BYTES // PLACE))
     # First the tiles that save the most bytes for the calls that they wait.
     for piece in sorted(waiting, key=cost):
-        held = [(number, half) for value, offset in piece for rows in [uses[value]]
+        held = [(number, place) for value, offset in piece for rows in [uses[value]]
                 for number in range(rows[0][0], rows[-1][0] + 1)
-                for half in range(offset // HALF_SLOT, -(-(offset + rows[0][1][2]) // HALF_SLOT))]
-        room = reduce(operator.and_, (free[number] >> half for number, half in held))
-        # One LUI without an ADDI reaches only a whole slot. The other tiles leave these places free if they can.
-        if room := room & whole if any(bare for value, _ in piece for *_, bare, _ in uses[value]) else room & ~whole or room:
-            bit = room.bit_length() - 1
+                for place in range(offset // PLACE, -(-(offset + rows[0][1][2]) // PLACE))]
+        room = reduce(operator.and_, (free[number] >> place for number, place in held))
+        # One LUI without an ADDI reaches only a whole slot.
+        if room := room & whole if any(bare for value, _ in piece for *_, bare, _ in uses[value]) else room:
+            bit = (room & -room).bit_length() - 1
             kept.update((value, places[bit] + offset) for value, offset in piece)
-            for number, half in held:
-                free[number] &= ~(1 << bit + half)
+            for number, place in held:
+                free[number] &= ~(1 << bit + place)
     return kept
 
 
@@ -434,7 +438,7 @@ def launch_groups(calls, images, capacity, design, moves=None, slots=None):
 
 
 def _can_move(name, image, design):
-    """Return the ports and ranges that a LUI without an ADDI reaches, and the half slots of the VMEM that the image uses as
+    """Return the ports and ranges that a LUI without an ADDI reaches, and the places in the VMEM that the image uses as
     the bits of a number, or None if the image cannot move."""
     pieces, constants, bare = [(start, start + size) for start, size, _ in _pieces(image.abi)], {}, set()
     used = set()
@@ -452,9 +456,9 @@ def _can_move(name, image, design):
         print(f"image {name} runs alone, {error}", flush=True)
         return None
     # An access at an address from data can be anywhere.
-    halves = range(len(KEPT) // HALF_SLOT) if None in used else {
-        half for start, end in filter(None, used) for half in range(start // HALF_SLOT, -(-end // HALF_SLOT))}
-    return bare, sum(1 << half for half in halves)
+    places = range(len(KEPT) // PLACE) if None in used else {
+        place for start, end in filter(None, used) for place in range(start // PLACE, -(-end // PLACE))}
+    return bare, sum(1 << place for place in places)
 
 
 def _walk(code, abi, design, used=None, moves=None, unmoved=None):

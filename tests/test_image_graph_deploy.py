@@ -921,9 +921,9 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
         launches.append((launch, left))
         return write(entry, launch, *args, left=left)
 
-    def follows(*args):  # Every image has its first tiles from half slot 264 on, in bank 2.
+    def follows(*args):  # It can force the tiles into the workspace of the loop, from place 528 on in bank 2.
         bare, used = follow(*args)
-        return bare, {"in DDR": -1, "where images work": ~((1 << 16) - 1 << 264)}.get(waits, used)
+        return bare, {"in DDR": -1, "where images work": ~((1 << 32) - 1 << 528)}.get(waits, used)
 
     def loses_a_row(*args, vmem=(), dump_vmem=(), **kwargs):  # A launch writes over one row of a tile that waits meanwhile.
         run, memory = run_at(*args, vmem=vmem, dump_vmem=dump_vmem, **kwargs)
@@ -981,7 +981,8 @@ def test_a_later_launch_reads_a_tile_that_waits_in_vmem(tmp_path, monkeypatch, c
         old, new = next((old, new) for group in groups for i, call in enumerate(group) for old in call.arguments
                         for later in group[i + 1:] for new in later.results
                         if old in kept and new in kept and old.owner not in group)
-        return kept | {new: kept[old] - 1024}
+        free = max(kept.values()) // 4096 * 4096 + 8192
+        return kept | {old: free, new: free - 1024}
 
     def placed(groups, images, *rest):
         sizes.clear(), last.clear()  # The last placement counts.
@@ -1008,9 +1009,10 @@ def test_a_later_launch_reads_a_tile_that_waits_in_vmem(tmp_path, monkeypatch, c
         if case == "overlaps":
             monkeypatch.setattr(launch_link, "_keep", around)
         exact(_deploy_first(tmp_path, module=_Attends, shapes=[(1, 32, 32)] * 2))
-    if case != "overlaps":  # A smaller tile has this place before.
-        (before, *_, stored, read), = (sizes[address] for address in last)
-        assert before < stored == read == 2048
+    if case != "overlaps":  # Another place has tiles of both sizes.
+        (*_, stored, read), = (sizes[address] for address in last)
+        assert stored == read == 2048 and any(
+            {*found} == {1024, 2048} for address, found in sizes.items() if address < penguin_model.DRAM_BASE)
 
 
 def test_a_launch_on_chip_keeps_nothing_in_vmem_beside_its_ports(tmp_path):
