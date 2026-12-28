@@ -84,6 +84,38 @@ def _statements(source: str):
     return statements, labels
 
 
+def _li(match: re.Match) -> str:
+    register, value = match[1], int(match[2], 0) & 0xFFFFFFFF
+    low = ((value & 0xFFF) ^ 0x800) - 0x800
+    high = ((value - low) >> 12) & 0xFFFFF
+    if not high:
+        return f"addi {register}, x0, {low}"
+    return f"lui {register}, {high}" + (f"\naddi {register}, {register}, {low}" if low else "")
+
+
+_RTL = (
+    (r"LI\s+(x\d+),\s*(-?\w+)", _li),
+    (r"(DMA\.(?:CONFIG|LOAD|STORE|WAIT)\s+(?:x\d+,\s*)*)(\d+)", r"\1ch\2"),
+    (r"(VLOAD|VSTORE)\s+(\d+),\s*(x\d+),\s*(-?\d+)", r"\1 m\2, \4(\3)"),
+    (r"VMATPUSH\.W\.MXU0\s+(\d+),\s*(\d+)", r"vmatpush.weight.mxu0 w\1, m\2"),
+    (r"VMATMUL\.MXU0\s+(\d+),\s*(\d+),\s*(\d+)", r"vmatmul.mxu0 acc\1, m\2, w\3"),
+    (r"VMATPOP\.BF16\.MXU0\s+(\d+),\s*(\d+)", r"vmatpop.bf16.acc.mxu0 m\1, acc\2"),
+)
+
+
+def from_rtl(source: str) -> str:
+    """The RTL checkout's assembly text that these tests read, in the syntax of assemble(). Other instructions stay as they are."""
+    lines = []
+    for raw in source.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        for pattern, text in _RTL:
+            if match := re.fullmatch(pattern, line):
+                line = text(match) if callable(text) else match.expand(text)
+                break
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def assemble(source: str) -> list[int]:
     isa = penguin_table()
     rows = {row.mnemonic: row for row in isa.rows}

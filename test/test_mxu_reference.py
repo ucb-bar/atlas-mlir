@@ -60,7 +60,7 @@ class MXUReferenceTest(unittest.TestCase):
         root = os.environ.get("ATLAS_RTL_ROOT")
         if not root:
             self.skipTest("set ATLAS_RTL_ROOT for the Atlas checkout's baremetal assembly")
-        reference = assembler.assemble((pathlib.Path(root) / "baremetal" / ASSEMBLY).read_text())
+        reference = assembler.assemble(assembler.from_rtl((pathlib.Path(root) / "baremetal" / ASSEMBLY).read_text()))
         emitted = _emitted()
         self.assertEqual(len(emitted), 35)
         self.assertEqual(emitted, tuple(reference[:len(emitted)]))

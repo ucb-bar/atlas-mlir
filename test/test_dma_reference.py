@@ -74,7 +74,7 @@ class DMAReferenceTest(unittest.TestCase):
         self.assertIn("~{memory}", run.stdout)
 
     def test_words_match_independent_selected_assembler(self) -> None:
-        self.assertEqual(tuple(assembler.assemble(_assembly())[:len(EXPECTED)]), _emitted())
+        self.assertEqual(tuple(assembler.assemble(assembler.from_rtl(_assembly()))[:len(EXPECTED)]), _emitted())
 
     def test_riscv_object_program_words_match_independent_emitter(self) -> None:
         self.assertEqual(_object_words(), _emitted())
