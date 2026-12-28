@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   ATEN_CPU_CAPABILITY: default
-  MERLIN_REVISION: d270e8266ff4fe938b50aaa7983bcc4dd8cb8177
+  MERLIN_REVISION: 3967b3d0c20901482eb21245c76cfd1ace053af9
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -108,7 +108,6 @@ jobs:
           export MERLIN_NATIVE_ROOT="$GITHUB_WORKSPACE/out/package-merlin"
           export MERLIN_OOT_DESIGN="$MERLIN_NATIVE_ROOT/examples/designs/atlas/spec"
           export ATLAS_MERLIN_SPEC="$MERLIN_OOT_DESIGN"
-          PYTHONPATH="$MERLIN_NATIVE_ROOT/src" "$COMPILER_PYTHON" -m merlin.cli design import-numerics "$MERLIN_OOT_DESIGN" out/package-penguin/rtl-math/src/tables
           export SPIKE="$GITHUB_WORKSPACE/out/spike-install/bin/spike"
           export ATLAS_BAREMETAL_IDE="$GITHUB_WORKSPACE/out/Baremetal-IDE"
           export COMPOSED_MODEL_PYTHON="$COMPILER_PYTHON"

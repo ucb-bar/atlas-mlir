@@ -18,7 +18,7 @@ dependencies = [
 [project.optional-dependencies]
 oot = [
   "xdsl==0.80.0",
-  "merlin @ https://github.com/ucb-bar/merlin/archive/d270e8266ff4fe938b50aaa7983bcc4dd8cb8177.zip",
+  "merlin @ https://github.com/ucb-bar/merlin/archive/3967b3d0c20901482eb21245c76cfd1ace053af9.zip",
   "m2m @ https://github.com/ucb-bar/model2MLIR/archive/2f699c9e12449b81b700e9b13ef9aa753d2b86ee.zip",
   "torch==2.10.0",
   "torchao==0.17.0",

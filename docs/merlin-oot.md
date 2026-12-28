@@ -53,7 +53,7 @@ No cost is compared for a gather, so an image that has more tiles than its windo
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
-The OOT extra pins Merlin `d270e8266`, model2MLIR `2f699c9e1`, xDSL 0.80.0,
+The OOT extra pins Merlin `3967b3d0c`, model2MLIR `2f699c9e1`, xDSL 0.80.0,
 PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
 gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
 at every E8M0 scale code. The pin follows the atlascc compiler environment.
@@ -109,14 +109,12 @@ export PYTHONPATH="$MERLIN/src:$MERLIN${PYTHONPATH:+:$PYTHONPATH}"
 export ATEN_CPU_CAPABILITY=default
 export ATLAS_TORCHAO_ROOT=$(python -c 'from atlas_mlir.torchao import source_root; print(source_root())')
 export MERLIN_OOT_DESIGN="$MERLIN/examples/designs/atlas/spec"
-merlin design import-numerics "$MERLIN_OOT_DESIGN" "$ATLAS_PENGUIN_ROOT/rtl-math/src/tables"
 python tools/build_oot.py
 python tests/test_merlin_oot_compiler.py
 python -m pytest tests/test_delay_floors.py tests/test_mixed_matrix_image.py
 ```
 
-The Atlas spec names each unary table by its digest. `import-numerics` copies the tables of Penguin with these digests
-to `MERLIN_NUMERICS_DIR`, by default `out/numerics` of the Merlin checkout.
+The Atlas spec names each unary table by its digest, and Merlin ships the tables with the spec.
 
 `ATLAS_OOT_BIN_DIR` selects an already built pair of tools. They must contain the
 Atlas tile dialect and the two Merlin conversion passes. Each input operation
@@ -135,7 +133,7 @@ change its design digest while leaving the hardware contract unchanged.
 | `dialect/isa/` | The Atlas dialect defines the final machine IR. `atlas-emit` encodes it directly. |
 | `tests/test_merlin_oot_compiler.py` | Exercises the native dialect verifier, checked manifest entry, memory map and allocation-sensitive fusions. |
 | `runtime/device-image.json` | Declares the Atlas Arc adapter for Merlin's typed calls into `program.bin`. |
-| `runtime/host.json` | Merlin compiles the host code with these options. `join_in_place` writes supported static slices straight into their final destinations, as [Merlin describes](https://github.com/ucb-bar/merlin/blob/d270e8266ff4fe938b50aaa7983bcc4dd8cb8177/docs/runtime.md). |
+| `runtime/host.json` | Merlin compiles the host code with these options. `join_in_place` writes supported static slices straight into their final destinations, as [Merlin describes](https://github.com/ucb-bar/merlin/blob/3967b3d0c20901482eb21245c76cfd1ace053af9/docs/runtime.md). |
 
 The adapter checks the call signature against `abi.json` and derives the register geometry and buffer widths from the selected spec and native encoder. It accepts live tensor bytes and returns logical BF16 output bytes after the device completes. The numerical checker uses the same launch and readback path and compares those bytes with an independent golden.
 

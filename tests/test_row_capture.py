@@ -1,6 +1,8 @@
 """Authored row recognition on exported FX, before decomposition."""
 
+import hashlib
 import os
+from pathlib import Path
 
 import pytest
 import torch
@@ -48,13 +50,22 @@ def test_a_row_refuses_another_design_and_a_missing_or_changed_table(tmp_path, m
     with pytest.raises(ValueError, match="softmax design mismatch"):
         row_capture.softmax(x, other.sha256)
     monkeypatch.setenv("MERLIN_NUMERICS_DIR", str(tmp_path))
-    with pytest.raises(ValueError, match="missing unary reference .* Run merlin design import-numerics"):
-        _capture(model, x).module()(x)
+    absent = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    absent.numerics["elementwise"]["exp"]["sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="missing unary reference " + "0" * 64):
+        row_capture.softmax(x.bfloat16(), register_rows(absent))
     for row in design.numerics["elementwise"].values():
         if row["rounding"] == "table":
             (tmp_path / row["sha256"]).write_bytes(bytes(1 << 17))
     with pytest.raises(ValueError, match="unary table length or digest mismatch"):
         _capture(model, x).module()(x)
+
+
+def test_penguin_holds_every_table_of_the_design():
+    tables = Path(os.environ["ATLAS_PENGUIN_ROOT"], "rtl-math/src/tables")
+    held = {hashlib.sha256(path.read_bytes()).hexdigest() for path in tables.iterdir()}
+    named = {row["sha256"] for row in design.numerics["elementwise"].values() if row["rounding"] == "table"}
+    assert named and named <= held
 
 
 def test_softmax_is_one_authored_call_before_decomposition(tmp_path):
