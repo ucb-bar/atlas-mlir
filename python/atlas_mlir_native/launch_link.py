@@ -280,8 +280,8 @@ def _keep(groups, images, moves):
                 for number in range(rows[0][0], rows[-1][0] + 1)
                 for half in range(offset // HALF_SLOT, -(-(offset + rows[0][1][2]) // HALF_SLOT))]
         room = reduce(operator.and_, (free[number] >> half for number, half in held))
-        # One LUI without an ADDI reaches only a whole slot.
-        if room := room & whole if any(bare for value, _ in piece for *_, bare, _ in uses[value]) else room:
+        # One LUI without an ADDI reaches only a whole slot. The other tiles leave these places free if they can.
+        if room := room & whole if any(bare for value, _ in piece for *_, bare, _ in uses[value]) else room & ~whole or room:
             bit = room.bit_length() - 1
             kept.update((value, places[bit] + offset) for value, offset in piece)
             for number, half in held:

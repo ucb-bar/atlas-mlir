@@ -85,7 +85,7 @@ def called(design, words):
     sites = [places.index(at) for at in record["calls"]]
     assert places == [pc + sum(site < pc for site in sites) for pc in range(len(was))]
     code = now[:min(record["routines"])]
-    assert {code[at + 1] for at in record["calls"]} == set(unpack(pack(design, [delay(3)])))
+    assert {code[at + 1] for at in record["calls"]} <= set(unpack(pack(design, [delay(3), addi(7, 7, 0)])))
     assert len(now) == len(was) + len(sites) + ROUTINE * len(record["routines"])
     for pc, word in enumerate(was):
         jumps = word & 0x7F in (0x63, 0x6F)
@@ -587,6 +587,27 @@ def test_a_tile_is_loaded_where_its_rows_stand(design, steps, layout):
     moved = [(row["op"], rows[(row["addr"] - DRAM) // SIZE][(row["addr"] - DRAM) % SIZE // 32], row["vmem"], row["bytes"])
              for row in run(called(design, straight()).new)[0].dma]
     assert sorted((row["op"], row["addr"], row["vmem"], row["bytes"]) for row in dma) == sorted(moved)
+
+
+STEPPED = [addi(13, 0, 2), lui(4, 8), lui(7, DRAM >> 12), delay(8), move(LOAD, 0), wait(0), addi(7, 7, 1024), addi(13, 13, -1),
+           jump("BNE", -4, rs1=13, rs2=0), NOP]
+
+
+@pytest.mark.parametrize("more, completed, apart", [
+    ({}, 4, SIZE), (dict(before=(delay(8), LW)), 0, 2 * SIZE), (dict(last=STEPPED), 4, 2 * SIZE),
+    (dict(last=[*STEPPED[:-2], NOP]), 5, SIZE),
+], ids=("four LUIs without an ADDI", "a scalar load before each call", "a LUI before a loop", "the same words without the loop"))
+def test_the_slot_of_a_call_completes_an_address_that_a_lui_states(design, more, completed, apart):
+    """The linker can then move the tile by half a slot. In a loop behind the LUI the ADDI would run again on
+    the address of the last round."""
+    from atlas_mlir_native import launch_link
+
+    new = called(design, [word for word in straight(**more) if word != addi(7, 7, 0)])
+    assert [new.words[at + 1] for at in new.calls].count(unpack(pack(design, [addi(7, 7, 0)]))[0]) == completed
+    abi = dict(ports(4, 4), geometry=dict(input_base=DRAM))
+    places = [port["address"] + apart for port in (*abi["inputs"], *abi["outputs"])]
+    moved = launch_link.join_images([("image", new.new, abi)], [places], design)
+    assert [row["addr"] - apart for row in run(moved)[0].dma] == [row["addr"] for row in run(new.new)[0].dma]
 
 
 def test_a_tile_stays_in_its_port_if_no_words_can_load_its_rows(design):

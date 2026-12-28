@@ -496,8 +496,7 @@ def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
             assert checks == [digest(root / "placed" / label / "0/verification.json")]
         for label in ("positive", "negative"):
             timing, = json.loads((root / f"placed/{label}.json").read_text())
-            # The packaged call loads the input in place, so its slot has the ADDI of the address and not a DELAY of 3.
-            assert timing["cycles"] == evidence["runs"][label]["cycles"] + 3
+            assert timing["cycles"] == evidence["runs"][label]["cycles"]
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
         assert record["byte_flip"]["changed_byte_count"] == 1
 

@@ -13,7 +13,7 @@ from atlas_issue_rules_table import read_table
 from check_delay_floors import (
     _HALTS, _SCALAR_LOADS, _SCALAR_STORES, _registers, _signed12, branch_targets, decode_image, floors, vmem_span)
 from merlin.contracts import isa
-from transfer_calls import _BRANCH, _JAL, GROUP, LOAD, SLOT, STORE, _distance, _routines, aimed, call, routine, written_out
+from transfer_calls import _BRANCH, _JAL, GROUP, LOAD, SLOT, STORE, _distance, _routines, aimed, call, completed, routine, written_out
 
 LEAST = 1024
 _MOVES = {"DMA_LOAD_ANY": LOAD, "DMA_STORE_ANY": STORE}
@@ -134,11 +134,19 @@ def call_blocks(design, image):
     # which the VSTORE and the DELAY issue.
     clear = isa.encode(design.isa["instructions"], "DELAY", {"cycles": floors(read_table(), design).banks["VSTORE"] - 2})
     code, places, calls, routines = [], [], [], {}
+    # Whether a LUI alone states the address in DRAM, on the only way to this word. Then the slot has its ADDI, so that the
+    # linker can choose any place. Elsewhere it could run more than once for one LUI.
+    alone, turns = False, {*program.targets.values()}
     for pc, (word,) in enumerate(struct.iter_unpack("<I", image)):
         if pc in sites and _behind_store(design, words, numbers, pc):
             code.append(clear)
         places.append(len(code))
-        code += [word, SLOT] if pc in sites else [word]
+        alone = alone and pc not in turns
+        code.append(word)
+        if pc in sites:
+            code.append(completed(block[0]) if alone and words[pc - 1][0] not in _SCALAR_LOADS else SLOT)
+        if block[0] in program.written[pc]:
+            alone = words[pc][0] == "LUI"
     for name in sorted({words[pc][0] for pc in sites}):
         routines[name] = len(code)
         code += routine(_MOVES[name], (*block, *free))

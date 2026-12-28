@@ -785,7 +785,8 @@ def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
         code, record, _ = call_blocks(design, image.code)
         assert len(record["calls"]) == len(image.abi["inputs"]) + 1
         called[name] = SimpleNamespace(code=code, abi=image.abi), group
-        assert launch_link._can_move(name, called[name][0], design) == launch_link._can_move(name, image, design)
+        # Each call has the ADDI of its address, so every port reaches any half slot.
+        assert launch_link._can_move(name, called[name][0], design) == (set(), launch_link._can_move(name, image, design)[1])
     assert launch_groups(calls, called, 1 << 17, design) == launch_groups(calls, images, 1 << 17, design)
     launch = link_launch(calls[:2], called, design)
     assert launch.record["addresses"] == plain.record["addresses"]
@@ -856,7 +857,7 @@ def test_tiles_that_only_images_read_wait_in_vmem_for_a_later_launch(design):
 
 @pytest.mark.parametrize("room, waiting", [
     # Every port of %2 has an ADDI, so it shares a slot with %3 and before that with %0, and %1 needs one more.
-    (2 * SLOT_BYTES, {0, 1, 2, 3}), (SLOT_BYTES, {0, 2, 3}), (0, set())])
+    (2 * SLOT_BYTES, {0, 1, 2, 3}), (SLOT_BYTES, {0, 2, 3}), (HALF_SLOT, {2}), (0, set())])
 def test_a_place_in_vmem_has_one_tile_until_its_last_reader(design, room, waiting):
     calls, launches = link_chain(design, room)
     lives = {}
@@ -911,6 +912,11 @@ def small(images):
         images["two"][0].abi.update(loop=dict(streamed_base=BASE, streamed_bytes=SIZE))]), {0, 1, 2, 3}),
     # All three half slots of %1 are taken, between the first and the last call too.
     (lambda images, moves: [sized(images, 3 * SIZE), small(images)], {0, 1, 2, 3}),
+    # Two half slots are free, and only the second one starts a whole slot, which %3 needs. So %2 takes the first one.
+    (lambda images, moves: moves.update(
+        dict.fromkeys(moves, (set(), ALL_USED & ~0b110)), other=({BASE}, ALL_USED & ~0b110)), {0, 2, 3}),
+    # Only the start of a whole slot is free, and no tile needs one, so the tiles take it.
+    (lambda images, moves: moves.update(dict.fromkeys(moves, (set(), ALL_USED & ~0b100))), {0, 2}),
     # The image cannot move, so the linker takes it as using all of the VMEM.
     (lambda images, moves: moves.update(two=None), {0})])
 def test_a_tile_waits_in_vmem_only_with_one_form_and_one_place(design, change, waiting):
