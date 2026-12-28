@@ -149,7 +149,7 @@ def branch_targets(words, image):
         else:
             offset = _operands("atlas.branch", word, {})["offset_bytes"]
         try:
-            # A call of a transfer routine has a DELAY there. Only `written_out` admits it, and `check_floors` calls that first.
+            # A transfer call may have a DELAY there. Only `written_out` admits it, and `check_floors` calls that first.
             if words[redirect_slot(pc, len(words))][0] in _CONTROL | _HALTS | {"DELAY"}:
                 raise ValueError("illegal redirect delay slot")
             targets[pc] = redirect_target(pc, len(words), offset)

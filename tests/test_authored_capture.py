@@ -479,7 +479,7 @@ def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
         assert digest(tile / "compile.json") == image["compile_sha256"]
         assert digest(tile / "input.mlir") == image["input_sha256"] == gate["input_sha256"]
         binary, = record["instruction_images"]
-        # The packaged image is the one compiled alone, but for the words that set the addresses of its constants.
+        # The packaged image is the one compiled alone, but for the words that set the addresses of its constants and inputs.
         alone = tmp_path / str(fixture) / "compiled"
         code, abi = (alone / "program.bin").read_bytes(), json.loads((alone / "abi.json").read_text())
         assert digest(tile / "program.bin") == sha256(code).hexdigest() == gate["device_image"]["sha256"]
@@ -489,14 +489,15 @@ def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
         assert sha256(packaged).hexdigest() == binary["sha256"]
         before, after = _walk(code, abi, design), _walk(packaged, abi, design)
         changed = {i // 4 for i in range(0, len(code), 4) if code[i:i + 4] != packaged[i:i + 4]}
-        assert len(code) == len(packaged) and changed <= {word for (words, _), _ in before for word in words}
+        assert len(code) == len(packaged) and changed <= {word for (words, _), _ in before + after for word in words}
         moved = {new - arena["address"] for _, new in after if new >= arena["address"]}
         assert moved and max(moved) < arena["bytes"]
         for label, checks in evidence["checks"].items():
             assert checks == [digest(root / "placed" / label / "0/verification.json")]
         for label in ("positive", "negative"):
             timing, = json.loads((root / f"placed/{label}.json").read_text())
-            assert timing["cycles"] == evidence["runs"][label]["cycles"]
+            # The packaged call loads the input in place, so its slot has the ADDI of the address and not a DELAY of 3.
+            assert timing["cycles"] == evidence["runs"][label]["cycles"] + 3
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
         assert record["byte_flip"]["changed_byte_count"] == 1
 

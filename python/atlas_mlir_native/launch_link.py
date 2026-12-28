@@ -5,7 +5,7 @@ an image reads what an earlier one stored, and moves the port addresses there. A
 ports from one constant, so the ports of a range that `loop` names in the ABI move as one piece.
 """
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import reduce
 from hashlib import sha256
 from importlib import import_module
@@ -38,7 +38,7 @@ class Launch:
     inputs: tuple  # The (value, port) pairs that the host writes.
     outputs: tuple  # The (value, port) pairs that the host reads.
     constants: tuple = ()  # The (value, port) pairs that the loader writes.
-    relayed: tuple = ()  # The (value, port) pairs that an earlier launch stored in place.
+    relayed: tuple = ()  # The (value, port) pairs that an earlier launch stored in place, or that stand in an input.
     values: tuple = ()  # The values that the call of each image reads and then those that it makes, in port order.
     kept: frozenset = frozenset()  # The addresses of the tiles in VMEM, which the host never reads or writes.
 
@@ -49,7 +49,8 @@ class Launch:
     @property
     def record(self):
         """What a verifier needs to join the images again and compare the bytes."""
-        return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)),
+        return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)), steps=[
+                        [[i, port["step"]] for i, port in enumerate(abi["inputs"]) if "step" in port] for abi in self.ports],
                     sha256=sha256(self.code).hexdigest())
 
 
@@ -124,28 +125,91 @@ def _pieces(abi):
     return [(*piece, members) for piece, members in pieces.items()]
 
 
+def in_place(image, steps, design):
+    """Return IMAGE with words that load each input in STEPS from rows that lie that many bytes apart at any place.
+
+    That takes an input that one call of the transfer routine loads, and no other word. The call gets a routine with the step,
+    and its delay slot completes the address if the LUI has no ADDI. The port gets the step, all its bytes from the first row
+    to the last one, and an address behind the others. Any other input keeps its port.
+    """
+    if not steps or _can_move("with rows apart", image, design) is None:
+        return image
+    transfer, loads, moved, forms, routines = _tool("transfer_calls"), {}, {}, {}, {}
+    before, after = [], []
+    words, ports = [w for w, in struct.iter_unpack("<I", image.code)], [*image.abi["inputs"], *image.abi["outputs"]]
+    for constant, address in _walk(image.code, image.abi, design, moves=before):
+        loads.setdefault(constant, []).append(address)
+    calls, inside = transfer._routines(words)
+    new, end = words[:min(inside, default=0)], max(p["address"] + p["bytes"] for p in ports)
+    for i, step in steps.items():
+        port, start = ports[i], ports[i]["address"]
+        tile = range(start, start + transfer.TILE, transfer.HALF)
+        users = [constant for constant, places in loads.items() if {*tile} & {*places}]
+        if len(users) != 1 or sorted(loads[users[0]]) != [*tile]:
+            continue
+        (lui, *low), register = users[0][0], words[users[0][0][0]] >> 7 & 31
+        call = next((pc for pc in calls if pc > lui), None)
+        if call is None or not low and words[call - 1] & 0x7F == 0x03:
+            continue
+        end = -(-end // SLOT_BYTES) * SLOT_BYTES
+        new[lui] = new[lui] & 0xFFF | end
+        new[low[0] if low else call + 1] = transfer.completed(register)
+        forms[call] = step, port["layout"] == "bf16_column_halves"
+        for number, at in enumerate(tile):
+            half, row = divmod(number, 32) if forms[call][1] else divmod(number, 2)[::-1]
+            moved[at] = end + row * step + half * transfer.HALF
+        ports[i] = dict(port, address=end, bytes=step * 31 + 64, step=step)
+        end += ports[i]["bytes"]
+    if not forms or {*inside} != {*range(len(new), len(words))}:
+        return image
+    for pc, first in calls.items():
+        registers, *form = transfer.routine_form(words[first:], link := words[pc] >> 7 & 31)
+        if (key := (first, *forms.get(pc, form))) not in routines:
+            routines[key] = len(new)
+            new += transfer.routine(words[first + 6] & transfer.STORE, registers, *key[1:])
+        new[pc] = transfer.call(link, routines[key] - pc)
+    if 4 * len(new) > design.software["programming"]["image_capacity"]["imem_bytes"]:
+        return image
+    count = len(image.abi["inputs"])
+    try:
+        result = replace(image, code=struct.pack(f"<{len(new)}I", *new),
+                         abi=dict(image.abi, inputs=ports[:count], outputs=ports[count:]))
+        places = [port["address"] + 32 * ("step" in port) for port in ports]
+        join_images([("with rows apart", result.code, result.abi)], [places], design)
+        _walk(result.code, result.abi, design, moves=after)
+    except (ValueError, struct.error) as error:
+        print(f"{error}, so its inputs keep their ports", flush=True)
+        return image
+    # The next call may be another one than the one that loads the tile, so each place in VMEM has to get the same half lines
+    # in the same order, and has to be known.
+    right, place = [(at, moved.get(address, address)) for at, address in before], operator.itemgetter(0)
+    return result if None not in dict(right + after) and sorted(after, key=place) == sorted(right, key=place) else image
+
+
 class ConstantSlots:
     """One read-only place for each piece of constants that a movable image reads, so that the host does not copy it.
 
     CONSTANTS holds the entry's constant arguments. A constant that two images read in other layouts, or as a tile and in
     the range of a loop, has a slot for each. The slots end at END, and a slot has its address once every launch is added.
+    A tile whose rows stand in an input of the program is no part of a launch either, and WHERE has the place of each.
     MOVES has what `_can_move` returns for each image, and one that cannot move has no slots.
     """
 
     def __init__(self, constants, end, moves):
         self.constants, self.end, self.bytes, self.slots, self.moves = frozenset(constants), end, 0, {}, moves
+        self.where = {}
 
     @property
     def base(self):
         return self.end - self.bytes
 
     def pieces(self, call, image):
-        """Return (address in the image, bytes, port numbers) for each piece that holds only constants."""
+        """Return (address in the image, bytes, port numbers) for each piece that holds only constants or stands."""
         if self.moves[symbol(call)] is None:
             return []
         values = call.arguments
         return [(start, size, members) for start, size, members in _pieces(image.abi)
-                if all(i < len(values) and values[i] in self.constants for i in members)]
+                if all(i < len(values) and (values[i] in self.constants or "step" in image.abi["inputs"][i]) for i in members)]
 
     def _rows(self, calls, images):
         """Yield (image number, address in the image, bytes, key) for each of these pieces."""
@@ -159,15 +223,15 @@ class ConstantSlots:
 
     def add(self, calls, images):
         for _, _, size, key in self._rows(calls, images):
-            if key not in self.slots:
+            if key not in self.slots and key[0][0] in self.constants:
                 self.slots[key] = self.bytes
                 self.bytes += -(-size // SLOT_BYTES) * SLOT_BYTES
 
     def places(self, calls, images):
-        """Return {address in the image: place} of the constant pieces, for each image of a launch."""
+        """Return {address in the image: place} of the constants and of the tiles that stand in an input, for each image."""
         found = [{} for _ in calls]
         for number, start, _, key in self._rows(calls, images):
-            found[number][start] = self.base + self.slots[key]
+            found[number][start] = self.base + self.slots[key] if key in self.slots else self.where.get(key[0][0], self.end)
         return found
 
 
@@ -356,9 +420,10 @@ def _can_move(name, image, design):
     return bare, KEPT.end if None in used else VMEM_BUS_BASE + max((span[1] for span in used if span), default=0)
 
 
-def _walk(code, abi, design, used=None):
+def _walk(code, abi, design, used=None, moves=None):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
     USED takes the VMEM bytes (start, end) of each access, or None where they are not known.
+    MOVES takes (VMEM byte, address) for each half line of a DMA, or None in place of a byte that is not known.
 
     CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
     constant if it is a DRAM address, or its word alone if it depends on where the image stands, and whether nothing has
@@ -426,6 +491,9 @@ def _walk(code, abi, design, used=None):
             if registers.get(row["size_register"], nothing)[0] is None:
                 raise ValueError(f"word {origin[pc]}: a DMA size is not known")
             found.append((constant, address))
+            if moves is not None:
+                span = checker.vmem_span(design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])
+                moves += [(at, address + at - span[0]) for at in range(*span, 32)] if span else [(None, address)]
         elif unknown:
             seen, other = {}, (pc + 1, dict(registers), targets[pc], pc)
         elif pc in targets:
@@ -555,12 +623,14 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
             rows = [(value, dict(port, address=address))
                     for (value, port), address in zip(zip(values, image.abi[role], strict=True), new)]
             if len(calls) > 1 or places != port_addresses(image.abi):
-                taken.update(((value, port["address"]), port["bytes"]) for value, port in rows if port["address"] not in kept)
+                taken.update(((value, port["address"]), port["bytes"]) for value, port in rows
+                             if port["address"] not in kept and "step" not in port)
             abi[role] = [port for _, port in rows]
             if role == "inputs":
                 for i, (value, port) in enumerate(rows):
                     if value.owner not in calls and port["address"] not in kept:
-                        source = relayed if (value, call) in reads else constants if i in held else inputs
+                        source = (relayed if (value, call) in reads or "step" in port else
+                                  constants if i in held else inputs)
                         source.setdefault(port["address"], (value, port))
             else:
                 outputs += [(value, port) for value, port in rows if any(
