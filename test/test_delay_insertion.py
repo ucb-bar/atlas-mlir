@@ -1,4 +1,4 @@
-"""insert-atlas-delays: minimum delays from the ported npu_model timing model."""
+"""insert-atlas-delays: minimum delays from the Atlas timing model."""
 
 from __future__ import annotations
 
@@ -155,6 +155,13 @@ class DelayInsertionTest(unittest.TestCase):
             ("dma", 'direction = "load", channel = 0 : i32, reg = 6 : i32, dram = 1 : i32, size = 2 : i32'),
             ("vload", 'dst = 0 : i32, base = 6 : i32, offset = 0 : i32, format = "raw"'),
         ]
+        # The offset takes this VLOAD into the bytes of the transfer, and the next one out of them.
+        offset_into = dma_then_vload[:-1] + [
+            addi(7, 0, 256), ("vload", 'dst = 0 : i32, base = 7 : i32, offset = -8 : i32, format = "raw"')]
+        offset_out = dma_then_vload[:-1] + [
+            ("vload", 'dst = 0 : i32, base = 6 : i32, offset = 8 : i32, format = "raw"'), ("dma_wait", "channel = 0 : i32")]
+        result = run(OPT, program(offset_out), "--insert-atlas-delays")
+        self.assertEqual(result.returncode, 0, result.stderr)
         slow_slot = [
             ("branch", 'kind = "beq", lhs = 0 : i32, rhs = 0 : i32, offset_bytes = 4 : i32'),
             ("vload", 'dst = 0 : i32, base = 0 : i32, offset = 0 : i32, format = "raw"'),
@@ -163,6 +170,7 @@ class DelayInsertionTest(unittest.TestCase):
             ([addi(1, 0, 1), ("delay", "cycles = 3 : i32"), ("trap", 'kind = "ecall"')],
              "is not allowed in the input"),
             (dma_then_vload, "a delay cannot cover a DMA transfer"),
+            (offset_into, "a delay cannot cover a DMA transfer"),
             (slow_slot, "delay-slot instruction must be single-cycle"),
             (dma_then_vload[:-1] + [slow_slot[0], nop(), ("dma_wait", "channel = 0 : i32")],
              "DMA completion before a block boundary"),

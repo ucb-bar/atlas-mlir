@@ -4,7 +4,9 @@ Reviewed `handwritten-implementation` at `22de8eb` (after PRs #29 and #30), on
 branch `review/code-quality`. Scope: `lib/` and `include/` (15k lines of C++),
 `tools/` and `python/` (12k lines of Python), `runtime/`, and the test and
 build setup. Each finding below was checked against the code; line numbers
-refer to `22de8eb`.
+refer to `22de8eb`. The native binding and its pipeline switches described
+below have since been retired. See [the compiler pipeline](compiler-pipeline.md)
+for the current pass order.
 
 Severity:
 
@@ -41,8 +43,6 @@ The order of passes from virtual IR to machine code is spelled out by hand in fo
 
 | Where | Boundary→DMA | MXU spill | Schedule | Spill | Notes |
 |---|---|---|---|---|---|
-| `python/atlas_mlir_native/binding.py:151-165` "mandatory" | no | no | no | yes | **the default** |
-| `python/atlas_mlir_native/binding.py:156-163` "optimized" | yes | yes | yes | yes | only with `ATLAS_NATIVE_PIPELINE=optimized` |
 | `tools/compile_atlas_linalg_tile.py:811-816` | yes | no | yes | yes | |
 | `tools/lower_atlas_program.py:40-63` | **no** | opt-in | yes | opt-in (`--spill`) | stage-preserving driver |
 | `tools/export_llvm_handoff.py:73` | no | no | no | no | |
@@ -50,7 +50,7 @@ The order of passes from virtual IR to machine code is spelled out by hand in fo
 The divergence has a measurable cost. Nicolas's `virtual_fp8_mlp_16_tiles.mlir`,
 lowered with the driver's passes (no boundary conversion, delay insertion),
 takes **58,102** cycles on npu_model main (63.6% DMA busy). The full pipeline
-(`--atlas-compile`) takes **36,055** (99.3% DMA busy), with identical output. The default native pipeline schedules
+(`--atlas-compile`) takes **36,055** (99.3% DMA busy), with identical output. These cycle counts were measured on npu_model main and were not repeated on penguin-perfmodel. The default native pipeline schedules
 nothing, and the faster one is behind an environment variable
 (`binding.py:169-175`). The stage table in `docs/compiler-pipeline.md` is a
 fifth description of the order.
@@ -71,7 +71,7 @@ spells out a pass list. The driver's `--spill` and `--timing` options are gone:
 it always runs the full pipeline. Output is unchanged on all 21 compilable
 examples, except for the driver and the exporter, which now produce the full
 pipeline's result. Left for a team decision: which pipeline the binding uses
-by default (`ATLAS_NATIVE_PIPELINE`).
+by default (`--native-pipeline`).
 
 ### 1.2 "Does this value take a register?" decided in 11 places (High)
 
@@ -369,12 +369,11 @@ intentionally reserved" (`AtlasRegisterAllocationVerification.cpp:141`) without
 saying why. The register checker's content model proves the sharing is safe,
 but the table should say *why* the roles can share a register.
 
-### 2.9 Behavior chosen by environment variables (Low)
+### 2.9 Explicit pipeline options and tool locations (Low)
 
-Pipeline choice (`ATLAS_NATIVE_PIPELINE`) and tool locations
-(`ATLAS_OOT_BIN_DIR`, `binding.py:3447`) come from the environment, with
-defaults that pick the slower path. Prefer explicit arguments with logged
-values.
+Pipeline choice now uses the explicit `--native-pipeline` argument and is
+recorded in the compiler options identity. Tool locations
+(`ATLAS_OOT_BIN_DIR`, `binding.py:3447`) remain environment configuration.
 
 ---
 

@@ -10,12 +10,15 @@ namespace mlir::atlas {
 
 // A virtual function's DRAM boundary: input tile slots from
 // atlas.input_dram_base and output slots from atlas.output_dram_base, each
-// slot one BF16 tile; an FP8 input fills the first half of its slot. Each
+// slot one BF16 tile. FP8 tiles and BF16 rows fill only their prefix. Each
 // window spans at least one slot, and through the highest index a boundary
 // tile uses.
 struct AtlasBoundaryABI {
+  static constexpr uint64_t kTileInputBase = 0x90000000;
   uint64_t inputBase = 0, outputBase = 0;
   uint64_t inputSlots = 1, outputSlots = 1;
+  // Compact loops can write a checked byte extent beyond indexed outputs.
+  uint64_t outputBytes = 0;
 
   // Reads both bases, which must be aligned 32-bit addresses in selected
   // DRAM, and the slots the function's boundary tiles use.
@@ -31,7 +34,9 @@ struct AtlasBoundaryABI {
     return outputBase + index * kAtlasBF16TileBytes + half * kAtlasRegisterBytes;
   }
   uint64_t inputEnd() const { return inputAddress(inputSlots); }
-  uint64_t outputEnd() const { return outputAddress(outputSlots); }
+  uint64_t outputEnd() const {
+    return outputBytes ? outputBase + outputBytes : outputAddress(outputSlots);
+  }
 };
 
 // Whether `function` has boundary input or output tiles.

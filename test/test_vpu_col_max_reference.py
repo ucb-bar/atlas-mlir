@@ -61,6 +61,14 @@ def _panel(phase: int) -> tuple[bytes, bytes, bytes, list[int]]:
     return source, expected, architectural, maxima
 
 
+def _bias_panel() -> tuple[bytes, bytes, bytes]:
+    # The bias DMA replaces only the first physical row of the padded pair.
+    row = struct.pack("<16H", 0xff80, 0xff7f, 0xbf80, 0x8080, 0x807f, 0x8001, 0x8000, 0,
+                      1, 0x007f, 0x0080, 0x3f80, 0x4000, 0x7f00, 0x7f7f, 0x7f80)
+    pad = struct.pack("<16H", *([0xff80] * 16))
+    return row + pad * 63, row * 64, row * 32 + pad * 32
+
+
 class VpuColMaxReferenceTest(unittest.TestCase):
     def test_independent_selected_column_max_and_architectural_discrepancy(self) -> None:
         self.assertLess(_value(0xBF80), _value(0x4000))
@@ -81,9 +89,6 @@ class VpuColMaxReferenceTest(unittest.TestCase):
             self.assertNotEqual(architectural[:32], architectural[1024:1056])
 
     def test_selected_assembler_and_llvm_object_words(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
         emitted = tuple(int(line, 16) for line in subprocess.check_output(
             [str(BIN / "atlas-emit"), str(SOURCE)], text=True).splitlines())
         self.assertEqual(len(emitted), 36)
@@ -142,9 +147,9 @@ class VpuColMaxReferenceTest(unittest.TestCase):
 
             cosim_atlas.CosimCore = SelectedCore
             try:
-                for phase in (0, 2):
+                for phase in (0, 2, "bias"):
                     with self.subTest(phase=phase):
-                        source, expected, architectural, maxima = _panel(phase)
+                        source, expected, architectural = _bias_panel() if phase == "bias" else _panel(phase)[:3]
                         self.assertNotEqual(expected, architectural)
                         result = cosim_atlas.run_program(
                             model, state, _object_words(SOURCE),

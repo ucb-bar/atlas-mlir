@@ -1,5 +1,8 @@
 #include "Atlas/AtlasTiming.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/MathExtras.h"
 #include <algorithm>
 #include <cctype>
 #include <climits>
@@ -28,7 +31,6 @@ struct ScalarTiming {
   int defUseLatency;
   CycleWindow resourceOccupancy;
 };
-constexpr ScalarTiming kScalarTiming = {1, {0, 0}};
 
 // Scalar load and store; only loads use the load path and the scalar write port.
 struct ScalarLsuTiming {
@@ -37,7 +39,6 @@ struct ScalarLsuTiming {
   int loadDefUseLatency;
   CycleWindow loadPath, loadWriteback;
 };
-constexpr ScalarLsuTiming kScalarLsuTiming = {0, 1, {1, 1}, 4, {0, 2}, {3, 3}};
 
 // VLOAD and VSTORE. resultWriteAge is the first destination row.
 struct VloadTiming {
@@ -48,8 +49,6 @@ struct VstoreTiming {
   int sourceReadAge, memoryAccessAge, sourceReadRelease;
   CycleWindow path, bank;
 };
-constexpr VloadTiming kVloadTiming = {1, 3, 35, {0, 34}, {1, 32}};
-constexpr VstoreTiming kVstoreTiming = {1, 3, 34, {0, 34}, {3, 34}};
 
 // MXU0 is the systolic array, MXU1 the inner-product trees. A matmul writes accumulator rows from accumulatorRow0 - 1
 // for 32 cycles and holds its in-flight slot until the last of those writes. weightOverwriteAfterCompute is the
@@ -63,46 +62,31 @@ struct MxuTiming {
     CycleWindow sourcePorts, resultPorts, pushStream, accumulatorRead;
   } resourceOccupancy;
 };
-constexpr MxuTiming kMxuTiming[] = {
-    // {accumulatorRow0, poppedMreg}, weightReadAge, sourceReadRelease, computeCapacity, weightOverwriteAfterCompute,
-    // {sourcePorts, resultPorts, pushStream, accumulatorRead}
-    {{64, 33}, 1, 32, 3, 63, {{0, 31}, {0, 31}, {1, 32}, {0, 31}}}, // MXU0
-    {{4, 33}, 1, 32, 2, 32, {{0, 31}, {0, 31}, {1, 32}, {0, 31}}},  // MXU1
-};
-constexpr int kMxuSourceReadAge = 0, kMxuPushResultAge = 1, kMxuPopResultAge = 1;
-// MXU1's sequencer also blocks a weight or accumulator slot while a push into it is still writing.
-constexpr int kMxu1WeightUseAfterPush = 32, kMxu1AccumulatorUseAfterPush = 33;
 
 // VPU. An instruction holds its issue slot through its last destination write, one cycle before defUseLatency
-// (npu_model vpu.py issue_cycles).
+// (penguin-perfmodel vpu.rs: a slot's read and write ports are busy through its last result row).
 struct VpuTiming {
   RowStream sourceReads, resultWrites;
   int sourceReadRelease, defUseLatency;
 };
-constexpr VpuTiming kVpuElementwiseTiming = {{0, 32}, {2, 34}, 63, 66};
-constexpr VpuTiming kVpuPackTiming = {{0, 32}, {3, 0, 2}, 63, 66};
-constexpr VpuTiming kVpuUnpackTiming = {{0}, {3, 35}, 31, 67};
-constexpr VpuTiming kVpuRowSumTiming = {{0, 0}, {7, 7}, 31, 39};
-constexpr VpuTiming kVpuRowMinMaxTiming = {{0, 0}, {2, 2}, 31, 34};
-constexpr VpuTiming kVpuColReduceTiming = {{0, 32}, {66, 98}, 127, 130};
-constexpr VpuTiming kVpuLoadImmPairTiming = {{0}, {1, 33}, 0, 65};
-constexpr VpuTiming kVpuLoadImmSingleTiming = {{0}, {1}, 0, 33};
-constexpr int kVpuColReducePassInterval = 64;
-constexpr unsigned kVpuIssueSlots = 2;
 
 // XLU transpose: 32-row fill, transpose, 32-row result stream.
 struct XluTiming {
   int sourceReadAge, resultWriteAge, sourceReadRelease, defUseLatency;
   CycleWindow resourceOccupancy;
 };
-constexpr XluTiming kXluTiming = {1, 34, 33, 66, {0, 65}};
 
-// DMA cost calibrated on npu_model 337e9f2, not an RTL latency. For 1 KiB the formula gives 781 cycles to load and
-// 724 to store; npu_model measured 781 and 723.
+// Penguin unit-plan timing (src/hardware/*.rs) plus atlas-npu eee27e2 issue floors; tools/atlas_issue_rules_table.py.
+#include "AtlasIssueRulesTable.inc"
+
+// DMA cost calibrated on penguin-perfmodel bb2d5cd (--interlocked, DRAM target, one transfer then dma.wait), not an
+// RTL latency. For 1 KiB the formula gives 776 cycles to load and 718 to store; penguin measured 776 and 718. From 32 B
+// to 4 KiB it is within 2 cycles of penguin. A transfer through the VMEM bus window (0x2000_0000) costs penguin only
+// 11 + 2 * beats cycles; this formula over-estimates it.
 struct DmaTiming {
   long long coreMHz, readPeakMBps, writePeakMBps, startCycles, beatBytes;
 };
-constexpr DmaTiming kDmaTiming = {500, 682, 738, 30, 32};
+constexpr DmaTiming kDmaTiming = {500, 682, 739, 25, 32};
 
 } // namespace
 
@@ -154,26 +138,21 @@ static std::vector<OpInfo> buildTable() {
       t[i].mxu = m;
   }
 
-  for (const char *n : {"vadd.bf16", "vsub.bf16", "vmul.bf16",
-                        "vminimum.bf16", "vmaximum.bf16"}) {
+  for (const char *n : kVpuTwoInputOps) {
     add(n, "md m1 m2", OpClass::VpuElementwise, Engine::Vpu);
     t.back().twoInput = true;
   }
-  for (const char *n : {"vmov", "vrecip.bf16", "vexp.bf16", "vexp2.bf16",
-                        "vrelu.bf16", "vsin.bf16", "vcos.bf16", "vtanh.bf16",
-                        "vlog2.bf16", "vsqrt.bf16", "vsquare.bf16",
-                        "vcube.bf16"})
+  for (const char *n : kVpuSingleInputOps)
     add(n, "md m1", OpClass::VpuElementwise, Engine::Vpu);
-  for (const char *n :
-       {"vredsum.row.bf16", "vredmin.row.bf16", "vredmax.row.bf16"})
+  for (const char *n : kVpuRowReduceOps)
     add(n, "md m1", OpClass::VpuRowReduce, Engine::Vpu);
-  for (const char *n : {"vredsum.bf16", "vredmin.bf16", "vredmax.bf16"})
+  for (const char *n : kVpuColReduceOps)
     add(n, "md m1", OpClass::VpuColReduce, Engine::Vpu);
   add("vpack.bf16.fp8", "md m2 e1", OpClass::VpuPack, Engine::Vpu);
   add("vunpack.fp8.bf16", "md m2 e1", OpClass::VpuUnpack, Engine::Vpu);
-  for (const char *n : {"vli.all", "vli.row"})
+  for (const char *n : kVpuLoadImmPairOps)
     add(n, "md i", OpClass::VpuLoadImmPair, Engine::Vpu);
-  for (const char *n : {"vli.col", "vli.one"})
+  for (const char *n : kVpuLoadImmSingleOps)
     add(n, "md i", OpClass::VpuLoadImmSingle, Engine::Vpu);
   add("vtrpose.xlu", "md m1", OpClass::Transpose, Engine::Xlu);
 
@@ -264,7 +243,7 @@ RegValues mlir::atlas::timing::unknownRegs() {
   return r;
 }
 
-// RV32 semantics of npu_model's isa_definition.py, masked to 32 bits.
+// RV32 semantics, masked to 32 bits.
 std::optional<uint32_t> mlir::atlas::timing::aluResult(const Instr &in,
                                                        const RegValues &regs) {
   const std::string &n = in.op->name;
@@ -352,21 +331,11 @@ bool mlir::atlas::timing::vpuUsesBothSlots(const OpInfo &op) {
   return op.twoInput || op.opClass == OpClass::VpuRowReduce;
 }
 
-// Lane-logic groups from npu_model's vpu.py; members cannot overlap.
+// Ops sharing a penguin-perfmodel VPU lane box (vpu.rs LaneBox); members cannot overlap.
 static int vpuLogicGroup(const std::string &name) {
-  static const std::vector<std::vector<std::string>> groups = {
-      {"vadd.bf16", "vsub.bf16", "vredsum.row.bf16"},
-      {"vexp.bf16", "vexp2.bf16"},
-      {"vsin.bf16", "vcos.bf16"},
-      {"vsquare.bf16", "vcube.bf16"},
-      {"vmaximum.bf16", "vredmax.bf16"},
-      {"vminimum.bf16", "vredmin.bf16"},
-      {"vli.all", "vli.row", "vli.col", "vli.one"},
-  };
-  for (size_t g = 0; g < groups.size(); g++)
-    for (const std::string &n : groups[g])
-      if (n == name)
-        return static_cast<int>(g);
+  for (const auto &[op, group] : kVpuLogicGroups)
+    if (op == name)
+      return group;
   return -1;
 }
 
@@ -381,7 +350,7 @@ bool mlir::atlas::timing::vpuCanOverlap(const OpInfo &a, const OpInfo &b) {
 
 namespace {
 
-struct Builder {
+struct FootprintBuilder {
   Footprint f;
 
   void x(int reg, bool write, int age, bool atCompletion = false) {
@@ -470,7 +439,7 @@ std::optional<long long> vectorAddress(const Instr &in, const RegValues &regs) {
   return ((alu >> 3) & 0xFFFF) * kLineBytes;
 }
 
-void scalarRegs(Builder &b, const Instr &in) {
+void scalarRegs(FootprintBuilder &b, const Instr &in) {
   const OpInfo &op = *in.op;
   // csrr*i encodes an immediate in rs1.
   bool immediateCsr = op.opClass == OpClass::Csr && op.name.back() == 'i';
@@ -498,7 +467,7 @@ ScalarAccess mlir::atlas::timing::scalarAccess(const Instr &in, const RegValues 
 
 Footprint mlir::atlas::timing::footprintOf(const Instr &in,
                                            const RegValues &regs) {
-  Builder b;
+  FootprintBuilder b;
   const OpInfo &op = *in.op;
   if (in.release && op.opClass != OpClass::Csr) {
     b.f.error = "atlas.complete is only valid on a CSR instruction";
@@ -757,6 +726,19 @@ Footprint mlir::atlas::timing::footprintOf(const Instr &in,
     if (addr)
       *addr *= 4;
     auto bytes = reg(regs, in.rs2);
+    // RTL captures only 13 size bits and requires complete 32-byte beats.
+    // Zero beats can underflow its last-beat counter, so never model them as
+    // an empty access. Unknown sizes retain the conservative anywhere access.
+    if (bytes && (*bytes == 0 || *bytes % 32 != 0 || *bytes >= 8192)) {
+      b.f.error = "DMA size must be nonzero, a multiple of 32 bytes, and less than 8192 bytes";
+      break;
+    }
+    // Store VMEM reads do not observe the 128-beat queue's enqueue readiness;
+    // TileLink backpressure can fill it before a larger command finishes.
+    if (!load && bytes && *bytes > 4096) {
+      b.f.error = "DMA store size must not exceed 4096 bytes";
+      break;
+    }
     b.x(in.rd, false, 0);
     b.x(in.rs1, false, 0);
     b.x(in.rs2, false, 0);
@@ -765,6 +747,20 @@ Footprint mlir::atlas::timing::footprintOf(const Instr &in,
     b.vmem(addr, bytes, load, 0, 0, true);
     if (addr && (*addr % 32 != 0))
       b.f.error = "DMA VMEM address must be 32-byte aligned";
+    // The modeled launch takes the local VMEM port one cycle after
+    // issue. Completion ownership above separately protects the data
+    // until the wait. A disjoint VLOAD/VSTORE can still contend for
+    // this port when the two byte ranges are in the same bank. The
+    // RTL then makes the DMA wait for its grant and loses nothing, so
+    // this hold is stricter than the hardware needs.
+    if (addr && bytes && *addr + *bytes <= kAtlasVmemBytes) {
+      int first = *addr / kVmemBankBytes;
+      int last = (*addr + *bytes - 1) / kVmemBankBytes;
+      for (int bank = first; bank <= last; ++bank)
+        b.hold(Unit::VmemBank, bank, 1, 1);
+    } else {
+      b.bankHold(std::nullopt, 1, 1);
+    }
     b.f.dmaCycles = dmaTransferCycles(bytes ? *bytes : kAtlasRegisterBytes, !load);
     break;
   }
@@ -875,6 +871,9 @@ Dependence mlir::atlas::timing::dependence(const Instr &a, const Footprint &fa,
       int d = dataDistance(x, y, element);
       if (d == INT_MIN)
         continue;
+      // A short DMA read of a prefix must still wait for the entire VSTORE.
+      if (x.res == Res::Vmem && A.opClass == OpClass::VStore && B.opClass == OpClass::DmaStore)
+        d = std::max(d, kVstoreTiming.bank.to + 1);
       EdgeKind kind = x.write && y.write ? EdgeKind::WAW
                       : x.write          ? EdgeKind::RAW
                                          : EdgeKind::WAR;
@@ -901,7 +900,7 @@ Dependence mlir::atlas::timing::dependence(const Instr &a, const Footprint &fa,
                  "m" + std::to_string(r) + " reserved for reading until age " +
                      std::to_string(fa.readRelease));
 
-  // npu_model mxu.py sequencer rules.
+  // MXU ordering rules derived from penguin-perfmodel mxu.rs plans.
   if (A.mxu >= 0 && A.mxu == B.mxu) {
     int m = A.mxu;
     const MxuTiming &mt = kMxuTiming[m];
@@ -987,16 +986,53 @@ bool mlir::atlas::timing::conflictsAtCompletion(const Footprint &dma,
 }
 
 namespace {
+constexpr unsigned kResourceKinds = unsigned(Res::DmaBase) + 1;
+struct AccessMasks {
+  std::array<uint64_t, kResourceKinds> reads{}, writes{};
+};
+
+// Conservative buckets only select candidate pairs. The ordinary dependence
+// calculation still determines every edge, distance, kind and diagnostic.
+// Register rows share one bucket; VMEM lines share a 1-KiB page bucket. Modulo
+// collisions and unknown addresses may add candidates, but cannot remove one.
+AccessMasks accessMasks(const Footprint &f) {
+  AccessMasks masks;
+  for (const Access &a : f.accesses) {
+    unsigned grain = a.res == Res::MReg || a.res == Res::Acc ||
+                             a.res == Res::Weight || a.res == Res::Vmem
+                         ? kAtlasRegisterBytes / kLineBytes : 1;
+    uint64_t mask = ~uint64_t(0);
+    if (!a.anywhere && a.first >= 0 && a.count > 0) {
+      uint64_t first = uint64_t(a.first) / grain;
+      uint64_t last = (uint64_t(a.first) + a.count - 1) / grain;
+      if (last - first < 63) {
+        mask = (uint64_t(1) << (last - first + 1)) - 1;
+        unsigned shift = first % 64;
+        if (shift) mask = (mask << shift) | (mask >> (64 - shift));
+      }
+    }
+    (a.write ? masks.writes : masks.reads)[unsigned(a.res)] |= mask;
+  }
+  // Whole-register reservations can outlive the individual row accesses.
+  for (int reg : f.mregReads)
+    masks.reads[unsigned(Res::MReg)] |= uint64_t(1) << (unsigned(reg) % 64);
+  for (int reg : f.mregWrites)
+    masks.writes[unsigned(Res::MReg)] |= uint64_t(1) << (unsigned(reg) % 64);
+  return masks;
+}
+
 // Adds an edge, or raises the distance of an existing edge between the nodes.
 struct EdgeSet {
   DepGraph &g;
-  std::map<std::pair<int, int>, int> index;
+  // Only keyed lookup is needed here. Edge traversal follows g.edges, so hash
+  // bucket order cannot affect dependencies or the scheduler's tie order.
+  llvm::DenseMap<std::pair<int, int>, int> index{};
 
   void add(int from, int to, int distance, EdgeKind kind,
            const std::string &reason) {
-    auto it = index.find({from, to});
-    if (it == index.end()) {
-      index[{from, to}] = static_cast<int>(g.edges.size());
+    auto [it, inserted] = index.try_emplace(
+        std::make_pair(from, to), static_cast<int>(g.edges.size()));
+    if (inserted) {
       g.edges.push_back({from, to, distance, kind, reason});
     } else if (distance > g.edges[it->second].distance) {
       g.edges[it->second] = {from, to, distance, kind, reason};
@@ -1007,7 +1043,8 @@ struct EdgeSet {
 
 DepGraph mlir::atlas::timing::buildGraph(const std::vector<Instr> &instrs,
                                          const RegValues &entry,
-                                         const IncomingDma *incomingDma) {
+                                         const IncomingDma *incomingDma,
+                                         AtlasWorkBudget *work) {
   DepGraph g;
   g.nodes = instrs;
   int n = static_cast<int>(instrs.size());
@@ -1017,14 +1054,94 @@ DepGraph mlir::atlas::timing::buildGraph(const std::vector<Instr> &instrs,
     applyScalar(in, regs);
   }
 
-  EdgeSet edges{g, {}};
-  for (int b = 0; b < n; b++)
-    for (int a = 0; a < b; a++) {
+  EdgeSet edges{g};
+  struct History {
+    std::array<llvm::BitVector, 64> buckets;
+    llvm::BitVector all, unknown;
+  };
+  using Histories = std::array<History, kResourceKinds>;
+  Histories readers, writers;
+  llvm::BitVector barriers, dma;
+  std::array<llvm::BitVector, 2> mxu;
+  llvm::BitVector candidates(n);
+  auto collect = [&](const llvm::BitVector &history) {
+    if (work && failed(work->charge(1 + history.getData().size()))) return false;
+    candidates |= history;
+    return true;
+  };
+  auto append = [&](llvm::BitVector &history, int node) {
+    // Allocate only buckets that occur in the block. Charge initialization and
+    // word unions as well as each actual candidate dependence calculation.
+    if (work && failed(work->charge(
+                    1 + (history.empty() ? candidates.getData().size() : 0))))
+      return false;
+    if (history.empty()) {
+      history.resize(n);
+    }
+    history.set(node);
+    return true;
+  };
+  auto visit = [&](uint64_t bits, auto action) {
+    while (bits) {
+      if (work && failed(work->charge())) return false;
+      unsigned bucket = llvm::countr_zero(bits);
+      bits &= bits - 1;
+      if (!action(bucket)) return false;
+    }
+    return true;
+  };
+  auto collectMask = [&](const History &history, uint64_t mask) {
+    if (!mask) return true;
+    // Unknown addresses consult every access once, without duplicating them
+    // across all 64 buckets. Known addresses also consult unknown accesses.
+    if (mask == ~uint64_t(0)) return collect(history.all);
+    return collect(history.unknown) && visit(mask, [&](unsigned bucket) {
+      return collect(history.buckets[bucket]);
+    });
+  };
+  auto appendMask = [&](History &history, uint64_t mask, int node) {
+    if (!mask) return true;
+    if (!append(history.all, node)) return false;
+    if (mask == ~uint64_t(0)) return append(history.unknown, node);
+    return visit(mask, [&](unsigned bucket) {
+      return append(history.buckets[bucket], node);
+    });
+  };
+  for (int b = 0; b < n; ++b) {
+    const Instr &in = g.nodes[b];
+    const Footprint &f = g.footprints[b];
+    if (work && failed(work->charge(kResourceKinds + 2 * candidates.getData().size() +
+                                   f.accesses.size() + f.mregReads.size() + f.mregWrites.size()))) return g;
+    AccessMasks masks = accessMasks(f);
+    candidates.reset();
+    if (isBarrier(in) || in.release) {
+      if (work && failed(work->charge(candidates.getData().size()))) return g;
+      candidates.set(0, b);
+    } else {
+      if (!collect(barriers)) return g;
+      if (in.op->engine == Engine::Dma && !collect(dma)) return g;
+      if (in.op->mxu >= 0 && !collect(mxu[in.op->mxu])) return g;
+      for (unsigned r = 0; r < kResourceKinds; ++r) {
+        if (!collectMask(writers[r], masks.reads[r] | masks.writes[r]) ||
+            !collectMask(readers[r], masks.writes[r])) return g;
+      }
+    }
+    // Preserve the original source-index edge order, including priority ties.
+    for (int a = candidates.find_first(); a >= 0; a = candidates.find_next(a)) {
+      if (work && failed(work->charge())) return g;
       Dependence d =
           dependence(g.nodes[a], g.footprints[a], g.nodes[b], g.footprints[b]);
       if (d.distance > 0)
         edges.add(a, b, d.distance, d.kind, d.reason);
     }
+    for (unsigned r = 0; r < kResourceKinds; ++r) {
+      if (!appendMask(readers[r], masks.reads[r], b) ||
+          !appendMask(writers[r], masks.writes[r], b)) return g;
+    }
+    if (isBarrier(in) && !append(barriers, b)) return g;
+    if (in.op->engine == Engine::Dma && !append(dma, b)) return g;
+    if (in.op->mxu >= 0 && !append(mxu[in.op->mxu], b)) return g;
+  }
 
   // A DMA's completion is known only once its dma.wait issues, so later
   // conflicting accesses wait for that dma.wait.
@@ -1038,6 +1155,7 @@ DepGraph mlir::atlas::timing::buildGraph(const std::vector<Instr> &instrs,
           g.nodes[k].op->channel == op.channel)
         wait = k;
     for (int k = d + 1; k < n; k++) {
+      if (work && failed(work->charge())) return g;
       EdgeKind kind;
       if (k == wait ||
           !conflictsAtCompletion(g.footprints[d], g.footprints[k], kind))
@@ -1067,6 +1185,7 @@ DepGraph mlir::atlas::timing::buildGraph(const std::vector<Instr> &instrs,
     if (local)
       continue;
     for (int k = w + 1; k < n; k++) {
+      if (work && failed(work->charge())) return g;
       bool guarded = g.nodes[k].op->opClass == OpClass::DmaLoad ||
                      g.nodes[k].op->opClass == OpClass::DmaStore;
       if (incomingDma) {

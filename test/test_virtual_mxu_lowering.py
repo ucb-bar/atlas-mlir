@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import unittest
 
 import atlas_assembler as assembler
@@ -303,9 +302,6 @@ class VirtualMXULoweringTest(unittest.TestCase):
                 self.assertEqual(object_words(machine), emitted(machine))
 
     def test_selected_assembler_matches_generated_mxu_encoding(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
         for unit in (0, 1):
             for entry in instructions(lower(continuation(unit, reload_weight=True))):
                 fields = entry["fields"]

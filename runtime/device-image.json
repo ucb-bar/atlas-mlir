@@ -1,0 +1,4 @@
+{
+  "schema": "merlin.runtime.device_image.v1",
+  "adapter": "tools/check_compiled_tile.py"
+}

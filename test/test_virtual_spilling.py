@@ -137,8 +137,16 @@ def execute_copies(program, inputs, visits=None, runtime=None):
                 value = source ^ imm
             elif f["kind"] == "andi":
                 value = source & imm
+            elif f["kind"] == "ori":
+                value = source | imm
+            elif f["kind"] == "slli":
+                value = source << (imm & 31)
+            elif f["kind"] == "srli":
+                value = source >> (imm & 31)
             elif f["kind"] == "sltiu":
                 value = int(source < (imm & 0xffffffff))
+            elif f["kind"] == "slti":
+                value = int((source if source < 2**31 else source-2**32) < imm)
             else:
                 raise AssertionError(f)
             x[f["dst"]] = value & 0xffffffff
@@ -147,6 +155,16 @@ def execute_copies(program, inputs, visits=None, runtime=None):
             signed = lambda v: v if v < 2**31 else v - 2**32
             if f["kind"] == "add":
                 value = a + b
+            elif f["kind"] == "sub":
+                value = a - b
+            elif f["kind"] == "and":
+                value = a & b
+            elif f["kind"] == "or":
+                value = a | b
+            elif f["kind"] == "sll":
+                value = a << (b & 31)
+            elif f["kind"] == "srl":
+                value = a >> (b & 31)
             elif f["kind"] == "xor":
                 value = a ^ b
             elif f["kind"] == "slt":
@@ -170,10 +188,10 @@ def execute_copies(program, inputs, visits=None, runtime=None):
             for i in range(size):
                 dst[end+i] = src[start+i]
         elif op == "atlas.vstore":
-            address = x[f["base"]]*4 + f["offset"]
+            address = (x[f["base"]] + 32*f["offset"])*4
             vmem.update((address+i, byte) for i, byte in enumerate(registers[f["src"]]))
         elif op == "atlas.vload":
-            address = x[f["base"]]*4 + f["offset"]
+            address = (x[f["base"]] + 32*f["offset"])*4
             registers[f["dst"]] = bytes(vmem[address+i] for i in range(1024))
         elif op == "atlas.scalar_store":
             assert f["kind"] == "sw"
@@ -197,7 +215,167 @@ def execute_copies(program, inputs, visits=None, runtime=None):
     raise AssertionError("byte/control execution work limit exceeded")
 
 
+def binary_reads(count, pairs):
+    """Keep `count` BF16 inputs live and add the given pairs of them."""
+    body = [f'%s0 = "atlas.virtual_start"() : () -> {STATE}']
+    for i in range(count):
+        body.append(f'%s{i+1}, %v{i} = "atlas.virtual_input_bf16"(%s{i}) {{index = {i} : i32}} : ({STATE}) -> ({STATE}, {BF16})')
+    def binary(result, kind, lhs, rhs):
+        body.append(f'{result} = "atlas.virtual_vpu_binary"({lhs}, {rhs}) {{kind = "{kind}"}} : ({BF16}, {BF16}) -> {BF16}')
+    total = '%v0'
+    for n, (lhs, rhs) in enumerate(pairs):
+        binary(f'%p{n}', 'add', f'%v{lhs}', f'%v{rhs}')
+        binary(f'%t{n}', 'max', total, f'%p{n}')
+        total = f'%t{n}'
+    for i in range(count):
+        binary(f'%u{i}', 'max', total, f'%v{i}')
+        total = f'%u{i}'
+    body += [f'%done = "atlas.virtual_output_bf16"(%s{count}, {total}) {{index = 0 : i32}} : ({STATE}, {BF16}) -> {STATE}',
+             f'return %done : {STATE}']
+    return wrap(body)
+
+
 class VirtualSpillingTest(unittest.TestCase):
+    def assert_bank_safe(self, program):
+        # Tensor register r is in MREG bank r % 32. An instruction cannot read
+        # two registers of one bank; reading one register twice is fine.
+        binaries = [row["fields"] for row in program["instructions"] if row["operation"] == "atlas.vpu_binary"]
+        self.assertTrue(binaries)
+        for fields in binaries:
+            if fields["lhs"] != fields["rhs"]:
+                self.assertNotEqual(fields["lhs"] % 32, fields["rhs"] % 32, fields)
+
+    def test_binary_operands_are_colored_into_different_mreg_banks(self):
+        source = binary_reads(20, [(i, j) for i in range(4) for j in range(16, 20)])
+        _, program = compile_program(source, spill=False)
+        self.assert_bank_safe(program)
+
+    def test_unavoidable_mreg_bank_conflict_is_spilled(self):
+        # All 17 values are added pairwise, but BF16 pairs have 16 distinct
+        # bank positions, so no coloring without a reload can work.
+        source = binary_reads(17, [(i, j) for i in range(17) for j in range(i)])
+        direct = run(source, "--lower-atlas-virtual-to-machine")
+        self.assertNotEqual(direct.returncode, 0)
+        self.assertIn("operands read in the same cycle cannot share a bank", direct.stderr)
+        spilled = run(source, "--spill-atlas-virtual", "--verify-atlas-virtual-stream")
+        self.assertEqual(spilled.returncode, 0, spilled.stderr)
+        self.assertIn('"atlas.virtual_reload_bf16"', spilled.stdout)
+        lowered = run(spilled.stdout, "--lower-atlas-virtual-to-machine")
+        self.assertEqual(lowered.returncode, 0, lowered.stderr)
+        _, program = compile_program(source)
+        self.assert_bank_safe(program)
+
+    def test_single_use_splats_sink_instead_of_spilling(self):
+        body = [f'%s0 = "atlas.virtual_start"() : () -> {STATE}']
+        for i in range(32):
+            body.append(f'%v{i} = "atlas.virtual_vpu_splat"() {{bits = {i} : i32}} : () -> {BF16}')
+        for i in range(32):
+            body.append(f'%s{i+1} = "atlas.virtual_output_bf16"(%s{i}, %v{i}) '
+                        f'{{index = {i} : i32}} : ({STATE}, {BF16}) -> {STATE}')
+        source = wrap([*body, f'return %s32 : {STATE}'])
+        self.assertNotEqual(run(source, '--lower-atlas-virtual-to-machine').returncode, 0)
+        result = run(source, '--spill-atlas-virtual', '--lower-atlas-virtual-to-machine')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count('"atlas.vli"'), 32)
+        self.assertIn('stores = 0 : i32', result.stdout)
+
+    def test_pressure_in_one_loop_does_not_demote_an_unrelated_loop_phi(self):
+        for choose_fast in (False,True):
+            with self.subTest(choose_fast=choose_fast):
+                names = ', '.join(f'%d{i}' for i in range(20))
+                types = ', '.join(['i32']*20)
+                arguments = ', '.join(f'%d{i}: i32' for i in range(20))
+                entry = ', '.join(f'%entry{i}' for i in range(20))
+                body = [f'%s0 = "atlas.virtual_start"() : () -> {STATE}',
+                        f'%s1,%a = "atlas.virtual_input_bf16"(%s0) {{index=0:i32}} : ({STATE}) -> ({STATE},{BF16})',
+                        f'%s2,%b = "atlas.virtual_input_bf16"(%s1) {{index=1:i32}} : ({STATE}) -> ({STATE},{BF16})',
+                        '%zero = arith.constant 0 : i32',f'%choose = arith.constant {int(choose_fast)} : i1',
+                        f'cf.cond_br %choose,^fast(%s2,%zero : {STATE},i32),^prepare(%s2 : {STATE})',
+                        f'^fast(%fs: {STATE},%fi: i32):','%fast_limit = arith.constant 7 : i32',
+                        '%fast_more = arith.cmpi slt,%fi,%fast_limit : i32',
+                        f'cf.cond_br %fast_more,^fast_body(%fs : {STATE}),^finish(%fs,%a : {STATE},{BF16})',
+                        f'^fast_body(%fbs: {STATE}):','%fast_one = arith.constant 1 : i32',
+                        '%fn = arith.addi %fi,%fast_one : i32',
+                        f'cf.br ^fast(%fbs,%fn : {STATE},i32)',f'^prepare(%ps: {STATE}):']
+                body += [f'%entry{i} = arith.constant {1000+i} : i32' for i in range(20)]
+                body += [f'cf.br ^slow(%ps,%zero,{entry} : {STATE},i32,{types})',
+                         f'^slow(%ss: {STATE},%si: i32,{arguments}):',
+                         '%slow_limit = arith.constant 3 : i32','%slow_more = arith.cmpi ult,%si,%slow_limit : i32',
+                         f'cf.cond_br %slow_more,^sum(%ss : {STATE}),^finish(%ss,%b : {STATE},{BF16})',
+                         f'^sum(%sum_state: {STATE}):']
+                for i in range(1,20):
+                    previous = '%d0' if i==1 else f'%sum{i-1}'
+                    body.append(f'%sum{i} = arith.addi {previous},%d{i} : i32')
+                body += ['%expected = arith.constant 20190 : i32',
+                         '%admitted = arith.cmpi eq,%sum19,%expected : i32',
+                         f'cf.cond_br %admitted,^slow_next(%sum_state : {STATE}),^finish(%sum_state,%a : {STATE},{BF16})',
+                         f'^slow_next(%sns: {STATE}):','%slow_one = arith.constant 1 : i32',
+                         '%sn = arith.addi %si,%slow_one : i32',
+                         f'cf.br ^slow(%sns,%sn,{names} : {STATE},i32,{types})',
+                         f'^finish(%es: {STATE},%result: {BF16}):',
+                         f'%done = "atlas.virtual_output_bf16"(%es,%result) {{index=0:i32}} : ({STATE},{BF16}) -> {STATE}',
+                         f'return %done : {STATE}']
+                source = wrap(body)
+                self.assertNotEqual(run(source,'--lower-atlas-virtual-to-machine').returncode,0)
+                spilled = run(source,'--spill-atlas-virtual','--verify-atlas-virtual-stream')
+                self.assertEqual(spilled.returncode,0,spilled.stderr)
+                self.assertIn('"atlas.virtual_restore"',spilled.stdout)
+                comparison = next(line for line in spilled.stdout.splitlines() if 'arith.cmpi slt,' in line)
+                fast_counter = comparison.split('arith.cmpi slt,',1)[1].split(',',1)[0].strip()
+                # It must remain a block argument, rather than a spill reload.
+                self.assertRegex(spilled.stdout,r'(?m)^\s*\^\w+\([^\n]*'+re.escape(fast_counter)+r': i32')
+                _,program = compile_program(spilled.stdout)
+                inputs = [(0x90000000,bytes([0x11])*2048),(0x90000800,bytes([0x22])*2048)]
+                memory = execute_copies(program,inputs)
+                wanted = inputs[0 if choose_fast else 1][1]
+                self.assertEqual(bytes(memory[0x90020000+i] for i in range(2048)),wanted)
+
+    def test_data_admission_guard_spills_without_losing_counted_dma_proof(self):
+        # Twenty loop-carried data scalars feed an equality admission guard.
+        # The separate unsigned counter and address recurrence must stay in
+        # SSA; protecting this data guard as an address guard exhausts XRF.
+        names = ', '.join(f'%d{i}' for i in range(20))
+        types = ', '.join(['i32']*20)
+        arguments = ', '.join(f'%d{i}: i32' for i in range(20))
+        body = [f'%s0 = "atlas.virtual_start"() : () -> {STATE}',
+                f'%s1,%initial = "atlas.virtual_input_bf16"(%s0) {{index=4:i32}} : ({STATE}) -> ({STATE},{BF16})',
+                '%zero = arith.constant 0 : i32','%base = arith.constant -1879048192 : i32']
+        body += [f'%entry{i} = arith.constant {i+1} : i32' for i in range(20)]
+        entry = ', '.join(f'%entry{i}' for i in range(20))
+        body += [f'cf.br ^loop(%s1,%zero,%base,%initial,{entry} : {STATE},i32,i32,{BF16},{types})',
+                 f'^loop(%ls: {STATE},%i: i32,%address: i32,%acc: {BF16},{arguments}):',
+                 '%limit = arith.constant 3 : i32','%more = arith.cmpi ult,%i,%limit : i32',
+                 f'cf.cond_br %more,^data(%ls : {STATE}),^exit(%ls,%acc : {STATE},{BF16})',
+                 f'^data(%ds: {STATE}):']
+        for i in range(1,20):
+            previous = '%d0' if i==1 else f'%sum{i-1}'
+            body.append(f'%sum{i} = arith.addi {previous},%d{i} : i32')
+        body += ['%expected = arith.constant 210 : i32',
+                 '%admitted = arith.cmpi eq,%sum19,%expected : i32',
+                 f'cf.cond_br %admitted,^load(%ds : {STATE}),^skip(%ds : {STATE})',
+                 f'^load(%read_state: {STATE}):','%bytes = arith.constant 2048 : i32',
+                 f'%loaded,%tile = "atlas.virtual_dma_load_bf16"(%read_state,%address,%bytes) : ({STATE},i32,i32) -> ({STATE},{BF16})',
+                 f'cf.br ^next(%loaded,%tile : {STATE},{BF16})',
+                 f'^skip(%skip_state: {STATE}):',f'cf.br ^next(%skip_state,%acc : {STATE},{BF16})',
+                 f'^next(%ns: {STATE},%result: {BF16}):',
+                 '%one = arith.constant 1 : i32','%stride = arith.constant 2048 : i32',
+                 '%in = arith.addi %i,%one : i32','%an = arith.addi %address,%stride : i32',
+                 f'cf.br ^loop(%ns,%in,%an,%result,{names} : {STATE},i32,i32,{BF16},{types})',
+                 f'^exit(%es: {STATE},%final: {BF16}):',
+                 f'%done = "atlas.virtual_output_bf16"(%es,%final) {{index=0:i32}} : ({STATE},{BF16}) -> {STATE}',
+                 f'return %done : {STATE}']
+        source = wrap(body)
+        self.assertNotEqual(run(source,'--lower-atlas-virtual-to-machine').returncode,0)
+        spilled = run(source,'--spill-atlas-virtual','--verify-atlas-virtual-stream')
+        self.assertEqual(spilled.returncode,0,spilled.stderr)
+        self.assertIn('"atlas.virtual_restore"',spilled.stdout)
+        machine,program = compile_program(spilled.stdout)
+        self.assertIn('dram_span = 6144 : i32',machine)
+        inputs = [(0x90000000+i*2048,bytes([0x40+i])*2048) for i in range(3)]
+        inputs.append((0x90002000,bytes([0x33])*2048))
+        memory = execute_copies(program,inputs)
+        self.assertEqual(bytes(memory[0x90020000+i] for i in range(2048)),inputs[2][1])
+
     def test_mixed_fp8_bf16_pressure_preserves_the_shared_register_file(self):
         source = pressure(16)
         start = f'%s0 = "atlas.virtual_start"() : () -> {STATE}'
@@ -358,11 +536,12 @@ class VirtualSpillingTest(unittest.TestCase):
     def test_spills_do_not_bypass_the_final_program_size_limit(self):
         from test_virtual_scheduling import wide_return_block
 
-        result = run(wide_return_block(32), "--spill-atlas-virtual")
+        source = wide_return_block(32).replace("attributes {", "attributes {atlas.program_size_limit_bytes = 4096 : i64, ", 1)
+        result = run(source, "--spill-atlas-virtual")
         self.assertEqual(result.returncode, 0, result.stderr)
         lowered = run(result.stdout, "--lower-atlas-virtual-to-machine")
         self.assertNotEqual(lowered.returncode, 0)
-        self.assertIn("2048-word policy limit", lowered.stderr)
+        self.assertIn("(budget=program-words, limit=1024, used=", lowered.stderr)
         self.assertEqual(lowered.stdout, "")
 
     def test_cfg_spill_writer_layout_and_dominance(self):
@@ -427,10 +606,32 @@ class VirtualSpillingTest(unittest.TestCase):
 
     def test_modified_physical_spill_address_is_caught(self):
         machine, _ = compile_program(raw_roundtrip())
-        changed = machine.replace("immediate = 33 : i32", "immediate = 34 : i32", 1)
+        changed = machine.replace("offset = 128 : i32", "offset = 136 : i32", 1)
         self.assertNotEqual(changed, machine)
         result = run(changed, "--verify-atlas-generated-schedule")
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("captured vector VMEM byte address mismatch", result.stderr)
+
+    def test_an_offset_reaches_to_the_end_of_a_bank_and_not_into_the_next_one(self):
+        # Bank 2 starts at word 131072. Its last tile takes the largest offsets, and the tile behind it a base of its own.
+        last, beyond = 131072 + 65536 - 512, 131072 + 65536
+        lines = ['%s0 = "atlas.virtual_start"() : () -> ' + STATE,
+                 f'%s1, %v = "atlas.virtual_input_bf16"(%s0) {{index = 0 : i32}} : ({STATE}) -> ({STATE}, {BF16})']
+        for n, word in enumerate((last, beyond)):
+            lines += [f'%s{2 * n + 2}, %saved{n} = "atlas.virtual_spill_bf16"(%s{2 * n + 1}, %v) {{slot_word = {word} : i32}} : ({STATE}, {BF16}) -> ({STATE}, {SAVED})',
+                      f'%s{2 * n + 3}, %v{n} = "atlas.virtual_reload_bf16"(%s{2 * n + 2}, %saved{n}) : ({STATE}, {SAVED}) -> ({STATE}, {BF16})']
+        lines += [f'%s{n + 6} = "atlas.virtual_output_bf16"(%s{n + 5}, %v{n}) {{index = {n} : i32}} : ({STATE}, {BF16}) -> {STATE}' for n in range(2)]
+        # The frame of a product loop goes on past the end of its bank.
+        source = wrap([*lines, f'return %s7 : {STATE}']).replace("attributes {", "attributes {atlas.product_loop, ", 1)
+        machine, program = compile_program(source, spill=False)
+        reached = [(kind, int(offset)) for kind, offset in re.findall(r'"atlas\.(vload|vstore)".*?offset = (-?\d+)', machine)]
+        for kind in ("vload", "vstore"):
+            self.assertLessEqual({(kind, 2032), (kind, 2040), (kind, 0), (kind, 8)}, set(reached))
+            self.assertLessEqual(max(offset for _, offset in reached), 2040)
+        data = bytes((i * 17 + i // 256) % 256 for i in range(2048))
+        memory = execute_copies(program, [(0x90000000, data)])
+        for output in (0x90020000, 0x90020800):
+            self.assertEqual(bytes(memory[output + i] for i in range(2048)), data)
 
     def test_completed_spill_slots_can_be_reused(self):
         source = raw_roundtrip()

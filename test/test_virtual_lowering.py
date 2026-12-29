@@ -174,6 +174,19 @@ class VirtualLoweringTest(unittest.TestCase):
         self.assertEqual(machine.returncode, 0, machine.stderr)
         self.assertIn('"atlas.vpu_reduce"', machine.stdout)
 
+    def test_column_sum_uses_checked_registered_pipeline(self) -> None:
+        source = virtual_chain(1).replace('kind = "relu"', 'kind = "col_sum"')
+        source = source.replace('"atlas.virtual_vpu_unary"', '"atlas.virtual_vpu_reduce"')
+        result = run("atlas-opt", source, "--atlas-compile-unscheduled")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('kind = "col_sum"', result.stdout)
+        for option in ("--verify-atlas-machine-stream", "--verify-atlas-generated-schedule", "--verify-atlas-timing"):
+            checked = run("atlas-opt", result.stdout, option)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+        invalid = run("atlas-opt", source.replace('kind = "col_sum"', 'kind = "column_sum"'))
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("unknown virtual reduce VPU kind", invalid.stderr)
+
     def test_loop_branch_and_edge_cycle_lower_to_checked_machine_streams(self) -> None:
         for name in ("loop", "branch", "swap_loop"):
             with self.subTest(name=name):
@@ -216,7 +229,21 @@ class VirtualLoweringTest(unittest.TestCase):
         self.assertNotEqual(changed, structured.stdout)
         rejected = run("atlas-opt", changed, "--finalize-atlas-llvm-calls")
         self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("timing resource conflict: VLOAD path 0 busy", rejected.stderr)
+        self.assertIn("timing resource conflict: VMEM bank 0 busy", rejected.stderr)
+
+    def test_operands_read_in_the_same_cycle_come_from_two_banks(self) -> None:
+        # The tiles are live together, so %t0 and %t16 would take m0 and m32, which share a bank.
+        output = '"atlas.virtual_output_bf16"(%io20, %t0)'
+        source = virtual_pressure(20)
+        self.assertEqual(source.count(f'    %io21 = {output}'), 1)
+        machine = lower(source.replace(
+            f'    %io21 = {output}',
+            '    %sum = "atlas.virtual_vpu_binary"(%t0, %t16) {kind = "add"} : '
+            '(!atlas.virtual_bf16, !atlas.virtual_bf16) -> !atlas.virtual_bf16\n'
+            f'    %io21 = {output.replace("%t0", "%sum")}'))
+        row, = (line for line in machine.splitlines() if '"atlas.vpu_binary"' in line)
+        lhs, rhs = (int(re.search(rf'{name} = (\d+) : i32', row)[1]) for name in ('lhs', 'rhs'))
+        self.assertNotEqual(lhs % 32, rhs % 32)
 
     def test_scalar_control_argument_has_explicit_register_abi(self) -> None:
         source = (EXAMPLES / "virtual_bf16_dynamic_branch_program.mlir").read_text()
@@ -271,7 +298,7 @@ class VirtualLoweringTest(unittest.TestCase):
         self.assertNotEqual(mutated, machine)
         result = run("atlas-emit", mutated)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("timing resource conflict: VLOAD path 0 busy", result.stderr)
+        self.assertIn("timing resource conflict: VMEM bank 0 busy", result.stderr)
         dynamic = (EXAMPLES / "virtual_bf16_dynamic_branch_program.mlir").read_text()
         missing_control = dynamic.replace(
             ", atlas.control_dram_base = 2415927296 : i64", "")

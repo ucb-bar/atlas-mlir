@@ -36,6 +36,9 @@ struct DMATransferPlacement {
 // layout, not a parameter: lowerPack's loop is written for exactly this row.
 constexpr unsigned kPackRelayoutRowWords = 8;
 
+// A function with FP8 values keeps m0..m31 for them and puts BF16 pairs above.
+constexpr unsigned kFP8Registers = 32;
+
 struct FixedResourcePlacement {
   unsigned tensorTemporary;
   unsigned scalarTemporary;
@@ -64,6 +67,7 @@ struct FixedResourcePlacement {
   unsigned dmaSizeReg;
   uint32_t spillWord;
   uint32_t spillWindowWords;
+  uint32_t loopSpillWindowWords;
   unsigned scaleReg;
   std::array<unsigned, 2> packSourceRegs;
   unsigned packDestinationReg;
@@ -87,12 +91,35 @@ struct FixedResourcePlacement {
   }
 };
 
+// The lowering marks a function that walks a rectangle of products, and its machine program keeps the mark.
+constexpr llvm::StringLiteral kAtlasProductLoop = "atlas.product_loop";
+
+// The spill frame of a function or a machine program, from FixedResourcePlacement::spillWord. A product loop holds the
+// tiles that every round reads there, so its frame runs on through VMEM banks 3 to 5, unless its ports lie in them.
+uint32_t atlasSpillFrameWords(Operation *program);
+// The same for a product loop whose ports start at a device address.
+uint32_t atlasLoopSpillFrameWords(uint64_t inputBase);
+
 enum class RegisterKind { BF16, FP8, Scalar };
 using RegisterCapacities = std::array<unsigned, 3>;
 
+// A literal operand implemented by one RV32 immediate ALU instruction, with
+// an optional Boolean finishing instruction. operand identifies the literal;
+// source is the other, register-valued input. finish is empty/invert/eq/ne.
+struct ScalarImmediate {
+  Value source;
+  StringRef kind, finish;
+  int32_t immediate;
+  unsigned operand;
+};
+std::optional<ScalarImmediate> scalarImmediateFor(Operation *operation);
+// True only for a nonempty-use literal whose every use is the dedicated
+// immediate operand selected above. Its source identity remains in CFG proof.
+bool isVirtualScalarImmediate(Value value);
+
 // The registers `value` takes once allocated: a pair for a BF16 tile, one
 // tensor register for an FP8 tile, one scalar register for an i1/i32 control.
-// None for a DMA immediate, which each launch builds (isVirtualDMAImmediate),
+// None for a DMA immediate or an ALU-only literal (isVirtualScalarImmediate),
 // a memory-resident entry control (isAtlasMemoryControl), or any other type.
 // A loaded tile takes them from where it is staged (stagingPoint).
 std::optional<RegisterKind> registerKindOf(Value value);
@@ -104,6 +131,13 @@ struct RegisterPressure {
   // operation where that many values need registers.
   unsigned peak = 0;
   Operation *peakAt = nullptr;
+  // Union of values held at all points attaining that peak, including
+  // operands/results. Pressure recovery must not demote unrelated phis.
+  llvm::SmallVector<Value> peakValues;
+  // When the values fit but one instruction would read two registers of an
+  // MREG bank: the value without a bank-safe register and the co-operands that
+  // block it. Spilling one shortens its lifetime to a reload per use.
+  llvm::SmallVector<Value> bankConflict;
   // The registers the coloring used; empty when it did not fit.
   std::optional<unsigned> used;
 };
@@ -125,6 +159,7 @@ public:
   // Query only mapped value kinds; placement references/views expire on rebuild.
   LogicalResult allocate(func::FuncOp function);
   LogicalResult verify() const;
+  bool workBudgetExhausted() const { return workExhausted; }
   unsigned tile(Value value) const;
   unsigned fp8(Value value) const;
   unsigned scalar(Value value) const;
@@ -158,6 +193,7 @@ private:
   llvm::DenseMap<Value, DMATransferPlacement> dmaTransfers;
   llvm::SmallVector<int32_t> scalarArgumentRegs;
   std::array<RegisterPressure, 3> pressure;
+  bool workExhausted = false;
   bool mixedFp8 = false;
   bool hasPack = false;
   const FixedResourcePlacement fixedResources;

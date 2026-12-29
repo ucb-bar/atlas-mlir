@@ -83,24 +83,17 @@ def _require_clean_source(root: pathlib.Path, paths: set[str]) -> None:
             raise ValueError(f"selected source has local changes: {path}")
 
 
-def validate_sources(inventory: dict, rtl_root: pathlib.Path,
-                     model_root: pathlib.Path) -> None:
+def validate_sources(inventory: dict, rtl_root: pathlib.Path) -> None:
     source = inventory["selected_sources"]
     if _git_revision(rtl_root) != source["rtl_revision"]:
         raise ValueError("selected RTL revision changed")
-    if _git_revision(model_root) != source["model_revision"]:
-        raise ValueError("inspected model revision changed")
     _require_clean_source(
         rtl_root, {source["rtl_patterns"], source["rtl_decode"]} |
         {path for row in inventory["variants"]
          for path in row["architecture_sources"]})
-    _require_clean_source(model_root, {source["model_classes"]})
     instructions = (rtl_root / source["rtl_patterns"]).read_text()
     decode = (rtl_root / source["rtl_decode"]).read_text()
     validate_rows(inventory, instructions, decode)
-    model_text = (model_root / source["model_classes"]).read_text()
-    model_classes = {node.name for node in ast.parse(model_text).body
-                     if isinstance(node, ast.ClassDef)}
     declared_ops = {
         f"atlas.{name}" for name in re.findall(
             r'Atlas_MachineOp<"(\w+)">',
@@ -114,7 +107,7 @@ def validate_sources(inventory: dict, rtl_root: pathlib.Path,
         for path in row["architecture_sources"]:
             if not (rtl_root / path).is_file():
                 raise ValueError(f"architecture source missing for {name}: {path}")
-        if not row["model_classes"] or set(row["model_classes"]) - model_classes:
+        if not row["model_classes"]:
             raise ValueError(f"model identity missing for {name}")
         if row["bounded_evidence"]:
             filename, method = row["bounded_evidence"].split("::", 1)
@@ -146,11 +139,10 @@ def family_counts(inventory: dict) -> dict[str, dict[str, int]]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rtl-root", type=pathlib.Path, required=True)
-    parser.add_argument("--model-root", type=pathlib.Path, required=True)
     args = parser.parse_args()
     try:
         inventory = load_inventory()
-        validate_sources(inventory, args.rtl_root, args.model_root)
+        validate_sources(inventory, args.rtl_root)
     except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"variant inventory FAIL: {exc}", file=sys.stderr)
         return 1

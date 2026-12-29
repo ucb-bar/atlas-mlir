@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from atlas_model_tile_bridge import _source_file, render_wrapper
+from atlas_model_link import render_wrapper
 
 
 class ModelTileBridgeTest(unittest.TestCase):
@@ -236,21 +236,6 @@ int main(void) {
             render_wrapper("kernel", 3, (0, 1))
         with self.assertRaisesRegex(ValueError, "layout"):
             render_wrapper("kernel", 1, (0, 2))
-
-    def test_artifacts_must_stay_inside_the_probe(self) -> None:
-        temporary_root = Path(os.environ.get("TMPDIR", ROOT / "out"))
-        temporary_root.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=temporary_root) as temporary:
-            root = Path(temporary)
-            inside = root / "bridge.mlir"
-            inside.write_text("module {}\n")
-            self.assertEqual(_source_file(root, inside.name), inside)
-            with self.assertRaisesRegex(ValueError, "escapes"):
-                _source_file(root, "../outside.mlir")
-            link = root / "link.mlir"
-            link.symlink_to(inside)
-            with self.assertRaisesRegex(ValueError, "escapes"):
-                _source_file(root, link.name)
 
 
 if __name__ == "__main__":

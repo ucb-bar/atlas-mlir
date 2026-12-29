@@ -1,3 +1,4 @@
+#include "Atlas/AtlasAddressAnalysis.h"
 #include "Atlas/AtlasGeneratedSchedule.h"
 #include "Atlas/AtlasBufferContractVerification.h"
 #include "Atlas/AtlasDMAContractVerification.h"
@@ -9,6 +10,7 @@
 #include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasStream.h"
 #include "Atlas/AtlasVerificationContext.h"
+#include "Atlas/AtlasWorkBudget.h"
 #include "mlir/Pass/Pass.h"
 
 using namespace mlir;
@@ -31,11 +33,14 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedSchedule(
     const AtlasVerificationContext &ctx) {
   assert(ctx.generated && "generated checks require the structural stage");
   ModuleOp module = ctx.module;
-  if (ctx.words.size() > kAtlasGeneratedWordLimit)
+  auto limit = atlasProgramWordLimit(module);
+  if (failed(limit)) return failure();
+  if (ctx.words.size() > *limit)
     return module.emitOpError("generated program exceeds the ")
-           << kAtlasGeneratedWordLimit << "-word policy limit ("
-           << ctx.words.size() << " words, including inserted delays)";
+           << *limit << "-word policy limit, including inserted delays"
+           << atlasLimit("program-words", *limit, ctx.words.size());
   if (failed(verifyAtlasTimingState(module)) || failed(requireAtlasGeneratedArtifact(module)) ||
+      failed(verifyAtlasBoundedDMAAddresses(ctx)) ||
       failed(verifyAtlasGeneratedDMAMemory(ctx)) || failed(verifyAtlasGeneratedDMAContract(ctx)) ||
       failed(verifyAtlasGeneratedMXUContract(ctx)) || failed(verifyAtlasGeneratedTileContract(ctx)) ||
       failed(verifyAtlasGeneratedCFGContract(ctx)) ||

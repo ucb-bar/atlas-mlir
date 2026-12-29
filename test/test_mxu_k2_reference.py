@@ -69,9 +69,6 @@ def _expected(inputs: tuple[bytes, bytes, bytes, bytes], *, continue_acc: bool) 
 
 class MXUK2ReferenceTest(unittest.TestCase):
     def test_typed_k_chain_matches_selected_assembler_and_llvm_object(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
         emitted = _emitted()
         self.assertEqual(len(emitted), 57)
         self.assertEqual(emitted, tuple(assembler.assemble(ASSEMBLY.read_text())))

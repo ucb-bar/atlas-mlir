@@ -1,4 +1,4 @@
-"""schedule-atlas-stream: list scheduling with the ported npu_model timing model."""
+"""schedule-atlas-stream: list scheduling with the Atlas timing model."""
 
 from __future__ import annotations
 

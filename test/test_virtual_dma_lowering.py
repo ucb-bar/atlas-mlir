@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from itertools import product
 import json
-import os
 from pathlib import Path
 import re
 import tempfile
 import unittest
 
 import atlas_assembler as assembler
+from check_dma_ring import check_binary
 from test_virtual_dma import (
     STATE, constants, copy, dma_load, dma_store, tile, wrap,
 )
@@ -20,6 +20,7 @@ from test_virtual_mxu_lowering import instructions
 
 
 MARKER = "atlas.virtual_dma_transfer"
+WINDOW = json.loads((ROOT / "runtime/selected-host-map.json").read_text())["dma_command_slots"] - 1
 STAGING_WORD = 131072
 MXU_EXAMPLES = {
     "fp8": ROOT / "test/examples/virtual_dma_mxu.mlir",
@@ -128,7 +129,9 @@ class VirtualDMALoweringTest(unittest.TestCase):
             result = run("atlas-opt", machine, option)
             self.assertEqual(result.returncode, 0, result.stderr)
         entries = instructions(machine)
-        self.assertEqual(tuple(entry["word_u32"] for entry in entries), emitted(machine))
+        words = emitted(machine)
+        self.assertEqual(tuple(entry["word_u32"] for entry in entries), words)
+        self.assertEqual(check_binary(b"".join(word.to_bytes(4, "little") for word in words))["status"], "PASS")
         return machine, entries
 
     def wait_checked(self, source: str, *schedule: str) -> tuple[str, list[dict]]:
@@ -209,7 +212,7 @@ class VirtualDMALoweringTest(unittest.TestCase):
         self.assert_distinct_dma_resources(entries, 2, 3)
         self.assert_wait_before(entries, store, 2)
 
-    def test_nine_stores_wait_before_reusing_a_pending_window(self) -> None:
+    def test_nine_stores_keep_seven_in_flight_and_wait_before_reusing_a_pending_window(self) -> None:
         _, entries = self.wait_checked(queued_transfers(stores=9))
         snapshots = observed(entries)
         launches = [(i, entry["fields"], registers[entry["fields"]["reg"]])
@@ -217,12 +220,13 @@ class VirtualDMALoweringTest(unittest.TestCase):
                     if entry["operation"] == "atlas.dma"]
         first, ninth = launches[1], launches[9]
         self.assertEqual((first[1]["channel"], first[2]), (ninth[1]["channel"], ninth[2]))
+        self.assertFalse(any(entry["operation"] == "atlas.dma_wait"
+                             for entry in entries[first[0] + 1:launches[WINDOW][0]]))
+        self.assert_wait_before(entries, launches[WINDOW + 1][0], first[1][MARKER])
         write = max(i for i in range(ninth[0]) if entries[i]["operation"] == "atlas.vstore")
-        self.assert_wait_before(entries, write, first[1][MARKER])
+        self.assertLess(launches[WINDOW + 1][0], write)
         fields = entries[write]["fields"]
-        self.assertEqual(snapshots[write][1][fields["base"]] + fields["offset"] * 8, first[2])
-        # All eight stores can remain in flight until the ninth reuses one.
-        self.assertFalse(any(entry["operation"] == "atlas.dma_wait" for entry in entries[first[0] + 1:launches[8][0]]))
+        self.assertEqual(snapshots[write][1][fields["base"]] + fields["offset"] * 32, first[2])
 
     def test_pack_leaves_an_independent_load_in_flight(self) -> None:
         # The PACK's relayout loop touches only its own scratch, so the load
@@ -275,9 +279,9 @@ class VirtualDMALoweringTest(unittest.TestCase):
         read = next(i for i, entry in enumerate(entries) if entry["operation"] == "atlas.vload")
         self.assertLess(launches[7][0], read)
         self.assertLess(read, ninth[0])
-        self.assert_wait_before(entries, read, first[1][MARKER])
+        self.assert_wait_before(entries, launches[WINDOW][0], first[1][MARKER])
         fields = entries[read]["fields"]
-        self.assertEqual(snapshots[read][1][fields["base"]] + fields["offset"] * 8, first[2])
+        self.assertEqual(snapshots[read][1][fields["base"]] + fields["offset"] * 32, first[2])
 
     def test_random_schedules_lower_twelve_loads_without_window_exhaustion(self) -> None:
         # Share the output address so random scalar hoisting cannot exhaust
@@ -286,6 +290,17 @@ class VirtualDMALoweringTest(unittest.TestCase):
             with self.subTest(seed=seed):
                 self.wait_checked(queued_transfers(12, shared_output=True),
                                   f"--schedule-atlas-virtual=random-seed={seed}")
+
+    def test_ring_wrap_waits_for_the_slot_owner_after_out_of_order_completions(self) -> None:
+        _, entries = self.wait_checked(queued_transfers(9))
+        # Wait for launch four even though launch ten has already completed.
+        waited = next(i for i, entry in enumerate(entries)
+                      if entry["operation"] == "atlas.dma_wait" and entry["fields"].get(MARKER) == 9)
+        boundary = next(i for i, entry in enumerate(entries)
+                        if entry["operation"] == "atlas.dma" and entry["fields"].get(MARKER) == 3 + WINDOW)
+        self.assertLess(waited, boundary)
+        self.assert_wait_before(entries, boundary, 3)
+        self.wait_checked(queued_transfers(9), "--schedule-atlas-virtual=random-seed=3")
 
     def test_pending_stream_is_rejected_by_physical_consumers(self) -> None:
         lowered = run("atlas-opt", copy(), "--lower-atlas-virtual-to-machine")
@@ -377,7 +392,7 @@ class VirtualDMALoweringTest(unittest.TestCase):
                     elif entry["operation"] == "atlas.dma_wait":
                         waits.append(fields["channel"])
                     elif entry["operation"] == "atlas.vload":
-                        loads.append(registers[fields["base"]] + fields["offset"] * 8)
+                        loads.append(registers[fields["base"]] + fields["offset"] * 32)
                 self.assertEqual(launches, [
                     (0, (4, 7, 9), STAGING_WORD, 0x80000000),
                     (1, (4, 7, 9), STAGING_WORD + 512, 0x80000800),
@@ -631,7 +646,17 @@ class VirtualDMALoweringTest(unittest.TestCase):
                 self.assertFalse(pending)
 
     def test_generated_pending_intervals_reject_missing_wrong_wait_and_unsafe_work(self) -> None:
+        from verification_support import insert_after
+
         machine, _ = self.checked(independent_work())
+        lines = machine.splitlines()
+        launch = next(i for i, line in enumerate(lines) if '"atlas.dma"' in line and MARKER in line)
+        # Supply an inert mutation site explicitly: lowering may reuse captured
+        # scalar literals and need no setup instruction inside this interval.
+        machine = insert_after(machine,launch,[('alu_imm',
+            'dst = 0 : i32, src = 0 : i32, immediate = 0 : i32, kind = "addi"')])
+        accepted = run('atlas-opt',machine,'--verify-atlas-generated-schedule','--verify-atlas-timing')
+        self.assertEqual(accepted.returncode,0,accepted.stderr)
         lines = machine.splitlines()
         launch = next(i for i, line in enumerate(lines) if '"atlas.dma"' in line and MARKER in line)
         wait = next(i for i in range(launch + 1, len(lines)) if '"atlas.dma_wait"' in lines[i])
@@ -729,9 +754,6 @@ class VirtualDMALoweringTest(unittest.TestCase):
                 self.assertEqual(object_words(machine), emitted(machine))
 
     def test_selected_assembler_matches_dma_and_vector_words(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
         for fmt in ("fp8", "bf16"):
             for entry in instructions(lower(copy(fmt))):
                 operation, fields = entry["operation"], entry["fields"]

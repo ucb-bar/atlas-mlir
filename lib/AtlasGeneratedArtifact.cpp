@@ -16,10 +16,21 @@ constexpr llvm::StringRef kContracts[] = {kAtlasDMAContract, kAtlasMXUContract,
 constexpr llvm::StringRef kPreserved[] = {
     kAtlasGeneratedMarker, kAtlasDMAContract, kAtlasMXUContract,
     kAtlasTileContract, kAtlasCFGContract, kAtlasSourceMemoryContract, kAtlasBufferContract,
-    kAtlasTimingState, kAtlasTimingProvider};
+    kAtlasTimingState, kAtlasTimingProvider, kAtlasProgramSizeLimit,
+    "atlas.dram_contract", "atlas.timing_assumptions"};
 } // namespace
 
 ArrayRef<StringRef> mlir::atlas::atlasPreservedModuleAttrs() { return kPreserved; }
+
+FailureOr<unsigned> mlir::atlas::atlasProgramWordLimit(Operation *op) {
+  Attribute raw = op->getAttr(kAtlasProgramSizeLimit);
+  if (!raw) return kAtlasGeneratedWordLimit;
+  auto bytes = dyn_cast<IntegerAttr>(raw);
+  if (!bytes || !bytes.getType().isSignlessInteger(64) || bytes.getInt() <= 0 ||
+      bytes.getInt() % 4 || uint64_t(bytes.getInt()) > kAtlasIMEMCapacityBytes)
+    return op->emitOpError("program size limit must be an aligned positive i64 within selected IMEM capacity");
+  return unsigned(bytes.getInt() / 4);
+}
 
 FailureOr<AtlasArtifactKind> mlir::atlas::classifyAtlasGeneratedArtifact(ModuleOp module) {
   Attribute marker = module->getAttr(kAtlasGeneratedMarker);
@@ -52,4 +63,15 @@ LogicalResult mlir::atlas::requireAtlasGeneratedArtifact(ModuleOp module) {
   if (*kind != AtlasArtifactKind::Generated)
     return module.emitOpError("expected an Atlas virtual-to-machine artifact");
   return success();
+}
+
+void mlir::atlas::dropAtlasGeneratedContracts(ModuleOp module) {
+  module->removeAttr(kAtlasGeneratedMarker);
+  for (StringRef name : kContracts)
+    module->removeAttr(name);
+  for (Operation &op : module.getBody()->getOperations()) {
+    for (StringRef tag : kTags)
+      op.removeAttr(tag);
+    op.removeAttr(kAtlasTagDMASlotLoad);
+  }
 }

@@ -25,7 +25,7 @@ from atlas_model_link import (
     _selection,
     main,
 )
-from atlas_model_tile_bridge import render_wrapper
+from atlas_model_link import render_wrapper
 from check_program_decode import decode_binary
 from check_variant_inventory import load_inventory
 

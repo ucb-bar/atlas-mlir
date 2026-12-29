@@ -242,24 +242,15 @@ input/output guards and size limits. The small byte/control executor treats DMA
 as atomic and is not a numerical or timing simulator. The existing Python
 virtual evaluator consumes pre-spill IR; it is not a production fallback.
 
-The optional model test uses Python 3.14, Torch, and `npu_model` revision
-`337e9f249f938a1dff007ddf8a763e5cd4b3aa2b`. With a Python environment that already
-has the model's dependencies, install this test-only package separately:
+The optional model test runs on penguin-perfmodel (rtl-numerics, interlocked). Set `ATLAS_PENGUIN_ROOT` as in the README, then run:
 
 ```sh
-uv pip install --python /path/to/python3.14 --no-deps --target out/model-deps \
-  https://github.com/ucb-ee194-tapeout/npu_model/archive/337e9f249f938a1dff007ddf8a763e5cd4b3aa2b.zip
-ATLAS_RUN_NPU_MODEL=1 ATLAS_OOT_BIN_DIR=build/bin \
-  PYTHONPATH=out/model-deps:.:test /path/to/python3.14 -m unittest -v \
-  test_spill_model_execution
+ATLAS_OOT_BIN_DIR=build/bin PYTHONPATH=python:python/atlas_mlir/exactness:.:test \
+  python3 -m unittest -v test_spill_model_execution
 ```
 
-It independently decodes emitted words using the selected RTL inventory and
-requires each model instruction object to re-encode identically. It then runs
-seven programs with VMEM noise and checks outputs, inputs, guards, halt and runtime
-errors. The model executes instruction objects, not a binary decoder. These are
-standalone model checks, not RTL, full-SoC, FPGA or whole-model qualification.
-The compiler does not import or require `npu_model`.
+Every emitted word must pass the selected RTL decoder. The test then runs 7 spill programs with VMEM filled with 0xCD, and checks outputs, unchanged inputs, guards, and the halt. These are standalone model checks, not RTL, full-SoC, FPGA or whole-model qualification.
+The compiler does not import or require the reference model.
 
 The optional model suite also runs ten MXU pressure cases: raw BF16
 save/restore, seeded continuation, reset/spill/continuation, and one- and

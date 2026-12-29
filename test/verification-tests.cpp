@@ -1,3 +1,4 @@
+#include "Atlas/AtlasLineLoads.h"
 #include "VerificationTestSupport.h"
 
 using namespace atlas_test;
@@ -6,9 +7,9 @@ int main(int argc, char **argv) {
   static const std::pair<llvm::StringRef, Suite> suites[] = {
       {"buffer-contract", runBufferContract}, {"cfg-contract", runCFGContract},
       {"dma-allocation", runDMAAllocation}, {"dma-helper", runDMAHelper},
-      {"mxu-allocation", runMXUAllocation}, {"mxu-contract", runMXUContract}, {"pack-loop", runPackLoop},
+      {"line-loads", runLineLoads}, {"mxu-allocation", runMXUAllocation}, {"mxu-contract", runMXUContract}, {"pack-loop", runPackLoop},
       {"source-memory-contract", runSourceMemoryContract}, {"tile-contract", runTileContract},
-      {"timing-provider", runTimingProvider}};
+      {"timing-provider", runTimingProvider}, {"timing-graph", runTimingGraph}};
   const auto *selected = llvm::find_if(suites, [&](const auto &suite) { return argc == 2 && suite.first == argv[1]; });
   if (selected == std::end(suites)) {
     llvm::errs() << "usage: " << argv[0] << " <suite>; suites:";
@@ -23,6 +24,7 @@ int main(int argc, char **argv) {
   atlas::registerInsertAtlasDMAWaitsPass();
   atlas::registerInsertAtlasDelaysPass();
   atlas::registerScheduleAtlasStreamPass();
+  atlas::registerLoadAtlasLinesPass();
   MLIRContext context(registry);
   ScopedDiagnosticHandler handler(&context, [](Diagnostic &diagnostic) {
     llvm::raw_string_ostream stream(diagnostics);

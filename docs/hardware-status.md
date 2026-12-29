@@ -3,17 +3,21 @@
 This page lists which Atlas instructions have run on the RTL, what they
 actually compute there, and where the RTL disagrees with `npu_model`.
 
-All results are for the pinned RTL, `atlas-npu`
+Except for the VCS bias check below, results are for the pinned RTL, `atlas-npu`
 `0079c0541111197741a231c002e3843fa6f545b2` (its `sp26-fp-units` submodule is
-at `9a0cc09c41ab918a3548580185f39cca8d559e0d`). The software model it is
-compared against is `npu_model-atlas`
-`5bb08624d6bdc05ee5ea6e6f73b9c44c02f1459d`. Later revisions of either may
-behave differently.
+at `9a0cc09c41ab918a3548580185f39cca8d559e0d`). The software model it was
+compared against is `npu_model` `b97b2f5a97e432141c4ef8504bec396651d77a8f`.
+Later revisions of either may behave differently.
+
+penguin-perfmodel, pinned by `PENGUIN_PIN` in `python/atlas_mlir/exactness/penguin_model.py`, is the Atlas reference model. The model comparisons on this page were measured on npu_model b97b2f5 and were not repeated on penguin-perfmodel.
 
 "Tested on the RTL" means: the test builds a short Atlas program from the
-dialect, checks that its words match both the RTL repo's own assembler
-(`baremetal/assembler.py`) and the object file produced through LLVM, then
-runs those words on an ARC (arcilator) build of the standalone `AtlasCore`.
+dialect, checks that its words match the object file produced through LLVM,
+then runs those words on an ARC (arcilator) build of the standalone `AtlasCore`.
+The results on this page were recorded when those words also matched the RTL
+repo's own assembler (`baremetal/assembler.py`). The tests now take reference
+words from `test/atlas_assembler.py`, which encodes with penguin-perfmodel's
+ISA table.
 ModeLIR's TileLink driver preloads DRAM, starts the program at reset and runs
 it to `ECALL`. The test compares every output byte against an expected result
 computed in Python, either with exact rational arithmetic or with a port of
@@ -46,7 +50,7 @@ round the same way, so a compiler must pick one numerical rule per unit.
 | `VMATMUL.MXU0` (reset) | Works | Adds each FP8 x FP8 product to a BF16 accumulator in K order, rounding to BF16 nearest-even after every step. Checked on every finite normal E4M3 code, mixed tiles, and `+0`/`-0` activations (`-0` behaves like `+0`). | [test_mxu_numerics.py](../test/test_mxu_numerics.py), [test_mxu0_signed_zero_reference.py](../test/test_mxu0_signed_zero_reference.py) |
 | `VMATMUL.ACC.MXU0` | Works | Continues from the stored BF16 accumulator with the same per-step rounding. Two K tiles of 32 checked. | [test_mxu_k2_reference.py](../test/test_mxu_k2_reference.py) |
 | MXU0 K head padding | Works | Padding a short K tile with leading FP8 `+0` does not change the result (K=31 and K=65 cases). | [HeadPadDiagnosticTest.scala](../test/rtl/HeadPadDiagnosticTest.scala) |
-| `VMATMUL.MXU1` (reset) | Limited | Aligns all 32 products to one exponent anchor, sums them as integers, rounds once to BF16. Small products can be shifted out: 30 products of (1/64)^2 next to large cancelling terms give `0x0000`, not `0x3bf0`. The compiler only accepts E4M3 codes {0, ±1, ±2} for MXU1. | [test_mxu1_reference.py](../test/test_mxu1_reference.py), [AnchorDiagnosticTest.scala](../test/rtl/AnchorDiagnosticTest.scala), [test_mxu1_bounded_reference.py](../test/test_mxu1_bounded_reference.py) |
+| `VMATMUL.MXU1` (reset) | Limited | Aligns all 32 products to one exponent anchor, sums them as integers, rounds once to BF16. Small products can be shifted out: 30 products of (1/64)^2 next to large cancelling terms give `0x0000`, not `0x3bf0`. For MXU1 the compiler admits only the E4M3 bytes `{0} ∪ [8,126] ∪ [136,254]`: positive zero and the finite normal codes up to magnitude 448 (`python/atlas_mlir_native/mxu1_lane.py`). Negative zero, subnormals, and NaN refuse. | [test_mxu1_reference.py](../test/test_mxu1_reference.py), [AnchorDiagnosticTest.scala](../test/rtl/AnchorDiagnosticTest.scala), [test_quantized_k32_domain.py](../test/test_quantized_k32_domain.py) |
 | `VMATMUL.ACC.MXU1` | Limited | Rounds to BF16 once per K tile, not once over the whole K. Checked with zero, ±1 and ±1/16 inputs. | [test_mxu1_continuation_reference.py](../test/test_mxu1_continuation_reference.py) |
 | `VMATPOP.BF16`, both units | Works | Pops a BF16 pair (two 16-column halves). | (all matmul tests) |
 | `VMATPUSH.ABF16`, `VMATPOP.FP8`, both units | Untested | | |
@@ -68,9 +72,9 @@ bases must be even; the verifier rejects odd bases.
 | `VMIN.BF16`, `VMAX.BF16` | Works | Compares raw bit patterns, not IEEE values: `-0 < +0`, and NaNs are ordered by their bits (negative NaN is the smallest value, positive NaN the largest). Ties pick the second operand. | [test_vpu_min_reference.py](../test/test_vpu_min_reference.py), [test_vpu_max_reference.py](../test/test_vpu_max_reference.py) |
 | `VMOV` | Limited | Moves a full register pair. Checked once, as a mutation of the ReLU test. | [test_vpu_relu_reference.py](../test/test_vpu_relu_reference.py) |
 | `VRELU` | Works | Negative finite values become `+0`; non-negative values pass through bit for bit. `-0`, NaN, infinities and subnormals not checked. | [test_vpu_relu_reference.py](../test/test_vpu_relu_reference.py) |
-| `VRECIP.BF16` | Works | Lookup-table approximation, not IEEE reciprocal. All 65,536 inputs match a port of the RTL table. Zero and subnormals give signed infinity; infinity and NaN give signed zero. The native compiler accepts positive normals in [1, 32]. | [test_vpu_recip_reference.py](../test/test_vpu_recip_reference.py), [characterize_vpu_recip.py](../test/diagnostics/characterize_vpu_recip.py) |
+| `VRECIP.BF16` | Works | Lookup-table approximation, not IEEE reciprocal. All 65,536 inputs match a port of the RTL table. Zero and subnormals give signed infinity; infinity and NaN give signed zero. The reference lane accepts positive normals in [1, 32]. | [test_vpu_recip_reference.py](../test/test_vpu_recip_reference.py), [characterize_vpu_recip.py](../test/diagnostics/characterize_vpu_recip.py) |
 | `VSQRT` | Works | Lookup-table approximation. Ignores the sign, so `sqrt(-4) = 2`. Zero, subnormals and NaN give `+0`; infinity gives `+inf`. All 65,536 inputs match a port of the RTL table. | [test_vpu_sqrt_reference.py](../test/test_vpu_sqrt_reference.py), [characterize_vpu_sqrt.py](../test/diagnostics/characterize_vpu_sqrt.py) |
-| `VEXP` | Limited | Fixed-point LUT approximation of `e^x`, not exact `exp`. The native compiler accepts normal inputs in [-80, 80] and `±0`; one generated panel ran on the RTL. | [test_vpu_exp_native_reference.py](../test/test_vpu_exp_native_reference.py) |
+| `VEXP` | Limited | Fixed-point LUT approximation of `e^x`, not exact `exp`. The reference lane accepts normal inputs in [-80, 80] and `±0`; one generated panel ran on the RTL. | [test_vpu_exp_native_reference.py](../test/test_vpu_exp_native_reference.py) |
 | `VEXP2` | Limited | Only integer inputs checked. Input 89 and above returns `+inf` even though 2^89 fits in BF16; 88 is finite. `±0` gives 1, `-inf` gives 0. | [test_vpu_exp2_reference.py](../test/test_vpu_exp2_reference.py) |
 | `VSQUARE.BF16` | Limited | Only powers of two and special values checked. NaN, zero and subnormals give `+0`; overflow gives `+inf`. | [test_vpu_square_reference.py](../test/test_vpu_square_reference.py) |
 | `VCUBE.BF16` | Limited | Only powers of two and special values checked. Keeps the sign: NaN, zero and subnormals give signed zero; overflow gives signed infinity. | [test_vpu_cube_reference.py](../test/test_vpu_cube_reference.py) |
@@ -87,7 +91,7 @@ A BF16 register pair holds a 32x32 tile as two 32-row registers of 16 lanes
 | `VREDMIN.ROW.BF16` | Works | Full 32-lane row minimum, broadcast. Raw-bit compare as for `VMIN`. Checked on finite values with a unique winner. | [test_vpu_row_min_reference.py](../test/test_vpu_row_min_reference.py) |
 | `VREDMAX.ROW.BF16` | Works | Full 32-lane row maximum, broadcast. Raw-bit compare, checked including NaN and `±0`. | [test_vpu_row_max_reference.py](../test/test_vpu_row_max_reference.py) |
 | `VREDSUM.BF16` (column) | Limited | 64x16 layout (see below). Adds rows serially in FP32 nearest-even, then truncates to the top 16 bits. | [test_vpu_col_sum_reference.py](../test/test_vpu_col_sum_reference.py) |
-| `VREDMIN.BF16`, `VREDMAX.BF16` (column) | Limited | 64x16 layout (see below). Checked on finite normal values. | [test_vpu_col_min_reference.py](../test/test_vpu_col_min_reference.py), [test_vpu_col_max_reference.py](../test/test_vpu_col_max_reference.py) |
+| `VREDMIN.BF16`, `VREDMAX.BF16` (column) | Limited | 64x16 layout (see below). ARC checked finite normal values. For max, SoC VCS on `atlas-npu` `2ae0bef2` also matched both expected output hashes for `two_mlp` fixture 0 and its one-byte mutation with 63 rows of BF16 negative infinity padding. | [test_vpu_col_min_reference.py](../test/test_vpu_col_min_reference.py), [test_vpu_col_max_reference.py](../test/test_vpu_col_max_reference.py) |
 
 ## Formats and data movement
 
@@ -96,8 +100,10 @@ A BF16 register pair holds a 32x32 tile as two 32-row registers of 16 lanes
 | `VLOAD`, `VSTORE` | Works | Raw byte copy between VMEM and a matrix register. The RTL needs a 1 KiB aligned base and a transfer inside one VMEM bank; the verifier does not check this, so the compiler must. | [test_vload_vstore_reference.py](../test/test_vload_vstore_reference.py) |
 | `VLI.ALL` | Works | Writes the raw 16-bit immediate (no conversion) to every lane of both registers in the pair. | [test_vli_all_reference.py](../test/test_vli_all_reference.py) |
 | `VLI.ROW`, `VLI.COL`, `VLI.ONE` | Works | Raw 16-bit immediate. ROW fills row 0 of both registers in the pair. COL fills lane 0 of every row and ONE fills row 0, lane 0, each in one register only; all other lanes of that register become zero. | [test_vli_selective_reference.py](../test/test_vli_selective_reference.py) |
-| `VFP8PACK`, `VFP8UNPACK` | Limited | E8M0 scale code `c` means 2^(c-127), set with `SELI`. Pack joins two consecutive physical BF16 rows into one 32-byte FP8 row: packed row 0 is rows 0 and 1 of the first register. Only powers of two and zero checked. | [test_vpu_e8m0_pack_reference.py](../test/test_vpu_e8m0_pack_reference.py) |
+| `VFP8PACK`, `VFP8UNPACK` | Limited | Raw scale code `c` means 2^min(c-127,127), set with `SELI`. Pack joins two consecutive physical BF16 rows into one 32-byte FP8 row: packed row 0 is rows 0 and 1 of the first register. Only powers of two and zero checked. | [test_vpu_e8m0_pack_reference.py](../test/test_vpu_e8m0_pack_reference.py) |
 | `VTRPOSE.XLU` | Works | 32x32 byte transpose. Reads the whole source before writing, so source and destination may be the same register. | [test_xlu_reference.py](../test/test_xlu_reference.py) |
+
+The later [raw PACK scale audit](pack-scale-domain.md) establishes all byte codes 0..255 by source and npu_model execution. The exponent shift clamps at +127, so raw 255 aliases 254. The checked-in hardware PACK test uses codes 126 and 128; the wider software admission is not additional hardware execution evidence. FP8 pop has the opposite scale direction and a reserved-code difference described in that audit.
 
 ## Scalar control
 
@@ -112,8 +118,8 @@ jumps have one delay slot.
 | `BEQ`, `BLT` | Works | One delay slot. The encoded byte displacement is twice the word distance. Backward loops work. | [test_branch_reference.py](../test/test_branch_reference.py), [test_branch_two_positions_loop_reference.py](../test/test_branch_two_positions_loop_reference.py) |
 | `BNE`, `BGE`, `BLTU`, `BGEU` | Untested | | |
 | `JAL` | Works | Target = word PC + displacement/2; link = word index of the delay slot. LLVM lowering requires the target to be inside the same block. | [test_jal_reference.py](../test/test_jal_reference.py) |
-| `JALR` | Limited | Target = `rs1 + imm` as a word index, low bit not cleared. LLVM lowering only accepts targets it can compute from `LUI`/`ADDI` constants in a straight-line prefix. Targets loaded from memory are rejected (not usable). | [test_jalr_reference.py](../test/test_jalr_reference.py), [test_jalr_load_delay_reference.py](../test/test_jalr_load_delay_reference.py) |
-| `DELAY` | Works | Stalls fetch for the given count (unsigned 12 bits, 0..4095): `DELAY 4` holds the next instruction 4 cycles. Counts 0 and 4 checked. | [test_delay_reference.py](../test/test_delay_reference.py) |
+| `JALR` | Limited | Target = `rs1 + imm` as a word index, low bit not cleared. LLVM lowering only accepts targets it can compute from `LUI`/`ADDI` constants in a straight-line prefix. Targets loaded from memory are rejected (not usable). `tools/transfer_calls.py` also admits `JALR x0, link, 1` as the return of a transfer routine, see [instruction memory](instruction-memory.md#capacity-and-control-flow). | [test_jalr_reference.py](../test/test_jalr_reference.py), [test_jalr_load_delay_reference.py](../test/test_jalr_load_delay_reference.py), [test_transfer_calls.py](../test/test_transfer_calls.py) |
+| `DELAY` | Works | Stalls fetch for the given count (unsigned 12 bits, 0..4095): `DELAY 4` holds the next instruction 4 cycles. Counts 0 and 4 checked. In the delay slot of a `JAL`, `JALR`, or `BNE` it holds the word that runs next for its full count (chip probe with counts 0, 1, 2, 33, 700, and 4095; ScalarCore.scala:226, 248, 325, and 335 to 343). An `ECALL`, an `EBREAK`, or an illegal word there is not held, as after any `DELAY`. `tools/check_delay_floors.py` refuses a `DELAY` in a delay slot except in the call of a transfer routine, whose slot is `DELAY 3`. | [test_delay_reference.py](../test/test_delay_reference.py) |
 | `FENCE` | Works | A no-op. It does not wait for scalar loads or DMA. | [test_fence_reference.py](../test/test_fence_reference.py) |
 | `ECALL` | Works | Halts the core. Every test ends with it. | |
 | CSR ops (`CSRRW` ... `CSRRCI`) | Untested | Used by tests to write debug CSRs `0xc10`/`0xc11`, but not tested on their own. Only `0xC00..0xC03` and `0xC10..0xC11` exist; any other address reads the cycle counter, so the verifier rejects it. | |
@@ -129,7 +135,7 @@ jumps have one delay slot.
 
 ## RTL vs npu_model differences
 
-Where they disagree, the compiler follows the RTL.
+Where they disagree, the compiler follows the RTL. This table describes npu_model b97b2f5 and was not repeated on penguin-perfmodel.
 
 | Area | RTL | npu_model |
 | --- | --- | --- |
@@ -176,9 +182,8 @@ Set these for the Python tests in `test/`:
 | --- | --- |
 | `ATLAS_OOT_BIN_DIR` | `bin/` of this repo's build (`atlas-opt`, `atlas-emit`) |
 | `ATLAS_LLVM_BIN` | LLVM tools used to build object files (`mlir-translate`, `llc`) |
-| `ATLAS_ASSEMBLER_ROOT` | `baremetal/` of the pinned `atlas-npu` checkout |
 | `ATLAS_RTL_ROOT` | the pinned `atlas-npu` checkout |
-| `ATLAS_MODEL_ROOT` | the pinned `npu_model-atlas` checkout (inventory check only) |
+| `ATLAS_PENGUIN_ROOT` | the pinned `penguin-perfmodel` checkout, built with `--features rtl-numerics`; its `src/hardware/*.rs` also feed the staleness check of `lib/AtlasIssueRulesTable.inc` |
 | `ATLAS_ARC_MODEL`, `ATLAS_ARC_STATE` | ARC build of the standalone `AtlasCore` from the pinned RTL: shared library and state JSON |
 | `ATLAS_MODELIR_ROOT` | ModeLIR checkout providing `mlc.backends.cosim_atlas` |
 
@@ -218,17 +223,18 @@ ATLAS_MXU0_HEAD_PAD_FIXTURE="$WORK/mxu0-head-pad" \
 
 `CompiledProgramAtlasCoreDiagnosticTest.scala` and
 `CompiledProgramScalarCoreDiagnosticTest.scala` run whole compiled programs;
-[native-merlin-binding.md](native-merlin-binding.md) covers them.
+[Merlin OOT guide](merlin-oot.md) covers them.
 
-`tools/check_variant_inventory.py --rtl-root ... --model-root ...` checks the
-inventory JSON against the pinned sources (bit patterns, decoder controls,
-dialect op names, test names) and exits nonzero on drift. The CTest run does
-the same when `ATLAS_RTL_ROOT` and `ATLAS_MODEL_ROOT` are set.
+`tools/check_variant_inventory.py --rtl-root ...` checks the inventory JSON
+against the pinned RTL (bit patterns, decoder controls, dialect op names, test
+names) and exits nonzero on drift. The CTest run does the same when
+`ATLAS_RTL_ROOT` is set. `tools/model_instructions.py` parses
+penguin-perfmodel's ISA table for `test/atlas_assembler.py`.
 
 ## Limits
 
-- Every result above is a diagnostic run on the standalone `AtlasCore` or a
-  single RTL block. Nothing has run on the full SoC or an FPGA.
+- Only the bias check above ran on the full SoC in VCS. The other checks ran
+  on the standalone `AtlasCore` or a single RTL block. No FPGA run is covered.
 - Most tests cover one register pair, one program layout and two input panels.
   Other registers, overlapping operations and in-place use are mostly untested.
 - Test programs use fixed `DELAY` padding copied from public RTL examples

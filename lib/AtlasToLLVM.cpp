@@ -41,10 +41,11 @@ void emitWordBlock(ModuleOp module, ArrayRef<uint32_t> words) {
       builder, loc, "atlas_program", LLVM::LLVMFunctionType::get(voidType, {}));
   Block *entry = function.addEntryBlock(builder);
   builder.setInsertionPointToStart(entry);
-  LLVM::InlineAsmOp::create(
-      builder, loc, TypeRange{}, ValueRange{}, assembly, "~{memory}",
-      /*has_side_effects=*/true, /*is_align_stack=*/false,
-      LLVM::TailCallKind::None, LLVM::AsmDialectAttr{}, ArrayAttr{});
+  LLVM::InlineAsmOp::Properties properties{};
+  properties.setAsmString(builder.getStringAttr(assembly));
+  properties.setConstraints(builder.getStringAttr("~{memory}"));
+  properties.setHasSideEffects(builder.getUnitAttr());
+  LLVM::InlineAsmOp::create(builder, loc, TypeRange{}, ValueRange{}, properties);
   LLVM::ReturnOp::create(builder, loc, ValueRange{});
 }
 

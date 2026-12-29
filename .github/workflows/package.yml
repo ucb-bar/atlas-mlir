@@ -1,0 +1,163 @@
+name: Package
+on:
+  push:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  ATEN_CPU_CAPABILITY: default
+  MERLIN_REVISION: 3967b3d0c20901482eb21245c76cfd1ace053af9
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check the Merlin pin against the package requirements
+        shell: bash
+        run: |
+          python - <<'PYCODE'
+          import tomllib
+          from pathlib import Path
+          project = tomllib.loads(Path('pyproject.toml').read_text())['project']
+          import os
+          merlin = next(r for r in project['optional-dependencies']['oot'] if r.startswith('merlin '))
+          assert os.environ['MERLIN_REVISION'] in merlin
+          PYCODE
+      - uses: actions/checkout@v4
+        with:
+          repository: ucb-bar/merlin
+          ref: ${{ env.MERLIN_REVISION }}
+          path: out/package-merlin
+      - name: Save compiler interpreter
+        shell: bash
+        run: echo "COMPILER_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: ci/environment.yml
+          cache-environment: true
+      - name: Build sdist and wheel from sdist
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: '2'
+        run: |
+          export CMAKE_ARGS="-DMLIR_DIR=$CONDA_PREFIX/lib/cmake/mlir -DLLVM_DIR=$CONDA_PREFIX/lib/cmake/llvm"
+          git diff --exit-code HEAD
+          git rev-parse HEAD > SOURCE_REVISION
+          python -m pip install build
+          python -m build
+      - uses: actions/checkout@v4
+        with:
+          repository: riscv-software-src/riscv-tests
+          ref: 61d7d4863db26c864aeeb84c8381b614b762085e
+          path: out/runtime/toolchains/riscv-tools/riscv-tests
+          submodules: true
+      - uses: actions/checkout@v4
+        with:
+          repository: riscv-software-src/riscv-isa-sim
+          ref: 609dbe0b9994154833039209fa37151e7c05e9d4
+          path: out/spike
+      - uses: actions/checkout@v4
+        with:
+          repository: ucb-bar/Baremetal-IDE
+          ref: 076e2dbba16f1a0e1c252ca90e39d7a601cd3783
+          path: out/Baremetal-IDE
+      - name: Read the Penguin revision
+        id: penguin
+        run: echo "revision=$(PYTHONPATH=python python -c 'from atlas_mlir.exactness.penguin_model import PENGUIN_PIN; print(PENGUIN_PIN)')" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ucb-ee194-tapeout/penguin-perfmodel
+          ref: ${{ steps.penguin.outputs.revision }}
+          path: out/package-penguin
+      - name: Build and record the RTL numerics runner for this test job
+        run: |
+          PYTHONPATH=python python -m atlas_mlir.exactness.penguin_model out/package-penguin
+          echo "MERLIN_PENGUIN_PERFMODEL=$PWD/out/package-penguin/target/release/npu-model-rs" >> "$GITHUB_ENV"
+      - name: Build Spike for the host phase execution test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y device-tree-compiler libfl2
+          prefix="$GITHUB_WORKSPACE/out/runtime/.conda-env/riscv-tools"
+          micromamba create -y -p "$(dirname "$prefix")" -c ucb-bar -c conda-forge riscv-tools=1.0.6
+          ln -sf libmlir_c_runner_utils.so.23.1 "$CONDA_PREFIX/lib/libmlir_c_runner_utils.so"
+          echo "RISCV=$prefix" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          mkdir out/spike-build
+          cd out/spike-build
+          ../spike/configure --prefix="$GITHUB_WORKSPACE/out/spike-install" --without-boost --without-boost-asio --without-boost-regex
+          make -j2
+          make install
+          rm -rf "$GITHUB_WORKSPACE/out/spike-build"
+          ln -s "$GITHUB_WORKSPACE/out/spike-install/bin/spike" "$prefix/bin/spike"
+      - name: Build and test the compiler
+        run: |
+          "$COMPILER_PYTHON" -m pip install "torch==2.10.0+cpu" --index-url https://download.pytorch.org/whl/cpu
+          "$COMPILER_PYTHON" -m pip install "$(echo dist/*.whl)[oot,test]" tabulate
+          "$COMPILER_PYTHON" -c 'from atlas_mlir.torchao import setup; setup()'
+          export ATLAS_TORCHAO_ROOT="$("$COMPILER_PYTHON" -c 'from atlas_mlir.torchao import source_root; print(source_root())')"
+          export MERLIN_NATIVE_ROOT="$GITHUB_WORKSPACE/out/package-merlin"
+          export MERLIN_OOT_DESIGN="$MERLIN_NATIVE_ROOT/examples/designs/atlas/spec"
+          export ATLAS_MERLIN_SPEC="$MERLIN_OOT_DESIGN"
+          export SPIKE="$GITHUB_WORKSPACE/out/spike-install/bin/spike"
+          export ATLAS_BAREMETAL_IDE="$GITHUB_WORKSPACE/out/Baremetal-IDE"
+          export COMPOSED_MODEL_PYTHON="$COMPILER_PYTHON"
+          export MERLIN_EXT_CHIPYARD="$GITHUB_WORKSPACE/out/runtime"
+          export MERLIN_MLIR_INSTALL="$CONDA_PREFIX" ATLAS_LLVM_BIN="$CONDA_PREFIX/bin"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMLIR_DIR="$CONDA_PREFIX/lib/cmake/mlir" -DPython3_EXECUTABLE="$COMPILER_PYTHON" -DATLAS_PENGUIN_ROOT="$GITHUB_WORKSPACE/out/package-penguin"
+          cmake --build build --parallel 2
+          PYTHONPATH="$GITHUB_WORKSPACE/out/package-merlin/src:$GITHUB_WORKSPACE/out/package-merlin" ctest --test-dir build --output-on-failure --parallel 2 --no-tests=error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atlas-mlir-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+  installed-wheel:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: atlas-mlir-linux-x86_64
+          path: dist
+      - name: Install pinned compiler stack and exporter sources
+        run: |
+          python -m venv "$RUNNER_TEMP/oot-env"
+          echo "$RUNNER_TEMP/oot-env/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/oot-env/bin/python" -m pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/oot-env/bin/python" -m pip install "$(echo dist/*.whl)[oot,test]"
+          "$RUNNER_TEMP/oot-env/bin/python" -m pip check
+          "$RUNNER_TEMP/oot-env/bin/python" -c 'from atlas_mlir.torchao import setup; setup()'
+      - uses: actions/checkout@v4
+        with:
+          repository: ucb-bar/merlin
+          ref: ${{ env.MERLIN_REVISION }}
+          path: out/package-merlin
+      - name: Admit an authored FX export outside the checkout
+        env:
+          PYTHONPATH: ${{ github.workspace }}/out/package-merlin/src
+          MERLIN_OOT_DESIGN: ${{ github.workspace }}/out/package-merlin/examples/designs/atlas/spec
+        run: |
+          export TMPDIR="$RUNNER_TEMP/atlas-work"
+          mkdir -p "$TMPDIR"
+          cd "$RUNNER_TEMP"
+          python "$GITHUB_WORKSPACE/ci/smoke_wheel.py"
+          python -m pytest "$GITHUB_WORKSPACE/test/test_deployment.py" -q --basetemp "$TMPDIR/pytest-driver"
+      - name: Check raw export preservation and adapter rejection cases
+        run: |
+          export TMPDIR="$RUNNER_TEMP/atlas-work"
+          mkdir -p "$TMPDIR" out
+          python -m pytest adapter/tests/test_adapter.py -q --basetemp out/pytest-adapter

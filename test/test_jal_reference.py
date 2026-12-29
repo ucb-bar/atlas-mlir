@@ -25,9 +25,6 @@ def _emitted() -> tuple[int, ...]:
 
 class JALReferenceTest(unittest.TestCase):
     def test_typed_words_match_selected_assembler_and_llvm_object(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
         words = _emitted()
         self.assertEqual(len(words), 8)
         self.assertEqual(words, tuple(assembler.assemble(ASSEMBLY.read_text())))
@@ -68,10 +65,10 @@ class JALReferenceTest(unittest.TestCase):
 
     def test_selected_core_executes_direct_target_link_and_one_slot(self) -> None:
         keys = ("ATLAS_ARC_MODEL", "ATLAS_ARC_STATE", "ATLAS_MODELIR_ROOT",
-                "ATLAS_LLVM_BIN", "ATLAS_RTL_ROOT", "ATLAS_ASSEMBLER_ROOT")
+                "ATLAS_LLVM_BIN", "ATLAS_RTL_ROOT")
         if not all(os.environ.get(key) for key in keys):
-            self.skipTest("set selected-source-linked ARC, LLVM, ModeLIR, RTL and assembler paths")
-        model, state, modelir, _, rtl, _ = (
+            self.skipTest("set selected-source-linked ARC, LLVM, ModeLIR and RTL paths")
+        model, state, modelir, _, rtl = (
             pathlib.Path(os.environ[key]).resolve(strict=True) for key in keys)
         self.assertEqual(subprocess.check_output(
             ["git", "-C", str(rtl), "rev-parse", "HEAD"], text=True).strip(), RTL_REVISION)

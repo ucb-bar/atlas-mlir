@@ -20,6 +20,8 @@ store per tile) DMA and PACK ran strictly one after the other:
 The virtual scheduler was within about 3% of that DMA + PACK bound, so no
 ordering change could help until PACK stopped draining DMA.
 
+All cycle counts on this page were measured on npu_model (`9e6313b` and `0c4a1f9`) and were not repeated on penguin-perfmodel.
+
 ## Why the overlap is safe
 
 - ScalarCore captures a DMA command's register operands at launch

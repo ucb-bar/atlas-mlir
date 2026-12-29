@@ -1,9 +1,14 @@
+#include "Atlas/AtlasBoundaryABI.h"
 #include "Atlas/AtlasDialect.h"
 #include "Atlas/AtlasEncoding.h"
 #include "Atlas/AtlasGeneratedArtifact.h"
 #include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasSelectedTarget.h"
 #include "Atlas/AtlasStream.h"
+#include "Atlas/AtlasVirtualAllocation.h"
+#include "Atlas/AtlasWorkBudget.h"
+#include "Atlas/AtlasTarget.h"
+#include "Atlas/AtlasTargetConfig.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
@@ -15,19 +20,67 @@
 using namespace mlir;
 using namespace mlir::atlas;
 
+static constexpr llvm::StringLiteral usage =
+    "usage: atlas-emit --tile-abi | [--allow-untimed] "
+    "[--raw-le32|--map-json|--program-json] <flat-mlir-module>\n";
+
+static void recordTimingAssumptions(ModuleOp module, llvm::json::Object &root) {
+  if (Attribute contract = module->getAttr("atlas.dram_contract")) {
+    std::string rendered;
+    llvm::raw_string_ostream out(rendered);
+    contract.print(out);
+    root["input_dram_contract"] = out.str();
+  }
+  if (auto assumptions = module->getAttrOfType<ArrayAttr>("atlas.timing_assumptions")) {
+    llvm::json::Array recorded;
+    for (Attribute assumption : assumptions)
+      if (auto name = dyn_cast<StringAttr>(assumption))
+        recorded.push_back(name.getValue().str());
+    root["timing_assumptions"] = std::move(recorded);
+  }
+}
+
 int main(int argc, char **argv) {
-  bool mapJson = false, programJson = false, allowUntimed = false, invalid = false;
+  if (argc == 2 && llvm::StringRef(argv[1]) == "--tile-abi") {
+    VirtualAllocationPlan plan;
+    const auto &placement = plan.fixed();
+    constexpr int wordBytes = kAtlasRegisterBytes / kAtlasRegisterWords;
+    llvm::json::Object limits{
+        {"tile_input_base", mlir::atlas::AtlasBoundaryABI::kTileInputBase},
+        {"tile_side", kAtlasTileSide}, {"register_bytes", kAtlasRegisterBytes},
+        {"register_count", kAtlasTensorRegisters}, {"slot_bytes", kAtlasBF16TileBytes},
+        {"word_bytes", wordBytes}, {"vmem_bytes", kAtlasVmemBytes},
+        {"imem_bytes", kAtlasIMEMCapacityBytes},
+        {"frame_bytes", kAtlasFrameBytes}, {"frame_guard_bytes", kAtlasFrameGuardBytes},
+        {"input_window_bytes", placement.inputWindowWords * wordBytes},
+        {"pack_input_window_bytes",
+         (placement.packWord - placement.inputWord) * wordBytes},
+        {"output_window_bytes", placement.outputWindowWords * wordBytes},
+        {"spill_window_bytes", placement.spillWindowWords * wordBytes},
+        {"loop_spill_window_bytes", placement.loopSpillWindowWords * wordBytes},
+        {"fp8_register_count", kFP8Registers}, {"max_work", kAtlasMaxWork}};
+    llvm::outs() << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(limits)));
+    return 0;
+  }
+  if (argc == 2 && (llvm::StringRef(argv[1]) == "--help" ||
+                    llvm::StringRef(argv[1]) == "-h")) {
+    llvm::outs() << usage;
+    return 0;
+  }
+  bool mapJson = false, programJson = false, raw = false, allowUntimed = false,
+       invalid = false;
   const char *input = nullptr;
   for (int i = 1; i < argc; ++i) {
     StringRef arg(argv[i]);
     if (arg == "--map-json") mapJson = true;
     else if (arg == "--program-json") programJson = true;
+    else if (arg == "--raw-le32") raw = true;
     else if (arg == "--allow-untimed") allowUntimed = true;
     else if (arg.starts_with("--") || input) invalid = true;
     else input = argv[i];
   }
-  if (invalid || !input || (mapJson && programJson)) {
-    llvm::errs() << "usage: atlas-emit [--allow-untimed] [--map-json|--program-json] <flat-mlir-module>\n";
+  if (invalid || !input || static_cast<unsigned>(mapJson) + programJson + raw > 1) {
+    llvm::errs() << usage;
     return 2;
   }
   DialectRegistry registry;
@@ -39,6 +92,14 @@ int main(int argc, char **argv) {
   llvm::SmallVector<uint32_t> words;
   if (failed(verifyAtlasTimingState(*module, !allowUntimed))) return 1;
   if (failed(verifyAtlasArtifact(*module, mapJson || programJson, words))) return 1;
+  if (raw) {
+    for (uint32_t word : words) {
+      char bytes[] = {static_cast<char>(word), static_cast<char>(word >> 8),
+                      static_cast<char>(word >> 16), static_cast<char>(word >> 24)};
+      llvm::outs().write(bytes, sizeof(bytes));
+    }
+    return 0;
+  }
   // An untimed stream may still lack its delay slots.
   bool slots = atlasHasDelaySlots(*module);
   if (programJson) {
@@ -56,6 +117,8 @@ int main(int argc, char **argv) {
         std::string key = named.getName().str();
         if (auto boolean = dyn_cast<BoolAttr>(value))
           fields[key] = boolean.getValue();
+        else if (isa<UnitAttr>(value))
+          fields[key] = true;
         else if (auto integer = dyn_cast<IntegerAttr>(value))
           fields[key] = integer.getValue().getSExtValue();
         else if (auto string = dyn_cast<StringAttr>(value))
@@ -118,10 +181,24 @@ int main(int argc, char **argv) {
         {"timing_scope", "explicit_delay_only; other availability unqualified"},
         {"instructions", std::move(instructions)},
     };
+    int64_t saves = 0, restores = 0;
+    if (auto cfg = (*module)->getAttrOfType<DictionaryAttr>(kAtlasCFGContract)) {
+      if (auto operations = cfg.getAs<ArrayAttr>("operations"))
+        for (Attribute attr : operations) {
+          auto record = dyn_cast<DictionaryAttr>(attr);
+          auto name = record ? record.getAs<StringAttr>("name") : StringAttr();
+          if (!name) continue;
+          saves += name.getValue() == "atlas.virtual_save" || name.getValue().starts_with("atlas.virtual_spill_");
+          restores += name.getValue() == "atlas.virtual_restore" || name.getValue().starts_with("atlas.virtual_reload_");
+        }
+    }
+    root["spill_stores"] = saves;
+    root["spill_reloads"] = restores;
     if (auto state = (*module)->getAttrOfType<StringAttr>(kAtlasTimingState))
       root["timing_state"] = state.getValue().str();
     if (auto provider = (*module)->getAttrOfType<StringAttr>(kAtlasTimingProvider))
       root["timing_provider"] = provider.getValue().str();
+    recordTimingAssumptions(*module, root);
     llvm::outs() << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(root)));
     return 0;
   }
@@ -152,6 +229,8 @@ int main(int argc, char **argv) {
           {"effect_scope", "conservative_physical_state_read_write"},
           {"availability", "unknown"},
       };
+      if (auto location = dyn_cast<NameLoc>(op.getLoc()))
+        entry["source_name"] = location.getName().str();
       if (auto delay = dyn_cast<DelayOp>(op)) {
         entry["explicit_stall_cycles"] = static_cast<int64_t>(delay.getCycles());
       }
@@ -172,6 +251,7 @@ int main(int argc, char **argv) {
     llvm::json::Object root{{"schema", "atlas.machine_word_map.v1"},
                             {"word_count", static_cast<int64_t>(words.size())},
                             {"operations", std::move(operations)}};
+    recordTimingAssumptions(*module, root);
     llvm::outs() << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(root)));
     return 0;
   }

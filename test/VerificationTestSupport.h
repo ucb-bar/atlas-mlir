@@ -248,12 +248,14 @@ void runBufferContract(MLIRContext &);
 void runCFGContract(MLIRContext &);
 void runDMAAllocation(MLIRContext &);
 void runDMAHelper(MLIRContext &);
+void runLineLoads(MLIRContext &);
 void runMXUAllocation(MLIRContext &);
 void runMXUContract(MLIRContext &);
 void runPackLoop(MLIRContext &);
 void runSourceMemoryContract(MLIRContext &);
 void runTileContract(MLIRContext &);
 void runTimingProvider(MLIRContext &);
+void runTimingGraph(MLIRContext &);
 } // namespace atlas_test
 
 #endif

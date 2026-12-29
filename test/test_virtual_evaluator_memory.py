@@ -90,6 +90,19 @@ class Stream:
 
 
 class VirtualEvaluatorDmaTest(unittest.TestCase):
+    def test_bf16_row_load_broadcasts_only_the_declared_bytes(self):
+        stream = Stream()
+        value = stream.effect("input_bf16_row", result_type=tile_type("bf16"), attrs="{index = 0 : i32}")
+        stream.output(value)
+        program = stream.program(input_base=INPUT, output_base=OUTPUT)
+        row = Tile("bf16_row", tuple(range(32)))
+        guard = MemoryRegion(INPUT + 64, b"guard")
+        result = evaluate(program, RuntimeInputs(tiles={0: row}, memory=(guard,)))
+        self.assertEqual(result.outputs[0], Tile("bf16", row.bits * 32))
+        self.assertEqual(result.memory, (guard,))
+        with self.assertRaisesRegex(VirtualInterfaceError, "requires bf16_row"):
+            evaluate(program, RuntimeInputs(tiles={0: result.outputs[0]}))
+
     def test_all_raw_fp8_codes_copy_with_guards_and_fresh_owned_snapshots(self):
         stream = Stream()
         stream.copy(-2147483648, BASE + 0x2000)

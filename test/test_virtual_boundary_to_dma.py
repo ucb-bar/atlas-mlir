@@ -82,7 +82,7 @@ class VirtualBoundaryToDMATest(unittest.TestCase):
                 self.assertIn(diagnostic, result.stderr)
 
     def test_captured_program_schedules_explicit_transfers_and_lowers(self):
-        source = (ROOT / "examples/handoff/captured_attention_mlp/00-atlas-virtual-ssa.mlir").read_text()
+        source = (ROOT / "test/fixtures/attention/00-atlas-virtual-ssa.mlir").read_text()
         converted = self.checked(source, PASS, "--schedule-atlas-virtual")
         self.assertNotIn('"atlas.virtual_input_', converted)
         self.assertNotIn('"atlas.virtual_output_', converted)

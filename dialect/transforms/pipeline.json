@@ -1,0 +1,4 @@
+{
+  "schema": "merlin.oot.pipeline",
+  "passes": [{"name": "reuse-atlas-immutable-weights", "after": "tile", "summary": "Reuse verified immutable FP8 weight loads in Atlas virtual IR when the longer live range can be allocated."}]
+}

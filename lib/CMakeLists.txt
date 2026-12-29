@@ -1,7 +1,15 @@
 add_mlir_dialect_library(MLIRAtlas
+  ../dialect/tile/AtlasTile.cpp
+  ../conversion/input_to_tile/MerlinInputToTile.cpp
+  ../conversion/tile_to_isa/AtlasTileToVirtual.cpp
+  AtlasProofWork.cpp
+  AtlasWorkBudget.cpp
   AtlasDialect.cpp
   AtlasTypes.cpp
   AtlasOps.cpp
+  AtlasAddressAnalysis.cpp
+  AtlasMemoryInitialization.cpp
+  AtlasAddressVerification.cpp
   AtlasEncoding.cpp
   AtlasToLLVM.cpp
   AtlasStreamVerification.cpp
@@ -13,6 +21,7 @@ add_mlir_dialect_library(MLIRAtlas
   AtlasDelayInsertion.cpp
   AtlasDMAWaitInsertion.cpp
   AtlasScheduling.cpp
+  AtlasLineLoads.cpp
   AtlasPipeline.cpp
   AtlasVirtualVerification.cpp
   AtlasBoundaryABI.cpp
@@ -34,9 +43,11 @@ add_mlir_dialect_library(MLIRAtlas
   AtlasSourceMemoryEffectContract.cpp
   AtlasBufferContractVerification.cpp
   AtlasGeneratedArtifact.cpp
+  AtlasBranchRelaxation.cpp
+  AtlasProgramComposition.cpp
   AtlasGeneratedSchedule.cpp
   AtlasVerificationContext.cpp
-  DEPENDS MLIRAtlasOpsIncGen
+  DEPENDS MLIRAtlasOpsIncGen MLIRAtlasTileOpsIncGen
   LINK_LIBS PUBLIC MLIRIR MLIRAnalysis MLIRSideEffectInterfaces MLIRArithDialect
                    MLIRControlFlowDialect MLIRFuncDialect MLIRLLVMDialect
                    MLIRPass)

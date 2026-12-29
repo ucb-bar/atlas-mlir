@@ -1,4 +1,5 @@
 #include "Atlas/AtlasVirtualAllocation.h"
+#include "Atlas/AtlasWorkBudget.h"
 #include "Atlas/AtlasDMAAllocationVerification.h"
 #include "Atlas/AtlasMXUAllocationVerification.h"
 #include "Atlas/AtlasOps.h"
@@ -6,6 +7,7 @@
 #include "Atlas/AtlasRegisterAllocationVerification.h"
 #include "Atlas/AtlasTarget.h"
 #include "Atlas/AtlasVirtualVerification.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/IR/AsmState.h"
 #include "llvm/ADT/DenseSet.h"
@@ -21,8 +23,8 @@ using namespace mlir::atlas;
 
 namespace {
 constexpr unsigned kTensorPairTemporary = 62;
-// A function with FP8 values keeps m0..m31 for them and puts BF16 pairs above.
-constexpr unsigned kFP8Registers = 32;
+// BF16 pairs this far apart share both of their banks. A bank reads one register per cycle.
+constexpr unsigned kTensorBankPairs = 16;
 // Each DMA transfer in flight holds a channel and a staging window the size of
 // a BF16 tile.
 constexpr uint32_t kStagingWindowWords = kAtlasBF16TileWords;
@@ -68,6 +70,7 @@ FixedResourcePlacement selectedResources() {
   // boundary windows and PACK scratch use banks 0 and 1.
   resources.spillWord = resources.stagingWord + kAtlasDMAChannels * kStagingWindowWords;
   resources.spillWindowWords = 65536 - kAtlasDMAChannels * kStagingWindowWords;
+  resources.loopSpillWindowWords = kAtlasVmemBytes / 4 - resources.spillWord;
   resources.scaleReg = 3;
   resources.packSourceRegs = {10, 11};
   resources.packDestinationReg = 12;
@@ -93,6 +96,77 @@ unsigned capacity(RegisterKind kind, bool mixedFp8, bool hasPack) {
 }
 } // namespace
 
+std::optional<ScalarImmediate> mlir::atlas::scalarImmediateFor(Operation *op) {
+  if (op->getNumOperands() != 2 || op->getNumResults() != 1)
+    return std::nullopt;
+  bool commutative = isa<arith::AddIOp, arith::AndIOp, arith::OrIOp, arith::XOrIOp>(op);
+  bool shift = isa<arith::ShLIOp, arith::ShRUIOp>(op);
+  auto cmp = dyn_cast<arith::CmpIOp>(op);
+  if (!commutative && !shift && !cmp) return std::nullopt;
+  if (!op->getOperand(0).getType().isInteger(32) &&
+      !(op->getOperand(0).getType().isInteger(1) &&
+        isa<arith::AndIOp, arith::OrIOp, arith::XOrIOp>(op)))
+    return std::nullopt;
+  for (unsigned index : {1u, 0u}) {
+    if (index == 0 && shift) continue;
+    auto constant = op->getOperand(index).getDefiningOp<arith::ConstantOp>();
+    auto attr = constant ? dyn_cast<IntegerAttr>(constant.getValue()) : IntegerAttr{};
+    if (!attr) continue;
+    uint32_t bits = uint32_t(attr.getValue().getZExtValue());
+    int64_t immediate = int32_t(bits);
+    StringRef kind, finish;
+    if (cmp) {
+      auto predicate = cmp.getPredicate();
+      if (index == 0) {
+        switch (predicate) {
+        case arith::CmpIPredicate::slt: predicate = arith::CmpIPredicate::sgt; break;
+        case arith::CmpIPredicate::sle: predicate = arith::CmpIPredicate::sge; break;
+        case arith::CmpIPredicate::sgt: predicate = arith::CmpIPredicate::slt; break;
+        case arith::CmpIPredicate::sge: predicate = arith::CmpIPredicate::sle; break;
+        case arith::CmpIPredicate::ult: predicate = arith::CmpIPredicate::ugt; break;
+        case arith::CmpIPredicate::ule: predicate = arith::CmpIPredicate::uge; break;
+        case arith::CmpIPredicate::ugt: predicate = arith::CmpIPredicate::ult; break;
+        case arith::CmpIPredicate::uge: predicate = arith::CmpIPredicate::ule; break;
+        default: break;
+        }
+      }
+      if (predicate == arith::CmpIPredicate::eq || predicate == arith::CmpIPredicate::ne) {
+        kind = "xori"; finish = predicate == arith::CmpIPredicate::eq ? "eq" : "ne";
+      } else if (predicate == arith::CmpIPredicate::slt || predicate == arith::CmpIPredicate::sge) {
+        kind = "slti"; if (predicate == arith::CmpIPredicate::sge) finish = "invert";
+      } else if (predicate == arith::CmpIPredicate::sgt || predicate == arith::CmpIPredicate::sle) {
+        kind = "slti"; ++immediate;
+        if (predicate == arith::CmpIPredicate::sgt) finish = "invert";
+      } else {
+        kind = "sltiu";
+        if (predicate == arith::CmpIPredicate::ugt || predicate == arith::CmpIPredicate::ule) {
+          if (bits == UINT32_MAX) continue;
+          immediate = int32_t(bits + 1);
+        }
+        if (predicate == arith::CmpIPredicate::uge || predicate == arith::CmpIPredicate::ugt)
+          finish = "invert";
+      }
+    } else {
+      kind = isa<arith::AddIOp>(op) ? "addi" : isa<arith::AndIOp>(op) ? "andi" :
+          isa<arith::OrIOp>(op) ? "ori" : isa<arith::XOrIOp>(op) ? "xori" :
+          isa<arith::ShLIOp>(op) ? "slli" : "srli";
+    }
+    if (shift ? bits > 31 : immediate < -2048 || immediate > 2047) continue;
+    return ScalarImmediate{op->getOperand(1-index), kind, finish, int32_t(immediate), index};
+  }
+  return std::nullopt;
+}
+
+bool mlir::atlas::isVirtualScalarImmediate(Value value) {
+  if (!value.getDefiningOp<arith::ConstantOp>() ||
+      (!value.getType().isInteger(1) && !value.getType().isInteger(32)) || value.use_empty())
+    return false;
+  return llvm::all_of(value.getUses(), [](OpOperand &use) {
+    auto immediate = scalarImmediateFor(use.getOwner());
+    return immediate && immediate->operand == use.getOperandNumber();
+  });
+}
+
 std::optional<RegisterKind> mlir::atlas::registerKindOf(Value value) {
   Type type = value.getType();
   if (isa<VirtualBF16Type>(type))
@@ -100,9 +174,22 @@ std::optional<RegisterKind> mlir::atlas::registerKindOf(Value value) {
   if (isa<VirtualFP8Type>(type))
     return RegisterKind::FP8;
   if ((type.isInteger(1) || type.isInteger(32)) && !isVirtualDMAImmediate(value) &&
+      !isVirtualScalarImmediate(value) &&
       !isAtlasMemoryControl(value))
     return RegisterKind::Scalar;
   return std::nullopt;
+}
+
+uint32_t mlir::atlas::atlasSpillFrameWords(Operation *program) {
+  auto ports = program->getAttrOfType<IntegerAttr>("atlas.input_dram_base");
+  if (!program->hasAttr(kAtlasProductLoop) || !ports)
+    return selectedResources().spillWindowWords;
+  return atlasLoopSpillFrameWords(ports.getInt());
+}
+
+uint32_t mlir::atlas::atlasLoopSpillFrameWords(uint64_t inputBase) {
+  FixedResourcePlacement fixed = selectedResources();
+  return atlasVmemBusSpan(inputBase, 1) ? fixed.spillWindowWords : fixed.loopSpillWindowWords;
 }
 
 RegisterCapacities mlir::atlas::registerCapacities(func::FuncOp function) {
@@ -130,6 +217,7 @@ VirtualAllocationPlan::VirtualAllocationPlan()
 
 LogicalResult VirtualAllocationPlan::allocate(func::FuncOp function) {
   this->function = function;
+  workExhausted = false;
   tileRegs.clear();
   fp8Regs.clear();
   scalarRegs.clear();
@@ -279,11 +367,11 @@ LogicalResult VirtualAllocationPlan::placeDMA(Block &block,
       for (InFlight &t : inFlight)
         if (t.loaded && t.loaded == operand)
           t.holdsChannel = t.holdsWindow = false;
-    if (isa<VirtualInputBF16Op, VirtualInputFP8Op, VirtualOutputBF16Op>(op))
+    if (isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op, VirtualOutputBF16Op>(op))
       for (InFlight &t : inFlight)
         completeDMA(t);
-    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op);
-    if (!load && !isa<VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op>(op)) {
+    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp>(op);
+    if (!load && !isa<VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) {
       release();
       continue;
     }
@@ -308,6 +396,13 @@ LogicalResult VirtualAllocationPlan::placeDMA(Block &block,
       channel = oldest.channel;
       completeDMA(oldest);
     }
+    if (auto direct = dyn_cast<VirtualDMALoadSlotOp>(op)) {
+      release();
+      dmaTransfers[op.getResult(0)] = {channel, 1, nextTransfer++, direct.getSlot().getDefiningOp<VirtualSlotOp>().getSlotWord(),
+                                       fixedResources.dmaBaseReg, fixedResources.dmaDramReg, fixedResources.dmaSizeReg};
+      inFlight.push_back({&op, Value(), channel, 0, /*holdsChannel=*/true, /*holdsWindow=*/false});
+      continue;
+    }
     unsigned window = 0;
     while (window < kAtlasDMAChannels && windowHeld(window))
       ++window;
@@ -319,7 +414,7 @@ LogicalResult VirtualAllocationPlan::placeDMA(Block &block,
     }
     release();
     unsigned halves =
-        isa<VirtualDMALoadBF16Op, VirtualDMAStoreBF16Op>(op) ? 2 : 1;
+        isa<VirtualDMALoadBF16Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op) ? 2 : 1;
     uint32_t stagingWord =
         fixedResources.stagingWord + window * kStagingWindowWords;
     dmaTransfers[op.getResult(0)] = {channel,
@@ -358,7 +453,7 @@ void VirtualAllocationPlan::stageLoads() {
         continue;
       }
       if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMAStoreFP8Op,
-              VirtualDMAStoreBF16Op>(op)) {
+              VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) {
         uint32_t window = dmaTransfers.lookup(op.getResult(0)).stagingWord;
         stage(op, [&](Value tile) {
           return dmaTransfers.lookup(tile.getDefiningOp()->getResult(0)).stagingWord == window;
@@ -379,6 +474,7 @@ Operation *VirtualAllocationPlan::stagingPoint(Value tile) const {
 }
 
 LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
+  AtlasWorkBudget work(function, "register-allocation", &workExhausted);
   using Set = llvm::DenseSet<Value>;
   auto selected = [&](Value value) { return registerKindOf(value) == kind; };
   SmallVector<Value> values;
@@ -421,8 +517,12 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
   do {
     changed = false;
     for (Block &block : llvm::reverse(function.getBody())) {
+      if (failed(work.charge())) return failure();
       Set out;
       auto edge = [&](Block *successor, ValueRange operands) {
+        // Charge the entire set before iteration so hash order cannot alter
+        // accounting or the exhaustion point.
+        if (failed(work.charge(liveIn[successor].size() + operands.size()))) return;
         for (Value value : liveIn[successor])
           out.insert(value);
         for (Value operand : operands)
@@ -436,6 +536,8 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
         edge(branch.getTrueDest(), branch.getTrueDestOperands());
         edge(branch.getFalseDest(), branch.getFalseDestOperands());
       }
+      if (work.exhausted()) return failure();
+      if (failed(work.charge(out.size()))) return failure();
       Set in = uses[&block];
       for (Value value : out)
         if (!defs[&block].contains(value))
@@ -451,11 +553,15 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
   RegisterPressure &demand = pressure[static_cast<unsigned>(kind)];
   demand = {};
   demand.capacity = capacity(kind, mixedFp8, hasPack);
+  Set peakValues;
   auto note = [&](const Set &live, Operation *at) {
     if (live.size() > demand.peak) {
       demand.peak = live.size();
       demand.peakAt = at;
+      peakValues.clear();
     }
+    if (live.size() == demand.peak)
+      peakValues.insert(live.begin(), live.end());
   };
 
   llvm::DenseMap<Value, Set> neighbors;
@@ -468,9 +574,19 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
     neighbors[second].insert(first);
   };
   auto clique = [&](const Set &set) {
+    if (failed(work.charge(uint64_t(set.size()) * set.size()))) return;
     for (Value first : set)
       for (Value second : set)
         interfere(first, second);
+  };
+  // Live values already form a clique. Removing values preserves it; only
+  // newly inserted values need edges to the remaining live values.
+  auto insertLive = [&](Set &live, Value value) {
+    if (live.insert(value).second) {
+      if (failed(work.charge(live.size()))) return;
+      for (Value other : live)
+        interfere(value, other);
+    }
   };
   // All runtime controls are loaded from the mailbox before the entry
   // block executes. Their physical registers therefore overlap at staging,
@@ -480,6 +596,7 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
     for (BlockArgument arg : function.getArguments())
       if (selected(arg)) stagedArguments.insert(arg);
     clique(stagedArguments);
+    if (work.exhausted()) return failure();
   }
   // Staging VLOADs write a loaded tile's registers right before `op`, while
   // every value live there is held.
@@ -489,6 +606,7 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
         continue;
       live.insert(tile);
       note(live, &op);
+      if (failed(work.charge(live.size()))) return;
       for (Value other : live)
         interfere(tile, other);
       live.erase(tile);
@@ -497,13 +615,14 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
   for (Block &block : function.getBody()) {
     Set live = liveOut[&block];
     clique(live);
+    if (work.exhausted()) return failure();
     note(live, block.getTerminator());
     for (Operation &op : llvm::reverse(block.getOperations())) {
+      if (work.exhausted() || failed(work.charge())) return failure();
       if (auto branch = dyn_cast<cf::CondBranchOp>(op)) {
         Value condition = branch.getCondition();
         if (selected(condition)) {
-          live.insert(condition);
-          clique(live);
+          insertLive(live, condition);
           note(live, &op);
         }
         stage(live, op);
@@ -526,6 +645,7 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
       held.insert(results.begin(), results.end());
       held.insert(operands.begin(), operands.end());
       note(held, &op);
+      if (failed(work.charge(uint64_t(results.size()) * (live.size() + operands.size())))) return failure();
       for (Value result : results) {
         for (Value other : live)
           interfere(result, other);
@@ -535,14 +655,14 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
         live.erase(result);
       }
       for (Value operand : operands)
-        live.insert(operand);
-      clique(live);
+        insertLive(live, operand);
       stage(live, op);
     }
     SmallVector<Value> args;
     for (BlockArgument arg : block.getArguments())
       if (selected(arg))
         args.push_back(arg);
+    if (work.exhausted() || failed(work.charge(uint64_t(args.size()) * (live.size() + args.size())))) return failure();
     for (Value arg : args)
       for (Value other : live)
         interfere(arg, other);
@@ -552,6 +672,18 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
     live.insert(args.begin(), args.end());
     note(live, &block.front());
   }
+  demand.peakValues.assign(peakValues.begin(), peakValues.end());
+
+  // A binary VPU operation reads both operands in the same cycle, so two values cannot come from one bank.
+  llvm::DenseMap<Value, SmallVector<Value>> readTogether;
+  if (kind == RegisterKind::BF16)
+    function.walk([&](VirtualVPUBinaryOp op) {
+      Value lhs = op->getOperand(0), rhs = op->getOperand(1);
+      if (lhs != rhs) {
+        readTogether[lhs].push_back(rhs);
+        readTogether[rhs].push_back(lhs);
+      }
+    });
 
   // Stable degree-first coloring reduces pressure without depending on
   // textual SSA names. Any coloring is checked against the graph below.
@@ -563,12 +695,18 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
   unsigned count = demand.capacity;
   unsigned used = 0;
   for (Value value : values) {
-    bool assigned = false;
+    bool assigned = false, banked = false;
     for (unsigned color = 0; color < count; ++color) {
+      if (failed(work.charge(neighbors[value].size() + 1))) return failure();
       bool conflict = llvm::any_of(neighbors[value], [&](Value other) {
         auto found = colors.find(other);
         return found != colors.end() && found->second == color;
       });
+      if (!conflict)
+        banked |= conflict = llvm::any_of(readTogether[value], [&](Value other) {
+          auto found = colors.find(other);
+          return found != colors.end() && found->second % kTensorBankPairs == color % kTensorBankPairs;
+        });
       if (!conflict) {
         colors[value] = color;
         used = std::max(used, color + 1);
@@ -577,10 +715,17 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
       }
     }
     if (!assigned) {
+      // The spill pass recovers a bank conflict from the operands that cause it.
+      if (banked) {
+        demand.bankConflict.push_back(value);
+        llvm::copy_if(readTogether[value], std::back_inserter(demand.bankConflict),
+                      [&](Value other) { return colors.contains(other); });
+      }
       InFlightDiagnostic diag = function.emitOpError();
       if (kind == RegisterKind::BF16)
         diag << (mixedFp8 ? "mixed " : "") << "virtual BF16 interference exceeds "
-             << count << " physical pairs";
+             << count << " physical pairs"
+             << (banked ? ", because operands read in the same cycle cannot share a bank" : "");
       else if (kind == RegisterKind::FP8)
         diag << "virtual FP8 interference exceeds " << count << " physical registers";
       else
@@ -616,7 +761,7 @@ LogicalResult VirtualAllocationPlan::verify() const {
   for (const auto &[transfer, placement] : dmaTransfers)
     dmaAssignments.push_back({transfer, placement});
   if (failed(verifyAtlasRegisterAllocation(function, assignments, fixedResources,
-                                         scalarArgumentRegs, dmaAssignments, DMAAwaitBasePolicy::Rematerialized)))
+                                         scalarArgumentRegs, dmaAssignments)))
     return failure();
   SmallVector<VirtualMXUAssignment> mxuAssignments;
   for (const auto &[handle, placement] : mxuResources)
@@ -698,6 +843,8 @@ llvm::json::Object VirtualAllocationPlan::report() const {
       registersOf(fp8Regs, "fp8", 1);
     } else if (isVirtualDMAImmediate(value)) {
       entry["kind"] = "dma_immediate"; // built in the command register at each launch
+    } else if (isVirtualScalarImmediate(value)) {
+      entry["kind"] = "scalar_immediate"; // checked literal at each consuming ALU
     } else if (isAtlasMemoryControl(value)) {
       entry["kind"] = "memory_control"; // read from the control buffer where used
     } else if (registerKindOf(value) == RegisterKind::Scalar) {
@@ -743,7 +890,7 @@ llvm::json::Object VirtualAllocationPlan::report() const {
       used[0] = std::max(used[0], fixedResources.mxuWeightSlot + 1);
       used[1] = std::max(used[1], fixedResources.mxuAccSlot + 1);
     }
-    if (isa<VirtualInputBF16Op, VirtualInputFP8Op>(op))
+    if (isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op>(op))
       synchronousChannels[fixedResources.loadChannel] = true;
     if (isa<VirtualOutputBF16Op>(op))
       synchronousChannels[fixedResources.storeChannel] = true;
@@ -770,10 +917,11 @@ llvm::json::Object VirtualAllocationPlan::report() const {
     if (isAtlasSpillStore(op))
       windows.push_back({uint32_t(op->getAttrOfType<IntegerAttr>("slot_word").getInt()),
                          "spill", atlasSpillWords(op)});
-    if (auto input = dyn_cast<VirtualInputBF16Op>(op))
-      windows.push_back({fixedResources.inputWord + input.getIndex() * kAtlasBF16TileWords,
-                         llvm::formatv("input {0}", input.getIndex()), kAtlasBF16TileWords});
-    else if (auto input = dyn_cast<VirtualInputFP8Op>(op))
+    if (isa<VirtualInputBF16Op, VirtualInputBF16RowOp>(op)) {
+      unsigned index = op->getAttrOfType<IntegerAttr>("index").getInt();
+      windows.push_back({fixedResources.inputWord + index * kAtlasBF16TileWords,
+                         llvm::formatv("input {0}", index), kAtlasBF16TileWords});
+    } else if (auto input = dyn_cast<VirtualInputFP8Op>(op))
       windows.push_back({fixedResources.inputWord + input.getIndex() * kAtlasBF16TileWords,
                          llvm::formatv("input {0}", input.getIndex()), kAtlasRegisterWords});
     else if (auto output = dyn_cast<VirtualOutputBF16Op>(op))

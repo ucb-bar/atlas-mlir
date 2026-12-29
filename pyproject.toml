@@ -1,21 +1,50 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
 
 [project]
-name = "atlas-mlir-native-support"
-version = "0.1.0"
-description = "Atlas out-of-tree binding for Merlin native compilation"
-requires-python = ">=3.11"
+name = "atlas-mlir"
+version = "0.2.0"
+description = "Atlas NPU compiler: PyTorch model to Atlas program and host ELF"
+readme = "README.md"
+license = {file = "LICENSE"}
+# Merlin uses Python 3.12 syntax.
+requires-python = ">=3.12"
+dependencies = [
+  "numpy",
+  "safetensors",
+]
 
 [project.optional-dependencies]
-test = ["pytest", "numpy", "safetensors"]
+oot = [
+  "xdsl==0.80.0",
+  "merlin @ https://github.com/ucb-bar/merlin/archive/3967b3d0c20901482eb21245c76cfd1ace053af9.zip",
+  "m2m @ https://github.com/ucb-bar/model2MLIR/archive/2f699c9e12449b81b700e9b13ef9aa753d2b86ee.zip",
+  "torch==2.10.0",
+  "torchao==0.17.0",
+  "ml_dtypes>=0.5",
+  "z3-solver==4.16.0.0",
+]
+test = ["pytest", "numpy", "safetensors", "transformers==5.5.4"]
 
-[project.entry-points."merlin.native_target_compilers"]
-atlas = "atlas_mlir_native.binding:AtlasNativeBinding"
+[project.scripts]
+atlas-opt = "atlas_mlir.toolchain:atlas_opt"
+atlas-emit = "atlas_mlir.toolchain:atlas_emit"
 
-[tool.setuptools]
-package-dir = {"" = "python"}
+[project.entry-points."m2m.quantization_adapters"]
+atlas_fp8 = "atlas_m2m_adapter:atlas_fp8_adapter"
 
-[tool.setuptools.packages.find]
-where = ["python"]
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+cmake.version = ">=3.22"
+cmake.build-type = "Release"
+# The tools do not use the Python ABI: one wheel per platform.
+wheel.py-api = "py3"
+wheel.packages = ["python/atlas_mlir", "python/atlas_mlir_native", "adapter/atlas_m2m_adapter"]
+install.components = ["atlas-wheel"]
+install.strip = true
+sdist.exclude = ["build", "out", "notes.md"]
+sdist.include = ["SOURCE_REVISION"]
+
+[tool.scikit-build.cmake.define]
+ATLAS_ENABLE_TESTS = "OFF"

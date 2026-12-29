@@ -1,8 +1,10 @@
 # Compiler pipeline
 
-The compiler takes one fixed-shape virtual Atlas function (SSA tiles, no
-registers, no timing) and produces checked Atlas machine IR, encoded
-instruction words, and an LLVM module that `llc` and `ld.lld` turn into an ELF.
+The compiler takes fixed-shape virtual Atlas IR (SSA tiles, no physical
+registers or timing) and produces checked machine IR and encoded Atlas
+instruction words. The [C/H exporter](baremetal-c-integration.md) embeds those
+words and constants for the platform application to link. The LLVM route is
+also available for assembly inspection; Baremetal-IDE builds the final host ELF.
 Op and pass details are in the [dialect reference](dialect-reference.md).
 Hardware facts refer to the pinned RTL (`ucb-bar/atlas-npu`
 `0079c0541111197741a231c002e3843fa6f545b2`).
@@ -11,13 +13,13 @@ Hardware facts refer to the pinned RTL (`ucb-bar/atlas-npu`
 
 `atlas-opt --atlas-compile` runs steps 1 to 5 as one registered pipeline, with
 every verifier; each step is also registered on its own
-(`--atlas-compile-verify`, `-schedule`, `-spill`, `-lower`, `-time`). The native binding's optimized pipeline and the captured Linalg
-build both use it, and `--atlas-compile --dump-pass-pipeline` prints its exact
+(`--atlas-compile-verify`, `-schedule`, `-spill`, `-lower`, `-time`). The captured Linalg build uses it, and `--atlas-compile --dump-pass-pipeline` prints its exact
 passes. It takes one function with explicit `atlas.input_dram_base` and
 `atlas.output_dram_base`.
 
 | Step | Result | Passes in `--atlas-compile` |
 | --- | --- | --- |
+| Optional composition | one virtual function for explicitly ordered regions | `--compose-atlas-program` |
 | 1. Verify | virtual IR, live MXU handles saved as tiles | `--spill-atlas-mxu-state`, `--verify-atlas-virtual-stream` |
 | 2. Schedule | boundary tiles as explicit DMA, each block reordered | `--lower-atlas-virtual-boundary-to-dma`, `--schedule-atlas-virtual`, `--verify-atlas-virtual-stream` |
 | 3. Spill | register pressure recovered through VMEM | `--spill-atlas-virtual`, `--verify-atlas-virtual-stream` |
@@ -25,6 +27,26 @@ passes. It takes one function with explicit `atlas.input_dram_base` and
 | 5. Time | adds `atlas.dma_wait`, reorders each block, fills delay slots, adds `atlas.delay` | `--insert-atlas-dma-waits`, `--verify-atlas-machine-stream`, `--verify-atlas-generated-schedule`, `--schedule-atlas-stream`, then `--verify-atlas-machine-stream`, `--verify-atlas-timing`, `--verify-atlas-generated-schedule` |
 | 6. Emit | words, word map, program JSON | `atlas-emit`, `--map-json`, `--program-json` |
 | 7. LLVM | one inline-asm word block | `--convert-atlas-to-llvm-calls`, `--finalize-atlas-llvm-calls`, `mlir-translate`, `llc`, `ld.lld` |
+
+Composition runs before scheduling and allocation. Its output ranges must be
+contiguous, indexed local I/O must first be lowered to explicit DMA, and target
+attributes must agree. See [single-program profiling](single-program-profiling.md)
+for the supported interface and tests.
+
+### Device temporaries
+
+An allocated DRAM buffer is not initialized storage. Explicit DMA may read a
+previously written intermediate when the verifier can establish that all
+requested bytes have been written. The source check follows static scalar
+control flow and records initialized byte intervals. A separate generated-code
+check replays retained scalar CFG records bound to the emitted DMA operations.
+Both have fixed work limits and reject unknown runtime paths. Existing wait and
+memory-effect checks still establish transfer completion and ordering.
+
+The resident graph path uses this mechanism to connect selected tile DAGs,
+matrix loops, scaling and pack operations before the normal scheduling and
+allocation passes. The [profiling guide](single-program-profiling.md) describes
+the current layout limits and execution tests.
 
 ### Exposing boundary DMA
 
@@ -76,14 +98,16 @@ The driver stops at the first failure and keeps what it has. The allocation
 report is written even on failure (`used: null` means coloring failed); it
 counts BF16 registers in pairs and VMEM in 4-byte words. Its `fits` and
 `untimed_words` are measured before DMA waits and delays, so use the final
-count in `5-program.json` (limit 2,048 words). Other inputs:
+count in `5-program.json`. Final layout checks the selected 128 KiB physical
+IMEM capacity and any smaller requested code budget after spills, waits, delays
+and branch relaxation; see [instruction memory](instruction-memory.md). Other inputs:
 `virtual_attention_tile_transposed_key.mlir` (Kᵀ on the XLU),
 `virtual_softmax_tile.mlir`, and the
-[captured attention and MLP example](../examples/handoff/captured_attention_mlp/README.md).
+[attention fixture](../test/fixtures/attention/00-atlas-virtual-ssa.mlir).
 
 Build as in the [README](../README.md#build). Tests need
 [`requirements-virtual-evaluator.txt`](../tools/requirements-virtual-evaluator.txt)
-and `npu_model` on `PYTHONPATH`; driver tests are in
+and, for the tile arithmetic, `ATLAS_PENGUIN_ROOT` as that file says; driver tests are in
 [`test_lower_atlas_program.py`](../test/test_lower_atlas_program.py).
 
 ## Virtual IR and the SSA interpreter
@@ -151,16 +175,34 @@ matmul computes `A[M,K] @ W[N,K].T`.
 | `vpu_binary` | `add`, `sub`, `mul`; ADD and SUB compute in FP32 and chop to BF16, MUL rounds to nearest even |
 | `vpu_reduce` | `row_sum` (balanced FP32 tree, one BF16 rounding), `row_min`, `row_max`; each result fills its row |
 | `vpu_splat` | Copies raw `bits` into all 1,024 elements |
-| `pack_fp8` | Scale codes `122..128` |
+| `pack_fp8` | Scale codes `0..255` |
 | `xlu_transpose` | Swaps rows and columns of the raw FP8 bytes |
 | `mxu_*` | MXU0 and MXU1 have different arithmetic; the unit is part of the result |
 | `mxu_readout_fp8` | MXU converter, including special scale codes. VPU pack divides by the scale and MXU readout multiplies, so one cannot stand in for the other |
 | `dma_*`, `input_*`, `output_bf16` | Sequential memory effects (next section) |
 
 Lowering accepts every VPU kind the dialect defines; the evaluator runs only
-the kinds above. Tests: `test_virtual_evaluator_arithmetic.py`,
+the kinds above. Native lowering also admits `vpu_reduce` kind `col_sum`,
+used with the physical 64-by-16 column geometry for exact sparse power-of-two
+broadcasts in exponent restoration. The virtual evaluator reports that kind as
+unsupported; its independent arithmetic model is covered by
+`test/power2_restoration_model.py`. Tests: `test_virtual_evaluator_arithmetic.py`,
 `test_virtual_evaluator_attention.py`, and `test_virtual_evaluator_core.py`
 (compares with the RTL core model; setup in [hardware status](hardware-status.md)).
+
+A 64-byte `bf16_row` bias slot lowers to two 32-byte DMA loads, high half
+first. Each load replaces the first of 64 physical rows padded with BF16
+negative infinity (`0xff80`). `VREDMAX.BF16` broadcasts those 16 lanes across
+the pair. The compiler saves the high half in VMEM and restores it after
+the low reduction for `VADD.BF16`. This preserves finite and infinite bias
+values. NaN biases are outside this guarantee.
+
+The address of a row is that of its boundary slot, or the operand `dram_byte`.
+The rounds of a product loop that differ only in the ports they read share one
+ending, and each round passes the addresses that differ, of its bias rows and of
+its lowest bias tile, to that ending. Where nothing else reads its BF16 result,
+a chain can end with a `pack_fp8`, whose exponent is fixed at compile time. The
+loop then stores only the codes.
 
 ## DMA in virtual IR
 
@@ -289,25 +331,28 @@ Editing words inside the final inline-assembly string skips every check.
 
 ## Limits
 
-- One fixed-shape function per module, 32×32 tiles, no general tiling.
+- Machine operations describe physical 32×32 tiles. The native source bridge
+  also generates compact M/N/K loops. Resident graph edges currently require
+  tile-aligned matrices and fit one diagnostic DRAM window; general internal
+  tail repacking and DRAM reuse remain unsupported.
   `--spill-atlas-virtual` handles FP8/BF16 and scalar values, block arguments and
   entry controls through shared VMEM temporaries. Mutable slots remain reserved
   for the invocation. Completed MXU state can be saved through raw tiles before
   slot reuse and across explicit CFG edges; normalized handles remain local. See
   [register spilling](register-spilling.md).
-- Pack scale codes `122..128` only; the FP8 readout scale must be a constant.
+- The scales of `pack_fp8` and of the FP8 readout must be constants.
 - Virtual IR picks the MXU unit. After spilling, it must fit two weights and
   two accumulators per unit within a block.
 - Outside analyzed scalar loops, a DMA transfer is always completed before a
   branch, a branch target, or the halt, even when overlap would be safe.
-- Delays come from npu-model's `rtl-match` timing rules, not RTL
-  measurements; a delay alone does not prove an MXU result or DMA is ready.
+- The default timing provider, `atlas-static-timing`, supplies modeled
+  delays. A delay alone does not prove an MXU result or DMA is ready.
   The hand-written machine examples (`handoff_*_tile.mlir`) use hand-picked
   delays instead.
 - The evaluator runs a subset of VPU kinds and is tested on finite,
   representable inputs, not every FP8/BF16 encoding.
-- Results on the RTL standalone core are diagnostic. Nothing here has run on
-  an integrated SoC or FPGA.
+- Results on the RTL standalone core are diagnostic. The
+  [results page](placed-results.md) has the runs on the chip.
 
 ### DMA across loops
 

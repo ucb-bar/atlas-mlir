@@ -25,6 +25,17 @@ def Atlas_VirtualInputBF16Op :
   let hasVerifier = 1;
 }
 
+def Atlas_VirtualInputBF16RowOp :
+    Atlas_Op<"virtual_input_bf16_row",
+             [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "Read one external BF16 row, at dram_byte or in boundary slot index, and broadcast it across a tile";
+  let arguments = (ins Atlas_VirtualStateType:$state,
+                       ConfinedAttr<I32Attr, [IntMinValue<0>]>:$index,
+                       Optional<I32>:$dram_byte);
+  let hasVerifier = 1;
+  let results = (outs Atlas_VirtualStateType:$next, Atlas_VirtualBF16Type:$value);
+}
+
 def Atlas_VirtualInputFP8Op :
     Atlas_Op<"virtual_input_fp8",
              [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
@@ -57,6 +68,15 @@ def Atlas_VirtualDMALoadBF16Op : Atlas_VirtualDMAOp<"virtual_dma_load_bf16"> {
   let results = (outs Atlas_VirtualStateType:$next, Atlas_VirtualBF16Type:$value);
 }
 
+// Loads one FP8 tile straight into its VMEM slot, for a later restore. Loads of this kind that follow each other stay
+// together, with no other transfer in flight, so that load-atlas-lines can load them line by line.
+def Atlas_VirtualDMALoadSlotOp : Atlas_VirtualDMAOp<"virtual_dma_load_slot"> {
+  let summary = "Load an FP8 tile from DRAM into a VMEM slot";
+  let arguments = (ins Atlas_VirtualStateType:$state, I32:$dram_byte,
+                       I32:$size_bytes, Atlas_VirtualSpillType:$slot);
+  let results = (outs Atlas_VirtualStateType:$next);
+}
+
 def Atlas_VirtualDMAStoreFP8Op : Atlas_VirtualDMAOp<"virtual_dma_store_fp8"> {
   let summary = "Store an FP8 tile to DRAM, before staging and channel allocation";
   let arguments = (ins Atlas_VirtualStateType:$state, Atlas_VirtualFP8Type:$src,
@@ -68,6 +88,16 @@ def Atlas_VirtualDMAStoreBF16Op : Atlas_VirtualDMAOp<"virtual_dma_store_bf16"> {
   let summary = "Store a BF16 tile to DRAM, before staging and channel allocation";
   let arguments = (ins Atlas_VirtualStateType:$state, Atlas_VirtualBF16Type:$src,
                        I32:$dram_byte, I32:$size_bytes);
+  let results = (outs Atlas_VirtualStateType:$next);
+}
+
+// A distinct operation makes older compilers refuse rather than silently
+// treating a newly introduced source offset as an ignorable attribute.
+def Atlas_VirtualDMAStoreBF16SliceOp : Atlas_VirtualDMAOp<"virtual_dma_store_bf16_slice"> {
+  let summary = "Store a prefix of either BF16 register half to DRAM";
+  let arguments = (ins Atlas_VirtualStateType:$state, Atlas_VirtualBF16Type:$src,
+                       I32:$dram_byte, I32:$size_bytes,
+                       I32Attr:$tile_byte_offset);
   let results = (outs Atlas_VirtualStateType:$next);
 }
 
@@ -118,6 +148,24 @@ def Atlas_VirtualRestoreOp : Atlas_Op<"virtual_restore",
     [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let arguments = (ins Atlas_VirtualStateType:$state, Atlas_VirtualSpillType:$slot);
   let results = (outs Atlas_VirtualStateType:$next, Atlas_SlotValue:$value);
+  let hasVerifier = 1;
+}
+// Exact scalar storage access within an allocator-owned slot. Offsets and
+// widths are source constants. An optional runtime element index is scaled by
+// the access width, then added to byte_offset. Its range must fit the slot;
+// no physical register or delay is selected here.
+def Atlas_VirtualSlotLoadOp : Atlas_Op<"virtual_slot_load",
+    [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments = (ins Atlas_VirtualStateType:$state, Atlas_VirtualSpillType:$slot,
+                       StrAttr:$kind, I32Attr:$byte_offset, Optional<I32>:$index);
+  let results = (outs Atlas_VirtualStateType:$next, I32:$value);
+  let hasVerifier = 1;
+}
+def Atlas_VirtualSlotStoreOp : Atlas_Op<"virtual_slot_store",
+    [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let arguments = (ins Atlas_VirtualStateType:$state, Atlas_VirtualSpillType:$slot,
+                       I32:$src, StrAttr:$kind, I32Attr:$byte_offset, Optional<I32>:$index);
+  let results = (outs Atlas_VirtualStateType:$next);
   let hasVerifier = 1;
 }
 def Atlas_VirtualSlotCopyOp : Atlas_Op<"virtual_slot_copy",
@@ -232,6 +280,25 @@ def Atlas_VirtualPackRoundTripBF16Op : Atlas_Op<"virtual_pack_roundtrip_bf16", [
   let summary = "Quantize with VPU PACK and unpack at unit scale into a BF16 tile";
   let arguments = (ins Atlas_VirtualBF16Type:$src, I32Attr:$scale_code);
   let results = (outs Atlas_VirtualBF16Type:$result);
+  let hasVerifier = 1;
+}
+
+// The external quantizer exposes PACK's raw byte order, rather than the MXU
+// row relayout performed by virtual_pack_fp8. The low scalar byte is the
+// E8M0 code consumed by SELD.
+def Atlas_VirtualRawPackFP8Op : Atlas_Op<"virtual_raw_pack_fp8",
+    [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "PACK a BF16 tile with a runtime scale and raw byte order";
+  let arguments = (ins Atlas_VirtualBF16Type:$src, I32:$scale);
+  let results = (outs Atlas_VirtualFP8Type:$result);
+}
+
+// The same conversion with a scale known at compile time, which SELI loads
+// without scratch memory.
+def Atlas_VirtualStaticRawPackFP8Op : Atlas_Op<"virtual_static_raw_pack_fp8", [Pure]> {
+  let summary = "PACK a BF16 tile with a static scale and raw byte order";
+  let arguments = (ins Atlas_VirtualBF16Type:$src, I32Attr:$scale_code);
+  let results = (outs Atlas_VirtualFP8Type:$result);
   let hasVerifier = 1;
 }
 

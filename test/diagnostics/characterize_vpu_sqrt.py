@@ -1,8 +1,7 @@
 """Characterize every BF16 VSQRT input code on one selected AtlasCore.
 
 This evaluator-only diagnostic uses an integer transcription of the selected
-SqrtLUT/LUTParams computation. It does not provide a production implementation
-or make npu_model's torch.sqrt an oracle for the selected hardware.
+SqrtLUT/LUTParams computation for the selected hardware.
 """
 
 from __future__ import annotations
@@ -36,19 +35,19 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _source_identity(rtl: Path, arithmetic: Path, model: Path) -> dict:
+def _source_identity(rtl: Path, arithmetic: Path) -> dict:
     revision = subprocess.run(
         ["git", "-C", str(rtl), "rev-parse", "HEAD"],
         check=True, capture_output=True, text=True,
     ).stdout.strip()
     gitlink = subprocess.run(
-        ["git", "-C", str(rtl), "ls-tree", "HEAD", "dependencies/sp26-fp-units"],
+        ["git", "-C", str(rtl), "ls-files", "--stage", "--", "dependencies/sp26-fp-units"],
         check=True, capture_output=True, text=True,
     ).stdout.strip().split()
     if revision != "0079c0541111197741a231c002e3843fa6f545b2":
         raise ValueError("selected RTL revision changed")
-    if (len(gitlink) != 4 or gitlink[:2] != ["160000", "commit"]
-            or gitlink[2] != "9a0cc09c41ab918a3548580185f39cca8d559e0d"):
+    if (len(gitlink) != 4 or gitlink[0] != "160000" or gitlink[2] != "0"
+            or gitlink[1] != "9a0cc09c41ab918a3548580185f39cca8d559e0d"):
         raise ValueError("selected arithmetic gitlink changed")
     paths = {
         "rtl_sqrt": rtl / "src/main/scala/atlas/vector/laneBoxes/Sqrt.scala",
@@ -65,24 +64,18 @@ def _source_identity(rtl: Path, arithmetic: Path, model: Path) -> dict:
     }
     if hashes != expected_hashes:
         raise ValueError("selected VSQRT source bytes changed")
-    model_revision = subprocess.run(
-        ["git", "-C", str(model), "rev-parse", "HEAD"],
-        check=True, capture_output=True, text=True,
-    ).stdout.strip()
-    if model_revision != "5bb08624d6bdc05ee5ea6e6f73b9c44c02f1459d":
-        raise ValueError("inspected software model revision changed")
-    model_hash = _sha(model / "npu_model/configs/isa_definition.py")
-    return {"rtl_revision": revision, "arithmetic_gitlink": gitlink[2],
-            "source_sha256": hashes, "model_revision": model_revision,
-            "model_isa_sha256": model_hash,
+    penguin = assembler.penguin_table()
+    penguin_revision = subprocess.check_output(
+        ["git", "-C", penguin.root, "rev-parse", "HEAD"], text=True).strip()
+    return {"rtl_revision": revision, "arithmetic_gitlink": gitlink[1],
+            "source_sha256": hashes, "penguin_revision": penguin_revision,
+            "penguin_isa_sha256": penguin.table_sha256,
             "arithmetic_checkout_note": "source bytes match recorded selected dependency mirror; its Git metadata is broken"}
 
 
-def _assembler_words(assembler_path: Path) -> tuple[int, ...]:
-    if assembler_path.name != "atlas_asm.py":
-        raise ValueError("--assembler must select baremetal/atlas_asm.py")
-    words = tuple(assembler.assemble(ASSEMBLY.read_text(), root=assembler_path.parent))
-    expected = assembler.word("vsqrt.bf16 m4, m0", root=assembler_path.parent)
+def _assembler_words() -> tuple[int, ...]:
+    words = tuple(assembler.assemble(ASSEMBLY.read_text()))
+    expected = assembler.word("vsqrt.bf16 m4, m0")
     if len(words) != 36 or words[17] != expected:
         raise AssertionError("transcribed VSQRT stream changed")
     return words
@@ -195,11 +188,8 @@ def main() -> None:
     parser.add_argument("--arc-model", required=True, type=Path)
     parser.add_argument("--arc-state", required=True, type=Path)
     parser.add_argument("--modelir", required=True, type=Path)
-    parser.add_argument("--assembler", required=True, type=Path,
-                        help="path to selected baremetal/atlas_asm.py")
     parser.add_argument("--rtl-root", required=True, type=Path)
     parser.add_argument("--arithmetic-root", required=True, type=Path)
-    parser.add_argument("--model-root", required=True, type=Path)
     parser.add_argument("--first-panel", type=int, default=0)
     parser.add_argument("--panel-count", type=int, default=PANELS)
     parser.add_argument("--out", required=True, type=Path)
@@ -212,11 +202,9 @@ def main() -> None:
     model = args.arc_model.resolve(strict=True)
     state = args.arc_state.resolve(strict=True)
     modelir = args.modelir.resolve(strict=True)
-    assembler = args.assembler.resolve(strict=True)
     source = _source_identity(args.rtl_root.resolve(strict=True),
-                              args.arithmetic_root.resolve(strict=True),
-                              args.model_root.resolve(strict=True))
-    words = _assembler_words(assembler)
+                              args.arithmetic_root.resolve(strict=True))
+    words = _assembler_words()
     started = time.monotonic()
     rows, differences = _drive(model, state, modelir, words,
                                args.first_panel, args.panel_count)
@@ -238,7 +226,7 @@ def main() -> None:
         **source,
         "arc_model_sha256": _sha(model),
         "arc_state_sha256": _sha(state),
-        "assembler_sha256": _sha(assembler),
+        "assembler_sha256": _sha(Path(assembler.__file__)),
         "assembly_sha256": _sha(ASSEMBLY),
         "diagnostic_sha256": _sha(Path(__file__)),
         "program_words_sha256": hashlib.sha256(struct.pack("<36I", *words)).hexdigest(),

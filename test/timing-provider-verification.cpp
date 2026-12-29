@@ -115,7 +115,7 @@ void testPolicies(MLIRContext &context) {
   const OperationSpec resources[] = {a, b, nop, nop, nop, halt};
   check(!accepts(context, resources, occupying(1)), "capacity one rejects overlapping holds");
   check(accepts(context, resources, occupying(2)), "capacity two accepts identical overlapping holds");
-  auto model = npuModelTimingProvider();
+  auto model = atlasStaticTimingProvider();
   model.footprint = occupied;
   check(!accepts(context, resources, model), "model capacity does not leak into custom capacity two");
   const OperationSpec isolated[] = {a, nop, nop, nop, halt};
@@ -228,11 +228,34 @@ void testRetainedProvider(MLIRContext &context) {
   check(failed(verifyAtlasTiming(*module, p)), "retained custom policy rejects incomplete supplied coverage");
 }
 
+void testDmaLaunchBankConflict() {
+  Instr load{findOp("vload"), 1, 1};
+  Instr dma{findOp("dma.load.ch0"), 2, 4, 3};
+  RegValues regs = unknownRegs();
+  regs[1] = 0;
+  regs[2] = 1024 / 4;
+  regs[3] = 1024;
+  auto vector = footprintOf(load, regs);
+  auto transfer = footprintOf(dma, regs);
+  check(vector.error.empty() && transfer.error.empty(), "test footprints are legal");
+  EdgeKind kind;
+  check(!conflictsAtCompletion(transfer, vector, kind), "byte ranges are disjoint");
+  ReservationTable table;
+  table.reserve(load, vector, 0);
+  check(!table.conflict(dma, transfer, 1).empty(),
+        "DMA launch cannot use a bank occupied by a disjoint vector read");
+  regs[2] = kVmemBankBytes / 4;
+  check(table.conflict(dma, footprintOf(dma, regs), 1).empty(),
+        "another bank can launch without delaying the vector read");
+  check(table.conflict(dma, transfer, vector.doneAge + 1).empty(),
+        "the bank can be reused after the vector read");
+}
+
 const char *kStrict = "synthetic-strict-spacing-policy";
 
 // The model's rules with every positive pair distance lengthened by four.
 TimingRuleResult<TimingProvider> strictProvider(ModuleOp) {
-  auto p = npuModelTimingProvider();
+  auto p = atlasStaticTimingProvider();
   p.id = kStrict;
   auto model = p.dependence;
   p.dependence = [model](const Instr &a, const Footprint &fa, const Instr &b, const Footprint &fb) {
@@ -265,15 +288,15 @@ StringRef retainedProvider(ModuleOp module) {
 }
 
 void testRegistry(MLIRContext &context) {
-  auto complete = [](ModuleOp) { return TimingRuleResult<TimingProvider>{npuModelTimingProvider(), {}}; };
-  check(!registerAtlasTimingProvider(kNpuModelTimingProviderId.str(), complete).empty(), "duplicate registration fails");
+  auto complete = [](ModuleOp) { return TimingRuleResult<TimingProvider>{atlasStaticTimingProvider(), {}}; };
+  check(!registerAtlasTimingProvider(kAtlasStaticTimingProviderId.str(), complete).empty(), "duplicate registration fails");
   check(!registerAtlasTimingProvider("", complete).empty(), "empty registration id fails");
   check(!registerAtlasTimingProvider("synthetic-null-factory", {}).empty(), "null factory fails");
   check(registerAtlasTimingProvider("synthetic-renamed-policy", complete).empty() &&
             !lookupTimingProvider("synthetic-renamed-policy").error.empty(),
         "factory must return the registered identity");
   check(registerAtlasTimingProvider("synthetic-incomplete-policy", [](ModuleOp) {
-          auto p = npuModelTimingProvider();
+          auto p = atlasStaticTimingProvider();
           p.id = "synthetic-incomplete-policy";
           p.issueGap = {};
           return TimingRuleResult<TimingProvider>{p, {}};
@@ -290,7 +313,7 @@ void testRegistry(MLIRContext &context) {
   check(byModel && byStrict, "delay insertion accepts each registered provider", diagnostics);
   if (!byModel || !byStrict)
     return;
-  check(retainedProvider(*byModel) == kNpuModelTimingProviderId && retainedProvider(*byStrict) == kStrict,
+  check(retainedProvider(*byModel) == kAtlasStaticTimingProviderId && retainedProvider(*byStrict) == kStrict,
         "delay insertion stamps the provider it used");
   check(delayCycles(*byStrict) > delayCycles(*byModel), "stricter selected spacing emits longer delays");
   check(succeeded(verifyAtlasTiming(*byStrict)), "registry dispatch verifies the strict result", diagnostics);
@@ -311,7 +334,7 @@ void testRegistry(MLIRContext &context) {
   check(registerAtlasTimingProvider("atlas.vls.conservative.v1", [](ModuleOp module) -> TimingRuleResult<TimingProvider> {
           if (!module || !module->hasAttr("atlas.rtl_evidence"))
             return {{}, "synthetic evidence policy requires selected evidence"};
-          auto p = npuModelTimingProvider();
+          auto p = atlasStaticTimingProvider();
           p.id = "atlas.vls.conservative.v1";
           return {p, {}};
         }).empty(), "a footprint-only id can be registered by a complete policy");
@@ -349,6 +372,7 @@ void atlas_test::runTimingProvider(MLIRContext &context) {
   testMissingCoverage(context);
   testBoundedScope(context);
   testRetainedProvider(context);
+  testDmaLaunchBankConflict();
   testRegistry(context);
   testVerificationContext(context);
 }

@@ -1,0 +1,23 @@
+{
+  "schema": "merlin.oot",
+  "target": "atlas",
+  "kind": "compiler",
+  "flavor": "cpp",
+  "input": "merlin.placed",
+  "output": "device_image",
+  "accepts": ["dispatch_tile", "dispatch_elementwise", "dispatch_move"],
+  "tile_mappings": ["mxu0_matmul", "mxu1_matmul"],
+  "dialects": [
+    {"level": "tile", "name": "atlas_tile", "path": "dialect/tile", "summary": "Functional FP8 contractions, BF16 sign-clearing ReLU, and scaled E4M3 pack."},
+    {"level": "isa", "name": "atlas", "path": "dialect/isa", "summary": "Atlas virtual resources and timed machine instructions."}
+  ],
+  "conversions": [
+    {"from": "input", "to": "tile", "path": "conversion/input_to_tile", "pass": "convert-merlin-input-to-atlas-tile"},
+    {"from": "tile", "to": "isa", "path": "conversion/tile_to_isa", "pass": "atlas-compile"}
+  ],
+  "target_pipeline": "dialect/transforms/pipeline.json",
+  "compiler": {
+    "build": ["{python}", "tools/build_oot.py"],
+    "compile": ["{python}", "tools/compile.py", "{input}", "--context", "{context}", "--out", "{out}"]
+  }
+}

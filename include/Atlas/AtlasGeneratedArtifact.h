@@ -2,6 +2,7 @@
 #define ATLAS_GENERATED_ARTIFACT_H
 
 #include "mlir/IR/BuiltinOps.h"
+#include "Atlas/AtlasTargetConfig.h"
 #include "mlir/Support/LogicalResult.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
@@ -9,7 +10,10 @@
 namespace mlir::atlas {
 
 // Bounded virtual-to-machine policy, including instructions added by timing.
-constexpr unsigned kAtlasGeneratedWordLimit = 2048;
+constexpr unsigned kAtlasGeneratedWordLimit = kAtlasIMEMCapacityBytes / 4;
+constexpr llvm::StringLiteral kAtlasProgramSizeLimit = "atlas.program_size_limit_bytes";
+// Optional smaller deployment budget; never exceeds selected physical IMEM.
+FailureOr<unsigned> atlasProgramWordLimit(Operation *operation);
 
 // Module attributes stamped by virtual-to-machine lowering.
 constexpr llvm::StringLiteral kAtlasGeneratedMarker = "atlas.generated_from_virtual";
@@ -39,6 +43,10 @@ constexpr llvm::StringLiteral kAtlasTagCFGBranch = "atlas.virtual_cfg_branch";
 constexpr llvm::StringLiteral kAtlasTagCFGSource = "atlas.virtual_cfg_source";
 constexpr llvm::StringLiteral kAtlasTagCFGOperation = "atlas.virtual_cfg_operation";
 constexpr llvm::StringLiteral kAtlasTagCFGHelper = "atlas.virtual_cfg_helper";
+// The words of a load into a slot. They keep their order, and no other transfer is in flight beside them.
+constexpr llvm::StringLiteral kAtlasTagDMASlotLoad = "atlas.dma_slot_load";
+// Why load-atlas-lines left such a run as it was.
+constexpr llvm::StringLiteral kAtlasLineLoadsKept = "atlas.line_loads_kept";
 constexpr llvm::StringLiteral kAtlasTagScalarResult = "atlas.virtual_scalar_result";
 constexpr llvm::StringLiteral kAtlasTagTensorResult = "atlas.virtual_tensor_result";
 constexpr llvm::StringLiteral kAtlasTagScalarArgument = "atlas.virtual_scalar_argument";
@@ -59,6 +67,8 @@ enum class AtlasArtifactKind { HandWritten, Generated };
 FailureOr<AtlasArtifactKind> classifyAtlasGeneratedArtifact(ModuleOp module);
 // Fails unless the module classifies as a generated artifact.
 LogicalResult requireAtlasGeneratedArtifact(ModuleOp module);
+// Makes a plain stream of a checked artifact that a later step changes: no marker, contract or tag stays.
+void dropAtlasGeneratedContracts(ModuleOp module);
 
 } // namespace mlir::atlas
 
