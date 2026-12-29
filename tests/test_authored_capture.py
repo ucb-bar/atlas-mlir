@@ -136,7 +136,7 @@ def test_capture_refuses_negative_zero_matmul_accumulator():
         _host_orders(module)
 
 
-def test_capture_refuses_bf16_mean_with_bf16_accumulation():
+def test_capture_refuses_bf16_mean():
     class Mean(torch.nn.Module):
         def forward(self, value):
             return value.mean()
