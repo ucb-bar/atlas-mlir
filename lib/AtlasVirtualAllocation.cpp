@@ -715,6 +715,12 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
       }
     }
     if (!assigned) {
+      // The spill pass recovers a bank conflict from the operands that cause it.
+      if (banked) {
+        demand.bankConflict.push_back(value);
+        llvm::copy_if(readTogether[value], std::back_inserter(demand.bankConflict),
+                      [&](Value other) { return colors.contains(other); });
+      }
       InFlightDiagnostic diag = function.emitOpError();
       if (kind == RegisterKind::BF16)
         diag << (mixedFp8 ? "mixed " : "") << "virtual BF16 interference exceeds "
