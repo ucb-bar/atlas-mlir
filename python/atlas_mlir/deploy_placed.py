@@ -342,6 +342,7 @@ class PlacedStages:
     design: object
     source: object
     jtag: bool
+    direct_output: bool = field(default=False, kw_only=True)
     fixture: int = 0
     sealed: Path | None = None  # The goldens folder of the first capture, for the captures after it.
     shared: dict = field(default_factory=dict)  # The digests of the build that this fixture took.
@@ -526,7 +527,7 @@ class PlacedStages:
         self.launches, self.constants, self.constant_tiles = publish_placed(
             compiled / 'application', linked, self.images, regions, rows, values, case, self.identity,
             design=self.design, clock=settings['clock_hz'], onchip=self.jtag,
-            last_steps=_read(out / 'capture/source.json')['last_steps'])
+            last_steps=_read(out / 'capture/source.json')['last_steps'], direct_output=self.direct_output)
         self.placed_inputs = [row['address'] for row in _read(compiled / 'application/deployment.json')['inputs']]
         self.hashes.update({str(path): digest(path) for path in (
             out / 'capture/source.json', bundle / 'bundle.json',
@@ -701,15 +702,14 @@ class PlacedStages:
         def joined(label, launch, calls, stored, names, packed):
             """Run one launch without interlocks and compare its transfers, and what it leaves, with its images run alone.
 
-            The host must write each tensor whole that no earlier image stores, that the loader does not place, and that does
-            not stand in an input of the program. The packaged run checks its values. The loads from such an input are not
-            compared, only what the launch makes of them. STORED holds {(address, bytes): data} of what earlier launches stored
-            and nothing has written since, and a tensor that this launch reads in place must be there. A tile in VMEM leaves
-            STORED once a launch writes over it, for example with tiles of its own. NAMES has the value that the host or a
-            launch last wrote at each port start, and the first one recorded at each place that the loader wrote. A launch that
-            reads another one there is refused, whatever its bytes.
+            STORED holds {(address, bytes): data} of what earlier launches stored or the host packed and nothing has
+            written since. A tensor that this launch reads in place must be there. PACKED gives the digests of the tiles
+            packed by the running application. NAMES has the value or public input rows last written at each port start,
+            and the first value recorded at each place that the loader wrote. Reading another is refused, whatever its bytes.
+            For loads straight from public inputs we compare only what the launch makes of them.
             """
-            from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
+            from atlas_mlir_native.compact_transfers import omitted
+            from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves, row_offset
             from .exactness.model_runtime import constant_spans
             from .exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_BUS_BASE, VMEM_FILL, run_at
 
@@ -717,7 +717,7 @@ class PlacedStages:
             # the same numbers.
             given = dict(zip(self.placed_inputs, map(raw, inputs))) if any(
                 'step' in port for _, port in launch.relayed) else {}
-            initial, expected, moved = dict(given), {}, []
+            initial, expected, moved, direct = dict(given), {}, [], set()
             host = {(port['address'], port['bytes']) for _, port in launch.inputs}
             relayed = {(port['address'], port['bytes']) for _, port in launch.relayed}
             in_vmem = set().union(*(launch.kept for launch in self.launches))
@@ -731,10 +731,16 @@ class PlacedStages:
                 return any(start <= address < start + len(data) for start, data in given.items())
 
             def others(transfers):
-                return [row for row in transfers if row[0] == 'store' or not in_input(row[1])]
+                public, rest = [], []
+                for row in transfers:
+                    if row[0] == 'store' and row[1] in direct:
+                        public.append(row)
+                    elif row[0] == 'store' or not in_input(row[1]):
+                        rest.append(row)
+                return rest, sorted(public)
 
             overwrite(host)
-            names.update((port['address'], value) for value, port in launch.inputs)
+            names.update((port['address'], port.get('source_rows', value)) for value, port in launch.inputs)
             for value, port in launch.constants:  # The loader writes each place once, so its first name stays.
                 names.setdefault(port['address'], value)
             for abi, values, (image, _, args, results, run) in zip(launch.ports, launch.values, calls, strict=True):
@@ -756,15 +762,27 @@ class PlacedStages:
                         raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
                     if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
                         raise Refusal(f'placed {label} launch reads a tensor that differs from the stored one')
-                if any(names.get(port['address']) is not value for port, value in zip(abi['inputs'], values[:reads], strict=True)
+                if any(names.get(port['address']) != port.get('source_rows', value)
+                       for port, value in zip(abi['inputs'], values[:reads], strict=True)
                        if not in_input(port['address'])):
                     raise Refusal(f'placed {label} launch reads a tensor where another one lies')
                 names.update((port['address'], value) for port, value in zip(abi['outputs'], values[reads:], strict=True))
+                strided = {p['address']: (q['step'], p['layout'] == 'bf16_column_halves')
+                           for p, q in zip(image.abi['outputs'], abi['outputs'], strict=True) if 'staging' in q}
+                strided.update((p['address'], (q['step'], p['layout'] == 'bf16_column_halves'))
+                               for p, q in zip(image.abi['inputs'], abi['inputs'], strict=True) if 'step' in q)
                 for address, data in stores:
-                    expected[place[address]] = data
-                    initial.setdefault(place[address], bytes(byte ^ 255 for byte in data))
-                moved += moved_transfers(run['dma'], moves)
-            for at, _ in host:
+                    step, halves = strided.get(address, (0, False))
+                    for offset in range(0, len(data), 32 if step else len(data)):
+                        at = place[address] + (row_offset(offset, step, halves) if step else 0)
+                        part = data[offset:offset + 32] if step else data
+                        if step:
+                            direct.add(at)
+                        expected[at] = part
+                        initial.setdefault(at, bytes(byte ^ 255 for byte in part))
+                moved += moved_transfers(run['dma'], moves, strided)
+            packed_ports = host | {(p['address'], p['bytes']) for _, p in launch.relayed if 'source_rows' in p}
+            for at, _ in packed_ports:
                 if packed.get(str(at)) != sha256(initial[at]).hexdigest():
                     raise Refusal(f'placed {label} launch reads a tile the host packed incorrectly')
             kept = {at: data for (at, _), data in stored.items() if at in in_vmem - initial.keys()}
@@ -776,6 +794,19 @@ class PlacedStages:
             for memory, tensors in ((before, initial), (after, {at: expected.get(at, data) for at, data in initial.items()})):
                 for at, data in tensors.items():
                     memory[at - base:at - base + len(data)] = data
+            removed = {'load': omitted(launch.short, False), 'store': omitted(launch.short, True)}
+            for at in removed['load']:
+                first = at - base
+                if first < 0 or first + 32 > len(before) or any(before[first:first + 32]):
+                    raise Refusal('shortened input omits bytes that are not zero')
+                before[first:first + 32] = after[first:first + 32] = b'\xff' * 32
+            for at in removed['store']:
+                first = at - base
+                after[first:first + 32] = before[first:first + 32]
+            if launch.short:
+                if any(address in removed[op] and size != 32 for op, address, _, size in moved):
+                    raise Refusal('shortened transfers split a reference DMA')
+                moved = [row for row in moved if row[1] not in removed[row[0]]]
             ports = [port for _, port in launch.constants]
             spans = constant_spans(dict(input_addresses=[port['address'] for port in ports],
                                         input_payload_bytes=[port['bytes'] for port in ports]), arena, arena + len(constants))
@@ -793,8 +824,12 @@ class PlacedStages:
             if (not run.halted or run.halt != 'ecall' or actual != after
                     or others([(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma]) != others(moved)):
                 raise Refusal(f'placed {label} launch differs from its images run alone')
-            overwrite([(at, len(data)) for at, data in expected.items()])
-            stored.update(((at, len(data)), data) for at, data in expected.items())
+            for _, port in launch.inputs:
+                if 'source_rows' in port:
+                    stored[port['address'], port['bytes']] = initial[port['address']]
+            made = {(at, len(data)): data for at, data in expected.items() if at not in direct}
+            overwrite(made)
+            stored.update(made)
             left = dict(zip(kept, run.vmem, strict=True)) if kept else {}
             for place in [place for place, data in stored.items() if left.get(place[0], data) != data]:
                 del stored[place]

@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from xdsl.dialects import arith, builtin, math
 
-from atlas_mlir_native.authored_application import (_MOVE, _TRANSFER, _device_bytes, _driver, _held_ports,
+from atlas_mlir_native.authored_application import (_MOVE, _TRANSFER, _TURN, _device_bytes, _driver, _held_ports,
                                                     _host_objects, _join_source, _layout, _native_object_flags,
                                                     _placed_source, _result_rows, _split_source, _standing_panels,
                                                     _tile_ports, _turn_source, _used_rows, _with_constant_tiles)
@@ -94,6 +94,10 @@ def test_mixed_image_outputs_keep_the_full_bf16_tile_and_protect_fp8_padding():
     placement, *_ = _layout([], [], {}, {}, [bytes(4), bytes(4)], [(behind[:1], outputs[1:]), (behind[:1], inputs)],
                             clock=1, workspace_bytes=64, calls=[], onchip=False)
     assert placement["window"]["address"] == base
+    packed = [dict(address=base + 4096, bytes=2048, source_rows=(("x", 0, 80, 32),))]
+    placement, (plan,), *_ = _layout([], [], {}, {}, [bytes(4)], [(packed, outputs[:1])],
+                                    clock=1, workspace_bytes=64, calls=[], onchip=False)
+    assert placement["window"]["address"] == base and plan["packed_inputs"] == [0]
 
 
 def test_fused_host_operations_round_each_bf16_result(tmp_path):
@@ -509,7 +513,7 @@ int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint64_t (
         assert trace.tolist() == moves[:refuse + 1] + [[0, 0, 0]] * (count - refuse - 1)
 
 
-@pytest.mark.parametrize("cut", ["", "beside", "narrow", "repeated", "pieces"])
+@pytest.mark.parametrize("cut", ["", "beside", "narrow", "halfwords", "repeated", "pieces"])
 @pytest.mark.parametrize("direct", [True, False])
 @pytest.mark.parametrize("layout, size", [("row_major", 1024), ("row_major", 2048), ("bf16_column_halves", 1024),
                                           ("bf16_column_halves", 2048)])
@@ -522,7 +526,7 @@ def test_a_launch_clears_the_rows_that_a_tile_leaves_out(tmp_path, layout, size,
     counts them.
     """
     base, used, row = 0x90000000, [1, 13, 24, 31, 32, 4], size // 32
-    step = dict(beside=len(used) * row, narrow=100).get(cut, 0)
+    step = dict(beside=len(used) * row, narrow=100, halfwords=98).get(cut, 0)
     sources = [[(0, row * i if cut == "beside" else 0, step, n)] for i, n in enumerate(used)] if cut else None
     if cut == "pieces":  # The first rows of a tile come from tensor 0, one after them from any place in tensor 1, and the rest from 0.
         step = 2 * row
@@ -530,7 +534,8 @@ def test_a_launch_clears_the_rows_that_a_tile_leaves_out(tmp_path, layout, size,
                     if piece[-1]] for i, n in enumerate(used)]
     ports = [dict(address=base + 2048 * i, bytes=size, layout=layout) for i in range(len(used))]
     launch = Launch(("image",), bytes(8), (dict(inputs=ports, outputs=[]),), tuple(enumerate(ports)), ())
-    library = _library(tmp_path, """#include "atlas_host.h"
+    library = _library(tmp_path, """
+#include "atlas_host.h"
 #include <string.h>
 """ + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32, [row * (32 - n) for n in used], (), sources) + f"""
 static uint8_t *memory;
@@ -916,9 +921,9 @@ def test_the_output_is_joined_from_the_ports(tmp_path):
     """Each place holds other bytes, so that the join shows where it reads. One tile has no port, one has rank 3, and two are
     not whole, of which one is narrower than half a row. The last one has rows of 33 bytes."""
     base, random = 0x90000000, np.random.default_rng(0)
-    halves, plain = (dict(layout=layout) for layout in ("bf16_column_halves", "row_major"))
-    ports = [dict(halves, address=base), dict(plain, address=base + 2048), None, dict(halves, address=base + 4096),
-             dict(plain, address=base + 6144), dict(halves, address=base + 8192)]
+    halves, row_major = (dict(layout=layout) for layout in ("bf16_column_halves", "row_major"))
+    ports = [dict(halves, address=base), dict(row_major, address=base + 2048), None, dict(halves, address=base + 4096),
+             dict(row_major, address=base + 6144), dict(halves, address=base + 8192)]
     kinds = [(port, Param("", "bf16", (1, 32, 32) if port is ports[3] else (32, 32))) for port in ports] + [(None, Param("", "f8E4M3FN", (2, 33)))]
     step = 2 * 64 + 40  # two whole tiles beside one with 20 of 32 columns in 32 rows, and with 10 in the 13 rows below
     parts = [(top * step + left, step, rows, cols) for top, rows, end in ((0, 32, 40), (32, 13, 20))
@@ -1026,15 +1031,30 @@ func.func @forward(%a: tensor<2x5xbf16>) -> tensor<5x2xbf16> {
     assert turned_rows(shifted) is None  # A zero stands before the first column, where a column of its own would stand.
 
 
-def test_the_output_is_turned_from_the_ports(tmp_path):
+def test_grouped_planes_use_distinct_cache_sets(tmp_path):
+    library = _library(tmp_path, "#include <stdint.h>\n#include <stddef.h>\n" + _TURN + """
+int group(size_t bytes) { return separate_planes(bytes / sizeof(uint16_t)); }
+""")
+    for stride in (2048, 2730, 3072, 4094, 4096, 4098, 8192):
+        assert not library.group(stride)
+    for stride in (64, 1250, 4032, 4160, 4802):
+        assert library.group(stride)
+
+
+@pytest.mark.parametrize("columns", [17, 32])
+@pytest.mark.parametrize("pitch", [15, 32, 2048])
+def test_the_output_is_turned_from_the_ports(tmp_path, columns, pitch):
     """Each place holds other bytes, so that the planes show where they come from. Two tiles have no port."""
     base, random = 0x90000000, np.random.default_rng(0)
     layouts = ["bf16_column_halves", "row_major", None, "bf16_column_halves", "row_major", "bf16_column_halves", None, "row_major"]
     kinds = [(layout and dict(address=base + 512 * n, layout=layout), Param("", "bf16", (6, 32))) for n, layout in enumerate(layouts)]
+    size, runs = turned_rows(_planes())
+    for run in runs:
+        run[4] = min(columns, run[4])
     library = _library(tmp_path, f"""#define _GNU_SOURCE
 #include <sys/mman.h>
 #include "atlas_host.c"
-{_TRANSFER % 2048}{_turn_source(kinds, *turned_rows(_planes()))}
+{_TRANSFER % 2048}{_turn_source(kinds, pitch, runs)}
 int run(const uint8_t *ports, void *const *list) {{
   void *at = mmap((void *){base}ul, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (at != (void *){base}ul) return -1;
@@ -1045,14 +1065,61 @@ int run(const uint8_t *ports, void *const *list) {{
 }}
 """)
     ports, tiles = random.integers(0, 1 << 16, (8, 256), np.uint16), random.integers(0, 1 << 16, (8, 6, 32), np.uint16)
-    out = np.full(40 * 15 + 32, 0xA5A5, np.uint16)
+    out = np.full(40 * pitch + 32, 0xA5A5, np.uint16)
     pointers = (ctypes.c_void_p * 9)(*(tile.ctypes.data for tile in tiles), out.ctypes.data)
     assert library.run(ports.ctypes.data_as(ctypes.c_void_p), pointers) == 0
     read = [tile if layout is None else port[:192].reshape(6, 32) if layout == "row_major"
             else port[:192].reshape(2, 6, 16).transpose(1, 0, 2).reshape(6, 32) for layout, port, tile in zip(layouts, ports, tiles)]
     grid = np.concatenate([np.concatenate(read[n:n + 2], 1)[:, :40] for n in range(0, 8, 2)]).reshape(2, 2, 2, 3, 40)
-    assert np.array_equal(out[:600].reshape(40, 3, 5), grid.transpose(4, 2, 0, 3, 1).reshape(40, 4, 6)[:, :3, :5])
-    assert (out[600:] == 0xA5A5).all()
+    grid[..., columns:32] = 0xA5A5
+    planes = out[:40 * pitch].reshape(40, pitch)
+    assert np.array_equal(planes[:, :size].reshape(40, 3, 5), grid.transpose(4, 2, 0, 3, 1).reshape(40, 4, 6)[:, :3, :5])
+    assert (planes[:, size:] == 0xA5A5).all() and (out[40 * pitch:] == 0xA5A5).all()
+
+
+def test_the_join_publishes_only_after_every_callback_succeeds(tmp_path):
+    from merlin.runtime import link_calls
+    from merlin.runtime.static import static_driver
+
+    tile, out = (Param(name, "bf16", (32, 32), output) for name, output in (("tile", False), ("out", True)))
+    graph = link_calls([("phase", [], ["tile"], None), ("finish", [], [], None),
+                        ("join_outputs", ["tile"], ["out"], None)], inputs=[], returns=["out"])
+    driver = static_driver(graph, inputs=[], returns=["out"], types={"tile": tile, "out": out},
+                           entries=[("phase", None), ("finish", None), ("join_outputs", (tile, out))],
+                           pointer_lists=True, results_in_place=True)
+    port = dict(address=0x90000000, bytes=2048, layout="bf16_column_halves")
+    launch = Launch(("image",), bytes(8), (dict(inputs=[], outputs=[port]),), (), ((0, port),))
+    run = _library(tmp_path, f"""#define _GNU_SOURCE
+#include <sys/mman.h>
+#include "atlas_host.c"
+{driver.source}
+{_TRANSFER % 2048}{_MOVE}
+static int fault;
+#define atlas_host_ensure_loaded(h, w, n) ((void)(w), 0)
+#define atlas_host_start(h, b, n) ((void)(b), fault == 1 ? -1 : 0)
+#define atlas_host_wait(h, n) (fault == 2 ? ATLAS_HOST_TIMEOUT : fault == 3 ? ATLAS_HOST_BAD_HALT : 0)
+{_placed_source("phase", launch, 32, (), (0,), left=(0,))}
+{_join_source([(port, tile)], [(0, 64, 32, 64)])}
+int finish(void *ctx, const void *const *inputs, void *const *outputs) {{ return fault == 4 ? -4 : 0; }}
+int run(int fail, void *out, const void *data) {{
+  static _Alignas(16) uint8_t workspace[{driver.workspace_bytes}];
+  atlas_host host = {{0}};
+  atlas_authored_context ctx = {{.host = &host}};
+  void *at = mmap((void *){port["address"]}ul, 2048, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (at != (void *){port["address"]}ul) return -99;
+  memcpy(at, data, 2048);
+  fault = fail;
+  int status = merlin_forward(&ctx, NULL, &out, workspace, sizeof workspace);
+  munmap(at, 2048);
+  return status;
+}}
+""").run
+    data = np.random.default_rng(0).integers(0, 256, 2048, np.uint8)
+    expected = data.reshape(2, 32, 32).transpose(1, 0, 2).ravel()
+    for fault, status in enumerate((0, -1, 4, 5, -4)):
+        output = np.full(2048, 0xa5, np.uint8)
+        assert run(fault, output.ctypes.data_as(ctypes.c_void_p), data.ctypes.data_as(ctypes.c_void_p)) == status
+        assert np.all(output == (0xa5 if fault else expected))
 
 
 def test_a_launch_leaves_the_tiles_of_the_join_in_their_ports():
@@ -1383,3 +1450,27 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
     launches = link(*chain[:1], ("stuck", "%y", "%0"), ("plain", "%0", "%1"))
     assert copies(launches) == [(2, 0, 1), (2, 0, 0), (1, 1, 1)]
     assert address(launches[1], "inputs") == [base, base + 4096]
+
+
+def test_short_ports_require_zero_input_bytes_and_only_the_join_as_reader():
+    from atlas_mlir_native.authored_application import _short_ports
+
+    ty = "tensor<32x32xbf16>"
+    block = ir.entry_function(ir.parse(f"""
+func.func private @join({ty}, {ty}, {ty}) -> {ty}
+func.func @forward(%x: {ty}, %y: {ty}, %z: {ty}) -> ({ty}, {ty}) {{
+  %a = func.call @join(%x, %x, %y) : ({ty}, {ty}, {ty}) -> {ty}
+  func.return %a, %y : {ty}, {ty}
+}}""")).body.block
+    x, y, z = block.args
+    join = next(iter(block.ops))
+    tile = dict(bytes=2048, layout="bf16_column_halves")
+    outputs = [(x, dict(tile, address=4096)), (y, dict(tile, address=8192))]
+    inputs = [(z, dict(tile, address=12288))]
+    launch = Launch(("img",), b"", (), inputs, outputs)
+    views = {z: [("a", 0, 64, 1), ("b", 0, 64, 2)]}
+    parts = [(0, 128, 3, 32), (32, 128, 1, 64), (96, 128, 32, 32)]
+    # The second use of x needs the high half of its first row. Returning y also reads its entire second 1 KiB.
+    assert list(_short_ports(launch, views, join, parts)) == [
+        (False, 12288, 2048, 7 | 7 << 32), (True, 4096, 2048, 7 | 1 << 32)]
+    assert not list(_short_ports(launch, {}, None, ()))

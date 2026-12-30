@@ -138,7 +138,8 @@ def test_a_cumsum_along_the_rows_joins_both_images(tmp_path):
     for record in exact(out, out / "fixtures/1"):
         assert not record["placed"]["host_ops"] and record["positive"]["launch_count"] == 1
         assert record["random"]["result"] == "EXACT"
-        assert record["placed"]["launches"][0]["steps"] == [[[0, 64]]]  # The input is one tile.
+        steps, = record["placed"]["launches"][0]["steps"]
+        assert steps[0] == [0, 64]  # The input is one tile.
 
 
 @pytest.mark.parametrize("fault", (None, "overwritten"))
@@ -447,7 +448,7 @@ def test_deploy_refuses_a_copy_that_only_the_board_would_get_wrong(cumsum, tmp_p
     else:
         monkeypatch.setattr(authored_application, "_placed_source", while_it_runs)
     with pytest.raises(Refusal, match="bound model execution refused" + (" by a memory fault" if fault != "layout" else "; see")):
-        deploy(cumsum.root, out=tmp_path / "deployment")
+        deploy(cumsum.root, out=tmp_path / "deployment", direct_output=False)
     log = (tmp_path / "deployment/exact.log").read_text()
     assert fault != "layout" or "positive execution differs from frozen expected output" in log
 
@@ -496,9 +497,12 @@ class _Again(torch.nn.Module):
         return self.second(torch.cumsum(torch.cat((x, self.linear(x))), -2)[:32])
 
 
-@pytest.mark.parametrize("fault", (None, "unused", "early", "late", "unwaited"))
+@pytest.mark.parametrize("fault", (None, "unused", "early", "late", "unwaited", "direct"))
 def test_deploy_refuses_a_copy_while_a_launch_runs_even_if_its_bytes_are_right(copied, tmp_path, monkeypatch, fault):
     """A result copied before its wait, which no output uses or which equals the last one, or an equal operand after its start."""
+    if fault == "early":
+        # Copy through the workspace so there is a transfer to move ahead of the wait.
+        monkeypatch.setattr(authored_application, "_held_ports", lambda *_: {})
     write, launches = authored_application._placed_source, []
     wait = "  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);\n"
 
@@ -510,20 +514,28 @@ def test_deploy_refuses_a_copy_while_a_launch_runs_even_if_its_bytes_are_right(c
         assert text.count(wait) == 1
         if not fault or len(launches) != (1 if fault == "unused" else 2):
             return text
-        return text.replace(wait, "") if fault == "unwaited" else text.replace(copy, "").replace(wait, copy + wait)
+        if fault == "early":
+            assert "writes, 1," in copy
+        return text.replace(wait, "") if fault in ("unwaited", "direct") else text.replace(copy, "").replace(wait, copy + wait)
 
     monkeypatch.setattr(authored_application, "_placed_source", last)
     cases = [(torch.zeros(32, 32, dtype=torch.bfloat16),) for _ in range(2)]
     for seed, (x,) in enumerate(cases):
         x[31] = torch.randn(32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed))
     if fault:
-        with pytest.raises(Refusal, match="bound model execution refused by a memory fault"):
-            _deploy_first(tmp_path, module=_Again, cases=cases)
-        assert "RUN negative" not in (tmp_path / "deployment/exact.log").read_text()
+        reason = "; see" if fault == "direct" else " by a memory fault"
+        with pytest.raises(Refusal, match="bound model execution refused" + reason):
+            _deploy_first(tmp_path, module=_Again, cases=cases, direct_output=fault == "direct")
+        log = (tmp_path / "deployment/exact.log").read_text()
+        assert "RUN negative" not in log
+        assert fault != "direct" or "the host did not wait for the last launch" in log
     else:
-        _deploy_first(tmp_path, module=_Again, cases=cases)
+        _deploy_first(tmp_path, module=_Again, cases=cases, direct_output=False)
     first, second = (launch.outputs for launch in launches)
-    assert [port["address"] for _, port in first] == [port["address"] for _, port in second]
+    if fault == "direct":
+        assert first and not second
+    else:
+        assert [port["address"] for _, port in first] == [port["address"] for _, port in second]
 
 
 class _Planes(torch.nn.Module):
@@ -537,7 +549,7 @@ class _Planes(torch.nn.Module):
         return self.linear(x).transpose(-1, -2)
 
 
-@pytest.mark.parametrize("module, name", [(lambda: _Apart(False), "_join_source"), (_Planes, "_turn_source")])
+@pytest.mark.parametrize("module, name", [(lambda: _Apart(True), "_join_source"), (_Planes, "_turn_source")])
 def test_deploy_refuses_an_output_that_reads_the_port_of_another_tile(tmp_path, monkeypatch, module, name):
     source, seen = getattr(authored_application, name), []
 
@@ -792,6 +804,110 @@ def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, mon
     assert ("atlas_phase_0(" in driver) == (width == 72)
 
 
+class _Repeated(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 32, bias=False)
+
+    def forward(self, x, y):
+        tile = x[:, :32]
+        return (self.linear(y) + tile).cumsum(-2) + tile
+
+
+@pytest.mark.parametrize("early", (False, True))
+def test_a_tile_rounded_by_the_host_is_packed_once(tmp_path, monkeypatch, early):
+    class Rounded(_Repeated):
+        def forward(self, x, y):
+            tile = x[:, :32].to(torch.bfloat16)
+            return (self.linear(y) + tile).cumsum(-2) + tile
+
+    check, seen = PlacedStages._check_placed, []
+
+    def checked(self, context, gate):
+        first, last = self.launches
+        (value, port), = [(v, p) for v, p in first.inputs if "source_rows" in p]
+        (other, read), = last.relayed
+        assert other is value and port["source_rows"] is value and read["address"] == port["address"]
+        assert read["source_rows"] is value and not any(v is value for v, _ in last.inputs)
+        seen.append(port["address"])
+        if early:
+            self.launches[0] = replace(first, inputs=(), relayed=(*first.relayed, *first.inputs))
+        return check(self, context, gate)
+
+    monkeypatch.setattr(PlacedStages, "_check_placed", checked)
+    cases = [(torch.randn(32, 40, generator=torch.Generator().manual_seed(n)),
+              torch.randn(32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(n + 1))) for n in (11, 12)]
+    if early:
+        with pytest.raises(Refusal, match="no earlier launch stored this tensor"):
+            _deploy_first(tmp_path, module=Rounded, cases=cases)
+    else:
+        exact(_deploy_first(tmp_path, module=Rounded, cases=cases))
+    assert seen
+
+
+@pytest.mark.parametrize("fault", (None, "rows", "overwritten", "early", "stale", "digest"))
+def test_the_host_packs_input_rows_once_per_run(tmp_path, monkeypatch, fault):
+    write, check = authored_application._placed_source, PlacedStages._check_placed
+
+    def source(entry, launch, rows, cleared, unread, pieces, **more):
+        first = "source_rows" in launch.inputs[0][1]
+        if first and fault == "rows":
+            pieces[0][0] = (0, 2, 80, 32)
+        text = write(entry, launch, rows, cleared, unread, pieces, **more)
+        if first and fault == "stale":
+            start = "  int status = atlas_host_ensure_loaded"
+            assert start in text
+            text = text.replace(start, """
+  static int filled;
+  static uint8_t previous[2048];
+  void *slot = (void *)ports[0].address;
+  if (filled) memcpy(slot, previous, sizeof(previous));
+  else memcpy(previous, slot, sizeof(previous));
+  filled = 1;
+""" + start)
+        return text
+
+    def checked(self, context, gate):
+        first, last = self.launches
+        (value, port), = first.inputs
+        assert port["source_rows"] == (("x", 0, 80, 32),)
+        (other, read), = last.relayed
+        assert other is value and read["address"] == port["address"]
+        if fault == "early":
+            self.launches[0] = replace(first, inputs=(), relayed=(*first.relayed, *first.inputs))
+        if fault == "overwritten":
+            overlap = dict(port, address=port["address"] + 32, bytes=32)
+            self.launches[1] = replace(last, inputs=(*last.inputs, (value, overlap)))
+        return check(self, context, gate)
+
+    if fault == "digest":
+        read = deploy_placed._read
+
+        def corrupted(path):
+            record = read(path)
+            if path.name == "runtime.json" and "negative" in path.parts:
+                packed = record["launches"][-1]["packed_sha256"]
+                packed[next(iter(packed))] = "0" * 64
+            return record
+
+        monkeypatch.setattr(deploy_placed, "_read", corrupted)
+    monkeypatch.setattr(authored_application, "_placed_source", source)
+    monkeypatch.setattr(PlacedStages, "_check_placed", checked)
+    case = dict(module=_Repeated, shapes=[(32, 40), (32, 32)])
+    if not fault:
+        exact(_deploy_first(tmp_path, **case))
+        return
+    if fault in ("rows", "stale"):
+        with pytest.raises(Refusal, match="bound model execution refused"):
+            _deploy_first(tmp_path, **case)
+        reason = "positive execution differs" if fault == "rows" else "negative byte flip did not influence"
+        assert reason in (tmp_path / "deployment/exact.log").read_text()
+    else:
+        reason = "host packed incorrectly" if fault == "digest" else "no earlier launch stored this tensor"
+        with pytest.raises(Refusal, match=reason):
+            _deploy_first(tmp_path, **case)
+
+
 class _Joined(torch.nn.Module):
     """A product reads 20 rows of an input and after them 24 rows that a launch made."""
 
@@ -844,7 +960,7 @@ class _Apart(torch.nn.Module):
 
 
 @pytest.mark.parametrize("again", (False, True))
-def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, monkeypatch, again):
+def test_the_output_is_joined_only_if_a_tile_is_read_again(tmp_path, monkeypatch, again):
     """AGAIN lets the last launch also read the tile of the first one, where that launch stored it."""
     write, launches = authored_application._placed_source, []
 
@@ -854,16 +970,82 @@ def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, m
 
     monkeypatch.setattr(authored_application, "_placed_source", kept)
     source = _source(tmp_path, module=lambda: _Apart(again), shapes=[(32, 32)])
-    out = deploy(source.root, out=tmp_path / "deployment")
+    out = deploy(source.root, out=tmp_path / "deployment", direct_output=True)
     driver = (out / "kit/application/handoff/capsule_combined.c").read_text()
+    (first, _, made), (last, relayed, ports) = launches
+    if not again:
+        assert "join_outputs" not in driver
+        assert (first, last, len(made), relayed, ports) == ([], [], 1, [], [])
+        return
     # A later launch can write over the ports of the first one, so that one copies both of its tiles to memory.
     parts = driver.split("atlas_joined parts[] = {{")[1].split("}};")[0].split("}, {")
-    (first, _, made), (last, relayed, ports) = launches
     assert (first, last, len(made), len(relayed)) == ([], [0], 2, again) and set(relayed) <= set(made)
     assert [int(part.split(", ")[0]) for part in parts] == [0, *ports]
     # The kit names every port of a launch, also one that the host does not write.
     named = json.loads((out / "kit/application/deployment.json").read_text())["provider"]["reservations"]
     assert set(relayed) <= {row["address"] for row in named if row["name"].startswith("tiles/1/")}
+
+
+@pytest.mark.parametrize("direct", (False, True))
+def test_a_failed_wait_leaves_the_callers_output_alone_by_default(tmp_path, direct):
+    """Model a bad halt after the first DMA store to the launch's published destination."""
+    import ctypes as ct
+    from atlas_mlir.exactness.check_model import FixedWindow, build_library
+    from atlas_mlir.exactness.model_runtime import MEMORY, READ, WRITE
+
+    out = _deploy_first(tmp_path, direct_output=direct, shapes=[(32, 32)], module=lambda: torch.nn.Sequential(
+        OrderedDict(linear=torch.nn.Linear(32, 64))))
+    kit = out / "kit"
+    layout = json.loads((kit / "application/deployment.json").read_text())
+    output, = layout["outputs"]
+    image, = layout["provider"]["images"]
+    plan = json.loads((kit / "application" / image["path"]).with_name("execution_plan.json").read_text())
+    address = plan["output_addresses"][0]
+    csr = layout["host_map"]["csr_address"]
+    started = []
+
+    def write(_, at, value):
+        if at == csr + 0x18 and value == 1:
+            started.append(at)
+            ct.memset(address, 0, 32)
+
+    def read(_, at):
+        if at == csr + 4:
+            return len(started)
+        return 3 if started else 5  # Bad halt after start, ECALL before it.
+
+    library = ct.CDLL(str(build_library(kit, tmp_path)[0]))
+    callbacks = READ(read), WRITE(write), MEMORY(), MEMORY()
+    window = FixedWindow(layout["window"]["address"], layout["window"]["bytes"])
+    try:
+        assert library.model_bind(*callbacks) == 0
+        marker = b"\xff" * output["bytes"]
+        ct.memmove(output["address"], marker, len(marker))
+        assert library.model_run() == 5  # ATLAS_HOST_BAD_HALT
+        assert len(started) == 1 and ct.string_at(address, 32) == bytes(32)
+        actual = ct.string_at(output["address"], len(marker))
+        assert actual.count(b"\xff") == len(marker) - (32 if direct else 0)
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("tiles", (65, 66))
+def test_a_loop_stores_its_tiles_in_the_public_output(tmp_path, tiles):
+    width = tiles * 32
+    out = _deploy_first(tmp_path, direct_output=True, shapes=[(32, width)], module=lambda: torch.nn.Sequential(
+        OrderedDict(linear=torch.nn.Linear(width, 64))))
+    record, = exact(out)
+    launch, = record["placed"]["launches"]
+    layout = json.loads((out / "kit/application/deployment.json").read_text())
+    output, = layout["outputs"]
+    assert output["address"] % launch_link.SLOT_BYTES == 0
+    strides = []
+    for i, steps in enumerate(launch["steps"]):
+        abi = json.loads((out / f"kit/application/tiles/0/{i}/abi.json").read_text())
+        if "loop" in abi:
+            strides.extend(step for port, step in steps if port >= len(abi["inputs"]))
+    assert strides == [128] * 2
+    verify_placed_kit(out / "kit", json.loads((out / "deploy-status.json").read_text()))
 
 
 class _Line(torch.nn.Module):
@@ -879,18 +1061,20 @@ class _Line(torch.nn.Module):
 
 @pytest.mark.parametrize("made", (False, True))
 def test_a_launch_reads_a_row_that_a_host_region_repeats_where_it_stands(tmp_path, monkeypatch, made):
-    write, read = authored_application._placed_source, []
+    write, read, repeated = authored_application._placed_source, [], []
 
     def kept(entry, launch, rows, cleared, unread, sources, **more):
+        repeated.extend(port["bytes"] for _, port in launch.relayed if port.get("step") == 0)
         read.extend(piece for pieces in sources for piece in pieces)
         return write(entry, launch, rows, cleared, unread, sources, **more)
 
     monkeypatch.setattr(authored_application, "_placed_source", kept)
     source = _source(tmp_path, module=lambda: _Line(made), shapes=[(1, 40, 64)] * 2)
     out = deploy(source.root, out=tmp_path / "deployment")
-    # The second tile has 8 rows, and the region that repeated the row has no work left. A region makes the two tiles that
-    # repeat one element of each row.
-    assert [piece[1:] for piece in read if piece[2] == 0] == [(7 * 64 if made else 39 * 128 + 64, 0, rows) for rows in (32, 8)]
+    # Atlas broadcasts the public row for the full tile. The host fills the tail and both tiles of a computed row.
+    assert repeated == ([] if made else [64])
+    first = 7 * 64 if made else 39 * 128 + 64
+    assert [piece[1:] for piece in read if piece[2] == 0] == [(first, 0, n) for n in ((32, 8) if made else (8,))]
     assert sum(step is None for _, _, step, _ in read) >= 2 * made
     assert bool(list((out / "kit/application/handoff").glob("*.rv64.o"))) == made
 
@@ -928,10 +1112,10 @@ class _Kept(torch.nn.Module):
         return self.second(torch.nn.functional.silu(x) * x) + x[..., :32]
 
 
-def _deploy_first(path, **export):
+def _deploy_first(path, *, direct_output=False, **export):
     """Deploy the first fixture of an export alone."""
     source = load_export(_source(path, **export).root)
-    return deploy(source.root, out=path / "deployment", stages=PlacedStages(
+    return deploy(source.root, out=path / "deployment", direct_output=direct_output, stages=PlacedStages(
         design, replace(source, fixtures=source.fixtures[:1]), False))
 
 
@@ -1093,7 +1277,9 @@ def test_a_launch_loads_tiles_from_the_rows_of_the_input(tmp_path, monkeypatch, 
     out = _deploy_first(tmp_path, width=64, shapes=[(64, 64)])
     exact(out)
     launch, = json.loads((out / "check.json").read_text())["placed"]["launches"]
-    assert [step for steps in launch["steps"] for _, step in steps] == [128] * 4
+    inputs = [len(json.loads((out / f"kit/application/tiles/0/{i}/abi.json").read_text())["inputs"])
+              for i in range(len(launch["images"]))]
+    assert [step for steps, count in zip(launch["steps"], inputs, strict=True) for i, step in steps if i < count] == [128] * 4
     verify_placed_kit(out / "kit", json.loads((out / "deploy-status.json").read_text()))
 
 
@@ -1168,13 +1354,14 @@ class _Alike(torch.nn.Module):
     ("cut", partial(_Products, 64), lambda draw: [draw(1, 1, 64).expand(1, 40, 64) for _ in range(2)]),
     # Every number up to 2 is zero at the scale of these inputs.
     ("cut", partial(_Products, 64), lambda draw: [draw(1, 1, 64).expand(1, 40, 64) * 2 ** 20 for _ in range(2)]),
-    ("join", partial(_Alike, lambda *parts: torch.cat(parts)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
+    ("direct", partial(_Alike, lambda *parts: torch.cat(parts)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
+    ("join", partial(_Alike, lambda x, y, z: torch.cat((x[:31], y, z))), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
     ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
     ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(1, 1).expand(32, 32)] * 3)],
-    ids=["cut", "large scale", "join", "order", "one value"])
+    ids=["cut", "large scale", "direct", "join", "order", "one value"])
 def test_a_fault_that_equal_numbers_hide_is_refused(tmp_path, monkeypatch, fault, module, inputs):
     """The outputs of the fixture and of its flipped byte are right, since rows, inputs, or all numbers are equal."""
-    name = dict(cut="publish_placed", join="_join_source", order="launch_groups")[fault]
+    name = dict(cut="publish_placed", direct="_direct_launches", join="_join_source", order="launch_groups")[fault]
     right, planted = getattr(authored_application, name), []
 
     def cut(out, linked, images, regions, *args, **more):
@@ -1188,6 +1375,14 @@ def test_a_fault_that_equal_numbers_hide_is_refused(tmp_path, monkeypatch, fault
         planted.append(ports := [port for port, _ in tiles])
         return right([(port, tile) for port, (_, tile) in zip((ports[0], ports[2], ports[1]), tiles, strict=True)], *parts)
 
+    def direct(groups, images, placed, fixed, relayed, design, destinations, base, capacity):
+        first, second, third = destinations
+        wrong = {first: destinations[first], second: destinations[third], third: destinations[second]}
+        launches = right(groups, images, placed, fixed, relayed, design, wrong, base, capacity)
+        assert launches
+        planted.append(wrong)
+        return launches
+
     def order(program, *args):
         (call,) = program
         one, two = [i for i, value in enumerate(call.arguments) if value.type == call.results[0].type][1:]
@@ -1200,7 +1395,7 @@ def test_a_fault_that_equal_numbers_hide_is_refused(tmp_path, monkeypatch, fault
     draw = partial(torch.rand, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(41))
     cases = [tuple(value.clone() for value in inputs(draw)) for _ in range(2)]
     with pytest.raises(Refusal, match="placed random disagrees with the deployed application or independent replay"):
-        _deploy_first(tmp_path, module=module, cases=cases)
+        _deploy_first(tmp_path, module=module, cases=cases, direct_output=fault == "direct")
     assert planted
 
 
@@ -1227,6 +1422,30 @@ class _Cut(torch.nn.Module):
 
     def forward(self, x):
         return self.attn(self.linear(x))
+
+
+@pytest.mark.parametrize("stale", (False, True))
+def test_a_called_load_clears_the_padding_of_a_partial_tile(tmp_path, monkeypatch, stale):
+    from atlas_mlir_native import compact_transfers
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(128, 64, bias=False)
+
+        def forward(self, x):
+            return self.linear(x).cumsum(0)  # The host reads a full product tile before taking the sum.
+
+    # Dirty VMEM is large enough to survive quantization at this scale.
+    cases = [(torch.randn(5, 128, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(n)) * 1.e-10,)
+             for n in (41, 42)]
+    if stale:
+        monkeypatch.setattr(compact_transfers, "_clear", lambda transfer, reg: [0x13] * 8 + [transfer.add(reg, reg, 32)])
+        with pytest.raises(Refusal, match="placed positive launch differs from its images run alone"):
+            _deploy_first(tmp_path, module=Block, cases=cases)
+    else:
+        record, = exact(_deploy_first(tmp_path, module=Block, cases=cases))
+        assert any(not store for launch in record["placed"]["launches"] for store, *_ in launch["short"])
 
 
 @pytest.mark.parametrize("clear", (True, False))

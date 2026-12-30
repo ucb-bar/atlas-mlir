@@ -189,12 +189,16 @@ def _join(parts, dim):
     return parts[0] if len(parts) == 1 else torch.cat(parts, dim)
 
 
-def _split(x):
-    """The traced form of panels, for a value computed inside the program. A device panel holds no FP32 or integer."""
+def _round(x):
+    """Round an FP32 or integer value to BF16, since a device panel holds neither."""
     if x.dtype == torch.int64:
         x = _cast(x, torch.float32)
-    if x.dtype == torch.float32:
-        x = _cast(x, BF16)
+    return _cast(x, BF16) if x.dtype == torch.float32 else x
+
+
+def _split(x):
+    """The traced form of panels, for a value computed inside the program."""
+    x = _round(x)
     if x.ndim != 2:
         x = x.reshape(-1, x.shape[-1])
     height, depth = x.shape
@@ -270,14 +274,14 @@ _HOSTED = {**dict.fromkeys(_LANES, _check_lanes), **dict.fromkeys(_ANGLES, _chec
 def _lanes(operation, x, y):
     """Run a lane operation on the padded panels of logical host values.
 
-    Each FP32 or integer operand is rounded once to BF16, and the result returns in the exported type, which a
-    scalar tensor does not widen.
+    Each FP32 or integer operand is rounded once to BF16, before it is repeated, and the result returns in the
+    exported type, which a scalar tensor does not widen.
     """
     if not isinstance(y, torch.Tensor):
         parts = [operation(tile, None, vector_capture.bf16_word(y)) for tile in _split(x)]
         return _cast(_crop(parts, x.shape), x.dtype)
     shape = torch.broadcast_shapes(x.shape, y.shape)
-    lhs, rhs = (_split(v if v.shape == shape else v.expand(shape)) for v in (x, y))
+    lhs, rhs = (_split(v if v.shape == shape else _round(v).expand(shape)) for v in (x, y))
     parts = [operation(*tiles) for tiles in zip(lhs, rhs, strict=True)]
     wide = any(v.ndim and v.dtype != BF16 for v in (x, y))
     return _cast(_crop(parts, shape), torch.float32 if wide else BF16)
@@ -1116,7 +1120,11 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                 _require(window == [dim, 0, size], "changed activation crop")
         return tuple(tile for row in parts(node, -(-rows // 32), 0) for tile in parts(row, -(-width // 32), 1))
 
-    def unsplit(tiles, shape, operand=None):
+    def unround(node, dtype):
+        node = uncast(node, BF16) if dtype in (torch.float32, torch.int64) else node
+        return uncast(node, torch.float32) if dtype == torch.int64 else node
+
+    def unsplit(tiles, shape, dtype=None):
         *leading, width = shape
         rows, count = math.prod(leading), -(-width // 32)
         _require(len(tiles) == -(-rows // 32) * count, "changed activation panels")
@@ -1130,9 +1138,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         if len(leading) != 1:
             node, layout = claim(node, torch.ops.aten.reshape.default)
             _require(layout == [-1, width], "changed activation layout")
-        dtype = (operand or site.args[0]).meta["val"].dtype
-        node = uncast(node, BF16) if dtype in (torch.float32, torch.int64) else node
-        return uncast(node, torch.float32) if dtype == torch.int64 else node
+        return unround(node, dtype or site.args[0].meta["val"].dtype)
 
     def laid_out(value, target, expected):
         """Claim the layout calls from value back to the calls of target, and compare the source of each element.
@@ -1483,10 +1489,13 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             constant = () if len(operands) == 2 else (None, vector_capture.bf16_word((*site.args, -1)[1]))
             _require(all(tuple(tile[len(operands):]) == constant for tile in tiles), "changed lane constant")
             for operand, column in zip(operands, zip(*tiles)):
-                value = unsplit(column, shape, operand)
-                if tuple(operand.meta["val"].shape) != shape:
-                    value, size = claim(value, torch.ops.aten.expand.default)
+                dtype = operand.meta["val"].dtype
+                if tuple(operand.meta["val"].shape) == shape:
+                    value = unsplit(column, shape, dtype)
+                else:
+                    value, size = claim(unsplit(column, shape, BF16), torch.ops.aten.expand.default)
                     _require(size == list(shape), "changed lane broadcast")
+                    value = unround(value, dtype)
                 pending.append((operand, value))
         elif site.target is torch.ops.aten.transpose.int and site.name not in hosts:
             try:

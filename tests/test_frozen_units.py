@@ -3,6 +3,7 @@ from collections import Counter, OrderedDict
 import copy
 from contextlib import nullcontext
 from functools import partial
+import itertools
 import json
 import math
 import os
@@ -22,7 +23,7 @@ from atlas_mlir.deploy_placed import PlacedStages
 from atlas_mlir.exactness import goldens
 from atlas_mlir.torchao import activate
 from atlas_mlir_native import export_capture, mxu1_capture, row_capture, window_panels
-from atlas_mlir_native.export_capture import (_crop, _matrix, _Reference, _signature_tables_once, assemble, capture,
+from atlas_mlir_native.export_capture import (_cast, _crop, _matrix, _Reference, _signature_tables_once, assemble, capture,
                                               discharge_metadata_checks, lineage, panels, pure_program)
 from atlas_mlir_native.export_loader import load_export
 from atlas_mlir_native.window_panels import _MASKED, _PEAK, _blocks
@@ -37,6 +38,7 @@ from test_mixed_matrix_image import ROOT, check_pair
 from atlas_mlir.exactness.goldens import difference
 from hashlib import sha256
 from torch.export import ExportGraphSignature
+from torch.fx.experimental.proxy_tensor import make_fx
 
 design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
 rows = RowPrograms(design)
@@ -173,10 +175,66 @@ def test_fp32_linear_casts_once_around_its_bf16_tiles(tmp_path):
     casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
     assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 3}  # both operands and the sum
     assert not record["host_operations"]
+    sizes = [n.meta["val"].numel() for n in torch.export.load(out / "deployed.pt2").graph.nodes
+             if n.name in record["lineage"]["add"] and n.name.startswith("_to_copy")]
+    assert sorted(sizes) == [50, 2500, 2500]  # the bias is rounded before it is repeated
     for case in json.loads((out / "goldens/seal.json").read_text())["cases"]:
         row = case["bf16_vpu_rows"]["add"]
         assert row["departure"] == goldens.WIDE and not row["approved_departure"] and row["input_cast"] == "bfloat16"
         assert row["words"] == 2500 and 0 < row["words_changed"] < 2500 and 0 < row["relative_rms_error"] < 0.01
+
+
+@pytest.mark.parametrize("fault,reason", [
+    (lambda x: x, "changed operand edge for aten.expand.default"),
+    (lambda x: _cast(_cast(x, torch.float16), torch.bfloat16), "changed frozen operand"),
+], ids=["order", "type"])
+def test_an_operand_that_is_rounded_otherwise_is_refused(tmp_path, monkeypatch, fault, reason):
+    source = _export(tmp_path / "source", module=_Fp32Head, shapes=[(1, 50, 40)], dtype=torch.float32)
+    right = export_capture._round
+    monkeypatch.setattr(export_capture, "_round", lambda x: fault(x) if x.ndim == 1 else right(x))  # the bias alone
+    with pytest.raises(ValueError, match=reason):
+        capture(ROOT, design, source.root, tmp_path / "placed")
+
+
+def test_an_operand_that_is_repeated_to_another_size_is_refused(tmp_path, monkeypatch):
+    source = _export(tmp_path / "source", module=_Fp32Head, shapes=[(1, 50, 40)], dtype=torch.float32)
+
+    def planted(original, deployed, *args, **kwargs):
+        repeat, = (n for n in deployed.graph.nodes if n.target == torch.ops.aten.expand.default)
+        repeat.args = repeat.args[0], [1, 49, 50]
+        return lineage(original, deployed, *args, **kwargs)
+
+    monkeypatch.setattr(export_capture, "lineage", planted)
+    with pytest.raises(ValueError, match="changed lane broadcast"):
+        capture(ROOT, design, source.root, tmp_path / "placed")
+
+
+def _edges(dtype, shape):
+    """A tensor whose words repeat both zeros, the infinities, NaNs with other payloads, and values that round."""
+    if dtype == torch.int64:
+        words = torch.tensor([0, -1, 257, 16777217, 16842753, -(2**40) - 1, 2**62 + 3])
+    elif dtype == torch.bfloat16:
+        words = torch.tensor([0, -32768, 0x7f80, -128, 0x7fc0, 0x7f81, -1, 1, 0x3f81], dtype=torch.int16).view(dtype)
+    else:
+        words = torch.tensor([0, -2**31, 0x7f800000, -0x800000, 0x7fc00000, 0x7f800001, -1, 0x7f7fffff, 1, 0x3f808000,
+                              0x3f818000, 0x3f808001], dtype=torch.int32).view(dtype)
+    return words.repeat(-(-math.prod(shape) // len(words)))[:math.prod(shape)].reshape(shape)
+
+
+@pytest.mark.parametrize("lane", ["_product", "_sum", "_difference"])
+@pytest.mark.parametrize("x,y", [((3, 40, 50), (50,)), ((50,), (40, 50)), ((40, 1), (1, 50)), ((2, 1, 50), (40, 1)),
+                                 ((40, 50), ()), ((), (40, 50))])
+def test_a_lane_rounds_an_operand_before_it_repeats_it(lane, x, y):
+    """Each element is rounded once, and every word is that of operands that were repeated first."""
+    run, shape = getattr(export_capture, lane), torch.broadcast_shapes(x, y)
+    for types in itertools.product((torch.bfloat16, torch.float32, torch.int64), repeat=2):
+        operands = [_edges(dtype, size) for dtype, size in zip(types, (x, y))]
+        whole = run(*(v.expand(shape).contiguous() for v in operands))
+        read = [n.meta["val"].numel() for n in make_fx(run)(*operands).graph.nodes
+                if n.target == torch.ops.aten._to_copy.default and n.args[0].op == "placeholder"]
+        assert sorted(read) == sorted(v.numel() for v in operands if v.dtype != torch.bfloat16), types
+        made = run(*operands).to(whole.dtype)  # a scalar tensor does not widen it
+        assert _bytes(made) == _bytes(whole), types
 
 
 class _Scores(torch.nn.Module):

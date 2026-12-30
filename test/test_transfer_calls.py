@@ -813,5 +813,157 @@ def test_a_tile_stands_only_where_a_routine_can_step_from_row_to_row():
     block, far = Block(arg_types=[TensorType(BFloat16Type(), [32, 32])]), 1 << 19
     tile, = block.args
     assert routine(0x7B, range(1, 10), far)
-    for step, stands in ((32, True), (far, True), (far + 32, False), (0, False), (-32, False)):
-        assert (tile in _standing(block, {}, {tile: [("x", 0, step, 32)]}, {})) is stands
+    for step, stands in ((32, True), (far, True), (far + 32, False), (0, True), (-32, False)):
+        assert (tile in _standing({tile: [("x", 0, step, 32)]})) is stands
+
+
+def without_first_store(design, code):
+    words = unpack(code)
+    words[next(i for i, word in enumerate(words) if word & 0x707f == 0x2023)] = NOP
+    return pack(design, words)
+
+
+def test_public_row_repeated_in_both_column_halves(design, pair):
+    from atlas_mlir_native.launch_link import in_place
+    from merlin.runtime.device_image import DeviceImage
+
+    ports = [dict(address=DRAM + i * SIZE, bytes=SIZE, dtype="bf16", layout="bf16_column_halves") for i in range(8)]
+    abi = dict(inputs=ports[:4], outputs=ports[4:], geometry=dict(input_base=DRAM))
+    original = DeviceImage(record={}, abi=abi, code=pair.new, compile_sha256="")
+    image = in_place(original, {0: 0, 2: 0}, design)
+    assert [p["bytes"] for p in image.abi["inputs"]] == [64, SIZE, 64, SIZE]
+    data = bytearray([0x5a]) * (16 * SIZE)
+    expected = b""
+    for i, port in enumerate(image.abi["inputs"]):
+        start = port["address"] - DRAM
+        raw = bytes((k * 7 + k // 256 + i) % 256 for k in range(port["bytes"]))
+        data[start:start + len(raw)] = raw
+        expected += raw if len(raw) == SIZE else raw[:32] * 32 + raw[32:] * 32
+    result, memory = run_at(image.code, DRAM, data, max_cycles=200000)
+    assert result.halted and result.halt == "ecall"
+    assert memory[4 * SIZE:8 * SIZE] == expected
+    assert sum(d["bytes"] for d in result.dma if d["op"] == "load") == 2 * (SIZE + 64)
+    assert check_binary(without_first_store(design, image.code))["status"] == "REFUSED"
+    assert in_place(original, {4: 0}, design) is original
+    ports[0]["layout"] = "row_major"
+    assert in_place(original, {0: 0}, design) is original
+    mixed = in_place(original, {0: 0, 1: 64}, design)
+    assert [p.get("step") for p in mixed.abi["inputs"]] == [None, 64, None, None]
+
+
+def test_short_tile_transfer_preserves_live_bytes_and_checks_padding(design):
+    from atlas_mlir_native.compact_transfers import live_lines, omitted
+
+    old = called(design, straight(blocks=1)).new
+    image = ("tile", old, dict(geometry={"input_base": DRAM},
+                               inputs=[dict(address=DRAM, bytes=SIZE)],
+                               outputs=[dict(address=DRAM + SIZE, bytes=SIZE)]))
+    ports = [[DRAM, DRAM + SIZE]]
+    mask = live_lines(5, 24, True)
+    shape = ((False, DRAM, SIZE, mask),)
+    shortened = []
+    short = join_images([image], ports, design, shape, shortened)
+    assert tuple(shortened) == shape
+    dead = omitted(shape, False)
+    live = {DRAM + 32 * i for i in range(SIZE // 32)} - dead
+    data = bytes((at % 253 + 1) if (DRAM + at // 32 * 32) in live else 0 for at in range(SIZE))
+    poison = bytes(byte if byte else 0xff for byte in data)
+    original, expect = run_at(old, DRAM, data + b'\x6a' * SIZE, max_cycles=150_000)
+    assert original.halted and expect[SIZE:] == data
+
+    def verify(code):
+        run, actual = run_at(code, DRAM, poison + b'\x6a' * SIZE, max_cycles=150_000)
+        assert run.halted
+        loads = {row["addr"] for row in run.dma if row["op"] == "load"}
+        assert not loads & dead, "dead lane read"
+        assert loads == live, "wrong row count"
+        assert actual[SIZE:] == expect[SIZE:], "stale byte"
+
+    verify(short)
+    wrong = ((False, DRAM, SIZE, live_lines(4, 24, True)),)
+    with pytest.raises(AssertionError, match="wrong row count"):
+        verify(join_images([image], ports, design, wrong))
+    with pytest.raises(AssertionError, match="dead lane read"):
+        verify(old)
+    with pytest.raises(AssertionError, match="stale byte"):
+        verify(without_first_store(design, short))
+
+    shape = ((True, DRAM + SIZE, SIZE, mask),)
+    compact = join_images([image], ports, design, shape)
+    _, actual = run_at(compact, DRAM, data + b'\x6a' * SIZE, max_cycles=150_000)
+    assert actual[SIZE:] == bytes(byte or 0x6a for byte in data)
+
+
+def test_short_store_must_preserve_an_in_image_readback(design, capsys):
+    output, witness = DRAM + SIZE, DRAM + 2 * SIZE
+    # Reload the omitted half-line into scratch and publish it through another port.
+    readback = [
+        lui(4, VMEM >> 12), addi(4, 4, SIZE // 4), lui(7, witness >> 12), addi(7, 7, -SIZE + 32),
+        addi(22, 0, 32), delay(8), move(LOAD, 0, size=22), wait(0),
+        lui(7, witness >> 12), delay(8), move(STORE, 1, size=22), wait(1),
+    ]
+    old = called(design, straight(blocks=1, last=readback)).new
+    ports = [dict(address=at, bytes=SIZE) for at in (DRAM, output, witness)]
+    abi = dict(geometry={"input_base": DRAM}, inputs=ports[:1], outputs=ports[1:])
+    applied = []
+    new = join_images([("readback", old, abi)], [[DRAM, output, witness]], design, [(True, output, SIZE, 1)], applied)
+    data = b"\x5c" * SIZE + b"\x6a" * SIZE + b"\x7d" * SIZE
+    for code in (old, new):
+        run, actual = run_at(code, DRAM, data, vmem_fill=0xA5, max_cycles=300_000)
+        assert run.halt == "ecall" and any(r["op"] == "load" and r["addr"] == output + 32 for r in run.dma)
+        assert actual[2 * SIZE:2 * SIZE + 32] == b"\x5c" * 32
+    assert new == old and not applied
+    assert "image readback keeps 1 full transfer" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("read_again", (False, True))
+def test_any_image_of_a_launch_may_shorten_a_store_that_no_other_reads(design, read_again):
+    from atlas_mlir_native.compact_transfers import live_lines
+
+    old = called(design, straight(blocks=1)).new
+    abi = dict(geometry={"input_base": DRAM}, inputs=[dict(address=DRAM, bytes=SIZE)],
+               outputs=[dict(address=DRAM + SIZE, bytes=SIZE)])
+    ports = [[DRAM, DRAM + SIZE], [DRAM + SIZE * read_again, DRAM + 2 * SIZE]]
+    short, applied = ((True, DRAM + SIZE, SIZE, live_lines(5, 64, False)),), []
+    code = join_images([("first", old, abi), ("second", old, abi)], ports, design, short, applied)
+    data = bytes(at % 253 + 1 for at in range(SIZE))
+    run, actual = run_at(code, DRAM, data + b"\0" * 2 * SIZE, max_cycles=300_000)
+    live = SIZE if read_again else 5 * 64
+    assert run.halted and tuple(applied) == (() if read_again else short)
+    assert actual[SIZE:2 * SIZE] == data[:live].ljust(SIZE, b"\0") and actual[2 * SIZE:] == data
+
+
+def test_short_store_cannot_skip_a_join_row_equal_to_the_fill(design, tmp_path, monkeypatch):
+    from atlas_mlir_native import authored_application as app
+
+    code = called(design, straight(blocks=1)).new
+    src = dict(address=DRAM, bytes=SIZE, dtype="bf16", layout="row_major")
+    dst = dict(src, address=DRAM + SIZE)
+    geometry = dict(input_base=DRAM, tile_m=32, register_bytes=64, result_registers=32)
+    abi = dict(geometry=geometry, inputs=[src], outputs=[dst])
+    short = ((True, dst["address"], SIZE, 3),)  # Only the first of two live rows.
+    bad = join_images([("tile", code, abi)], [[DRAM, DRAM + SIZE]], design, short)
+    data = b"\x41" * 64 + b"\x7f" * (SIZE - 64)
+    for fill in (0x7f, 0xa7):
+        run, actual = run_at(bad, DRAM, data + bytes([fill]) * SIZE)
+        assert run.halted and (actual[SIZE:SIZE + 128] == data[:128]) == (fill == 0x7f)
+
+    ty = "tensor<32x32xbf16>"
+    linked = tmp_path / "linked.mlir"
+    linked.write_text(f"""
+func.func private @tile({ty}) -> {ty}
+func.func @forward(%x: {ty}) -> {ty} {{
+  %a = func.call @tile(%x) : ({ty}) -> {ty}
+  func.return %a : {ty}
+}}""")
+    for name in ("image-graph.json", "receipt.json", "input.mlir", "abi.json", "program.bin"):
+        (tmp_path / name).touch()
+    images = {"tile": (SimpleNamespace(code=code, abi=abi), tmp_path / "receipt.json")}
+    case = SimpleNamespace(inputs=[SimpleNamespace(dtype="bf16", shape=(32, 32), nbytes=SIZE)],
+                           outputs=[SimpleNamespace(dtype="bf16", shape=(2, 32), nbytes=128)])
+    monkeypatch.setattr(app, "_standing", lambda rows: {})
+    monkeypatch.setattr(app, "_publish", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app, "_short_ports", lambda *args: short)
+    with pytest.raises(ValueError, match="shortened store.*join"):
+        app.publish_placed(tmp_path, linked, images, {}, [dict(name="x", kind="input")], [data], case, "",
+                           design=design, clock=500_000_000, onchip=False, last_steps=[None])
