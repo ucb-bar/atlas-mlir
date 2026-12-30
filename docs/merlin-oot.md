@@ -53,7 +53,7 @@ No cost is compared for a gather, so an image that has more tiles than its windo
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
-The OOT extra pins Merlin `3967b3d0c`, model2MLIR `95503016f`, xDSL 0.80.0,
+The OOT extra pins Merlin `31d88e756`, model2MLIR `64e3da155`, xDSL 0.80.0,
 PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
 gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
 at every E8M0 scale code. The pin follows the atlascc compiler environment.
@@ -133,7 +133,7 @@ change its design digest while leaving the hardware contract unchanged.
 | `dialect/isa/` | The Atlas dialect defines the final machine IR. `atlas-emit` encodes it directly. |
 | `tests/test_merlin_oot_compiler.py` | Exercises the native dialect verifier, checked manifest entry, memory map and allocation-sensitive fusions. |
 | `runtime/device-image.json` | Declares the Atlas Arc adapter for Merlin's typed calls into `program.bin`. |
-| `runtime/host.json` | Merlin compiles the host code with these options. `join_in_place` writes supported static slices straight into their final destinations, as [Merlin describes](https://github.com/ucb-bar/merlin/blob/3967b3d0c20901482eb21245c76cfd1ace053af9/docs/runtime.md). |
+| `runtime/host.json` | Merlin compiles the host code with these options. `join_in_place` writes supported static slices straight into their final destinations, as [Merlin describes](https://github.com/ucb-bar/merlin/blob/31d88e7561ac6b7ae862983272c31cb80d21e93d/docs/10-run-programs/configure-the-host-code-build.md). |
 
 The adapter checks the call signature against `abi.json` and derives the register geometry and buffer widths from the selected spec and native encoder. It accepts live tensor bytes and returns logical BF16 output bytes after the device completes. The numerical checker uses the same launch and readback path and compares those bytes with an independent golden.
 

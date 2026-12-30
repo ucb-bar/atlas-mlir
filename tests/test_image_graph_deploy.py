@@ -607,7 +607,7 @@ def test_large_fp32_constants_keep_their_words(tmp_path):
 
 
 class _TurnedConstants(torch.nn.Module):
-    """Merlin stores all constants but the weight in the order in which the sums read them."""
+    """Merlin turns the nonempty constants that the sums read. The empty view needs no stored data."""
 
     def __init__(self):
         super().__init__()
@@ -644,7 +644,9 @@ def test_the_loader_writes_constants_in_the_order_that_merlin_records(tmp_path, 
     out = deploy(source.root, out=tmp_path / "deployment")
     exact(out, out / "fixtures/1")
     layouts = json.loads((out / "lowered/forward/lowering.json").read_text())["normalized"]["weight_layouts"]
-    assert sorted(row["permutation"] for row in layouts) == [[1, 0]] * 2 + [[1, 2, 0]] + [[2, 0, 1]] * 2
+    assert sorted((row["name"], row["permutation"]) for row in layouts) == [
+        ("b_single", [1, 2, 0]), ("p_parts", [2, 0, 1]), ("p_unseen", [1, 0]), ("p_whole", [1, 0]),
+    ]
 
 
 class _Buffers(torch.nn.Module):
@@ -1541,16 +1543,21 @@ def test_a_deploy_of_one_fixture_lists_no_build(tmp_path, monkeypatch, fixtures,
         (out / "linked.mlir").write_text("func.func @forward() { return }")
         return dict(groups=[], host_regions={})
 
+    def bind(*_):
+        raise Refusal("built")
+
     called = []
     for name in ("build_inputs", "announce", "publish"):
         monkeypatch.setattr(shared_build, name, lambda *_, name=name: called.append(name))
     monkeypatch.setattr(repository.hooks, "lower", lower)
     monkeypatch.setattr(image_graph, "link", link)
-    monkeypatch.setattr(PlacedStages, "_bind", lambda *_: None)
+    monkeypatch.setattr(PlacedStages, "_bind", bind)
     (tmp_path / "capture").mkdir()
     (tmp_path / "capture/source.json").write_text(json.dumps(dict(gathers=0)))
+    (tmp_path / "capture/bundle").mkdir()
+    (tmp_path / "capture/bundle/bundle.json").write_text(json.dumps(dict(programs=[dict(arguments=[])])))
     stages = PlacedStages(None, SimpleNamespace(fixtures=[None] * fixtures), False)
-    with pytest.raises(FileNotFoundError, match="bundle.json"):  # The step after the build reads the capture.
+    with pytest.raises(Refusal, match="built"):
         stages.build(tmp_path)
     assert called == listed
 

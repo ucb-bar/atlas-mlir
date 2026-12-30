@@ -122,7 +122,7 @@ retain source-specific refusal/handling, not inherit quantizer behavior.
 
 ## ReLU coordination
 
-The selected capture revision is model2MLIR `d4bcb8411d2fd572f482911f0f4600aae693f5a1`.
+The original ReLU comparison used model2MLIR `d4bcb8411d2fd572f482911f0f4600aae693f5a1`.
 The reviewed Merlin contract `fd0b9a6e527c37e98c819498d8076fe3ca45c747` is
 ported to the current frontend and semantic source owners.
 Its ordered BF16 `select(x < +0, +0, x)` preserves -0 and unordered NaN bit

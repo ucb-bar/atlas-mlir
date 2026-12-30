@@ -211,7 +211,8 @@ def region_differences(nodes, env, regions, hosts, raw, cuts=()):
     """Return the host regions whose reads or results differ from the captured program.
 
     A region reads the values it first uses and returns those used outside it, as captured. Its host function may
-    take the reads in another order, so they are compared as a multiset, and the results in order. A constant that no
+    take the reads in another order, so they are compared as a multiset, and the results in order. Ignore zero-byte
+    reads on both sides because an empty reshape can produce its result without reading its input. A constant that no
     region names is not read, because lowering writes it inside each region that uses it. A wrong one shows only where
     it changes a result on the inputs that are run. No captured call names the cuts for the images of moves, so each of
     the CUTS has the ports that its image reads. A region returns the tiles there, and the value itself only to its other
@@ -249,7 +250,7 @@ def region_differences(nodes, env, regions, hosts, raw, cuts=()):
             reads = dict.fromkeys(a for a in (*(source(a) for n in inside for a in n.all_input_nodes), *cut)
                                   if a.name not in names and a not in constants)
             returned = {source(n) for n in inside if read_outside(n, names, cut)}
-            if (Counter(raw(env[n]) for n in reads) == Counter(args)
+            if (Counter(filter(None, (raw(env[n]) for n in reads))) == Counter(filter(None, args))
                     and [raw(env[n]) for n in inside if n in returned] == results):
                 break
         else:
@@ -362,7 +363,7 @@ class PlacedStages:
         self.sealed = out / 'capture/goldens'
         return out
 
-    def _compile(self, interface, compiled):
+    def _compile(self, interface, compiled, constants):
         from merlin.compiler.frontend import ir
         from merlin.runtime.device_image import load_image
         from . import image_graph
@@ -378,7 +379,7 @@ class PlacedStages:
             graph = _read(compiled / 'image-graph.json')
         else:
             graph = image_graph.link(interface, compiled, design=self.design, context=context,
-                                     design_path=Path(_read(context)['designs']['atlas']))
+                                     design_path=Path(_read(context)['designs']['atlas']), constants=constants)
             if self.gives:
                 shared_build.publish(compiled)
         self.groups = graph['groups']
@@ -501,10 +502,10 @@ class PlacedStages:
                 shutil.rmtree(lowered)
                 lower()
         interface = lowered / 'forward/interface.mlir'
-        linked, regions = self._compile(interface, compiled)
-        self.invoke = self._bind(linked, regions)
         manifest, = _read(bundle / 'bundle.json')['programs']
         rows = manifest['arguments']
+        linked, regions = self._compile(interface, compiled, {row['index'] for row in rows if row['kind'] != 'input'})
+        self.invoke = self._bind(linked, regions)
         values, _, layouts = shared_build.load_values(bundle, lowered)
         self.arguments = tuple(value.tobytes() for value in values)
         self.turned = {rows[row['argument']]['target']: row for row in layouts}

@@ -353,11 +353,11 @@ def test_pack_all_bf16_words(two_mlp):
         assert bytes(pack_bf16_lane(i, exp + 127) for i in range(65536)) == expected.numpy().tobytes()
 
 
-def _join_placed(program, receipt, weights, original):
+def _join_placed(program, receipt, arguments, weights, original):
     entry = ir.entry_function(program.module)
     block = entry.body.block
     rows = receipt["occurrences"]
-    keys = {arg: attr.data["prov.arg_name"].data for arg, attr in zip(block.args, entry.arg_attrs, strict=True)}
+    keys = {arg: row["name"] for arg, row in zip(block.args, arguments, strict=True)}
     joined = {}
     remaining = set(rows)
 
@@ -532,14 +532,14 @@ def test_frozen_placement(two_mlp, placed, fixture):
     assert all(d.unit == design.name for d in program.dispatches)
     assert Counter(d.mapping for d in program.dispatches) == {"mxu1_matmul": 2, "relu": 2, "pack_fp8": 2,
                                                            "scale": 2, "bias": 2}
-    joined = _join_placed(program, receipt, weights, original)
+    joined = _join_placed(program, receipt, manifest["arguments"], weights, original)
     check_frozen_image(design, two_mlp, root, fixture, joined)
     (root / "placed.json").write_text(json.dumps(joined, indent=2))
     for mapping in ("mxu1_matmul", "bias"):
         left, right = (d.call for d in program.dispatches if d.mapping == mapping)
         left.operands[1], right.operands[1] = right.operands[1], left.operands[1]
         with pytest.raises(AssertionError, match="ambiguous occurrence"):
-            _join_placed(program, receipt, weights, original)
+            _join_placed(program, receipt, manifest["arguments"], weights, original)
         left.operands[1], right.operands[1] = right.operands[1], left.operands[1]
 
 
