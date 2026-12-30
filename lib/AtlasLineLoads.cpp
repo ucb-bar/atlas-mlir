@@ -209,10 +209,9 @@ FailureOr<std::string> loadLines(ModuleOp module) {
   number(stop, (vmem + size) / 4);
   for (Operation *op : loop)
     op->setLoc(headOf(module));
+  // Finish both halves of each group while keeping a different line on each channel.
+  size_t top = loop.size();
   for (int half : {0, 1}) {
-    if (half)
-      addi(stop, stop, kHalf / 4);
-    size_t top = loop.size();
     for (unsigned channel = 0; channel < kChannels; ++channel) {
       if (channel)
         addi(hosts[half], hosts[half], kAtlasDRAMLineBytes);
@@ -220,9 +219,11 @@ FailureOr<std::string> loadLines(ModuleOp module) {
       put(DMAOp::create(b, loc, type, state, "load", channel, slots[half], hosts[half], length));
       addi(slots[half], slots[half], kAtlasDRAMLineBytes / 4);
     }
-    int32_t back = 2 * (int32_t(top) - int32_t(loop.size()));
-    put(BranchOp::create(b, loc, type, state, "bne", slots[half], stop, back));
-    addi(hosts[half], hosts[half], kAtlasDRAMLineBytes); // in the delay slot
+    if (half) {
+      int32_t back = 2 * (int32_t(top) - int32_t(loop.size()));
+      put(BranchOp::create(b, loc, type, state, "bne", slots[0], stop, back));
+    }
+    addi(hosts[half], hosts[half], kAtlasDRAMLineBytes); // the second increment fills the delay slot
   }
   for (unsigned channel = 0; channel < kChannels; ++channel)
     wait(channel);

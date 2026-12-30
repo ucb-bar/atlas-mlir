@@ -102,9 +102,11 @@ void atlas_test::runLineLoads(MLIRContext &context) {
   uint32_t live = 1u << 4 | 1u << 5 | 1u << 6 | 1u << 7 | 1u << 9;
   // The loads that stand together take neighboring lines, and four of them are under way.
   line_loads::Run now = line_loads::follow(loop, program.start, program.start + size, 32);
-  for (size_t at = 1; at < now.pieces.size(); ++at)
-    if (at != now.pieces.size() / 2)
-      check(std::get<1>(now.pieces[at]) == std::get<1>(now.pieces[at - 1]) + 64, "the next load takes the next line");
+  check(now.error.empty() && now.pieces.size() == was.pieces.size(), "the loop loads all pieces", now.error);
+  for (size_t at = 0; at < now.pieces.size(); ++at) {
+    size_t piece = at / 8 * 8 + at % 4 * 2 + at % 8 / 4;
+    check(piece < was.pieces.size() && now.pieces[at] == was.pieces[piece], "the two halves of four lines in order");
+  }
 
   // Plants a fault in the finished loop. `fragments` are of the error, and none if the loop stays right.
   auto planted = [&](StringRef name, ArrayRef<StringRef> fragments, function_ref<void(ArrayRef<Operation *>)> plant) {

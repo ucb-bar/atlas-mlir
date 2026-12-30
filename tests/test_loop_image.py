@@ -185,10 +185,10 @@ def test_a_round_loads_its_streamed_tiles_four_lines_at_a_time(tmp_path, shape):
     virtual, abi = lower(tmp_path, tile_ir)
     loop = abi["loop"]
     timing = native.check_loop(tile_ir, image(tmp_path, virtual), abi)
-    rounds, half = loop["rounds"], loop["steps"] * 1024 // 64
-    # Neighbors in time stand on neighboring lines: first the lower half of every line of a round, then the upper one.
+    rounds, lines = loop["rounds"], loop["steps"] * 1024 // 64
+    # Finish each group of four lines before starting the next.
     assert [event["addr"] - loop["streamed_base"] for event in timing["dma"] if event["bytes"] == 32 and event["op"] == "load"] == [
-        r * loop["steps"] * 1024 + upper + 64 * line for r in range(rounds) for upper in (0, 32) for line in range(half)]
+        base + upper + 64 * line for base in range(0, rounds * lines * 64, 256) for upper in (0, 32) for line in range(4)]
 
 
 def test_every_round_of_a_loop_fills_the_same_slots_also_after_a_move(tmp_path):
