@@ -686,6 +686,21 @@ def test_a_pure_program_has_the_values_of_its_export(body):
     assert len(actual) == len(expected) and all(map(torch.equal, actual, expected))
 
 
+@pytest.mark.parametrize("dim", [0, 1, -1])
+def test_stack_exposes_each_input_to_the_operand_check(dim):
+    class Body(torch.nn.Module):
+        def forward(self, x, y):
+            return torch.stack([y, x, y], dim)
+
+    inputs = (torch.arange(6).reshape(2, 3), torch.arange(6, 12).reshape(2, 3))
+    program = pure_program(torch.export.export(Body(), inputs))
+    program.validate()
+    cat, = [n for n in program.graph.nodes if n.target is torch.ops.aten.cat.default]
+    assert all(n.target is torch.ops.aten.unsqueeze.default for n in cat.args[0])
+    assert [n.args[0].name for n in cat.args[0]] == ["y", "x", "y"]
+    assert torch.equal(program.module()(*inputs), Body()(*inputs))
+
+
 @pytest.mark.parametrize("cats, writes, body", [
     (1, 0, lambda b, x: [b[:, 5:].copy_(x[:, 5:]), b[:, :2].copy_(x[:, :2]), b[:, 2:5].copy_(x[:, 1:4])]),
     (1, 0, lambda b, x: [b[1:].copy_(x[1:]), b[:1].copy_(x[2:3])]),

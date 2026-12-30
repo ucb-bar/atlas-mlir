@@ -14,6 +14,7 @@ import numpy as np
 from safetensors.torch import load_file, save_file
 import torch
 from torch._inductor import config as inductor
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils._pytree import tree_leaves
 
 
@@ -181,6 +182,11 @@ def named_adds(graph):
     return sites
 
 
+def _same_shape(left, right):
+    a, b = left.meta['val'].shape, right.meta['val'].shape
+    return len(a) == len(b) and all(statically_known_true(x == y) for x, y in zip(a, b, strict=True))
+
+
 def timestep(node, fixed=()):
     """Return the input whose steps a product scales by frequencies that no input reaches, for sines and cosines alone.
 
@@ -195,7 +201,9 @@ def timestep(node, fixed=()):
     if operands.keys() != {torch.int64, torch.float32}:
         return None
     steps, above, pending = operands[torch.int64], {operands[torch.float32]}, [operands[torch.float32]]
-    while steps.target in (aten.unsqueeze.default, aten.view.default, aten.reshape.default, aten.expand.default):
+    while (steps.target in (aten.unsqueeze.default, aten.view.default, aten.reshape.default, aten.expand.default)
+           or steps.target in (aten.slice.Tensor, aten.repeat_interleave.self_int)
+           and _same_shape(steps, steps.args[0])):
         steps = steps.args[0]
     while pending:
         pending += (new := set(pending.pop().all_input_nodes) - above)
