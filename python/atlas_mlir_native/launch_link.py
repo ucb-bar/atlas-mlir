@@ -26,7 +26,7 @@ _DMA = "DMA_LOAD", "DMA_STORE"
 # The branches and other scalar words of a counted loop, on values that are not DRAM addresses.
 _BRANCHES = {"JAL": lambda a, b: True, "BEQ": operator.eq, "BNE": operator.ne, "BLT": lambda a, b: _signed(a) < _signed(b)}
 _SCALAR = {"SLTIU": lambda a, b: int(a < _signed(b, 12) % (1 << 32)), "XORI": lambda a, b: a ^ _signed(b, 12) % (1 << 32),
-           "SLLI": lambda a, b: a << b & 0xFFFFFFFF}
+           "ANDI": lambda a, b: a & _signed(b, 12), "SLLI": lambda a, b: a << b & 0xFFFFFFFF}
 
 
 @dataclass(frozen=True)
@@ -525,6 +525,8 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None):
         elif first or second or any(registers.get(row.get(field), nothing)[1] for field in (
                 "local_address_register", "size_register", "host_base_register")):
             raise ValueError(f"word {origin[pc]}: {name} reads {'its own place or ' if places else ''}a DRAM address")
+        elif name in ("SUB", "AND") and None not in (a, b):
+            result = (a - b if name == "SUB" else a & b) & 0xFFFFFFFF, (), False
         elif name.startswith("DMA_CONFIG") and row["host_base_register"]:
             raise ValueError(f"word {origin[pc]}: a DMA base other than zero")
         elif name.startswith(_DMA):

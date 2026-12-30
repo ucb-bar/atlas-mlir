@@ -1111,6 +1111,40 @@ def test_the_walk_finds_the_vmem_that_an_image_uses(design):
     assert used(data) == ALL_USED
 
 
+@pytest.mark.parametrize("operation, address", [
+    pytest.param(("AND", dict(rs1=8, rs2=9)), 0xC1000, id="and"),
+    pytest.param(("ANDI", dict(rs1=8, immediate=0x800)), 0xC1000, id="andi-negative"),
+    pytest.param(("SUB", dict(rs1=8, rs2=12)), None, id="sub-unknown"),
+    pytest.param(("AND", dict(rs1=12, rs2=9)), None, id="and-unknown"),
+    pytest.param(("ANDI", dict(rs1=12, immediate=0)), None, id="andi-unknown"),
+])
+def test_the_walk_follows_integer_vmem_addresses(design, operation, address):
+    name, operands = operation
+    words = [*constant(8, 0xC1404), *constant(9, 0xC3000),
+             ("LW", dict(rd=12, rs1=8, immediate=0)),
+             (name, dict(rd=10, **operands)),
+             ("SW", dict(rs1=10, rs2=0, immediate_low=0, immediate_high=0))]
+    image = program(design, 1, first=words)
+    spans = set()
+    launch_link._walk(image.code, image.abi, design, spans)
+    assert (None if address is None else (address, address + 4)) in spans
+    if address is None:
+        assert launch_link._can_move("image", image, design)[1] == ALL_USED
+
+
+def test_the_walk_wraps_subtraction_to_32_bits(design):
+    words = [("ADDI", dict(rd=8, rs1=0, immediate=1)),
+             ("ADDI", dict(rd=11, rs1=0, immediate=2)),
+             ("SUB", dict(rd=9, rs1=8, rs2=11)),
+             ("ADDI", dict(rd=10, rs1=0, immediate=0xFFF)),
+             ("BNE", dict(branch(3)[1], rs1=9, rs2=10)), NOP,
+             ("SW", dict(rs1=9, rs2=0, immediate_low=1, immediate_high=0))]
+    image = program(design, 1, first=words)
+    spans = set()
+    launch_link._walk(image.code, image.abi, design, spans)
+    assert (0, 4) in spans
+
+
 @pytest.mark.parametrize("before, tiles, form, relayed", [
     # The third port of @next is no part of its range.
     ("", "%a, %b, %a", {}, 2),
