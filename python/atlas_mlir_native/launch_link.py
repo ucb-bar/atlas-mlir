@@ -155,6 +155,8 @@ def in_place(image, steps, design):
     for constant, address in _walk(image.code, image.abi, design, moves=before):
         loads.setdefault(constant, []).append(address)
     calls, inside = transfer._routines(words)
+    runs = {first for pc, first in calls.items() if words[pc + 1] == transfer.NOP}
+    calls, inside = ({at: first for at, first in row.items() if first not in runs} for row in (calls, inside))
     new, end = words[:min(inside, default=0)], max(p["address"] + p["bytes"] for p in ports)
     for i, step in steps.items():
         port, start = ports[i], ports[i]["address"]
@@ -443,7 +445,7 @@ def _can_move(name, image, design):
     pieces, constants, bare = [(start, start + size) for start, size, _ in _pieces(image.abi)], {}, set()
     used = set()
     try:
-        for constant, address in _walk(image.code, image.abi, design, used):
+        for constant, address in _walk(image.code, image.abi, design, used.add):
             (word, *low), value = constant
             start = next((start for start, end in pieces if start <= address < end), None)
             if start is None or constants.setdefault(constant, start) != start:
@@ -457,7 +459,7 @@ def _can_move(name, image, design):
         return None
     # An access at an address from data can be anywhere.
     places = range(len(KEPT) // PLACE) if None in used else {
-        place for start, end in filter(None, used) for place in range(start // PLACE, -(-end // PLACE))}
+        place for start, end in used for place in range(start // PLACE, -(-end // PLACE))}
     return bare, sum(1 << place for place in places)
 
 
@@ -499,8 +501,9 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None):
                 registers = {n: (*a[:2], a[2] and b[2]) if a[:2] == b[:2] else (None, a[1] or b[1], False)
                              for n, (a, b) in pairs.items()}
         name, row = decoded[pc]
-        if used is not None:
-            used.add(checker.vmem_span(design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0]))
+        if used is not None and (span := checker.vmem_span(
+                design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])) != ():
+            used(span)
         (a, first, fresh), (b, second, _) = (registers.get(row.get(field), nothing) for field in ("rs1", "rs2"))
         unknown = pc in targets and name != "JAL" and None in (a, b)
         if seen is not None and (unknown or name == "ECALL" or name.startswith(_DMA)):

@@ -202,7 +202,9 @@ The rounds of a product loop that differ only in the ports they read share one
 ending, and each round passes the addresses that differ, of its bias rows and of
 its lowest bias tile, to that ending. Where nothing else reads its BF16 result,
 a chain can end with a `pack_fp8`, whose exponent is fixed at compile time. The
-loop then stores only the codes.
+loop then stores only the codes. A loop can also multiply the results of two
+products, as in a gated MLP. One round then leaves its results in VMEM and the
+next round multiplies by them, so neither factor reaches DRAM.
 
 ## DMA in virtual IR
 

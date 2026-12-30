@@ -16,6 +16,7 @@ import tempfile
 import traceback
 
 from call_blocks import call_blocks, check_blocks
+from call_runs import call_runs, check_runs
 from check_compiled_tile import Refused, mxu0_operand_domain
 from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, decode_image, require_floors
 from check_dma_ring import check_binary
@@ -767,14 +768,18 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             raise CapacityError("emitted image exceeds selected instruction memory capacity "
                                 f"(budget=imem-bytes, limit={geometry.imem_bytes}, used={len(image)})")
         # A transfer of a block becomes a call of a routine with short commands. The lines of DRAM make it
-        # pay, so an image whose tiles never leave the chip keeps its words.
+        # pay, so an image whose tiles never leave the chip keeps its words. Then try to share repeated runs.
         called = places = None
         if context.get("atlas_placement") != "onchip":
             after, called, places = call_blocks(design, image)
             if len(after) > geometry.imem_bytes:
                 called, places = "the words with calls exceed the instruction memory", None
             elif places is not None:
-                check_blocks(design, image, after)
+                check_blocks(design, image, alone := after)
+                after, runs, moved = call_runs(design, alone, geometry.input_base)
+                check_runs(design, alone, after)
+                called = {name: [moved[pc] for pc in called[name]] for name in called} | {"runs": runs}
+                places = [moved[pc] for pc in places]
                 check_calls(design, image, after, abi)
         if places is not None:
             called, image = {**called, "calls": len(called["calls"]), "words_before": len(image) // 4}, after

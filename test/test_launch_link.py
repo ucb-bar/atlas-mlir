@@ -1125,9 +1125,9 @@ def test_the_walk_follows_integer_vmem_addresses(design, operation, address):
              (name, dict(rd=10, **operands)),
              ("SW", dict(rs1=10, rs2=0, immediate_low=0, immediate_high=0))]
     image = program(design, 1, first=words)
-    spans = set()
-    launch_link._walk(image.code, image.abi, design, spans)
-    assert (None if address is None else (address, address + 4)) in spans
+    spans = []
+    launch_link._walk(image.code, image.abi, design, spans.append)
+    assert spans[1] == (None if address is None else (address, address + 4))
     if address is None:
         assert launch_link._can_move("image", image, design)[1] == ALL_USED
 
@@ -1140,9 +1140,9 @@ def test_the_walk_wraps_subtraction_to_32_bits(design):
              ("BNE", dict(branch(3)[1], rs1=9, rs2=10)), NOP,
              ("SW", dict(rs1=9, rs2=0, immediate_low=1, immediate_high=0))]
     image = program(design, 1, first=words)
-    spans = set()
-    launch_link._walk(image.code, image.abi, design, spans)
-    assert (0, 4) in spans
+    spans = []
+    launch_link._walk(image.code, image.abi, design, spans.append)
+    assert spans[0] == (0, 4)
 
 
 @pytest.mark.parametrize("before, tiles, form, relayed", [

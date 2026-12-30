@@ -4,6 +4,7 @@ from functools import partial
 from itertools import accumulate
 import os
 from pathlib import Path
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -181,19 +182,25 @@ SILU = (("subtract", 0x8000, 0), ("maximum", 1, 0xC2B0), ("exp", 2), ("bias", 3,
 
 def _with_lanes(design, text, lanes, returned=()):
     """A grid with lanes behind its chains, lane by lane over all chains as Merlin places them. The values at the places in
-    `returned` leave the program beside the last ones."""
+    `returned` leave the program beside the last ones. The lanes before one that reads "gate" stand behind the first half
+    of the chains. That one and the later ones stand behind the second half, and only the values of these leave. A tuple
+    gives its literals to the chains in turn."""
     module = ir.parse(text)
     entry, none = ir.entry_function(module), DenseArrayBase.from_list(i64, [])
     block = entry.body.block
     values = [[value] for value in block.last_op.operands]
+    gates = values[:len(values) // 2] if any("gate" in lane for lane in lanes) else []
+    lines = gates or values
     for name, *operands in lanes:
         semantics = design.numerics["elementwise"][name]
         attributes = {"unit": StringAttr(design.name), "mapping": StringAttr(name), "kind": StringAttr("elementwise"),
                       "sites": ArrayAttr([]), "resident": none, "resident_results": none}
-        for line in values:
+        if "gate" in operands:
+            lines = values = values[len(gates):]
+        for n, line in enumerate(lines):
             kind = line[0].type
-            read = [block.insert_arg(kind, len(block.args)) if v == "port" else line[v] if v <= len(lanes) else v
-                    for v in operands]
+            read = [block.insert_arg(kind, len(block.args)) if v == "port" else gates[n][-1] if v == "gate" else
+                    v[n % len(v)] if isinstance(v, tuple) else line[v] if v <= len(lanes) else v for v in operands]
             tiles = [v for v in read if not isinstance(v, int)]
             body = Block(arg_types=[kind] * len(tiles))
             args = iter(body.args)
@@ -228,6 +235,20 @@ def test_lanes_of_two_chains_do_not_follow_a_loop(small):
     program = PlacedProgram(ir.print_generic(module), design)
     assert next(iter(plan_images(program, small))) == tuple(range(2 * 9 * 13))
     assert _looped(program, program.dispatches, small) is None
+
+
+@pytest.mark.parametrize("change", ("cross", "partial", "returned"))
+def test_a_gate_pairs_whole_rounds_on_the_same_lines_and_has_one_reader(change):
+    program = PlacedProgram(_with_lanes(design, _grid(design, 2, 4, 1), (("scale", 0, "gate"),)), design)
+    rows = program.dispatches
+    first, second = (row.call for row in rows[-4:-2])
+    if change == "cross":
+        first.operands[1], second.operands[1] = second.operands[1], first.operands[1]
+    elif change == "partial":
+        rows = rows[:-1]  # Both factors of the last pair leave the image.
+    else:
+        first.parent.last_op.operands[0] = first.operands[1]
+    assert _looped(program, rows, image_capacity(design)) is None
 
 
 def test_a_loop_is_taken_where_its_words_save_more_than_its_bytes_cost():
@@ -444,16 +465,31 @@ def test_a_loop_in_ddr_takes_more_tiles_and_ports_than_straight_code():
     assert looped(2, 2, most) and not looped(2, 2, most + 1)
 
 
-def test_the_planner_counts_the_tiles_that_the_ends_of_a_loop_load(tmp_path):
-    """Eight rows meet 24 columns, and a gate with a tile of its own ends each chain, behind six lanes."""
+THREE = (0x3A80, 0x3A80, 0x3B00, 0x3B00, 0x3C00, 0x3C00)  # a scale for each pair of chains in turn, the same in both rows
+
+
+@pytest.mark.parametrize("grid, lanes, moves", [
+    ((8, 24, 5), (*SILU, ("scale", 6, "port")), 0),
+    ((8, 24, 5), (*SILU, ("scale", 0, "gate")), 24),  # each held line clears, writes, and reads its slot
+    # Three kinds of end write the slot, and three read it.
+    ((2, 12, 40), (*SILU, ("scale", 6, THREE), ("scale", 0, "gate"), ("scale", 1, THREE)), 14),
+])
+def test_the_planner_counts_the_tiles_and_the_moves_of_the_ends_of_a_loop(tmp_path, grid, lanes, moves):
+    """Lanes end the chains with a tile of their own, or with the result of another chain."""
     from test_loop_image import native
 
-    program = PlacedProgram(_with_lanes(design, _grid(design, 8, 24, 4), (*SILU, ("scale", 6, "port"))), design)
+    program = PlacedProgram(_with_lanes(design, _grid(design, *grid), lanes), design)
     rows, capacity = program.dispatches, image_capacity(design)
     _, slices, _ = program.image_graph({tuple(range(len(rows))): "atlas_image_0"})
     virtual, abi = lower(tmp_path, native.lower_placed_tiles(slices["atlas_image_0"], [])[0])
     words = len(image(tmp_path, virtual)) // 4
-    assert "loop" in abi and words < _loop_words(rows, _looped(program, rows, capacity), capacity) < words * 1.4
+    chains = _looped(program, rows, capacity)
+    estimate = _loop_words(rows, chains, capacity)
+    assert "loop" in abi and words < estimate < words * 1.4
+    # Each move of a value that one round hands to the next takes two words.
+    slots = re.findall(r'(%\w+) = "atlas.virtual_slot"\(\) <\{[^\n]*kind = "bf16"', virtual)
+    assert moves == sum(len(re.findall(rf'virtual_(?:save|restore)"\([^)]*{slot}\b', virtual)) for slot in slots)
+    assert estimate - _loop_words(rows, [{**c, "hands": False} for c in chains], capacity) == 2 * moves
 
 
 def test_padding_constant_stays_in_each_host_region():

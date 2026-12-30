@@ -475,6 +475,25 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
     return list(strongest.values())
 
 
+def _check_links(rows, words, origin, targets, runs):
+    """RUNS has {call: return}. Refuse a run that uses the link of its call, and a later read before a write replaces it."""
+    work, seen = [(at + 1, words[at][1]["rd"], end) for at, end in runs.items()], set()
+    while work:
+        at, link, end = state = work.pop()
+        if state in seen or at == len(words):
+            continue
+        seen.add(state)
+        name, row = words[at]
+        reads, writes = (("scalar_register", link) in _registers(rows[name], row, access) for access in ("read", "write"))
+        if at == end:
+            work.append((at + 2, link, None))
+        elif reads or writes and end:
+            raise ValueError(f"word {origin[at]}: {name} uses its link register")
+        elif not writes and name not in _HALTS:  # The delay slot precedes both successors.
+            to = targets.get(at - 1)
+            work += [(at, link, end) for at in ([] if to is None else [to]) + ([] if words[at - 1][0] == "JAL" else [at + 1])]
+
+
 def check_floors(design, image, table=None):
     """Return reader and block-end floor violations. A call of a transfer routine takes at least one pass through it."""
     timing = floors(read_table() if table is None else read_table(table), design)
@@ -490,6 +509,11 @@ def check_floors(design, image, table=None):
     for at, pc in enumerate(origin):
         if code[pc] & 0x7F == _JAL and words[at][0] != "JAL":
             words[at] = "CALL", {"rd": code[pc] >> 7 & 31}
+    # The two words of the return of a run come from the slot of its call, like the slot itself.
+    slots = {pc: at for at, pc in reversed([*enumerate(origin)])}
+    runs = {slots[pc] - 1: at for at, pc in enumerate(origin) if slots[pc] < at and origin[at - 1] != pc}
+    if runs := {call: at for call, at in runs.items() if words[call][0] == "CALL"}:
+        _check_links(rows, words, origin, branch_targets(words, image), runs)
     if not any(name in _CONTROL for name, _ in words):
         halt = next((at for at, (name, _) in enumerate(words) if name in _HALTS), len(words))
         falls_off_end = halt == len(words)

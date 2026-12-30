@@ -200,7 +200,8 @@ def _chains(rows):
         if row.mapping == "pack_fp8" and not chains:
             continue
         if row.mapping == "mxu1_matmul" and len(operands) == 2:
-            chain = {"first": index, "row": (), "column": (), "tail": (), "finish": ()}
+            chain = {"first": index, "row": (), "column": (), "tail": (), "finish": (),
+                     "gate": None, "hands": False}
             chains.append(chain)
         else:
             takes = row.mapping == "relu" or row.mapping == "bias" and len(operands) == 2 or (
@@ -229,6 +230,10 @@ def _tails(rows, chains):
     A lane reads values of one chain, immediates, and tiles from outside the image, on whole BF16 tiles. A pack joins
     only from 16 below to 22 above its chain's scale, and live layers of real exports have 0 to 20. Far from that every
     code is zero or clamped, as behind a layer that stayed dead in calibration, and the check of the loop sees no fault.
+
+    One product may read values of two chains, as a gated layer has it. The earlier chain hands its value over, which the
+    later one names -1, and nothing else of it leaves. No scale tells the size of that product, so a pack behind it joins,
+    and the check of the loop refuses the one that it cannot see.
     """
     inside = {row.call for row in rows}
     calls = {row.call: line for line, chain in enumerate(chains) for row in rows[chain["first"]:chain["end"]]}
@@ -237,16 +242,22 @@ def _tails(rows, chains):
     for row in rows[chains[-1]["end"]:]:
         operands = row.call.operands
         lines = {calls[v.owner] if v in place else None for v in operands if v in place or v.owner in inside}
-        if not _is_lane(row) or len(lines) != 1 or None in lines:
+        if not _is_lane(row) or len(lines) not in (1, 2) or None in lines:
             return None
-        line = calls[row.call] = lines.pop()
-        if row.mapping == "pack_fp8":
+        first, line = min(lines), max(lines)
+        calls[row.call], names = line, [place.get(v, v) for v in operands]
+        if first != line:
+            at = [calls[v.owner] for v in operands].index(first)
+            if row.mapping != "scale" or any(chains[n]["hands"] or chains[n]["gate"] for n in lines):
+                return None
+            chains[first]["hands"], chains[line]["gate"], names[at] = True, chains[first], -1
+        if row.mapping == "pack_fp8" and not chains[line]["gate"]:
             # The first immediate scale is the chain's own. Later ones are constants of an activation.
             scale = next((lane.immediate_bits for name, lane, *_ in (*chains[line]["finish"], *tails[line])
                           if name == "scale" and lane.immediate_bits is not None), 0x3F80)
             if not -16 <= _lane(row).scale_code - (scale >> 7 & 0xFF) <= 22:
                 return None
-        tails[line] += (row.mapping, _lane(row), *(place.get(v, v) for v in operands)),
+        tails[line] += (row.mapping, _lane(row), *names),
         place[row.call.results[0]] = len(chains[line]["finish"]) + len(tails[line])
     return tails
 
@@ -309,7 +320,11 @@ def _held(program, rows, chains, capacity):
     memory, where a launch joins images.
     """
     inside = {row.call: row.mapping == "pack_fp8" and row.call.operands[0].has_one_use() for row in rows}
-    held, steps = min(len({c[side] for c in chains}) for side in ("row", "column")), len(chains[0]["row"])
+    lines = {side: len({c[side] for c in chains}) for side in ("row", "column")}
+    side = min(lines, key=lines.get)
+    held, steps = lines[side], len(chains[0]["row"])
+    along = "column" if side == "row" else "row"
+    pairs = [(c["gate"], c) for c in chains if c["gate"]]
     inputs, outputs = program.image_ports(rows)
     biases = sum(len(v.type.get_shape()) == 1 for v in inputs)
     packed = any(row.mapping == "pack_fp8" for row in rows)
@@ -320,13 +335,15 @@ def _held(program, rows, chains, capacity):
     return (all(inside.get(v.owner, True) for c in chains for v in c["row"])
             and len({v.owner in inside for c in chains for v in c["row"]}) == 1
             and not any(v.owner in inside for c in chains for v in (*c["column"], *_read([c])))
-            and len(outputs) == len(chains)
-            and held <= HELD_LINES and held * (steps + 5) * capacity["tile_bytes"] <= capacity["loop_spill_bytes"]
+            and len(outputs) == len(chains) - len(pairs) and all(gate[side] == c[side] for gate, c in pairs)
+            and held * len({(gate[along], c[along]) for gate, c in pairs}) == len(pairs)
+            and held <= HELD_LINES
+            and held * (steps + 5 + 2 * bool(pairs)) * capacity["tile_bytes"] <= capacity["loop_spill_bytes"]
             and (11 * held + 6) * steps <= capacity["block_words"] and len(rows) <= LOOP_CALLS
             and (not capacity["imem_bytes"] or 4 * _loop_words(rows, chains, capacity) <= capacity["imem_bytes"])
             and biases <= capacity["pack_input_slots" if packed else "row_input_slots"]
             and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["loop_frame_bytes"]
-            and (not packed or len({c["row"] for c in chains}) == held or _packed_alike(rows, chains)))
+            and (not packed or side == "row" or _packed_alike(rows, chains)))
 
 
 def _packed_alike(rows, chains):
@@ -349,7 +366,7 @@ def _read(chains, lanes="finish"):
 def _beyond(chains, capacity):
     """Whether the ports of these chains exceed the indexed windows. The compiler writes a loop only then."""
     ports = {v for c in chains for v in (*c["row"], *c["column"])} | _read(chains)
-    return max(len(ports), len(chains)) > capacity["row_input_slots"]
+    return max(len(ports), sum(not c["hands"] for c in chains)) > capacity["row_input_slots"]
 
 
 def _ends(chains, capacity):
@@ -405,7 +422,8 @@ def _reloads(chains, capacity):
 def _loop_words(rows, chains, capacity):
     """About the words that a loop takes, fitted to compiled loops: 23 for each K step of a held line, 50 for a pack, 8 for
     each round and 2 for each address that it passes. Each kind of end takes 20 and 12 for each held line, which end its
-    chains, and 2 more for each lane behind a chain. Each tile that these lanes load takes 10.
+    chains, and 2 more for each lane behind a chain. Each tile that these lanes load takes 10. A held line that hands values
+    over takes 2 to clear its slot, and 2 in each kind of end, which writes or reads it.
 
     A loop that streams the packed rows has one pack for each K step, and one that holds them has one for each tile.
     """
@@ -413,10 +431,12 @@ def _loop_words(rows, chains, capacity):
     held, steps = len({c[side] for c in chains}), len(chains[0]["row"])
     line = {v.owner for v in chains[0]["row"]}
     packs = rows[:chains[0]["first"]] if side == "row" else [row for row in rows if row.call in line]
+    shared = _shared(ends, chains, capacity)
     return (100 + 23 * held * steps + _pack_words(packs, 50) + 8 * len(ends)
+            + 2 * held * (1 + len(shared)) * any(c["hands"] for c in chains)
             + sum(20 + 12 * held + 2 * sum(len(c["tail"]) for c in end) + 10 * len(_read(end, "tail")) + 2 * passed
                   + 50 * sum(lane[0] == "pack_fp8" for c in end for lane in c["tail"])
-                  for end, passed in _shared(ends, chains, capacity)))
+                  for end, passed in shared))
 
 
 def _looped(program, rows, capacity):
@@ -465,6 +485,7 @@ def _with_tails(program, images, capacity):
 
     The ports of a loop stand side by side in ranges. A tile that another image of the plan makes or reads can have a
     place in their launch already, so the lanes stay behind where an end of the loop would read one, as a bias too.
+    A lane that reads two chains goes with the later one, one step behind what it reads of both.
     """
     rows = program.dispatches
     made = {rows[i].call for i in chain.from_iterable(images)}
@@ -472,15 +493,16 @@ def _with_tails(program, images, capacity):
         chains = _looped(program, [rows[i] for i in images[n]], capacity) if n < len(images) else None
         if not chains:
             continue
-        tails = {rows[images[n][ended["end"] - 1]].call.results[0]: [] for ended in chains}
-        owner = dict(tails)
+        owner = {rows[images[n][ended["end"] - 1]].call.results[0]: line for line, ended in enumerate(chains)}
+        steps, lanes = [0] * len(chains), []
         for i in chain.from_iterable(images[n + 1:]):
-            lines = [owner.get(v) for v in rows[i].call.operands if v.owner in made]
-            if lines and lines[0] is not None and all(line is lines[0] for line in lines) and _is_lane(rows[i]):
-                lines[0].append(i)
-                owner[rows[i].call.results[0]] = lines[0]
-        for length in range(max(map(len, tails.values())), 0, -1):
-            taken = {i for tail in tails.values() for i in tail[:length]}
+            lines = {owner.get(v) for v in rows[i].call.operands if v.owner in made}
+            if lines and None not in lines and len(lines) <= 1 + (rows[i].mapping == "scale") and _is_lane(rows[i]):
+                line = owner[rows[i].call.results[0]] = max(lines)
+                steps[line] = 1 + max(steps[read] for read in lines)
+                lanes.append((steps[line], i))
+        for length in range(max(steps), 0, -1):
+            taken = {i for step, i in lanes if step <= length}
             image = [*images[n], *sorted(taken)]
             chains = _looped(program, [rows[i] for i in image], capacity)
             elsewhere = made - {rows[i].call for i in image}

@@ -188,7 +188,7 @@ back.
 
 The driver then replaces the DMA commands of 1 KiB or more, also in a loop, by calls of a routine that moves
 the block line by line (see [instruction memory](instruction-memory.md#capacity-and-control-flow)).
-`transfer_calls` in `compile.json` gives the number of calls, the first words of the routines, and the number of
+`transfer_calls` in `compile.json` gives the number of DMA calls, the offsets of the routines, the runs, and the number of
 words before. `machine.mlir` and the word map of `atlas-emit --map-json` stand for the words before this step. An
 image that keeps its commands has `transfer_calls_kept` with the reason, for example the instruction memory, and a
 deploy prints it. A build stops if strict Penguin refuses the words before or after this step, or if the results
