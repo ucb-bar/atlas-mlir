@@ -44,6 +44,7 @@ BINARY_KINDS = {"add": "add", "multiply": "mul", "subtract": "sub", "maximum": "
 
 
 sys.path.insert(0, str(ROOT / "python"))
+from atlas_mlir.image_graph import CAPACITY_ERROR, TOO_LARGE, CapacityError
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir_native import virtual_gather
 from atlas_mlir_native.soc import MXU_FP8_POP, SOC
@@ -547,8 +548,8 @@ def check_loop(tile_ir, image, abi):
             return timing
     n = min(hidden)
     does = "computes" if abi["outputs"][n]["dtype"] == "bf16" else "packs"
-    raise ValueError(f"no operands show whether the looped image {does} its result {n} right "
-                     f"(budget=loop-check-operand-sets, limit={run + 1}, used={run + 1})")
+    raise CapacityError(f"no operands show whether the looped image {does} its result {n} right "
+                        f"(budget=loop-check-operand-sets, limit={run + 1}, used={run + 1})")
 
 
 def check_calls(design, before, after, abi):
@@ -663,6 +664,16 @@ def lower_live(text, base, offset):
     return virtual_quantizer.packs(name, base, ports, reads)
 
 
+def capacity_refusal(error):
+    """Only an isolated allocation error can be answered by changing the image."""
+    command = error.args if isinstance(error, subprocess.CompletedProcess) else error.cmd
+    if error.returncode != 1 or not any(str(arg).partition("=")[0] == "--atlas-compile" for arg in command):
+        return None
+    header = re.compile(r"(?:(?:(?:.*:)?[0-9]+:[0-9]+|loc\(.*\)|<unknown>(?::0)?): )?error: (.*)")
+    errors = [m[1] for line in (error.stderr or "").splitlines() if (m := header.fullmatch(line.strip()))]
+    return errors[0] if len(errors) == 1 and TOO_LARGE.search(errors[0]) else None
+
+
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, fallback: str | None = None) -> None:
     """Compile one image into OUT. FALLBACK says why its loop must load each tile where it uses it, and is recorded."""
     context = json.loads(context_path.read_text())
@@ -686,12 +697,13 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         (work / "input.mlir").write_text(text)
         passes = []
 
-        def lower(src, dest, names, flags=(), handled=()):
+        def lower(src, dest, names, flags=(), retry=False):
             debug_info = ["--mlir-print-debuginfo"] if pack_scales or binary_sites or transposes else []
             run = subprocess.run([opt, *flags, *debug_info, *(f"--{name}" for name in names),
                                   src, "-o", dest], cwd=work, stderr=subprocess.PIPE, text=True)
-            if run.returncode not in handled:  # An answered refusal stays out, since the planner reads its code.
-                sys.stderr.write(run.stderr)
+            if retry and (why := capacity_refusal(run)):
+                return why
+            sys.stderr.write(run.stderr)
             run.check_returncode()
             passes.extend(name.partition("=")[0] for name in names)
 
@@ -740,13 +752,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         # The board erratum rules out MXU FP8 pop, including layout-only copies.
         if not MXU_FP8_POP:
             conversion += "=mxu-pack-relayout=false"
-        try:
-            lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes], handled=[1] * slotted)
-        except subprocess.CalledProcessError as error:
-            if slotted and error.returncode == 1:  # a refusal, and no crash
-                why = error.stderr.partition("error: ")[2].partition("\n")[0]
-                return plain_loop(f"the native conversion refuses the loop with loads into slots: {why}")
-            raise
+        if why := lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes], retry=slotted):
+            return plain_loop(f"the native conversion refuses the loop with loads into slots: {why}")
         if slotted:
             # One loop of short commands loads all streamed tiles of a round. A failure of this step is a fault in it.
             lower("machine.mlir", "lines.mlir", ["load-atlas-lines"])
@@ -774,8 +781,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         )
         # The size comes before the run of a loop, which would end past the memory with another text.
         if len(image) > geometry.imem_bytes:
-            raise ValueError("emitted image exceeds selected instruction memory capacity "
-                             f"(budget=imem-bytes, limit={geometry.imem_bytes}, used={len(image)})")
+            raise CapacityError("emitted image exceeds selected instruction memory capacity "
+                                f"(budget=imem-bytes, limit={geometry.imem_bytes}, used={len(image)})")
         # A transfer of a block becomes a call of a routine with short commands. The lines of DRAM make it
         # pay, so an image whose tiles never leave the chip keeps its words.
         called = places = None
@@ -843,7 +850,11 @@ def main() -> None:
     try:
         compile_image(args.input, args.context, args.out, args.native_bin or bin_dir(ROOT))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        # Merlin keeps only the lines of a failure that hold "error", so the whole reason stands on this one.
+        # Merlin keeps the last two lines containing "error", which may both quote the source.
+        if isinstance(error, subprocess.CalledProcessError) and (why := capacity_refusal(error)):
+            sys.exit(f"{CAPACITY_ERROR}{why}")
+        if isinstance(error, CapacityError):
+            sys.exit(f"{CAPACITY_ERROR}{error}")
         reason = " | ".join(line.strip() for line in str(error).splitlines() if line.strip())
         if not reason:
             last = traceback.extract_tb(error.__traceback__)[-1]

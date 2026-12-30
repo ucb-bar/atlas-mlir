@@ -52,8 +52,8 @@ from .toolchain import bin_dir, data_root
 
 ROOT = data_root()
 # The code that ends the line of a refusal of the OOT compiler that smaller images can avoid (`atlasLimit` in its C++).
-# Merlin joins the lines of an error with " | ". Any other failure ends a deploy, also one that quotes a path like a code.
-TOO_LARGE = re.compile(r"\(budget=[\w.-]+, limit=\d+, used=\d+(, requested=\d+)?\)(?= \| |$)", re.MULTILINE)
+CAPACITY_ERROR = "Atlas capacity error: "
+TOO_LARGE = re.compile(r"\(budget=[\w.-]+, limit=\d+, used=\d+(, requested=\d+)?\)$", re.MULTILINE)
 # The most held lines that a loop is planned with. It is fitted to the 256 spills of the native compiler. It and the bounds
 # of `_held` only save compiles: an image that the compiler refuses is cut again.
 # LOOP_CALLS bounds the calls of a loop, since its compile runs it three times or more.
@@ -66,7 +66,15 @@ DENSE_ROWS = "atlas.dense_rows"
 
 
 class CapacityError(ValueError):
-    """One placed dispatch needs more than an Atlas image holds."""
+    """The selected work exceeds the capacity of an Atlas image."""
+
+
+def capacity_reason(text):
+    """Merlin keeps the last two lines containing 'error'. Only the compiler's final verdict can request a cut."""
+    if not text.startswith("exit 1: "):
+        return None
+    last = text.removeprefix("exit 1: ").rsplit(" | ", 1)[-1]
+    return last if last.startswith(CAPACITY_ERROR) and TOO_LARGE.search(last) else None
 
 
 def image_capacity(design, onchip=False):
@@ -1094,7 +1102,7 @@ def link(source, out, *, design, design_path, context, selection=None, constants
                 compile_oot(ROOT, folder / "slice.mlir", folder / "compiled", context=context, design=design_path,
                             timeout_s=timeout)
             except RuntimeError as refusal:
-                if not planned or not TOO_LARGE.search(str(refusal).replace(str(folder), "")):
+                if not planned or not capacity_reason(str(refusal)):
                     raise
                 return refusal
             return folder
@@ -1113,8 +1121,8 @@ def link(source, out, *, design, design_path, context, selection=None, constants
                 if symbol in refused and len(indices) == 1:
                     raise refused[symbol]
             for symbol, refusal in refused.items():
-                reason = next(line for line in str(refusal).splitlines() if TOO_LARGE.search(line))
-                print(f"{symbol} is cut again, the compiler refused it: {reason.strip()}", file=sys.stderr)
+                reason = capacity_reason(str(refusal))
+                print(f"{symbol} is cut again, the compiler refused it: {reason}", file=sys.stderr)
             program, selection = _ordered(program, _recut(program, selection, refused, capacity), design)
         for symbol, sliced in slices.items():
             shutil.copytree(compiled[sliced], out / symbol)
