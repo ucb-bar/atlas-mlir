@@ -168,10 +168,12 @@ def _lowered_values(nodes, env, regions):
 def gathered(nodes, env, regions, moves, raw, size):
     """Return for each image of moves its cut, which is a captured value with its tiles and readers, and its codes.
 
-    Such an image packs before it moves. It reads the elements of the value in memory order, as whole tiles of SIZE bytes
+    A convolution gather packs before it moves. It reads the elements of the value in memory order, as whole tiles of SIZE bytes
     that zeros complete, and returns what the captured PACKs of the moved tiles return. If it reads several values, they are its
-    tiles, and there is no cut.
+    tiles, and there is no cut. A flatten reads and returns FP8 codes directly.
     """
+    import torch
+
     _, source = _lowered_values(nodes, env, regions)
     constants = unnamed_constants(nodes, regions)
     found = {}
@@ -179,6 +181,10 @@ def gathered(nodes, env, regions, moves, raw, size):
         inside = [n for n in nodes if n.name in names]
         values = list(dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
                                     if a.name not in names and a not in constants))
+        if values and all(env[v].dtype == torch.float8_e4m3fn for v in values):
+            outputs = [n for n in inside if any(user.name not in names for user in n.users)]
+            found[symbol] = (None, [raw(env[v]) for v in values], names), [raw(env[n]) for n in outputs]
+            continue
         packs = {user for n in inside for user in n.users if user.name not in names}
         tiles = [data[at:at + size].ljust(size, b'\0') for data in (raw(env[v]) for v in values)
                  for at in range(0, len(data), size)]
@@ -200,9 +206,9 @@ def gather_ports(block, moves):
 
 
 def taken_over(planned, lineage, moved):
-    """Return the planned host operations whose captured calls all belong to moves that Atlas makes.
+    """Return planned host operations whose capture lineage is nonempty and covered by Atlas moves.
 
-    An operation without a captured call, such as a flatten that became two reshapes, stays with the host.
+    A label with no captured calls, such as a flatten folded into panel layout, counts separately in folded_ops.
     """
     return [op for op in planned if (names := lineage[op['site']]) and moved.issuperset(names)]
 
@@ -494,9 +500,8 @@ class PlacedStages:
         if not self.shared:
             lower()
         if reasons := self._refused_gathers(out, lowered):
-            # A gather that stays on the host would hand on codes there, which no captured value holds. So the host
-            # gathers every window of this deploy, from the program before the PACKs traded places.
-            print(f'the host gathers the windows: {reasons}', file=sys.stderr)
+            # Restore all host moves and put the convolution PACKs back after them.
+            print(f'marked gathers stay on the host: {reasons}', file=sys.stderr)
             restore_windows(out / 'capture', reasons)
             if not self.shared:  # The first fixture has lowered the restored program.
                 shutil.rmtree(lowered)
@@ -586,7 +591,8 @@ class PlacedStages:
         planned, self.gathers = source['host_operations'], source['gathers']
         self.refused_gathers = source.get('refused_gathers', [])
         self.moved_ops = taken_over(planned, source['lineage'], moved)
-        self.host_ops = [op for op in planned if op not in self.moved_ops]
+        self.folded_ops = [op for op in planned if not source['lineage'][op['site']]]
+        self.host_ops = [op for op in planned if op not in self.moved_ops and op not in self.folded_ops]
         self.lane_ports = self._lane_ports()
         unplanned = unplanned_host_calls(source, self.host_sites)
         # A planned call may leave no operation. Placed execution shows on every input that it hands on its input.
@@ -933,6 +939,7 @@ class PlacedStages:
         gate.verify()
         placed = dict(fixture=self.fixture, compile_sha256=self.identity, groups=self.groups,
                       sites_on_atlas=self.sites, moves_on_atlas=self.moved_ops, host_ops=self.host_ops,
+                      folded_ops=self.folded_ops,
                       gathers=dict(marked=self.gathers, placed=len(self.moves), refused=self.refused_gathers),
                       launch_ceiling=len(programs), runs=runs,
                       launches=[dict(launch.record, strict_memory_sha256=strict[i]) for i, launch in enumerate(self.launches)],

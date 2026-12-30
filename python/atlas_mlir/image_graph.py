@@ -35,7 +35,7 @@ from merlin.compiler.placement.outlined import dispatches
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository.dispatch_checks import verify_image_graph
-from merlin.runtime.device_image import link_runtime_calls
+from merlin.runtime.device_image import link_runtime_calls, load_image
 from merlin.runtime.host_phase import HostProfile
 from merlin.verification import native
 from merlin.verification.reference import storage_dtype
@@ -45,8 +45,9 @@ from xdsl.ir import Operation
 
 from atlas_mlir_native.authored_host import (compile_static_host, constant_results, joined_rows, keep_roundings, source_rows,
                                              turned_rows, without_zero_rows)
-from atlas_mlir_native.launch_link import only_launched, symbol as call_symbol
+from atlas_mlir_native.launch_link import keeps_gathers, only_launched, symbol as call_symbol
 from atlas_mlir_native.soc import SOC
+from atlas_mlir_native.virtual_gather import can_pack, window_copy
 from .deployment_link import _parallel, step_workers, worker_pool
 from .toolchain import bin_dir, data_root
 
@@ -687,7 +688,7 @@ def plan_images(program, capacity):
                 sum(WORD_BYTES * words + moved for words, moved in counts))
 
     for first, end in _runs(rows, capacity):
-        if rows[end - 1].is_move:  # A gather takes its PACKs into one image. There is no other plan to compare it with.
+        if rows[end - 1].is_move:  # A gather and any attached PACKs make one image.
             selection[tuple(range(first, end))] = f"atlas_image_{len(selection)}"
             continue
         # A product takes its loops where they need fewer launches than its straight-line images, or as many and a lower
@@ -716,15 +717,19 @@ def plan_images(program, capacity):
     return selection
 
 
+def _convolution(row):
+    return row.is_move and window_copy(row.block) is not None
+
+
 def _runs(rows, capacity):
     """Yield the bounds of each run, whose calls stand side by side and can share an image."""
     def packs(row):  # for a gather, which takes them into its own image
         return row.mapping == "pack_fp8" and all(use.operation in moves for use in row.call.results[0].uses)
 
-    first, moves = 0, {row.call for row in rows if row.is_move}
+    first, moves = 0, {row.call for row in rows if _convolution(row)}
     for end, row in enumerate(rows, 1):
         if (end == len(rows) or rows[end].unit != row.unit or rows[end].call.prev_op is not row.call
-                or row.is_move or packs(rows[end]) and not packs(row)
+                or row.is_move or rows[end].is_move and rows[end].call not in moves or packs(rows[end]) and not packs(row)
                 or row.mapping != rows[end].mapping and (_separate(row, capacity) or _separate(rows[end], capacity))):
             yield first, end
             first = end
@@ -733,14 +738,14 @@ def _runs(rows, capacity):
 def split_gathers(source, design):
     """Count the gathers of a lowered program that link cannot give an image with every PACK of their codes.
 
-    Such an image holds these PACKs and nothing else. A PACK can also run a device step before the others, or give its
-    codes to another call, as when two equal images became one.
+    A flatten takes codes directly. A window can lose a PACK to an earlier device step or share it with another call.
     """
     capacity = image_capacity(design)
     rows = dispatches(_to_plan(source, capacity))
     images = [rows[first:end] for first, end in _runs(rows, capacity) if rows[end - 1].is_move]
     return sum(list(gather.call.operands) != [row.call.results[0] for row in packs]
-               or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images)
+               or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images
+               if _convolution(gather))
 
 
 def order_by_kind(rows, capacity):
@@ -756,7 +761,7 @@ def order_by_kind(rows, capacity):
         kind = row.mapping if _separate(row, capacity) else ""
         before = [place[v.owner] for v in row.call.operands if v.owner in place and place[v.owner][0] == stretch]
         place[row.call] = stretch, max((level + (kind != other) for _, level, other in before), default=0), kind
-        if row.is_move:  # A gather takes its PACKs into one image, so those that only it reads wait for it.
+        if _convolution(row):  # The PACKs that only this gather reads wait for it.
             place |= {v.owner: place[row.call] for v in row.call.operands
                       if v.has_one_use() and v.owner in place and place[v.owner][0] == stretch}
         last = row.call
@@ -1005,20 +1010,16 @@ def pack_dense_rows(module):
     """Let each pack read dense rows where the host writes its tile and no other dispatch reads it.
 
     A pack of dense rows needs no copy loop after it. A tensor has one layout in a launch, so a tile that an image
-    makes, or that another lane or a product reads too, keeps its column halves. So does each tile that a gather reads
-    beside such a one.
+    makes, or that another lane or a product reads too, keeps its column halves. So do the other PACKs of its convolution.
     """
     rows = {row.call: row for row in dispatches(module)}
     packs = {call for call, row in rows.items() if row.mapping == "pack_fp8"}
-    dense = [rows[call] for call in packs if call.operands[0].owner not in rows
-             and all(use.operation in packs or use.operation not in rows for use in call.operands[0].uses)]
-    # A gather reads all its tiles in one layout.
-    mixed = [row for row in rows.values() if row.mapping == "gather"
-             and not {rows[value.owner].call for value in row.call.operands} <= {row.call for row in dense}]
-    held = {value.owner for row in mixed for value in row.call.operands}
-    dense = [row for row in dense if row.call not in held]
-    for row in dense:
-        row.function.attributes[DENSE_ROWS] = UnitAttr()
+    dense = {call for call in packs if call.operands[0].owner not in rows
+             and all(use.operation in packs or use.operation not in rows for use in call.operands[0].uses)}
+    groups = [{v.owner for v in row.call.operands} for row in rows.values() if _convolution(row)]
+    dense -= {call for group in groups if not group <= dense for call in group}
+    for call in dense:
+        rows[call].function.attributes[DENSE_ROWS] = UnitAttr()
     return bool(dense)
 
 
@@ -1116,17 +1117,20 @@ def link(source, out, *, design, design_path, context, selection=None, constants
 
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out) as work:
-        def compile_image(sliced):
-            folder = Path(work, sha256_text(sliced))
+        def compile_image(sliced, packed=None):
+            folder = Path(work, ("packed-" if packed else "") + sha256_text(sliced))
             folder.mkdir()
             (folder / "slice.mlir").write_text(sliced)
             try:
-                compile_oot(ROOT, folder / "slice.mlir", folder / "compiled", context=context, design=design_path,
+                compile_oot(ROOT, folder / "slice.mlir", folder / "compiled", context=packed or context, design=design_path,
                             timeout_s=timeout)
             except RuntimeError as refusal:
-                if not planned or not capacity_reason(str(refusal)):
-                    raise
-                return refusal
+                reason = str(refusal)
+                if packed and reason == f"timed out after {timeout:.0f}s":
+                    return refusal
+                if (packed or planned) and capacity_reason(reason):
+                    return refusal
+                raise
             return folder
 
         # Equal slices are one compiler input, also after a cut. Each image still gets its own folder, which the link checks.
@@ -1146,18 +1150,34 @@ def link(source, out, *, design, design_path, context, selection=None, constants
                 reason = capacity_reason(str(refusal))
                 print(f"{symbol} is cut again, the compiler refused it: {reason}", file=sys.stderr)
             program, selection = _ordered(program, _recut(program, selection, refused, capacity), design)
+        unlinked = ir.parse(graph)
+        entry = ir.entry_function(unlinked)
+        constants = {entry.args[i] for i in constants}
+        candidates = {symbol: slices[symbol] for indices, symbol in selection.items()
+                      if len(indices) > 1 and (last := program.dispatches[indices[-1]]).is_move
+                      and can_pack(len(last.call.results))}
+        if capacity["imem_bytes"] and candidates:
+            packed = Path(work, "packed.json")
+            write_pretty_json(packed, dict(json.loads(Path(context).read_text()), atlas_pack_gathers=True))
+            trial = _parallel(lambda text: compile_image(text, packed), dict.fromkeys(candidates.values()))
+
+            def members(names, folders):
+                return {name: (load_image(folders[text] / "compiled/compile.json", design), None)
+                        for name, text in names.items()}
+
+            if not any(isinstance(row, RuntimeError) for row in trial.values()) and keeps_gathers(
+                    list(entry.body.block.ops)[:-1], members(slices, compiled), members(candidates, trial),
+                    capacity["imem_bytes"], design, constants):
+                compiled.update(trial)
         for symbol, sliced in slices.items():
             shutil.copytree(compiled[sliced], out / symbol)
     images = {symbol: (out / symbol / "slice.mlir", out / symbol / "compiled/compile.json") for symbol in slices}
     for symbol, (_, record) in images.items():
         if kept := json.loads(record.read_text()).get("transfer_calls_kept"):
             print(f"{symbol} moves its blocks without calls: {' '.join(kept.split())}", file=sys.stderr)
-    unlinked = ir.parse(graph)
-    entry = ir.entry_function(unlinked)
     calls = {call_symbol(op): op for op in entry.walk() if isinstance(op, func.CallOp)}
     launched = {symbol: {i for i, value in enumerate(calls[symbol].results) if only_launched(value, images)}
                 for symbol in hosts}
-    constants = {entry.args[i] for i in constants}
     returned = {symbol for symbol in hosts if list(calls[symbol].results) == list(entry.body.block.last_op.operands)}
     text = ir.print_generic(program.module)
     (out / "placed.mlir").write_text(text)

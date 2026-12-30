@@ -700,6 +700,14 @@ def test_a_loop_whose_abi_names_no_range_runs_alone(design, capsys):
     assert capsys.readouterr().out.endswith("a constant reaches 0x90000800, outside one port or range\n")
 
 
+def test_packing_needs_room_for_the_whole_range(design, monkeypatch):
+    calls, images = loops(design, both("%a, %b"))
+    packed = {"loop": (looped(design, apart=SIZE), None)}
+    assert launch_link.keeps_gathers(calls, images, packed, 1 << 17, design, ())
+    monkeypatch.setattr(launch_link, "KEPT", KEPT[:SIZE])
+    assert not launch_link.keeps_gathers(calls, images, packed, 1 << 17, design, ())
+
+
 def test_a_range_moves_as_one_piece(design, monkeypatch):
     calls, images = loops(design, then("%x, %y"))
     members = [("loop", images["loop"][0].code, images["loop"][0].abi)] * 2

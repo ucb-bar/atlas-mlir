@@ -914,10 +914,16 @@ private:
           scalarSlotBases[index] = address;
         }
         unsigned temporary = fixed().scalarTemporary;
-        if (shift) {
+        // Adjacent accesses to the same indexed slot differ only by their immediate offset.
+        Operation *prev = op.getPrevNode();
+        bool reuse = prev && prev->getName() == op.getName() &&
+                     atlasAccessedSlot(prev) == atlasAccessedSlot(&op) &&
+                     atlasSlotIndex(prev) == runtimeIndex &&
+                     prev->getAttr("kind") == op.getAttr("kind");
+        if (!reuse && shift) {
           emit<ALUImmOp>(loc, "slli", temporary, scalar(runtimeIndex), shift);
           emit<ALURegOp>(loc, "add", temporary, base, temporary);
-        } else {
+        } else if (!reuse) {
           emit<ALURegOp>(loc, "add", temporary, base, scalar(runtimeIndex));
         }
         unsigned reg = scalar(atlasSlotValue(&op));
