@@ -647,6 +647,34 @@ def test_a_host_region_that_reads_the_value_of_another_region_is_refused():
     assert differ(regions, (inputs[1:], calls[:1]), (inputs[:1], calls[1:])) == ["first", "second"]
 
 
+def test_host_regions_can_read_the_same_empty_buffer_or_reshape_it_without_a_read():
+    graph = torch.fx.Graph()
+    buffer = graph.get_attr("buffer")
+    first = graph.call_function(torch.ops.aten.sum.default, (buffer,))
+    view = graph.call_function(torch.ops.aten.flatten.using_ints, (buffer,))
+    second = graph.call_function(torch.ops.aten.sum.default, (view,))
+    graph.output((first, second))
+    regions = {"first": {first.name}, "second": {second.name}}
+
+    def raw(t):
+        return t.numpy().tobytes()
+
+    def differ(value, reads, results):
+        env = {buffer: value, first: value.sum(), view: value.flatten(), second: value.sum()}
+        hosts = [("first", [raw(value)], [raw(env[first])]), ("second", reads, results)]
+        return region_differences(list(graph.nodes), env, regions, hosts, raw)
+
+    empty, zeros = torch.empty(2, 0), torch.zeros(2, 1)
+    zero = raw(empty.sum())
+    for reads in ([], [b""], [b"", b""]):
+        assert differ(empty, reads, [zero]) == []
+    assert differ(empty, [raw(zeros)], [zero]) == ["second"]
+    assert differ(zeros, [b""], [zero]) == ["second"]
+    assert differ(zeros, [raw(zeros + 1)], [zero]) == ["second"]
+    assert differ(empty, [], [raw(empty.sum() + 1)]) == ["second"]
+    assert differ(empty, [], [zero, b""]) == ["second"]
+
+
 def test_constant_shared_by_host_regions_is_not_read():
     aten = torch.ops.aten
     graph = torch.fx.Graph()
