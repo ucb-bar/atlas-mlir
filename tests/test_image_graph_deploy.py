@@ -964,6 +964,16 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
 
 
+def test_deploy_refuses_stale_padding_on_a_single_use_exponent(tmp_path, monkeypatch):
+    # The device reads only the exponent, so a wrong tail leaves the output unchanged.
+    transfer = authored_application._TRANSFER
+    assert transfer.count("+ used, 0, bytes - used)") == 2
+    monkeypatch.setattr(authored_application, "_TRANSFER", transfer.replace(
+        "+ used, 0, bytes - used)", "+ used, used == 4 ? 0xa5 : 0, bytes - used)"))
+    with pytest.raises(Refusal, match="host packed incorrectly"):
+        _deploy_first(tmp_path, module=_Attends, shapes=[(1, 32, 32)] * 2)
+
+
 class _Attends(_SharedAttention):
     """The last launch reads a tile that an earlier one stored, across two cumsums on the host and a launch between them."""
 

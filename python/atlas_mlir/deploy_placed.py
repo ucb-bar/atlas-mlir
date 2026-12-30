@@ -692,7 +692,7 @@ class PlacedStages:
             path = directory / 'verification.json'
             return summary, (label, str(path), digest(path))
 
-        def joined(label, launch, calls, stored, names):
+        def joined(label, launch, calls, stored, names, packed):
             """Run one launch without interlocks and compare its transfers, and what it leaves, with its images run alone.
 
             The host must write each tensor whole that no earlier image stores, that the loader does not place, and that does
@@ -758,6 +758,9 @@ class PlacedStages:
                     expected[place[address]] = data
                     initial.setdefault(place[address], bytes(byte ^ 255 for byte in data))
                 moved += moved_transfers(run['dma'], moves)
+            for at, _ in host:
+                if packed.get(str(at)) != sha256(initial[at]).hexdigest():
+                    raise Refusal(f'placed {label} launch reads a tile the host packed incorrectly')
             kept = {at: data for (at, _), data in stored.items() if at in in_vmem - initial.keys()}
             # A tile can take the place of one that the launch read before, so what comes first in the launch lies on top.
             kept |= {at: initial.pop(at) for at in reversed([*initial]) if at in in_vmem}
@@ -912,7 +915,8 @@ class PlacedStages:
                 original = [call[3] for call in trace]
             calls, events, device, names = iter(trace), [], {}, {}
             for i, launch in enumerate(self.launches):
-                cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols], device, names)
+                packed = runtime['launches'][i].get('packed_sha256', {})
+                cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols], device, names, packed)
                 if cycles != runtime['launches'][i]['cycles']:
                     raise Refusal(f'placed {label} launch took other cycles than in the application')
                 strict.setdefault(i, []).append(memory)

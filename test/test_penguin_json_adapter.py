@@ -160,7 +160,7 @@ def test_repeat_launch_rejects_an_omitted_transfer(monkeypatch):
     rt = runtime()
     rt.base = BASE
     rt.active_bytes, rt.constants = {"image": WINDOW}, {"image": []}
-    rt.ranges = {"image": []}
+    rt.ranges, rt.image_plans = {"image": []}, {"image": {}}
     rt.memory = bytearray(WINDOW)
     rt.max_cycles = rt.max_instructions = 100
     rt.binary = rt.output = None
