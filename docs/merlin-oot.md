@@ -53,7 +53,7 @@ No cost is compared for a gather, so an image that has more tiles than its windo
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
-The OOT extra pins Merlin `3967b3d0c`, model2MLIR `2f699c9e1`, xDSL 0.80.0,
+The OOT extra pins Merlin `3967b3d0c`, model2MLIR `95503016f`, xDSL 0.80.0,
 PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
 gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
 at every E8M0 scale code. The pin follows the atlascc compiler environment.
