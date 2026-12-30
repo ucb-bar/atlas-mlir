@@ -115,7 +115,7 @@ def _lane_image(design, tmp_path, name, tiles, chain=1, compiled_for=None):
     body.body.block.add_ops([*(op for pair in ops for op in pair), func.ReturnOp(*results)])
     program = FrontendProgram.from_prepared_ir(name, ir.print_generic(builtin.ModuleOp([body])))
     capability = SimpleNamespace(accepts=("dispatch_elementwise",), dispatch_schedules=())
-    lowered = lower_prepared(program, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
+    lowered = lower_prepared(program, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}},
                              supports_region=lambda region: forms.supports_region(capability, region))
     assert lowered.placement["dispatches"] == tiles
     chosen = compiled_for or design

@@ -630,7 +630,7 @@ def compile_lanes(root, design, spec, names, *, fault=None):
         fault(converted.module)
     source = FrontendProgram.from_prepared_ir("lanes", ir.print_generic(converted.module))
     plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
-    lowered = lower_prepared(source, [design], plan, outlined=True).text
+    lowered = lower_prepared(source, [design], plan).text
     assert outlined.verify(ir.parse(lowered), [design])["host_ops"] == 0
     root.mkdir()
     interface = root / "interface.mlir"

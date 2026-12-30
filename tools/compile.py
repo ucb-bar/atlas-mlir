@@ -20,8 +20,7 @@ from check_compiled_tile import Refused, mxu0_operand_domain
 from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, decode_image, require_floors
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
-from merlin.compiler.interface import verify
-from merlin.compiler.interface.tiles import PINS, REUSE, contract_digest, recipe_members
+from merlin.compiler.interface.tiles import PINS, contract_digest, recipe_members
 from merlin.contracts import isa, load_design
 from merlin.contracts.isa.policy import forbidden
 from merlin.oot.repository import hooks, manifest
@@ -52,7 +51,7 @@ from atlas_mlir_native.tile_abi import TileABI
 
 
 def checked_input(source: Path, context: dict):
-    if context.get("schema") != hooks.CONTEXT_SCHEMA or context.get("input") not in manifest.PLACED_INPUTS:
+    if context.get("schema") != hooks.CONTEXT_SCHEMA or context.get("input") != manifest.PLACED:
         raise ValueError("expected a merlin.oot.context for placed MLIR")
     selected = context.get("designs", {}).get("atlas")
     if not selected:
@@ -62,20 +61,13 @@ def checked_input(source: Path, context: dict):
     module = parse(text)
     from merlin.compiler.placement import outlined
 
-    placed = outlined.UNITS in module.attributes
-    vectors, gathers = [], []
-    if placed:
-        outlined.verify(module, [design])
-        dispatches = outlined.dispatches(module)
-        if any(not (row.is_tile or row.is_elementwise or row.is_move) for row in dispatches):
-            raise ValueError("Atlas native images require verified tile, elementwise, or move calls")
-        tiles = [(row.call, row.attributes) for row in dispatches if row.is_tile]
-        vectors = [row for row in dispatches if row.is_elementwise]
-        gathers = [row for row in dispatches if row.is_move]
-    else:
-        module.verify()
-        verify(module, [design])
-        tiles = [(op, op.attributes) for op in module.walk() if op_name(op) == "merlin_iface.tile"]
+    outlined.verify(module, [design])
+    dispatches = outlined.dispatches(module)
+    if any(not (row.is_tile or row.is_elementwise or row.is_move) for row in dispatches):
+        raise ValueError("Atlas native images require verified tile, elementwise, or move calls")
+    tiles = [(row.call, row.attributes) for row in dispatches if row.is_tile]
+    vectors = [row for row in dispatches if row.is_elementwise]
+    gathers = [row for row in dispatches if row.is_move]
     if not (tiles or vectors or gathers):
         raise ValueError("input has no placed tile computations")
     policy = hooks.load(ROOT, manifest.load(ROOT))
@@ -92,7 +84,7 @@ def checked_input(source: Path, context: dict):
     for tile, attrs in tiles:
         by_mapping.setdefault(attrs["mapping"].data, []).append((tile, attrs))
     mappings = tuple(by_mapping)
-    if set(mappings) - set(policy.manifest.tile_mappings) or len(mappings) > 1 and not placed:
+    if set(mappings) - set(policy.manifest.tile_mappings):
         raise ValueError("a native image requires admitted Atlas tile mappings in placed MLIR")
     recipe = context.get("quantization")
     if ("mxu0_matmul" in mappings or len(mappings) > 1) and not recipe:
@@ -106,7 +98,7 @@ def checked_input(source: Path, context: dict):
     errors = hooks.admit_recipe(policy.schemes, recipe)
     if errors:
         raise ValueError("; ".join(errors))
-    requests = module.attributes.get(outlined.REUSE if placed else REUSE)
+    requests = module.attributes.get(outlined.REUSE)
     residency = [{"id": row.data["id"].data, "kind": row.data["kind"].data, "producer": row.data["producer"].value.data,
                   "consumer": row.data["consumer"].value.data} for row in requests] if requests is not None else []
     if len(mappings) > 1 and residency:
@@ -170,7 +162,7 @@ def checked_input(source: Path, context: dict):
         }[identity[0]])
         pack_scales = binary_sites = transposes = None
     operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
-    return (text, design, policy, mappings, identity, expected, residency, placed,
+    return (text, design, policy, mappings, identity, expected, residency,
             pack_scales, binary_sites, load_sites, set(biases.values()), operands, generated, gather, transposes)
 
 
@@ -677,7 +669,7 @@ def capacity_refusal(error):
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, fallback: str | None = None) -> None:
     """Compile one image into OUT. FALLBACK says why its loop must load each tile where it uses it, and is recorded."""
     context = json.loads(context_path.read_text())
-    (text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales,
+    (text, design, policy, mappings, image_mappings, products, residency, pack_scales,
      binary_sites, load_sites, biases, operands, generated, gather, transposes) = checked_input(source, context)
     geometry = TileABI.selected(design, binaries, **({"mapping": mappings[0]} if mappings else {}))
     if any(TileABI.selected(design, binaries, mapping=mapping) != geometry for mapping in mappings[1:]):
@@ -697,9 +689,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         (work / "input.mlir").write_text(text)
         passes = []
 
-        def lower(src, dest, names, flags=(), retry=False):
+        def lower(src, dest, names, retry=False):
             debug_info = ["--mlir-print-debuginfo"] if pack_scales or binary_sites or transposes else []
-            run = subprocess.run([opt, *flags, *debug_info, *(f"--{name}" for name in names),
+            run = subprocess.run([opt, *debug_info, *(f"--{name}" for name in names),
                                   src, "-o", dest], cwd=work, stderr=subprocess.PIPE, text=True)
             if retry and (why := capacity_refusal(run)):
                 return why
@@ -707,17 +699,11 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             run.check_returncode()
             passes.extend(name.partition("=")[0] for name in names)
 
-        group = None
-        if placed:
-            tile_ir, group = lower_placed_tiles(text, mappings)
-            (work / "tile.mlir").write_text(tile_ir)
-            passes.append("convert-merlin-input-to-atlas-tile")
-        else:
-            lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
-                  ["--allow-unregistered-dialect"])
-        options = f"abi-report=abi.json window-base={geometry.input_base}"
-        if placed:
-            options += " share-inputs=true" + " slot-loads=true" * (fallback is None)
+        tile_ir, group = lower_placed_tiles(text, mappings)
+        (work / "tile.mlir").write_text(tile_ir)
+        passes.append("convert-merlin-input-to-atlas-tile")
+        options = f"abi-report=abi.json window-base={geometry.input_base} share-inputs=true"
+        options += " slot-loads=true" * (fallback is None)
         if generated or gather:
             offset = -design.software["programming"]["scaled_pack_headroom"]
             virtual, abi = (virtual_gather.program(tile_entry(tile_ir), geometry.input_base, *gather) if gather
@@ -740,9 +726,6 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
 
         if slotted and abi["loop"]["streamed_bytes"] > LINE_LOADED_BYTES:
             return plain_loop("the loop of short loads has more passes than the check of its channels can follow")
-        # A placed image moves its tiles through DMA staging, and the native compiler checks the rows in the window.
-        if not placed and (len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots):
-            raise ValueError("tile boundary exceeds the selected design and native allocator window")
         abi["geometry"] = asdict(geometry)
         if operands is not None:
             abi["mxu0_operands"] = operands
@@ -786,7 +769,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         # A transfer of a block becomes a call of a routine with short commands. The lines of DRAM make it
         # pay, so an image whose tiles never leave the chip keeps its words.
         called = places = None
-        if placed and context.get("atlas_placement") != "onchip":
+        if context.get("atlas_placement") != "onchip":
             after, called, places = call_blocks(design, image)
             if len(after) > geometry.imem_bytes:
                 called, places = "the words with calls exceed the instruction memory", None
@@ -829,7 +812,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             record["transfer_calls_kept" if places is None else "transfer_calls"] = called
         if group is not None:
             record["connected_image"] = group
-        if placed and (dense := dense_inputs(tile_ir)):
+        if dense := dense_inputs(tile_ir):
             record["dense_inputs"] = dense
         scales = {k: v for k, v in binary_words.items() if binary_sites[k][0] == "VMUL_BF16" and "load_word" in v}
         if scales:

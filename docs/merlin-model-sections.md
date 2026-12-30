@@ -83,8 +83,8 @@ and BF16 RMSNorm still produce different inputs to the Q projection.
 - `bundle/` is the model2MLIR program submitted to Merlin. Its manifest links
   to the capture artifacts by digest. Safetensors store its logical FP8 operands
   and BF16 result with their original bit patterns and dtype tags.
-- `lowered/panel/` contains Merlin's placement decision, typed `merlin_iface.tile`
-  operations and the OOT compile context. `compiled/` contains the actual
+- `lowered/panel/` contains Merlin's placement decision, its placed tile calls
+  and the OOT compile context. `compiled/` contains the actual
   dialect, virtual, machine and LLVM stages, the declared physical ABI and the
   binary device image.
 - `model/` contains evidence from executing independently decoded instruction words in
