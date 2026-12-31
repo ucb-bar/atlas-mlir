@@ -106,7 +106,9 @@ LogicalResult selectedReuse(ModuleOp module, ArrayRef<Operation *> tiles,
 // One MXU1 chain: its operand tiles in ascending K, then the VPU lanes that read its product or each other.
 struct Chain {
   SmallVector<Value> activations, weights;
-  Value product, result;  // the last partial, and the one value that leaves the image
+  Value product, result;  // the last partial, and the one value that leaves the image or that another chain takes
+  Value taken;            // the result of the chain that hands over to this one, which runs one round before it
+  bool hands = false;
   SmallVector<Operation *> tail;
   unsigned row = 0, column = 0;
 };
@@ -120,7 +122,9 @@ Value portOf(Value tile) {
 // Whether two chains end alike: the same lanes on the same literals, equal ports, and the same places of the tail.
 bool sameTail(const Chain &a, const Chain &b, llvm::function_ref<bool(Value, Value)> samePort) {
   auto place = [](const Chain &chain, Value v) {
-    return v == chain.product ? chain.tail.size() : llvm::find(chain.tail, v.getDefiningOp()) - chain.tail.begin();
+    if (v == chain.product || v == chain.taken)
+      return chain.tail.size() + (v == chain.taken);
+    return size_t(llvm::find(chain.tail, v.getDefiningOp()) - chain.tail.begin());
   };
   auto same = [&](Value v, Value w) {
     auto one = v.getDefiningOp<SplatOp>(), other = w.getDefiningOp<SplatOp>();
@@ -130,7 +134,7 @@ bool sameTail(const Chain &a, const Chain &b, llvm::function_ref<bool(Value, Val
       return one && other && one.getBits() == other.getBits();
     return place(a, v) == place(b, w);
   };
-  return same(a.result, b.result) && llvm::equal(a.tail, b.tail, [&](Operation *x, Operation *y) {
+  return a.hands == b.hands && same(a.result, b.result) && llvm::equal(a.tail, b.tail, [&](Operation *x, Operation *y) {
     return x->getName() == y->getName() && x->getAttrDictionary() == y->getAttrDictionary() &&
            llvm::equal(x->getOperands(), y->getOperands(), same);
   });
@@ -170,7 +174,8 @@ Value emitLane(OpBuilder &b, Operation *tile, llvm::function_ref<Value(Value)> v
 
 // Recover a product rectangle: every chain multiplies one row of activation tiles with one column of weight
 // tiles, all chains have the same K, and each row meets each column once. Behind its products a chain has lanes, which
-// read its values, literals, and ports, and it may end with a pack. `chainOf` maps each value to its chain.
+// read its values, literals, and ports, and it may end with a pack. One lane may multiply by the result of an earlier
+// chain, which then leaves nothing else. `chainOf` maps each value to its chain.
 bool productRectangle(ArrayRef<Operation *> tiles, func::ReturnOp ret, SmallVectorImpl<Chain> &chains,
                       llvm::DenseMap<Value, unsigned> &chainOf, unsigned &rows, unsigned &columns) {
   for (Operation *tile : tiles) {
@@ -206,12 +211,24 @@ bool productRectangle(ArrayRef<Operation *> tiles, func::ReturnOp ret, SmallVect
         if (v.getDefiningOp<SplatOp>() || isa<BlockArgument>(v))
           continue;
         auto chain = chainOf.find(v);
-        if (chain == chainOf.end() || (index && *index != chain->second))
+        if (chain == chainOf.end())
           return false;
-        index = chain->second;
+        index = std::max(index.value_or(0), chain->second);
       }
       if (!index)
         return false;
+      for (Value v : tile->getOperands()) {
+        auto chain = chainOf.find(v);
+        if (chain == chainOf.end() || chain->second == *index)
+          continue;
+        Chain &gate = chains[chain->second], &taker = chains[*index];
+        auto product = dyn_cast<BinaryOp>(tile);
+        if (!product || product.getKind() != "mul" || !v.hasOneUse() || gate.hands || gate.taken || taker.hands ||
+            taker.taken)
+          return false;
+        gate.hands = true;
+        gate.result = taker.taken = v;
+      }
       chains[*index].tail.push_back(tile);
     } else {
       return false;
@@ -224,12 +241,23 @@ bool productRectangle(ArrayRef<Operation *> tiles, func::ReturnOp ret, SmallVect
       return false;
     chains[chain->second].result = v;
   }
-  // Rows and columns are named by their first tile. No tile may serve two places.
+  // Rows and columns are named by their first tile. No tile may serve two places. The lines of two chains of which one
+  // hands over to the other follow each other.
+  SmallVector<Chain *> order;
+  for (Chain &chain : chains) {
+    if (!chain.result)
+      return false;
+    if (chain.taken)
+      order.push_back(&chains[chainOf.lookup(chain.taken)]);
+    if (!chain.hands)
+      order.push_back(&chain);
+  }
   llvm::DenseMap<Value, unsigned> rowOf, columnOf;
   llvm::DenseSet<Value> placed;
   llvm::DenseSet<std::pair<unsigned, unsigned>> met;
   SmallVector<ArrayRef<Value>> rowTiles, columnTiles;
-  for (Chain &chain : chains) {
+  for (Chain *next : order) {
+    Chain &chain = *next;
     auto place = [&](ArrayRef<Value> operands, llvm::DenseMap<Value, unsigned> &known,
                      SmallVectorImpl<ArrayRef<Value>> &lines, unsigned &line) {
       auto [it, added] = known.try_emplace(operands.front(), lines.size());
@@ -247,7 +275,7 @@ bool productRectangle(ArrayRef<Operation *> tiles, func::ReturnOp ret, SmallVect
   }
   rows = rowTiles.size();
   columns = columnTiles.size();
-  return !chains.empty() && chains.size() == size_t(rows) * columns && ret.getNumOperands() == chains.size();
+  return !chains.empty() && chains.size() == size_t(rows) * columns;
 }
 
 struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
@@ -497,6 +525,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     unsigned steps = 0, held = 0, streamed = 0;
     bool slotLoads = false;  // a round loads its streamed tiles into slots first
     bool holdRows = false, fixed = true;  // the epilogue is fixed when the tails do not change along the stream
+    bool hands = false;                   // a round can leave a tile of each held line to the next one
     SmallVector<Value> heldTiles, streamedTiles;
     SmallVector<const Chain *> grid;  // the chain of held line h and streamed line s, at h * streamed + s
     uint64_t heldBytes = 0, streamedBytes = 0, heldBase = 0, streamedBase = 0, biasBase = 0, outputBase = 0;
@@ -513,6 +542,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     Value state, biasAt;
     uint64_t biasBase = 0;               // the place in the frame that biasAt stands for
     llvm::DenseMap<Value, Value> rowAt;  // the address of a row that does not come from its indexed slot
+    SmallVector<Value> handed;           // the slot of each held line for what a round leaves to the next one
     Value constant(uint64_t value) { return arith::ConstantIntOp::create(b, loc, int64_t(value), 32); }
     Value offset(Value base, uint64_t bytes) {
       return bytes ? Value(arith::AddIOp::create(b, loc, base, constant(bytes))) : base;
@@ -551,6 +581,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         at.streamedTiles[s * at.steps + k] = (at.holdRows ? chain.weights : chain.activations)[k];
       }
     }
+    for (auto [i, chain] : llvm::enumerate(at.grid)) {
+      at.hands |= chain->hands;
+      if (chain->taken && (i % at.streamed == 0 || at.grid[i - 1]->result != chain->taken))
+        return false;
+    }
     // One stride for each range: a packed range reads BF16 tiles, a plain one FP8 tiles.
     auto stride = [&](ArrayRef<Value> tiles, uint64_t &bytes) {
       bytes = portOf(tiles.front()) == tiles.front() ? kAtlasRegisterBytes : kAtlasBF16TileBytes;
@@ -561,7 +596,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     // They need a slot each, beside the held tiles and the room for spills that the planner leaves (_held in
     // image_graph.py). A loop without that room loads each tile where it uses it.
     at.slotLoads = slotLoads && at.streamedBytes == kAtlasRegisterBytes && at.steps >= kSlotLoadSteps &&
-                   (at.held * (at.steps + 5) + at.steps) * uint64_t(kAtlasRegisterWords) <=
+                   (at.held * (at.steps + 5 + 2 * at.hands) + at.steps) * uint64_t(kAtlasRegisterWords) <=
                        atlasLoopSpillFrameWords(windowBase);
     // Every round runs the packs of the first one, so its packs take the same scales and layouts.
     for (auto [i, tile] : llvm::enumerate(at.streamedTiles))
@@ -708,6 +743,12 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   Value emitTail(LoopCode &c, const LoopLayout &at, const Chain &chain, Value product,
                  llvm::DenseMap<Attribute, Value> &factors, llvm::DenseMap<Value, Value> &ports) {
     llvm::DenseMap<Value, Value> values{{chain.product, product}};
+    if (chain.taken) {
+      auto restore = VirtualRestoreOp::create(c.b, c.loc, c.token, c.bf16, c.state,
+                                              c.handed[at.holdRows ? chain.row : chain.column]);
+      c.state = restore.getNext();
+      values[chain.taken] = restore.getValue();
+    }
     for (Operation *op : chain.tail) {
       auto valueOf = [&](Value v) -> Value {
         if (auto splat = v.getDefiningOp<SplatOp>())
@@ -731,6 +772,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   // loads, so each port is loaded once. Every chain keeps its own BF16 partial, read out and seeded again at
   // each K step in ascending order, as its placed tiles are. Ports take contiguous addresses: bias rows in
   // indexed slots, then the held tiles, the streamed tiles, the bias tiles, and the results round by round.
+  // A round that hands its values to the next one leaves its result slots empty.
   LogicalResult lowerLoop(ModuleOp module, func::FuncOp source, ArrayRef<Chain> chains,
                           const llvm::DenseMap<Value, unsigned> &chainOf, const LoopLayout &at) {
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
@@ -791,11 +833,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     // Entry: the held tiles go to their VMEM slots, and what every round reads is loaded once.
     b.setInsertionPointToStart(entry);
     c.state = VirtualStartOp::create(b, loc, token).getNext();
-    auto slotsFor = [&](size_t count) {
+    auto slotsFor = [&](size_t count, StringRef kind = "fp8", unsigned words = kAtlasRegisterWords) {
       SmallVector<Value> slots;
       for (size_t i = 0; i < count; ++i)
-        slots.push_back(VirtualSlotOp::create(b, loc, VirtualSpillType::get(b.getContext()), "fp8",
-                                              kAtlasRegisterWords, uint32_t(-1), "scratch").getSlot());
+        slots.push_back(VirtualSlotOp::create(b, loc, VirtualSpillType::get(b.getContext()), kind, words,
+                                              uint32_t(-1), "scratch").getSlot());
       return slots;
     };
     // Allocation keeps the order of a round's slots, so they follow each other in VMEM as its tiles do in DRAM. If they
@@ -806,6 +848,12 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     for (auto [i, tile] : llvm::enumerate(at.heldTiles)) {
       Value held = c.loadTile(tile, c.constant(at.heldBase + i * at.heldBytes));
       c.state = VirtualSaveOp::create(b, loc, token, c.state, slots[i], held).getNext();
+    }
+    // A slot is read only where every path has written it, so the entry writes those that the rounds hand over in.
+    c.handed = slotsFor(at.hands ? at.held : 0, "bf16", kAtlasBF16TileWords);
+    for (Value slot : c.handed) {
+      Value zero = VirtualVPUSplatOp::create(b, loc, c.bf16, b.getI32IntegerAttr(0)).getDst();
+      c.state = VirtualSaveOp::create(b, loc, token, c.state, slot, zero).getNext();
     }
     llvm::DenseMap<Value, Value> fixedPorts;
     if (at.fixed)
@@ -831,7 +879,12 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       llvm::DenseMap<Attribute, Value> factors;
       llvm::DenseMap<Value, Value> ports = fixedPorts;
       for (unsigned h = 0; h < at.held; ++h) {
-        Value value = emitTail(c, at, *at.grid[h * at.streamed + s], partials[h], factors, ports);
+        const Chain &chain = *at.grid[h * at.streamed + s];
+        Value value = emitTail(c, at, chain, partials[h], factors, ports);
+        if (chain.hands) {
+          c.state = VirtualSaveOp::create(b, loc, token, c.state, c.handed[h], value).getNext();
+          continue;
+        }
         Value to = c.offset(resultAt, uint64_t(h) * kAtlasBF16TileBytes);
         c.state = value.getType() == c.fp8
                       ? VirtualDMAStoreFP8Op::create(b, loc, token, c.state, value, to, c.constant(kAtlasRegisterBytes))

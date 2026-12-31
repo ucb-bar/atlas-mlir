@@ -7,7 +7,7 @@ from merlin.compiler.discovery import elementwise
 from merlin.compiler.discovery.moves import closure, computation, mark
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError
-from merlin.compiler.interface.moves import is_move, trace
+from merlin.compiler.interface.moves import REGION, is_move, trace
 from xdsl.dialects import arith, tensor
 from xdsl.dialects.builtin import (ArrayAttr, DenseIntOrFPElementsAttr, Float8E4M3FNType, FloatAttr, IntegerAttr,
                                    TensorType, bf16, i64)
@@ -31,8 +31,8 @@ def _scale(op, positions):
 
 
 def _groups(ops):
-    """Connected BF16 moves, each group in operation order."""
-    parent = {op: op for op in ops if is_move(op) and op.results[0].type.element_type == bf16}
+    """Connected moves of one element type, each group in operation order."""
+    parent = {op: op for op in ops if is_move(op) and op.results[0].type.element_type in (bf16, FP8)}
 
     def find(op):
         while parent[op] is not op:
@@ -138,7 +138,7 @@ def _in_order(tiles, sources, cut):
 
 
 def pack_before_windows(module, limits):
-    """Let the PACKs of gathered tiles trade places with the moves that gather them, and return how many groups did.
+    """Move fixed PACKs before windows and return the number of window and flatten groups marked for Merlin.
 
     A fixed PACK works on each element alone and packs zero to zero, so it gives the same codes before a move and after
     it. The exponent of a live PACK is a peak over the tiles that it reads, so such a PACK stays where it is. The moves
@@ -150,6 +150,20 @@ def pack_before_windows(module, limits):
     groups = _groups(ops)
     for members in groups:
         inside, sources = closure(members)
+        if members[0].results[0].type.element_type == FP8:
+            outputs = [v for op in members for v in op.results if any(use.operation not in inside for use in v.uses)]
+            if (not outputs or len(outputs) * 32 > limits[0] or any(REGION in op.attributes for op in members)
+                    or any(v.type.get_shape() != (32, 32) for v in sources + outputs)):
+                continue
+            try:
+                body = computation(members, outputs)[1]
+                if not virtual_gather.flatten(body.block, trace(body.block), limits):
+                    continue
+                mark(members, outputs, regions, "gather")
+            except InterfaceError:
+                continue
+            regions += 1
+            continue
         moves = sorted(inside, key=positions.__getitem__)
         packs = sorted({use.operation for op in members for value in op.results for use in value.uses} - inside.keys(),
                        key=lambda op: positions.get(op, -1))

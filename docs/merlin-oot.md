@@ -10,7 +10,7 @@ VADD_BF16 then adds a tile or a 32-element row with truncation.
 BF16 products and negations also run on VMUL_BF16, and BF16 sums on VADD_BF16. Every NaN result is 0x7fc0.
 A max pool runs on VMAX_BF16 over whole tiles. VMAX orders the words by sign and magnitude, so -0 is below +0, a positive NaN is above +inf, a negative NaN is below -inf, and the greater word comes out unchanged. PyTorch differs on -0 and on a negative NaN. A convolution gives neither, so its 0x7fc0 comes out as in the export, and only a pool that alone reads a convolution runs on Atlas. A pool behind a ReLU stays on the host.
 A constant operand is rounded to BF16 and loaded with VLI_ALL.
-An FP32 operand of a sum, product, or negation is rounded once to BF16 on the host, and the result is widened again for an FP32 reader. Between two Atlas sites both casts are dropped where the value holds no NaN but 0x7fc0, the only one that a BF16 sum or product writes.
+An FP32 operand of a sum, difference, product, or negation is rounded once to BF16 on the host before any broadcast by the lane. The result is widened again for an FP32 reader. Between two Atlas sites both casts are dropped where the value holds no NaN but 0x7fc0, the only one that a BF16 sum or product writes.
 A BF16 tile that the model widens to FP32 and rounds again is the same tile, through any layout between the two casts, so its reader takes the panel that made it. The cast may write another NaN word, so this holds only for packs, exponents, and BF16 sums and products, which give every NaN word one result. A value that is joined from several tiles, or from inputs of the program, moves as BF16 words too where only packs and exponents read it.
 A row occupies the first 64 bytes of an input slot. Atlas loads it once per use
 and copies its raw words into both register halves in VMEM before VLOAD.
@@ -45,10 +45,14 @@ Placed execution does not compare these calls one by one. Capture compares the t
 
 The `gather` move takes the windows of a convolution from the codes of its image. Without it the host copies every element once for each window that holds it, and Atlas packs all those copies.
 A fixed PACK works on each element alone, so the capture packs the image first and lets the moves copy codes. It does this only where all window tiles have one fixed exponent, the moves read one value or whole tiles of 32 by 32, nothing else packs these elements, and the codes with the padded image fit VMEM. The capture compares the source of every element before and after the trade. With `--jtag` nothing trades places, since all tiles then share the memory on the chip. Before a maximum the pixels of one tile lie apart and the tiles follow the maxima, and a gather takes such tiles too. Whole tiles that the moves read have to hold the image in memory order, as those of a ReLU on an input do, or its lines. Those behind a convolution hold pixels by channels, and their windows stay on the host.
-The capture marks these moves for Merlin, which proves the marks again and places them as one call. `virtual_gather` generates its image: the vector unit packs each tile once, and the scalar core copies one code after another. The compiler runs the image on codes that number their places, and compares each tile with the call.
-The host cuts the image into whole tiles in memory order, which no captured call names. Placed execution compares that cut and the gathered codes with the captured program on every input. The receipt lists the captured calls that a gather took over in `moves_on_atlas`, beside `host_ops`, and `gathers` compares the groups that the capture marked with those that Merlin placed.
-If Merlin refuses a marked group, or no image can hold a group with all the PACKs of its codes, the deploy lowers the program from before the PACKs traded places, in which the host gathers every window, and `gathers` keeps the reason. A group that is missing without a reason stops the deploy.
+The capture marks these moves for Merlin, which proves the marks again and places them as one call. `virtual_gather` generates its image: the vector unit packs each tile once, and the scalar core copies the codes one by one, or four pixels at a time where the transpose unit turns them. The compiler runs the image on codes that number their places, and compares each tile with the call.
+The host cuts the image into whole tiles in memory order, which no captured call names. Placed execution compares that cut and the gathered codes with the captured program on every input. For source operations planned for the host, the receipt lists labels with no calls in capture lineage in `folded_ops`, labels whose calls all belong to placed moves in `moves_on_atlas`, and the rest in `host_ops`. A view can still disappear at lowering, so `host_ops` counts source labels. The `gathers` counts compare marked and placed groups.
+If Merlin refuses a marked group, or the planner cannot put a convolution gather in an image with all its PACKs, deploy restores the program with the original host moves and records the reason in `gathers`. A group that is missing without a reason stops the deploy.
 No cost is compared for a gather, so an image that has more tiles than its windows is gathered too. It moves 2,048 bytes more for each tile of the image and takes more Atlas cycles than the PACKs alone, and its image may take half of an instruction memory, so a program near that limit can need one more launch.
+
+A `gather` can also flatten a tiled FP8 matrix in column order. Capture checks every lane against the trace and marks
+one region for Merlin. Atlas copies the codes into the first row of each output tile. One `VFP8PACK` initializes
+the padding to zero. The scalar walk permits an unknown register value only as data for a byte or word store. The compiler tests all 256 byte values at every live position.
 
 ## Python environments
 
@@ -188,7 +192,7 @@ back.
 
 The driver then replaces the DMA commands of 1 KiB or more, also in a loop, by calls of a routine that moves
 the block line by line (see [instruction memory](instruction-memory.md#capacity-and-control-flow)).
-`transfer_calls` in `compile.json` gives the number of calls, the first words of the routines, and the number of
+`transfer_calls` in `compile.json` gives the number of DMA calls, the offsets of the routines, the runs, and the number of
 words before. `machine.mlir` and the word map of `atlas-emit --map-json` stand for the words before this step. An
 image that keeps its commands has `transfer_calls_kept` with the reason, for example the instruction memory, and a
 deploy prints it. A build stops if strict Penguin refuses the words before or after this step, or if the results

@@ -130,10 +130,10 @@ def _lane_image(design, tmp_path, name, tiles, chain=1, compiled_for=None):
                     "--context", "context.json", "--out", name], cwd=tmp_path, check=True)
     abi = json.loads((tmp_path / name / "abi.json").read_text())
     code = (tmp_path / name / "program.bin").read_bytes()
-    # The image halts once, at its last word before the routines of its calls, so it can join its neighbors in one launch.
+    # The image halts once, at its last word before the runs and routines that it calls, so it can join its neighbors.
     words, halt = [code[at:at + 4] for at in range(0, len(code), 4)], (0x73).to_bytes(4, "little")
     called = json.loads((tmp_path / name / "compile.json").read_text()).get("transfer_calls")
-    end = min(called["routines"]) if called else len(words)
+    end = min([*called["routines"], *(run["word"] for run in called["runs"])]) if called else len(words)
     assert words.count(halt) == 1 and words.index(halt) == end - 1
 
     def run(*inputs):

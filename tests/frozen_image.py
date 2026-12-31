@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import struct
 
 import pytest
 import torch
@@ -17,6 +18,8 @@ from safetensors.torch import load_file
 from atlas_mlir.deploy_placed import HALF_LINE_BYTES
 from test_hardware_goldens import goldens
 from test_mixed_matrix_image import ROOT, check_pair
+from tools.check_delay_floors import decode_image
+from tools.transfer_calls import written_out
 
 
 def _compile(source, context, root):
@@ -64,7 +67,9 @@ def check_frozen_image(design, export, root, case, joined):
 
     record = _compile(source, source.with_name("context.json"), root)
     assert record["connected_image"]["dispatches"] == list(range(len(joined)))
-    counts = record["device_image"]["instruction_counts"]
+    # With its calls written out, since the two chains share their runs.
+    words, _ = written_out([word for word, in struct.iter_unpack("<I", (root / "compiled/program.bin").read_bytes())])
+    counts = Counter(name for name, _ in decode_image(design, struct.pack(f"<{len(words)}I", *words)))
     for name in ("VMATMUL_MXU1", "VFP8PACK", "VMUL_BF16", "VADD_BF16", "VRELU"):
         assert counts[name] == 2
     assert counts["VREDMAX_BF16"] == 4

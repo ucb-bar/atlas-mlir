@@ -35,7 +35,7 @@ from merlin.compiler.placement.outlined import dispatches
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository.dispatch_checks import verify_image_graph
-from merlin.runtime.device_image import link_runtime_calls
+from merlin.runtime.device_image import link_runtime_calls, load_image
 from merlin.runtime.host_phase import HostProfile
 from merlin.verification import native
 from merlin.verification.reference import storage_dtype
@@ -45,8 +45,9 @@ from xdsl.ir import Operation
 
 from atlas_mlir_native.authored_host import (compile_static_host, constant_results, joined_rows, keep_roundings, source_rows,
                                              turned_rows, without_zero_rows)
-from atlas_mlir_native.launch_link import only_launched, symbol as call_symbol
+from atlas_mlir_native.launch_link import keeps_gathers, only_launched, symbol as call_symbol
 from atlas_mlir_native.soc import SOC
+from atlas_mlir_native.virtual_gather import can_pack, window_copy
 from .deployment_link import _parallel, step_workers, worker_pool
 from .toolchain import bin_dir, data_root
 
@@ -200,7 +201,8 @@ def _chains(rows):
         if row.mapping == "pack_fp8" and not chains:
             continue
         if row.mapping == "mxu1_matmul" and len(operands) == 2:
-            chain = {"first": index, "row": (), "column": (), "tail": (), "finish": ()}
+            chain = {"first": index, "row": (), "column": (), "tail": (), "finish": (),
+                     "gate": None, "hands": False}
             chains.append(chain)
         else:
             takes = row.mapping == "relu" or row.mapping == "bias" and len(operands) == 2 or (
@@ -229,6 +231,10 @@ def _tails(rows, chains):
     A lane reads values of one chain, immediates, and tiles from outside the image, on whole BF16 tiles. A pack joins
     only from 16 below to 22 above its chain's scale, and live layers of real exports have 0 to 20. Far from that every
     code is zero or clamped, as behind a layer that stayed dead in calibration, and the check of the loop sees no fault.
+
+    One product may read values of two chains, as a gated layer has it. The earlier chain hands its value over, which the
+    later one names -1, and nothing else of it leaves. No scale tells the size of that product, so a pack behind it joins,
+    and the check of the loop refuses the one that it cannot see.
     """
     inside = {row.call for row in rows}
     calls = {row.call: line for line, chain in enumerate(chains) for row in rows[chain["first"]:chain["end"]]}
@@ -237,16 +243,22 @@ def _tails(rows, chains):
     for row in rows[chains[-1]["end"]:]:
         operands = row.call.operands
         lines = {calls[v.owner] if v in place else None for v in operands if v in place or v.owner in inside}
-        if not _is_lane(row) or len(lines) != 1 or None in lines:
+        if not _is_lane(row) or len(lines) not in (1, 2) or None in lines:
             return None
-        line = calls[row.call] = lines.pop()
-        if row.mapping == "pack_fp8":
+        first, line = min(lines), max(lines)
+        calls[row.call], names = line, [place.get(v, v) for v in operands]
+        if first != line:
+            at = [calls[v.owner] for v in operands].index(first)
+            if row.mapping != "scale" or any(chains[n]["hands"] or chains[n]["gate"] for n in lines):
+                return None
+            chains[first]["hands"], chains[line]["gate"], names[at] = True, chains[first], -1
+        if row.mapping == "pack_fp8" and not chains[line]["gate"]:
             # The first immediate scale is the chain's own. Later ones are constants of an activation.
             scale = next((lane.immediate_bits for name, lane, *_ in (*chains[line]["finish"], *tails[line])
                           if name == "scale" and lane.immediate_bits is not None), 0x3F80)
             if not -16 <= _lane(row).scale_code - (scale >> 7 & 0xFF) <= 22:
                 return None
-        tails[line] += (row.mapping, _lane(row), *(place.get(v, v) for v in operands)),
+        tails[line] += (row.mapping, _lane(row), *names),
         place[row.call.results[0]] = len(chains[line]["finish"]) + len(tails[line])
     return tails
 
@@ -309,7 +321,11 @@ def _held(program, rows, chains, capacity):
     memory, where a launch joins images.
     """
     inside = {row.call: row.mapping == "pack_fp8" and row.call.operands[0].has_one_use() for row in rows}
-    held, steps = min(len({c[side] for c in chains}) for side in ("row", "column")), len(chains[0]["row"])
+    lines = {side: len({c[side] for c in chains}) for side in ("row", "column")}
+    side = min(lines, key=lines.get)
+    held, steps = lines[side], len(chains[0]["row"])
+    along = "column" if side == "row" else "row"
+    pairs = [(c["gate"], c) for c in chains if c["gate"]]
     inputs, outputs = program.image_ports(rows)
     biases = sum(len(v.type.get_shape()) == 1 for v in inputs)
     packed = any(row.mapping == "pack_fp8" for row in rows)
@@ -320,13 +336,15 @@ def _held(program, rows, chains, capacity):
     return (all(inside.get(v.owner, True) for c in chains for v in c["row"])
             and len({v.owner in inside for c in chains for v in c["row"]}) == 1
             and not any(v.owner in inside for c in chains for v in (*c["column"], *_read([c])))
-            and len(outputs) == len(chains)
-            and held <= HELD_LINES and held * (steps + 5) * capacity["tile_bytes"] <= capacity["loop_spill_bytes"]
+            and len(outputs) == len(chains) - len(pairs) and all(gate[side] == c[side] for gate, c in pairs)
+            and held * len({(gate[along], c[along]) for gate, c in pairs}) == len(pairs)
+            and held <= HELD_LINES
+            and held * (steps + 5 + 2 * bool(pairs)) * capacity["tile_bytes"] <= capacity["loop_spill_bytes"]
             and (11 * held + 6) * steps <= capacity["block_words"] and len(rows) <= LOOP_CALLS
             and (not capacity["imem_bytes"] or 4 * _loop_words(rows, chains, capacity) <= capacity["imem_bytes"])
             and biases <= capacity["pack_input_slots" if packed else "row_input_slots"]
             and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["loop_frame_bytes"]
-            and (not packed or len({c["row"] for c in chains}) == held or _packed_alike(rows, chains)))
+            and (not packed or side == "row" or _packed_alike(rows, chains)))
 
 
 def _packed_alike(rows, chains):
@@ -349,7 +367,7 @@ def _read(chains, lanes="finish"):
 def _beyond(chains, capacity):
     """Whether the ports of these chains exceed the indexed windows. The compiler writes a loop only then."""
     ports = {v for c in chains for v in (*c["row"], *c["column"])} | _read(chains)
-    return max(len(ports), len(chains)) > capacity["row_input_slots"]
+    return max(len(ports), sum(not c["hands"] for c in chains)) > capacity["row_input_slots"]
 
 
 def _ends(chains, capacity):
@@ -405,7 +423,8 @@ def _reloads(chains, capacity):
 def _loop_words(rows, chains, capacity):
     """About the words that a loop takes, fitted to compiled loops: 23 for each K step of a held line, 50 for a pack, 8 for
     each round and 2 for each address that it passes. Each kind of end takes 20 and 12 for each held line, which end its
-    chains, and 2 more for each lane behind a chain. Each tile that these lanes load takes 10.
+    chains, and 2 more for each lane behind a chain. Each tile that these lanes load takes 10. A held line that hands values
+    over takes 2 to clear its slot, and 2 in each kind of end, which writes or reads it.
 
     A loop that streams the packed rows has one pack for each K step, and one that holds them has one for each tile.
     """
@@ -413,10 +432,12 @@ def _loop_words(rows, chains, capacity):
     held, steps = len({c[side] for c in chains}), len(chains[0]["row"])
     line = {v.owner for v in chains[0]["row"]}
     packs = rows[:chains[0]["first"]] if side == "row" else [row for row in rows if row.call in line]
+    shared = _shared(ends, chains, capacity)
     return (100 + 23 * held * steps + _pack_words(packs, 50) + 8 * len(ends)
+            + 2 * held * (1 + len(shared)) * any(c["hands"] for c in chains)
             + sum(20 + 12 * held + 2 * sum(len(c["tail"]) for c in end) + 10 * len(_read(end, "tail")) + 2 * passed
                   + 50 * sum(lane[0] == "pack_fp8" for c in end for lane in c["tail"])
-                  for end, passed in _shared(ends, chains, capacity)))
+                  for end, passed in shared))
 
 
 def _looped(program, rows, capacity):
@@ -465,6 +486,7 @@ def _with_tails(program, images, capacity):
 
     The ports of a loop stand side by side in ranges. A tile that another image of the plan makes or reads can have a
     place in their launch already, so the lanes stay behind where an end of the loop would read one, as a bias too.
+    A lane that reads two chains goes with the later one, one step behind what it reads of both.
     """
     rows = program.dispatches
     made = {rows[i].call for i in chain.from_iterable(images)}
@@ -472,15 +494,16 @@ def _with_tails(program, images, capacity):
         chains = _looped(program, [rows[i] for i in images[n]], capacity) if n < len(images) else None
         if not chains:
             continue
-        tails = {rows[images[n][ended["end"] - 1]].call.results[0]: [] for ended in chains}
-        owner = dict(tails)
+        owner = {rows[images[n][ended["end"] - 1]].call.results[0]: line for line, ended in enumerate(chains)}
+        steps, lanes = [0] * len(chains), []
         for i in chain.from_iterable(images[n + 1:]):
-            lines = [owner.get(v) for v in rows[i].call.operands if v.owner in made]
-            if lines and lines[0] is not None and all(line is lines[0] for line in lines) and _is_lane(rows[i]):
-                lines[0].append(i)
-                owner[rows[i].call.results[0]] = lines[0]
-        for length in range(max(map(len, tails.values())), 0, -1):
-            taken = {i for tail in tails.values() for i in tail[:length]}
+            lines = {owner.get(v) for v in rows[i].call.operands if v.owner in made}
+            if lines and None not in lines and len(lines) <= 1 + (rows[i].mapping == "scale") and _is_lane(rows[i]):
+                line = owner[rows[i].call.results[0]] = max(lines)
+                steps[line] = 1 + max(steps[read] for read in lines)
+                lanes.append((steps[line], i))
+        for length in range(max(steps), 0, -1):
+            taken = {i for step, i in lanes if step <= length}
             image = [*images[n], *sorted(taken)]
             chains = _looped(program, [rows[i] for i in image], capacity)
             elsewhere = made - {rows[i].call for i in image}
@@ -665,7 +688,7 @@ def plan_images(program, capacity):
                 sum(WORD_BYTES * words + moved for words, moved in counts))
 
     for first, end in _runs(rows, capacity):
-        if rows[end - 1].is_move:  # A gather takes its PACKs into one image. There is no other plan to compare it with.
+        if rows[end - 1].is_move:  # A gather and any attached PACKs make one image.
             selection[tuple(range(first, end))] = f"atlas_image_{len(selection)}"
             continue
         # A product takes its loops where they need fewer launches than its straight-line images, or as many and a lower
@@ -694,15 +717,19 @@ def plan_images(program, capacity):
     return selection
 
 
+def _convolution(row):
+    return row.is_move and window_copy(row.block) is not None
+
+
 def _runs(rows, capacity):
     """Yield the bounds of each run, whose calls stand side by side and can share an image."""
     def packs(row):  # for a gather, which takes them into its own image
         return row.mapping == "pack_fp8" and all(use.operation in moves for use in row.call.results[0].uses)
 
-    first, moves = 0, {row.call for row in rows if row.is_move}
+    first, moves = 0, {row.call for row in rows if _convolution(row)}
     for end, row in enumerate(rows, 1):
         if (end == len(rows) or rows[end].unit != row.unit or rows[end].call.prev_op is not row.call
-                or row.is_move or packs(rows[end]) and not packs(row)
+                or row.is_move or rows[end].is_move and rows[end].call not in moves or packs(rows[end]) and not packs(row)
                 or row.mapping != rows[end].mapping and (_separate(row, capacity) or _separate(rows[end], capacity))):
             yield first, end
             first = end
@@ -711,14 +738,14 @@ def _runs(rows, capacity):
 def split_gathers(source, design):
     """Count the gathers of a lowered program that link cannot give an image with every PACK of their codes.
 
-    Such an image holds these PACKs and nothing else. A PACK can also run a device step before the others, or give its
-    codes to another call, as when two equal images became one.
+    A flatten takes codes directly. A window can lose a PACK to an earlier device step or share it with another call.
     """
     capacity = image_capacity(design)
     rows = dispatches(_to_plan(source, capacity))
     images = [rows[first:end] for first, end in _runs(rows, capacity) if rows[end - 1].is_move]
     return sum(list(gather.call.operands) != [row.call.results[0] for row in packs]
-               or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images)
+               or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images
+               if _convolution(gather))
 
 
 def order_by_kind(rows, capacity):
@@ -734,7 +761,7 @@ def order_by_kind(rows, capacity):
         kind = row.mapping if _separate(row, capacity) else ""
         before = [place[v.owner] for v in row.call.operands if v.owner in place and place[v.owner][0] == stretch]
         place[row.call] = stretch, max((level + (kind != other) for _, level, other in before), default=0), kind
-        if row.is_move:  # A gather takes its PACKs into one image, so those that only it reads wait for it.
+        if _convolution(row):  # The PACKs that only this gather reads wait for it.
             place |= {v.owner: place[row.call] for v in row.call.operands
                       if v.has_one_use() and v.owner in place and place[v.owner][0] == stretch}
         last = row.call
@@ -983,20 +1010,16 @@ def pack_dense_rows(module):
     """Let each pack read dense rows where the host writes its tile and no other dispatch reads it.
 
     A pack of dense rows needs no copy loop after it. A tensor has one layout in a launch, so a tile that an image
-    makes, or that another lane or a product reads too, keeps its column halves. So does each tile that a gather reads
-    beside such a one.
+    makes, or that another lane or a product reads too, keeps its column halves. So do the other PACKs of its convolution.
     """
     rows = {row.call: row for row in dispatches(module)}
     packs = {call for call, row in rows.items() if row.mapping == "pack_fp8"}
-    dense = [rows[call] for call in packs if call.operands[0].owner not in rows
-             and all(use.operation in packs or use.operation not in rows for use in call.operands[0].uses)]
-    # A gather reads all its tiles in one layout.
-    mixed = [row for row in rows.values() if row.mapping == "gather"
-             and not {rows[value.owner].call for value in row.call.operands} <= {row.call for row in dense}]
-    held = {value.owner for row in mixed for value in row.call.operands}
-    dense = [row for row in dense if row.call not in held]
-    for row in dense:
-        row.function.attributes[DENSE_ROWS] = UnitAttr()
+    dense = {call for call in packs if call.operands[0].owner not in rows
+             and all(use.operation in packs or use.operation not in rows for use in call.operands[0].uses)}
+    groups = [{v.owner for v in row.call.operands} for row in rows.values() if _convolution(row)]
+    dense -= {call for group in groups if not group <= dense for call in group}
+    for call in dense:
+        rows[call].function.attributes[DENSE_ROWS] = UnitAttr()
     return bool(dense)
 
 
@@ -1094,17 +1117,20 @@ def link(source, out, *, design, design_path, context, selection=None, constants
 
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out) as work:
-        def compile_image(sliced):
-            folder = Path(work, sha256_text(sliced))
+        def compile_image(sliced, packed=None):
+            folder = Path(work, ("packed-" if packed else "") + sha256_text(sliced))
             folder.mkdir()
             (folder / "slice.mlir").write_text(sliced)
             try:
-                compile_oot(ROOT, folder / "slice.mlir", folder / "compiled", context=context, design=design_path,
+                compile_oot(ROOT, folder / "slice.mlir", folder / "compiled", context=packed or context, design=design_path,
                             timeout_s=timeout)
             except RuntimeError as refusal:
-                if not planned or not capacity_reason(str(refusal)):
-                    raise
-                return refusal
+                reason = str(refusal)
+                if packed and reason == f"timed out after {timeout:.0f}s":
+                    return refusal
+                if (packed or planned) and capacity_reason(reason):
+                    return refusal
+                raise
             return folder
 
         # Equal slices are one compiler input, also after a cut. Each image still gets its own folder, which the link checks.
@@ -1124,18 +1150,34 @@ def link(source, out, *, design, design_path, context, selection=None, constants
                 reason = capacity_reason(str(refusal))
                 print(f"{symbol} is cut again, the compiler refused it: {reason}", file=sys.stderr)
             program, selection = _ordered(program, _recut(program, selection, refused, capacity), design)
+        unlinked = ir.parse(graph)
+        entry = ir.entry_function(unlinked)
+        constants = {entry.args[i] for i in constants}
+        candidates = {symbol: slices[symbol] for indices, symbol in selection.items()
+                      if len(indices) > 1 and (last := program.dispatches[indices[-1]]).is_move
+                      and can_pack(len(last.call.results))}
+        if capacity["imem_bytes"] and candidates:
+            packed = Path(work, "packed.json")
+            write_pretty_json(packed, dict(json.loads(Path(context).read_text()), atlas_pack_gathers=True))
+            trial = _parallel(lambda text: compile_image(text, packed), dict.fromkeys(candidates.values()))
+
+            def members(names, folders):
+                return {name: (load_image(folders[text] / "compiled/compile.json", design), None)
+                        for name, text in names.items()}
+
+            if not any(isinstance(row, RuntimeError) for row in trial.values()) and keeps_gathers(
+                    list(entry.body.block.ops)[:-1], members(slices, compiled), members(candidates, trial),
+                    capacity["imem_bytes"], design, constants):
+                compiled.update(trial)
         for symbol, sliced in slices.items():
             shutil.copytree(compiled[sliced], out / symbol)
     images = {symbol: (out / symbol / "slice.mlir", out / symbol / "compiled/compile.json") for symbol in slices}
     for symbol, (_, record) in images.items():
         if kept := json.loads(record.read_text()).get("transfer_calls_kept"):
             print(f"{symbol} moves its blocks without calls: {' '.join(kept.split())}", file=sys.stderr)
-    unlinked = ir.parse(graph)
-    entry = ir.entry_function(unlinked)
     calls = {call_symbol(op): op for op in entry.walk() if isinstance(op, func.CallOp)}
     launched = {symbol: {i for i, value in enumerate(calls[symbol].results) if only_launched(value, images)}
                 for symbol in hosts}
-    constants = {entry.args[i] for i in constants}
     returned = {symbol for symbol in hosts if list(calls[symbol].results) == list(entry.body.block.last_op.operands)}
     text = ir.print_generic(program.module)
     (out / "placed.mlir").write_text(text)

@@ -56,6 +56,19 @@ class IndexedSlotTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn('slot_index_load' if indexed else 'slot_load', result.stdout)
 
+    def test_adjacent_loads_share_the_address_only_for_the_same_index_and_width(self):
+        text = source(1, mask=7)
+        first = next(line for line in text.splitlines() if '%s4, %loaded =' in line)
+        second = first.replace('%s4, %loaded', '%next, %other').replace('(%s3,', '(%s4,')
+        second = second.replace('byte_offset = 0', 'byte_offset = 4')
+        for load, adds in ((second, 2), (second.replace('%index', '%value'), 3),
+                           (second.replace('"lbu"', '"lhu"'), 3), (second.replace('"lbu"', '"lw"'), 3)):
+            loads = first + '\n' + load
+            result = compile_source(text.replace(first, loads).replace('(%s4, %zero)', '(%next, %zero)'))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # One address for the store, and one or two for the loads.
+            self.assertEqual(len(re.findall(r'"atlas\.alu_reg".*?kind = "add"', result.stdout)), adds)
+
     def test_offset_plus_scaled_range(self):
         result = compile_source(source(2, mask=511, offset=1024))
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from merlin.compiler.frontend import ir
 from merlin.contracts import isa, load_design
+from merlin.runtime.device_image import DeviceImage
 
 from atlas_mlir_native import authored_application, launch_link
 from atlas_mlir_native.launch_link import (
@@ -186,6 +187,61 @@ def test_a_layout_change_between_images_ends_the_launch(design, linked):
     calls, images, _ = linked
     images["b"][0].abi["inputs"][1]["layout"] = "row_major"
     assert launch_groups(calls, images, 1 << 17, design) == [[call] for call in calls]
+
+
+@pytest.mark.parametrize("change", (None, "rows", "range", "fixed", "full", "layout"))
+def test_only_a_whole_movable_input_tile_gets_a_shared_slot(design, linked, change):
+    calls, images, _ = linked
+    groups = [calls[:1], calls[2:3], calls[3:]]
+    first, last = calls[0], calls[3]
+    moves = {"a": (set(), -1)}
+    slots = launch_link.ConstantSlots([], BASE + (1 if change == "full" else 2) * SLOT_BYTES, moves)
+    rows = (("x", 0, 70, 20), ("y", 64, 80, 12))
+    slots.rows = {first.arguments[0]: rows, last.arguments[0]: rows[::-1] if change == "rows" else rows}
+    if change == "layout":
+        last.callee = calls[1].callee
+        images["b"] = program(design, 1), None
+        images["b"][0].abi["inputs"][0]["layout"] = "row_major"
+        moves["b"] = moves["a"]
+    if change == "range":
+        images["a"][0].abi["loop"] = dict(lhs_base=BASE, lhs_bytes=SLOT_BYTES)
+    if change == "fixed":
+        moves["a"] = None
+    placed, reads = place_launches(groups, images, moves, slots)
+    assert placed[0] == placed[2]
+    assert placed[0][0][0] == (BASE if change else BASE + SLOT_BYTES)
+    if not change:
+        # The launch order alone decides which reader fills the slot.
+        slots.pack(groups, images, dict(reversed(placed.items())), BASE + SLOT_BYTES)
+        a, b = (link_launch(groups[i], images, design, slots, placed[i], reads) for i in (0, 2))
+        assert len(a.inputs) == len(b.relayed) == 1 and not b.inputs
+        assert a.inputs[0][1]["source_rows"] == b.relayed[0][1]["source_rows"] == rows
+
+
+@pytest.mark.parametrize("room, shared", [(15 * 1024, False), (17 * 1024, True)])
+def test_the_shared_slot_must_fit_beside_the_application(tmp_path, monkeypatch, design, room, shared):
+    tile = "tensor<32x32xbf16>"
+    linked = tmp_path / "linked.mlir"
+    linked.write_text(f"""
+func.func private @a({tile}) -> {tile}
+func.func @main(%x: {tile}) -> ({tile}, {tile}) {{
+  %0 = func.call @a(%x) : ({tile}) -> {tile}
+  %1 = func.call @a(%x) : ({tile}) -> {tile}
+  func.return %0, %1 : {tile}, {tile}
+}}""")
+    image = program(design, 1)
+    image.abi["geometry"].update(tile_m=32, register_bytes=1024, result_registers=2)
+    image.abi["loop"] = dict(cycles=launch_link.IMAGE_MAX_CYCLES // 2 + 1)
+    for name in ("image-graph.json", "compile.json", "input.mlir", "abi.json", "program.bin"):
+        (tmp_path / name).touch()
+    arg = SimpleNamespace(dtype="bf16", shape=(32, 32), nbytes=2048)
+    case = SimpleNamespace(inputs=[arg], outputs=[arg, arg])
+    memory = SimpleNamespace(base=BASE - SLOT_BYTES, end=BASE + room)
+    monkeypatch.setattr(authored_application, "deployment_ddr", lambda _: (memory,))
+    (_, last), *_ = authored_application.publish_placed(
+        tmp_path / "out", linked, {"a": (image, tmp_path / "compile.json")}, {}, [dict(name="x", kind="input")],
+        [None], case, "test", design=design, clock=1, onchip=False, last_steps=[None])
+    assert bool(last.relayed) == shared and bool(last.inputs) != shared
 
 
 def test_a_constant_in_two_layouts_ends_no_launch(design, linked):
@@ -700,6 +756,14 @@ def test_a_loop_whose_abi_names_no_range_runs_alone(design, capsys):
     assert capsys.readouterr().out.endswith("a constant reaches 0x90000800, outside one port or range\n")
 
 
+def test_packing_needs_room_for_the_whole_range(design, monkeypatch):
+    calls, images = loops(design, both("%a, %b"))
+    packed = {"loop": (looped(design, apart=SIZE), None)}
+    assert launch_link.keeps_gathers(calls, images, packed, 1 << 17, design, ())
+    monkeypatch.setattr(launch_link, "KEPT", KEPT[:SIZE])
+    assert not launch_link.keeps_gathers(calls, images, packed, 1 << 17, design, ())
+
+
 def test_a_range_moves_as_one_piece(design, monkeypatch):
     calls, images = loops(design, then("%x, %y"))
     members = [("loop", images["loop"][0].code, images["loop"][0].abi)] * 2
@@ -816,6 +880,81 @@ def test_an_image_that_uses_its_own_place_as_a_value_runs_alone(design, linked, 
     assert launch_groups(calls, images, 1 << 17, design)[:2] == [[calls[0]], [calls[1]]]
     line, = capsys.readouterr().out.splitlines()
     assert line.startswith("image b runs alone, word ") and line.endswith(f"{reader} reads its own place or a DRAM address")
+
+
+@pytest.mark.parametrize("room, enabled, direct", [(12 * 1024, True, False), (16 * 1024, True, True), (16 * 1024, False, False)])
+def test_direct_output_must_fit_with_workspace_and_images(tmp_path, monkeypatch, design, room, enabled, direct):
+    linked = tmp_path / "linked.mlir"
+    linked.write_text(f"""
+func.func private @a({PANEL}) -> {PANEL}
+func.func @main(%x: {PANEL}) -> {PANEL} {{
+  %0 = func.call @a(%x) : ({PANEL}) -> {PANEL}
+  func.return %0 : {PANEL}
+}}""")
+    for name in ("image-graph.json", "compile.json", "input.mlir", "abi.json", "program.bin"):
+        (tmp_path / name).touch()
+    plain = program(design, 1)
+    plain.abi["geometry"].update(tile_m=32, register_bytes=1024, result_registers=2)
+    code, _, _ = launch_link._tool("call_blocks").call_blocks(design, plain.code)
+    image = DeviceImage({}, plain.abi, code, "")
+    # The input needs padding. Aligning the output costs more than the copy saves in workspace.
+    case = SimpleNamespace(inputs=[SimpleNamespace(dtype="bf16", shape=(32, 16), nbytes=1024)],
+                           outputs=[SimpleNamespace(dtype="bf16", shape=(32, 32), nbytes=SIZE)])
+    memory = SimpleNamespace(base=BASE - SLOT_BYTES, end=BASE + room)
+    monkeypatch.setattr(authored_application, "deployment_ddr", lambda _: (memory,))
+    (launch,), *_ = authored_application.publish_placed(
+        tmp_path / "out", linked, {"a": (image, tmp_path / "compile.json")}, {}, [dict(name="x", kind="input")],
+        [None], case, "test", design=design, clock=1, onchip=False, last_steps=[None], direct_output=enabled)
+    assert ("staging" in launch.stored[0]) == direct
+    assert bool(launch.outputs) != direct
+    driver = (tmp_path / "out/handoff/capsule_combined.c").read_text()
+    assert ("join_outputs(NULL, list)" in driver) != direct
+    assert "memmove(outputs" not in driver
+    assert "move(ctx, ports, writes, 0, outputs, 0)" in driver
+
+
+@pytest.mark.parametrize("fault", (None, "step", "base", "short", "twice", "reader"))
+def test_loop_stores_partition_the_result(design, fault):
+    (call, last), _ = loops(design, then("%a, %b" if fault == "reader" else "%x, %y"))
+    a, b = call.results
+    join = last.next_op
+    join.set_operands((a, b))
+    parts = [(0, 64 if fault == "step" else 128, 32, 64),
+             (dict(base=32, twice=0).get(fault, 64), 128, 31 if fault == "short" else 32, 64)]
+    rows = authored_application._output_rows(join, parts, SLOT_BYTES)
+    if fault:
+        assert not rows
+        return
+    output = BASE + SLOT_BYTES
+    plain = looped(design, apart=SIZE, output=output)
+    plain.abi["loop"]["held_lines"] = 1
+    code, _, _ = launch_link._tool("call_blocks").call_blocks(design, plain.code)
+    image = DeviceImage({}, plain.abi, code, "")
+    moved = launch_link.in_place(image, {i: rows[v][1] for i, v in enumerate(call.results, 2)}, design)
+    addresses = [BASE, BASE + SIZE, output, output + 64]
+    with pytest.raises(ValueError, match="range move apart"):
+        join_images([("direct", moved.code, moved.abi)], [[*addresses[:3], output]], design)
+    words = join_images([("direct", moved.code, moved.abi)], [addresses], design)
+    original = b"".join(bytes([i]) * 32 for i in range(128))
+    _, actual, _ = executed(words, original + b"\xff" * 4160)
+    assert actual == original + b"".join(bytes([row + half]) * 32 for row in range(32)
+                                         for half in (0, 32, 64, 96)) + b"\xff" * 64
+
+
+def test_a_direct_store_must_finish_before_completion(design):
+    image = program(design, 1, wait_store=False)
+    image.abi["outputs"][0]["step"] = 64
+    with pytest.raises(ValueError, match="DMA order check failed.*program ends while the DMA"):
+        join_images([("direct", image.code, image.abi)], [launch_link.port_addresses(image.abi)], design)
+
+
+@pytest.mark.parametrize("delta", (-2048, -64, 32))
+def test_a_wrong_loop_increment_keeps_the_join(design, delta):
+    plain = looped(design, apart=SIZE, extra=[("ADDI", dict(rd=19, rs1=19, immediate=delta & 4095))])
+    plain.abi["loop"]["held_lines"] = 1
+    code, _, _ = launch_link._tool("call_blocks").call_blocks(design, plain.code)
+    image = DeviceImage({}, plain.abi, code, "")
+    assert launch_link.in_place(image, {2: 128, 3: 128}, design) is image
 
 
 def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
@@ -1125,9 +1264,9 @@ def test_the_walk_follows_integer_vmem_addresses(design, operation, address):
              (name, dict(rd=10, **operands)),
              ("SW", dict(rs1=10, rs2=0, immediate_low=0, immediate_high=0))]
     image = program(design, 1, first=words)
-    spans = set()
-    launch_link._walk(image.code, image.abi, design, spans)
-    assert (None if address is None else (address, address + 4)) in spans
+    spans = []
+    launch_link._walk(image.code, image.abi, design, spans.append)
+    assert spans[1] == (None if address is None else (address, address + 4))
     if address is None:
         assert launch_link._can_move("image", image, design)[1] == ALL_USED
 
@@ -1140,9 +1279,9 @@ def test_the_walk_wraps_subtraction_to_32_bits(design):
              ("BNE", dict(branch(3)[1], rs1=9, rs2=10)), NOP,
              ("SW", dict(rs1=9, rs2=0, immediate_low=1, immediate_high=0))]
     image = program(design, 1, first=words)
-    spans = set()
-    launch_link._walk(image.code, image.abi, design, spans)
-    assert (0, 4) in spans
+    spans = []
+    launch_link._walk(image.code, image.abi, design, spans.append)
+    assert spans[0] == (0, 4)
 
 
 @pytest.mark.parametrize("before, tiles, form, relayed", [

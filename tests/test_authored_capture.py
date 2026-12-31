@@ -5,6 +5,7 @@ import json
 import os
 import operator
 import shutil
+import struct
 import subprocess
 import time
 from dataclasses import replace
@@ -447,11 +448,12 @@ def test_the_retained_route_admits_an_export_without_a_selection(two_mlp, tmp_pa
     assert (bundle / "programs/forward/model.mlir").exists()
 
 
-def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
+@pytest.mark.parametrize("options", [{}, {"direct_output": True}], ids=("staged", "direct"))
+def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path, options):
     from atlas_mlir.deploy import digest
 
     design, captures = placed
-    out = deploy(two_mlp.root, out=tmp_path / "deployment")
+    out = deploy(two_mlp.root, out=tmp_path / "deployment", **options)
     for fixture, root in enumerate((out, out / "fixtures/1")):
         source = captures / str(fixture) / "lowered/forward/interface.mlir"
         planned = rewrite(source.read_text(), pack_dense_rows)
@@ -479,7 +481,7 @@ def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
         assert digest(tile / "compile.json") == image["compile_sha256"]
         assert digest(tile / "input.mlir") == image["input_sha256"] == gate["input_sha256"]
         binary, = record["instruction_images"]
-        # The packaged image is the one compiled alone, but for the words that set the addresses of its constants and inputs.
+        # Only relocated address literals and the store routine's VMEM strides may change.
         alone = tmp_path / str(fixture) / "compiled"
         code, abi = (alone / "program.bin").read_bytes(), json.loads((alone / "abi.json").read_text())
         assert digest(tile / "program.bin") == sha256(code).hexdigest() == gate["device_image"]["sha256"]
@@ -488,8 +490,20 @@ def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
         packaged, arena = (root / "kit/application" / launched["path"]).read_bytes(), deployment["resident"]
         assert sha256(packaged).hexdigest() == binary["sha256"]
         before, after = _walk(code, abi, design), _walk(packaged, abi, design)
-        changed = {i // 4 for i in range(0, len(code), 4) if code[i:i + 4] != packaged[i:i + 4]}
-        assert len(code) == len(packaged) and changed <= {word for (words, _), _ in before + after for word in words}
+        assert len(code) == len(packaged)
+        expected = [word for word, in struct.iter_unpack("<I", code)]
+        placed_words = [word for word, in struct.iter_unpack("<I", packaged)]
+        for ((old, _), _), ((new, address), _) in zip(before, after, strict=True):
+            assert old == new
+            high, *low = old
+            expected[high] = expected[high] & 0xFFF | (address + 0x800) & 0xFFFFF000
+            for word in low:
+                expected[word] = expected[word] & 0xFFFFF | (address & 0xFFF) << 20
+        if options.get("direct_output"):
+            # The four VMEM advances and the offset of the second half in the store routine.
+            for word, advance in ((209, 8), (213, 8), (217, 8), (221, 8), (226, 256)):
+                expected[word] = expected[word] & 0xFFFFF | advance << 20
+        assert placed_words == expected
         moved = {new - arena["address"] for _, new in after if new >= arena["address"]}
         assert moved and max(moved) < arena["bytes"]
         for label, checks in evidence["checks"].items():
