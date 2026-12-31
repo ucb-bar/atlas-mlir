@@ -607,7 +607,7 @@ def test_large_fp32_constants_keep_their_words(tmp_path):
 
 
 class _TurnedConstants(torch.nn.Module):
-    """Merlin stores all constants but the weight in the order in which the sums read them."""
+    """Merlin turns the nonempty constants that the sums read. The empty view needs no stored data."""
 
     def __init__(self):
         super().__init__()
@@ -644,7 +644,9 @@ def test_the_loader_writes_constants_in_the_order_that_merlin_records(tmp_path, 
     out = deploy(source.root, out=tmp_path / "deployment")
     exact(out, out / "fixtures/1")
     layouts = json.loads((out / "lowered/forward/lowering.json").read_text())["normalized"]["weight_layouts"]
-    assert sorted(row["permutation"] for row in layouts) == [[1, 0]] * 2 + [[1, 2, 0]] + [[2, 0, 1]] * 2
+    assert sorted((row["name"], row["permutation"]) for row in layouts) == [
+        ("b_single", [1, 2, 0]), ("p_parts", [2, 0, 1]), ("p_unseen", [1, 0]), ("p_whole", [1, 0]),
+    ]
 
 
 class _Buffers(torch.nn.Module):
@@ -960,6 +962,16 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     assert between and waiting and not any(
         waiting & places(port for abi in launch.ports for port in abi["outputs"]) for launch, _ in between)
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
+
+
+def test_deploy_refuses_stale_padding_on_a_single_use_exponent(tmp_path, monkeypatch):
+    # The device reads only the exponent, so a wrong tail leaves the output unchanged.
+    transfer = authored_application._TRANSFER
+    assert transfer.count("+ used, 0, bytes - used)") == 2
+    monkeypatch.setattr(authored_application, "_TRANSFER", transfer.replace(
+        "+ used, 0, bytes - used)", "+ used, used == 4 ? 0xa5 : 0, bytes - used)"))
+    with pytest.raises(Refusal, match="host packed incorrectly"):
+        _deploy_first(tmp_path, module=_Attends, shapes=[(1, 32, 32)] * 2)
 
 
 class _Attends(_SharedAttention):
@@ -1541,16 +1553,21 @@ def test_a_deploy_of_one_fixture_lists_no_build(tmp_path, monkeypatch, fixtures,
         (out / "linked.mlir").write_text("func.func @forward() { return }")
         return dict(groups=[], host_regions={})
 
+    def bind(*_):
+        raise Refusal("built")
+
     called = []
     for name in ("build_inputs", "announce", "publish"):
         monkeypatch.setattr(shared_build, name, lambda *_, name=name: called.append(name))
     monkeypatch.setattr(repository.hooks, "lower", lower)
     monkeypatch.setattr(image_graph, "link", link)
-    monkeypatch.setattr(PlacedStages, "_bind", lambda *_: None)
+    monkeypatch.setattr(PlacedStages, "_bind", bind)
     (tmp_path / "capture").mkdir()
     (tmp_path / "capture/source.json").write_text(json.dumps(dict(gathers=0)))
+    (tmp_path / "capture/bundle").mkdir()
+    (tmp_path / "capture/bundle/bundle.json").write_text(json.dumps(dict(programs=[dict(arguments=[])])))
     stages = PlacedStages(None, SimpleNamespace(fixtures=[None] * fixtures), False)
-    with pytest.raises(FileNotFoundError, match="bundle.json"):  # The step after the build reads the capture.
+    with pytest.raises(Refusal, match="built"):
         stages.build(tmp_path)
     assert called == listed
 
@@ -1871,7 +1888,7 @@ def test_chains_over_one_image_run_as_one_loop_or_share_their_panels_across_cuts
 
         def compiler(root, path, *args, **kwargs):
             if len(PlacedProgram(path.read_text(), design).dispatches) > most:
-                raise RuntimeError("no room (budget=max-spills, limit=256, used=256)")
+                raise RuntimeError("exit 1: Atlas capacity error: no room (budget=max-spills, limit=256, used=256)")
             return compile_oot(root, path, *args, **kwargs)
 
         monkeypatch.setattr(image_graph, "compile_oot", compiler)
@@ -2266,7 +2283,7 @@ def test_a_refused_tail_goes_back_to_images_of_its_own(cases, tmp_path, small, m
 
     def compiler(root, path, *args, **kwargs):
         if len(PlacedProgram(path.read_text(), design).dispatches) == calls:
-            raise RuntimeError("no room (budget=max-spills, limit=256, used=256)")
+            raise RuntimeError("exit 1: Atlas capacity error: no room (budget=max-spills, limit=256, used=256)")
         return compile_oot(root, path, *args, **kwargs)
 
     monkeypatch.setattr(image_graph, "compile_oot", compiler)
@@ -2477,10 +2494,29 @@ def refusing(cases, tmp_path, monkeypatch):
     return state
 
 
+def test_the_planner_gets_the_verdict_when_merlin_drops_the_native_error(monkeypatch):
+    reason = "no room (budget=max-spills, limit=256, used=256)"
+    excerpt = 'func.func @forward_error() attributes {label = "source: error: in string"}'
+    note = "1:1: note: context for this error"
+
+    def fail(*_):
+        raise subprocess.CalledProcessError(1, ["atlas-opt", "--atlas-compile"],
+                                            stderr=f"1:1: error: {reason}\n{excerpt}\n{note}\n")
+
+    monkeypatch.setattr(image_compiler, "compile_image", fail)
+    monkeypatch.setattr(sys, "argv", ["compile.py", "slice.mlir", "--context", "c", "--out", "o", "--native-bin", "b"])
+    with pytest.raises(SystemExit) as failure:
+        image_compiler.main()
+    verdict = f"Atlas capacity error: {reason}"
+    assert failure.value.code == verdict
+    assert image_graph.capacity_reason(f"exit 1: {note} | {verdict}") == verdict
+
+
 # The planner reads the code of a refusal and never its sentence. It cuts a planned image of several dispatches again for any
 # counted budget.
-REFUSALS = ("exit 1: error: no room (budget=max-spills, limit=256, used=256, requested=1) | Atlas compile error in slice.mlir",
-            "a sentence that nobody has written yet (budget=program-words, limit=32768, used=40000)")
+REFUSALS = ("exit 1: func.func @forward_error() | Atlas capacity error: no room "
+            "(budget=max-spills, limit=256, used=256, requested=1)",
+            "exit 1: Atlas capacity error: a new sentence (budget=program-words, limit=32768, used=40000)")
 
 
 @pytest.mark.parametrize("reason", REFUSALS)
@@ -2512,6 +2548,10 @@ def test_any_other_failure_keeps_the_reason_of_the_compiler(refusing):
     failures = ("timed out after 600s", "died with <Signals.SIGSEGV: 11>", "the record differs from its program",
                 "result 0 of the looped image differs from a replay of its placed tiles",
                 "spill rewrite work limit reached", "step budget 100 exhausted at block 0",
+                "exit 1: error: no room (budget=registers, limit=1, used=2)",
+                "exit 1: Atlas capacity error: no room (budget=registers, limit=1, used=2) | error: invalid operand",
+                "exit 1: error: invalid operand | 1:1: error: no room (budget=registers, limit=1, used=2)",
+                "exit 1: 1:1: note: text contains error: no room (budget=registers, limit=1, used=2)",
                 "Atlas compile error in /(budget=ci, limit=1, used=1)/slice.mlir: result 0 differs from a replay")
     for n, reason in enumerate(failures):
         compiled.clear()
@@ -2585,7 +2625,7 @@ def test_the_planner_counts_the_ends_that_the_compiler_makes(cases, tmp_path, mo
     assert _looped(program, program.dispatches, capacity) is None
 
 
-@pytest.mark.parametrize("trouble", [None, "form", "name", "room", "bound", "native", "crash", "fault"])
+@pytest.mark.parametrize("trouble", [None, "form", "name", "room", "bound", "native", "error", "mixed", "crash", "fault"])
 def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(cases, tmp_path, monkeypatch, capsys, trouble):
     """The step with the loop of short loads, and the loop without loads into slots where that step or the slots cannot
     serve. A crash or a failure of the step itself stops the compile."""
@@ -2604,8 +2644,11 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(cases, tmp_path, monk
         step = command[1] if command[1] == "--load-atlas-lines" else command[-1]
         slots = "virtual_dma_load_slot\"(" in Path(options["cwd"], "optimized.mlir").read_text() if step == "machine.mlir" else False
         steps.append(step)
-        if step == "--load-atlas-lines" and trouble == "fault" or slots and trouble in ("native", "crash"):
-            return subprocess.CompletedProcess(command, -6 if trouble == "crash" else 1, stderr="1:1: error: no register\n")
+        if step == "--load-atlas-lines" and trouble == "fault" or slots and trouble in ("native", "error", "mixed", "crash"):
+            limit = "" if trouble == "error" else " (budget=working-registers, limit=15, used=14)"
+            other = "1:1: error: invalid operand\n" if trouble == "mixed" else ""
+            return subprocess.CompletedProcess(command, -6 if trouble == "crash" else 1,
+                                               stderr=f"{other}1:1: error: no register{limit}\n")
         result = run(command, **options)
         if step == "--load-atlas-lines" and trouble == "form":
             text = Path(options["cwd"], "machine.mlir").read_text()
@@ -2631,7 +2674,7 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(cases, tmp_path, monk
         monkeypatch.setattr(image_compiler, name, called)
     compiled = lambda: image_compiler.compile_image(
         tmp_path / "slice.mlir", cases[0]["source"].with_name("context.json"), tmp_path / "image", bin_dir())
-    if trouble in ("crash", "fault"):
+    if trouble in ("error", "mixed", "crash", "fault"):
         with pytest.raises(subprocess.CalledProcessError):
             compiled()
         assert not (tmp_path / "image").exists() and "no register" in capsys.readouterr().err
@@ -2802,7 +2845,7 @@ def test_a_refused_loop_becomes_the_straight_plan(cases, tmp_path, capsys, monke
 
     def compiler(root, path, out, **kwargs):
         if len(PlacedProgram(path.read_text(), design).dispatches) == len(loop):
-            raise RuntimeError("no registers (budget=working-registers, limit=16, used=17)")
+            raise RuntimeError("exit 1: Atlas capacity error: no registers (budget=working-registers, limit=16, used=17)")
         record = compile_oot(root, path, out, **kwargs)
         assert "transfer_calls_kept" not in record
         (out / "compile.json").write_text(json.dumps({**record, "transfer_calls_kept": "the\nreason"}))

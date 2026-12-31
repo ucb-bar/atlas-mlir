@@ -348,6 +348,11 @@ class PenguinFunctionalRuntime:
                                   dma_transfers=len(run.dma), active_window_base=self.base, active_window_bytes=active,
                                   active_memory_before_sha256=sha256(initial).hexdigest(),
                                   active_memory_after_sha256=sha256(actual).hexdigest()))
+        plan = self.image_plans[digest]
+        if packed := plan.get("packed_inputs"):
+            self.launches[-1]["packed_sha256"] = {
+                str(address): sha256(initial[address - self.base:address - self.base + plan["input_payload_bytes"][i]]).hexdigest()
+                for i in packed for address in [plan["input_addresses"][i]]}
         self._instructions += run.instructions
         if self.starts % 128 == 0:
             self._refresh_progress("running")

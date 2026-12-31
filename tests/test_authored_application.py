@@ -483,7 +483,7 @@ int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint64_t (
 
     assert call(-1) == (0, count)
     size = lambda port: port.get("logical_bytes", port["bytes"])
-    row = lambda kind, port: [kind, port["address"], size(port)]
+    row = lambda kind, port: [kind, port["address"], port["bytes"]]
     stored = launch.stored
     moves = [*(row(0, port) for _, port in launch.inputs), [1, 0, len(given) + 3], [2, stored[2]["address"], first],
              *([[2, stored[0]["address"], 2048]] if rows == 32 else [
@@ -496,7 +496,7 @@ int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint64_t (
         n = size(port)
         assert np.array_equal(sent[:n], halves(tile, n) if port["layout"] == "bf16_column_halves" else tile[:n])
         # A constant in the arena has the bytes that this copy would have put into its port.
-        assert _device_bytes(tile[:n], port, 32) == sent[:n].tobytes().ljust(port["bytes"], b"\0")
+        assert _device_bytes(tile[:n], port, 32) == sent[:port["bytes"]].tobytes()
     left, table = 255 if fill else 0, made[1].reshape(32, 2, 32)
     results = data[len(given) + 1:]
     assert np.array_equal(made[0][:first], results[0][:first]) and not made[0][1024:].any()

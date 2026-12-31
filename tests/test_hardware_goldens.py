@@ -607,3 +607,42 @@ def test_only_a_large_graph_on_a_host_with_a_compiler_compiles_its_tiles(rows, c
     exponents = [torch.zeros((), dtype=torch.int32)] * 2
     graph = torch.export.export(Site(), (codes[0], exponents[0], codes[1], exponents[1])).module()
     assert goldens.replay(hw, graph).compile is compiled
+
+
+def test_timestep_identity_views():
+    class Angles(torch.nn.Module):
+        def forward(self, steps):
+            frequencies = torch.exp(torch.arange(32) * -0.1)
+
+            def table(x):
+                return (x[:, None] * frequencies).sin()
+
+            return (table(steps[:5].repeat_interleave(1)), table(steps[:4]),
+                    table(steps.repeat_interleave(2)), table((steps + 1).repeat_interleave(1)))
+
+    args = (torch.tensor([99, 80, 60, 40, 20]),)
+    graph = torch.export.export(Angles(), args).module()
+    products = [n.args[0] for n in graph.graph.nodes if n.target == torch.ops.aten.sin.default]
+    assert [str(goldens.timestep(n)) for n in products] == ['steps', 'None', 'None', 'None']
+    engine = goldens.replay(goldens.hardware(), graph)
+    engine.garbage_collect_values = False
+    engine.run(*args)
+    assert goldens.last_steps(engine.env) == {'steps': 99}
+
+
+@pytest.mark.parametrize('repeat', [False, True])
+def test_timestep_with_data_dependent_extent_is_not_an_identity(repeat):
+    class Angles(torch.nn.Module):
+        def forward(self, steps, mask):
+            count = mask.nonzero().shape[0]
+            if repeat:
+                selected = torch.ops.aten.repeat_interleave.self_int(steps, count, dim=0)
+            else:
+                selected = torch.ops.aten.slice.Tensor(steps, 0, 0, count)
+            return (selected[:, None] * torch.arange(2).float()).sin()
+
+    args = (torch.arange(6), torch.tensor([True, False, True, True, False, False]))
+    graph = torch.export.export(Angles(), args, strict=False).module()
+    assert graph(*args).shape == (18 if repeat else 3, 2)
+    product, = [n.args[0] for n in graph.graph.nodes if n.target == torch.ops.aten.sin.default]
+    assert goldens.timestep(product) is None

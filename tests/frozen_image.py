@@ -13,7 +13,6 @@ from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
 from merlin.verification.numerical import load_program
 from safetensors.torch import load_file
-from xdsl.dialects.builtin import ArrayAttr
 
 from atlas_mlir.deploy_placed import HALF_LINE_BYTES
 from test_hardware_goldens import goldens
@@ -106,14 +105,12 @@ def check_shared_parameters(design, root, out):
         left, right = (d.call for d in program.dispatches if d.mapping == mapping)
         right.operands[1] = left.operands[1]
     data = load_program(root / "bundle", "forward", io_only=True)
-    args, attrs = [], []
-    for arg, attr, tensor in zip(tuple(entry.args), entry.arg_attrs, data.arguments, strict=True):
+    args = []
+    for arg, tensor in zip(tuple(entry.args), data.arguments, strict=True):
         if arg.uses:
             args.append(tensor.tobytes())
-            attrs.append(attr)
         else:
             entry.body.block.erase_arg(arg)
-    entry.properties["arg_attrs"] = ArrayAttr(attrs)
     entry.update_function_type()
     shared = out / "shared.mlir"
     shared.write_text(ir.print_generic(program.module))

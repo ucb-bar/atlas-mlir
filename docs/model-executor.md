@@ -8,7 +8,7 @@ Every image starts as a typed PyTorch tile program. model2MLIR captures it, Merl
 
 `receipt()["tile_abi"]` records the selected layout. Every compiled `abi.json` carries the same `geometry`, which the service reads to pad, transfer, unpack and trim the live tensors.
 
-Follow `receipt()["calls"][i]["image_directories"]` to each compiled program and ABI. Its parent contains the PyTorch export, model2MLIR source and placed `merlin_iface` module. The parent cache entry's `ready.json` authenticates the finished build, including source code, policy, native compiler binaries and output digests. A cross-process lock and atomic publication protect concurrent builds. Receipts bind actual operand bytes, logical output words, image and ABI hashes, native libraries, model pin and the model-service source. Instruction totals count executed words across simulator launches.
+Follow `receipt()["calls"][i]["image_directories"]` to each compiled program and ABI. Its parent contains the PyTorch export, model2MLIR source and the module that Merlin placed. The parent cache entry's `ready.json` authenticates the finished build, including source code, policy, native compiler binaries and output digests. A cross-process lock and atomic publication protect concurrent builds. Receipts bind actual operand bytes, logical output words, image and ABI hashes, native libraries, model pin and the model-service source. Instruction totals count executed words across simulator launches.
 
 ## Run the acceptance tests
 

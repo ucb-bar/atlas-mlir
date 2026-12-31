@@ -721,6 +721,15 @@ def pure_program(program):
                 and node.args[1:] == (node.args[0].meta["val"].dtype,)) and all(u.op != "output" for u in node.users):
             node.replace_all_uses_with(node.args[0])
             graph.erase_node(node)
+        elif node.target is aten.stack.default:
+            dim = node.kwargs.get("dim", [*node.args, 0][1])
+            with graph.inserting_before(node):
+                parts = []
+                for value in node.args[0]:
+                    part = graph.call_function(aten.unsqueeze.default, (value, dim))
+                    part.meta["val"] = value.meta["val"].unsqueeze(dim)
+                    parts.append(part)
+            node.target, node.args, node.kwargs = aten.cat.default, (parts, dim) if dim else (parts,), {}
         elif node.target in (aten.split.Tensor, aten.chunk.default):
             operand, dim = node.args[0], [*node.args, 0][2]
             ends = [0, *itertools.accumulate(value.shape[dim] for value in node.meta["val"])]

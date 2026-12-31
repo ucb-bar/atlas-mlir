@@ -65,8 +65,6 @@ LogicalResult selectedReuse(ModuleOp module, ArrayRef<Operation *> tiles,
                             llvm::DenseMap<unsigned, unsigned> &partialProducer) {
   auto attr = module->getAttr("atlas.tile_reuse");
   if (!attr)
-    attr = module->getAttr("merlin_iface.tile_reuse");
-  if (!attr)
     return success();
   auto requests = dyn_cast<ArrayAttr>(attr);
   if (!requests)
